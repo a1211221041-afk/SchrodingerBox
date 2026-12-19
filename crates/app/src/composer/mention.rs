@@ -269,16 +269,16 @@ pub fn render_mention_autocomplete_popover(
                 // Empty state
                 .when(proj.is_empty() && !proj.is_scanning_files, |col| {
                     let msg = if query.is_empty() {
-                        "当前工作区暂无可引用的文件、历史会话或已提交消息。"
+                        "当前工作区暂无可引用的文件、历史会话或已提交消息 · Esc 关闭后按原文发送"
                     } else {
-                        "未找到匹配的项目文件、历史会话或固定消息。"
+                        "未找到匹配项 · Esc 关闭后按原文发送"
                     };
                     col.child(
                         div()
                             .px(px(10.))
                             .py(px(12.))
                             .text_size(px(theme.typo.caption_size))
-                            .text_color(theme.text_faint)
+                            .text_color(theme.text_muted)
                             .child(msg),
                     )
                 }),

@@ -45,6 +45,10 @@ impl WorkbenchShell {
         );
         if self.right_panel_tab != next_tab {
             self.right_panel_tab = next_tab;
+            if !self.last_right_panel_visible {
+                self.inspector_page = crate::right_panel::InspectorPage::from_core_tab(next_tab);
+                self.pending_panel = false;
+            }
         }
     }
 
@@ -243,11 +247,7 @@ impl WorkbenchShell {
         range: Range<usize>,
         cx: &mut Context<Self>,
     ) {
-        let vw = self.last_viewport_width;
-        self.layout.ensure_right_panel_visible(vw);
-        self.last_right_panel_visible = self.layout.metrics(vw, 900.0).right_panel_visible;
-        self.right_panel_tab = RightPanelViewTab::Files;
-        self.layout.set_right_panel_tab(RightPanelTab::Files);
+        self.open_inspector(crate::right_panel::InspectorPage::Library, true, None, cx);
         if self.store.active_remote_thread.is_some() {
             self.right_files.reset_for_workspace_or_remote(None, cx);
             cx.notify();

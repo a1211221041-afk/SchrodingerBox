@@ -666,6 +666,27 @@ impl SubmitGuardState {
     }
 }
 
+/// Builds a stable candidate key for `@` mention items so async insertions never shift selection (`005` / D4).
+pub(crate) fn mention_item_key(item: &MentionMenuItem) -> String {
+    match item {
+        MentionMenuItem::File { relative_path } => format!("file:{relative_path}"),
+        MentionMenuItem::Thread(cand) => format!("thread:{}", cand.reference.uri),
+        MentionMenuItem::PinnedMessage(cand) => format!("pin:{}", cand.anchor_token()),
+    }
+}
+
+/// Builds a stable candidate key for `/` slash items so async skill scans never shift selection (`005` / D4).
+pub(crate) fn slash_item_key(item: &SlashMenuItem) -> String {
+    match item {
+        SlashMenuItem::LocalTemplate(tpl) => format!("tpl:{}", tpl.name),
+        SlashMenuItem::Skill(skill) => format!("skill:{:?}:{}", skill.source, skill.name),
+        SlashMenuItem::HarnessCommand(cmd) => {
+            format!("cmd:{}:{}", cmd.harness.code(), cmd.name)
+        }
+        SlashMenuItem::AgyCommand { command, .. } => format!("agy:{}", command.name),
+    }
+}
+
 impl WorkbenchShell {
     fn arm_submit_guard_timeout(
         &mut self,
@@ -1234,6 +1255,10 @@ impl WorkbenchShell {
 
     pub fn stop_active_turn(&mut self, cx: &mut Context<Self>) {
         self.composer_menu = None;
+        // D1 safety: NEVER stop a background local thread while viewing a remote thread.
+        if self.store.active_remote_thread.is_some() || self.store.is_viewing_archived_thread() {
+            return;
+        }
         // Cancel any active local replay stream before settling the turn in the store.
         self.replay_stream_task = None;
         self.flush_pending_stream_deltas(true, cx);
@@ -1242,7 +1267,37 @@ impl WorkbenchShell {
                 if WorkbenchStore::is_optimistic_thread_id(&thread_id) {
                     return;
                 }
-                self.dispatch_core_command(UiCommand::StopTurn { thread_id });
+                if self.stop_pending_for.as_deref() == Some(thread_id.as_str()) {
+                    return;
+                }
+                match self.try_dispatch_core_command(UiCommand::StopTurn {
+                    thread_id: thread_id.clone(),
+                }) {
+                    Ok(()) => {
+                        self.stop_pending_for = Some(thread_id.clone());
+                        self.stop_pending_timeout_task = Some(cx.spawn(async move |weak, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_secs(15))
+                                .await;
+                            let _ = weak.update(cx, |this, cx| {
+                                if this.stop_pending_for.as_deref() == Some(thread_id.as_str()) {
+                                    this.stop_pending_for = None;
+                                    this.stop_pending_timeout_task = None;
+                                    this.show_toast(
+                                        crate::theme::ToastTone::Error,
+                                        "停止未确认，请检查运行状态",
+                                        cx,
+                                    );
+                                    cx.notify();
+                                }
+                            });
+                        }));
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        self.show_toast(crate::theme::ToastTone::Error, err, cx);
+                    }
+                }
             }
             return;
         }
@@ -1250,6 +1305,13 @@ impl WorkbenchShell {
             self.transcript
                 .on_turn_stopped(outcome.notice_index, &outcome.interrupted_tool_indices);
             cx.notify();
+        }
+    }
+
+    pub(super) fn clear_stop_pending_for(&mut self, thread_id: &str) {
+        if self.stop_pending_for.as_deref() == Some(thread_id) {
+            self.stop_pending_for = None;
+            self.stop_pending_timeout_task = None;
         }
     }
 
@@ -1815,7 +1877,7 @@ impl WorkbenchShell {
             .map(|k| self.queued_messages.previews_for(k))
             .unwrap_or_default();
         let key = self.store.active_composer_draft_key();
-        let stale = self
+        let stale: Vec<String> = self
             .store
             .draft_annotations_for(key.as_deref())
             .iter()
@@ -1840,6 +1902,67 @@ impl WorkbenchShell {
         } else {
             None
         };
+
+        let is_remote = self.store.active_remote_thread.is_some();
+        let remote_disconnected = self.store.active_remote_thread.as_ref().is_some_and(|r| {
+            self.store
+                .remote_host_states
+                .get(&r.host_id)
+                .is_some_and(|st| {
+                    matches!(
+                        st.status,
+                        workbench_core::model::PeerConnectionStatus::Offline
+                            | workbench_core::model::PeerConnectionStatus::Revoked
+                    )
+                })
+        });
+        let is_archived = self.store.is_viewing_archived_thread();
+        let draft_text_non_empty = !self.store.draft_for(key.as_deref()).trim().is_empty();
+        let has_images = !self.store.draft_images_for(key.as_deref()).is_empty();
+        let has_annotations = !self.store.draft_annotations_for(key.as_deref()).is_empty();
+        let has_refs = !self.store.draft_references_for(key.as_deref()).is_empty();
+        let has_slash = self.active_confirmed_slash_command().is_some();
+        let has_valid_draft = draft_text_non_empty || has_images || has_annotations || has_slash;
+        let has_only_references = has_refs && !has_valid_draft;
+        let is_local_running = !is_remote
+            && self
+                .store
+                .active_thread()
+                .is_some_and(is_thread_running_for_queue);
+        let is_remote_running = self
+            .store
+            .active_remote_thread
+            .as_ref()
+            .is_some_and(|r| r.summary.state.is_running());
+        let is_optimistic_local = !is_remote
+            && self
+                .store
+                .active_thread_id
+                .as_deref()
+                .is_some_and(WorkbenchStore::is_optimistic_thread_id);
+        let stop_pending = !is_remote
+            && self.store.active_thread_id.is_some()
+            && self.stop_pending_for == self.store.active_thread_id;
+        let has_pending_interaction = self
+            .store
+            .active_display_thread()
+            .is_some_and(|t| t.has_pending_interactions());
+        let actions = crate::composer::resolve_composer_actions(
+            is_archived,
+            is_remote,
+            remote_disconnected,
+            has_images,
+            !stale.is_empty(),
+            has_valid_draft,
+            has_only_references,
+            self.submit_guard.is_submitting(),
+            stop_pending,
+            is_local_running,
+            is_remote_running,
+            is_optimistic_local,
+            has_pending_interaction,
+            items.len(),
+        );
         ComposerQueuedMessagesState {
             is_running,
             items,
@@ -1850,6 +1973,7 @@ impl WorkbenchShell {
                 .active_display_thread()
                 .and_then(|thread| thread.permission_mode.clone()),
             execution_plan,
+            actions,
         }
     }
 
@@ -2452,11 +2576,20 @@ impl WorkbenchShell {
             is_scanning_skills,
             self.slash_folded_expanded,
         );
-        let total = projection.selectable_items().len();
+        let items = projection.selectable_items();
+        let total = items.len();
         if total == 0 {
             self.slash_menu_selected_index = 0;
-        } else if self.slash_menu_selected_index >= total {
-            self.slash_menu_selected_index = total - 1;
+            self.slash_selected_key = None;
+        } else {
+            if let Some(ref key) = self.slash_selected_key
+                && let Some(pos) = items.iter().position(|it| slash_item_key(it) == *key)
+            {
+                self.slash_menu_selected_index = pos;
+            } else if self.slash_menu_selected_index >= total {
+                self.slash_menu_selected_index = total - 1;
+            }
+            self.slash_selected_key = items.get(self.slash_menu_selected_index).map(slash_item_key);
         }
         SlashMenuOverlayState {
             open: true,
@@ -2514,6 +2647,8 @@ impl WorkbenchShell {
 
         if self.slash_skills_scanned_key.as_ref() != Some(&workspace_root) {
             self.slash_skills_scanned_key = Some(workspace_root.clone());
+            self.slash_scan_gen = self.slash_scan_gen.saturating_add(1);
+            let scan_gen = self.slash_scan_gen;
             self.slash_discovered_skills.clear();
             self.slash_skills_scan_in_flight = true;
             let root_for_scan = workspace_root.as_ref().map(PathBuf::from);
@@ -2524,7 +2659,9 @@ impl WorkbenchShell {
                     .spawn(async move { scan_installed_skills(root_for_scan.as_deref()) })
                     .await;
                 let _ = weak.update(cx, |this, cx| {
-                    if this.slash_skills_scanned_key.as_ref() == Some(&expected_key) {
+                    if this.slash_scan_gen == scan_gen
+                        && this.slash_skills_scanned_key.as_ref() == Some(&expected_key)
+                    {
                         this.slash_discovered_skills = skills;
                         this.slash_skills_scan_in_flight = false;
                         this.slash_skills_scan_task = None;
@@ -2571,6 +2708,8 @@ impl WorkbenchShell {
         if let Some(root) = workspace_root {
             if self.mention_scanned_workspace_root.as_deref() != Some(root.as_str()) {
                 self.mention_scanned_workspace_root = Some(root.clone());
+                self.mention_scan_gen = self.mention_scan_gen.saturating_add(1);
+                let scan_gen = self.mention_scan_gen;
                 self.mention_scanned_files.clear();
                 self.mention_files_truncated = false;
                 self.mention_file_scan_in_flight = true;
@@ -2584,8 +2723,9 @@ impl WorkbenchShell {
                         })
                         .await;
                     let _ = weak.update(cx, |this, cx| {
-                        if this.mention_scanned_workspace_root.as_deref()
-                            == Some(expected_root.as_str())
+                        if this.mention_scan_gen == scan_gen
+                            && this.mention_scanned_workspace_root.as_deref()
+                                == Some(expected_root.as_str())
                         {
                             this.mention_scanned_files = scan.files;
                             this.mention_files_truncated = scan.truncated;
@@ -2598,6 +2738,7 @@ impl WorkbenchShell {
             }
         } else if self.mention_scanned_workspace_root.is_some() {
             self.mention_scanned_workspace_root = None;
+            self.mention_scan_gen = self.mention_scan_gen.saturating_add(1);
             self.mention_scanned_files.clear();
             self.mention_files_truncated = false;
             self.mention_file_scan_in_flight = false;
@@ -2667,11 +2808,22 @@ impl WorkbenchShell {
         let projection =
             self.store
                 .build_mention_menu_projection(&query, files, is_scanning, truncated);
-        let total = projection.selectable_items().len();
+        let items = projection.selectable_items();
+        let total = items.len();
         if total == 0 {
             self.mention_menu_selected_index = 0;
-        } else if self.mention_menu_selected_index >= total {
-            self.mention_menu_selected_index = total - 1;
+            self.mention_selected_key = None;
+        } else {
+            if let Some(ref key) = self.mention_selected_key
+                && let Some(pos) = items.iter().position(|it| mention_item_key(it) == *key)
+            {
+                self.mention_menu_selected_index = pos;
+            } else if self.mention_menu_selected_index >= total {
+                self.mention_menu_selected_index = total - 1;
+            }
+            self.mention_selected_key = items
+                .get(self.mention_menu_selected_index)
+                .map(mention_item_key);
         }
         MentionMenuOverlayState {
             open: true,
@@ -2829,7 +2981,16 @@ impl WorkbenchShell {
         }
         let mention_overlay = self.compute_mention_overlay_state(cx);
         if mention_overlay.open {
-            let selectable_len = mention_overlay.projection.selectable_items().len();
+            let items = mention_overlay.projection.selectable_items();
+            let selectable_len = items.len();
+            // D4: When menu is open with 0 candidates, plain Enter is consumed (no accidental submit).
+            if selectable_len == 0
+                && !shift_held
+                && !ctrl_or_alt_held
+                && key.eq_ignore_ascii_case("enter")
+            {
+                return true;
+            }
             match decide_mention_key_action(
                 true,
                 false,
@@ -2842,6 +3003,9 @@ impl WorkbenchShell {
                 MentionKeyAction::MovePrev => {
                     self.mention_menu_selected_index =
                         step_wrapped_index(self.mention_menu_selected_index, selectable_len, -1);
+                    self.mention_selected_key = items
+                        .get(self.mention_menu_selected_index)
+                        .map(mention_item_key);
                     self.mention_menu_scroll_to_selected = true;
                     cx.notify();
                     return true;
@@ -2849,6 +3013,9 @@ impl WorkbenchShell {
                 MentionKeyAction::MoveNext => {
                     self.mention_menu_selected_index =
                         step_wrapped_index(self.mention_menu_selected_index, selectable_len, 1);
+                    self.mention_selected_key = items
+                        .get(self.mention_menu_selected_index)
+                        .map(mention_item_key);
                     self.mention_menu_scroll_to_selected = true;
                     cx.notify();
                     return true;
@@ -2865,7 +3032,15 @@ impl WorkbenchShell {
         }
         let slash_overlay = self.compute_slash_overlay_state(cx);
         if slash_overlay.open {
-            let selectable_len = slash_overlay.projection.selectable_items().len();
+            let items = slash_overlay.projection.selectable_items();
+            let selectable_len = items.len();
+            if selectable_len == 0
+                && !shift_held
+                && !ctrl_or_alt_held
+                && key.eq_ignore_ascii_case("enter")
+            {
+                return true;
+            }
             match decide_slash_key_action(
                 true,
                 false,
@@ -2878,6 +3053,8 @@ impl WorkbenchShell {
                 SlashKeyAction::MovePrev => {
                     self.slash_menu_selected_index =
                         step_wrapped_index(self.slash_menu_selected_index, selectable_len, -1);
+                    self.slash_selected_key =
+                        items.get(self.slash_menu_selected_index).map(slash_item_key);
                     self.slash_menu_scroll_to_selected = true;
                     cx.notify();
                     return true;
@@ -2885,6 +3062,8 @@ impl WorkbenchShell {
                 SlashKeyAction::MoveNext => {
                     self.slash_menu_selected_index =
                         step_wrapped_index(self.slash_menu_selected_index, selectable_len, 1);
+                    self.slash_selected_key =
+                        items.get(self.slash_menu_selected_index).map(slash_item_key);
                     self.slash_menu_scroll_to_selected = true;
                     cx.notify();
                     return true;
@@ -3059,8 +3238,13 @@ impl WorkbenchShell {
         }
         let mods = &event.keystroke.modifiers;
 
-        // R-073 N1: Single-point global shortcut dispatch in capture phase so template/modal/
+        // R-073 N1 + 005 F1: Single-point global shortcut dispatch in capture phase so template/modal/
         // overlay guards cannot be bypassed via bubble phase (`on_shell_key_down`).
+        let diff_editor_open = self
+            .store
+            .active_thread_id
+            .as_deref()
+            .is_some_and(|tid| self.right_files.panel.editors.contains_key(tid));
         let guard = ShellShortcutGuard {
             is_composing: false,
             slash_template_modal_open: self.slash_template_modal_open,
@@ -3068,7 +3252,24 @@ impl WorkbenchShell {
             dangerous_confirm_open: self.pending_slash_template_delete_confirm.is_some(),
             palette_open: self.palette.open,
             annotation_popover_open: self.annotation_popover.is_some(),
+            rename_modal_open: self.rename_thread_modal.is_some(),
+            archive_confirm_open: self.archive_thread_confirm.is_some(),
+            runtime_monitor_open: self.runtime_monitor_open,
+            editing_user_message: self.editing_user_message.is_some(),
+            diff_editor_open,
         };
+        // F6 / Shift+F6: cycle visible shell regions (`005` / F1).
+        if !mods.control
+            && !mods.alt
+            && !mods.platform
+            && event.keystroke.key.eq_ignore_ascii_case("f6")
+            && !self.has_blocking_modal_overlay()
+            && !self.editing_user_message.is_some()
+        {
+            self.cycle_shell_region_focus(mods.shift, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         match decide_global_shell_shortcut(&event.keystroke.key, mods, guard) {
             GlobalShortcutDecision::Trigger(action) => {
                 cx.stop_propagation();
@@ -3175,7 +3376,16 @@ impl WorkbenchShell {
         // 1. Check `@` mention autocomplete overlay first when open.
         let mention_overlay = self.compute_mention_overlay_state(cx);
         if mention_overlay.open {
-            let selectable_len = mention_overlay.projection.selectable_items().len();
+            let items = mention_overlay.projection.selectable_items();
+            let selectable_len = items.len();
+            if selectable_len == 0
+                && !mods.shift
+                && !ctrl_or_alt
+                && event.keystroke.key.eq_ignore_ascii_case("enter")
+            {
+                cx.stop_propagation();
+                return;
+            }
             match decide_mention_key_action(
                 mention_overlay.open,
                 is_composing,
@@ -3193,6 +3403,9 @@ impl WorkbenchShell {
                         } else {
                             self.mention_menu_selected_index - 1
                         };
+                        self.mention_selected_key = items
+                            .get(self.mention_menu_selected_index)
+                            .map(mention_item_key);
                     }
                     cx.stop_propagation();
                     cx.notify();
@@ -3202,6 +3415,9 @@ impl WorkbenchShell {
                     if selectable_len > 0 {
                         self.mention_menu_selected_index =
                             (self.mention_menu_selected_index + 1) % selectable_len;
+                        self.mention_selected_key = items
+                            .get(self.mention_menu_selected_index)
+                            .map(mention_item_key);
                     }
                     cx.stop_propagation();
                     cx.notify();
@@ -3222,42 +3438,57 @@ impl WorkbenchShell {
 
         // 2. Check unified `/` command overlay when open.
         let overlay = self.compute_slash_overlay_state(cx);
-        let selectable_len = overlay.projection.selectable_items().len();
-        match decide_slash_key_action(
-            overlay.open,
-            is_composing,
-            selectable_len > 0,
-            &event.keystroke.key,
-            mods.shift,
-            ctrl_or_alt,
-        ) {
-            SlashKeyAction::PassThrough => {}
-            SlashKeyAction::MovePrev => {
-                if selectable_len > 0 {
-                    self.slash_menu_selected_index = if self.slash_menu_selected_index == 0 {
-                        selectable_len - 1
-                    } else {
-                        self.slash_menu_selected_index - 1
-                    };
+        if overlay.open {
+            let items = overlay.projection.selectable_items();
+            let selectable_len = items.len();
+            if selectable_len == 0
+                && !mods.shift
+                && !ctrl_or_alt
+                && event.keystroke.key.eq_ignore_ascii_case("enter")
+            {
+                cx.stop_propagation();
+                return;
+            }
+            match decide_slash_key_action(
+                overlay.open,
+                is_composing,
+                selectable_len > 0,
+                &event.keystroke.key,
+                mods.shift,
+                ctrl_or_alt,
+            ) {
+                SlashKeyAction::PassThrough => {}
+                SlashKeyAction::MovePrev => {
+                    if selectable_len > 0 {
+                        self.slash_menu_selected_index = if self.slash_menu_selected_index == 0 {
+                            selectable_len - 1
+                        } else {
+                            self.slash_menu_selected_index - 1
+                        };
+                        self.slash_selected_key =
+                            items.get(self.slash_menu_selected_index).map(slash_item_key);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
                 }
-                cx.stop_propagation();
-                cx.notify();
-            }
-            SlashKeyAction::MoveNext => {
-                if selectable_len > 0 {
-                    self.slash_menu_selected_index =
-                        (self.slash_menu_selected_index + 1) % selectable_len;
+                SlashKeyAction::MoveNext => {
+                    if selectable_len > 0 {
+                        self.slash_menu_selected_index =
+                            (self.slash_menu_selected_index + 1) % selectable_len;
+                        self.slash_selected_key =
+                            items.get(self.slash_menu_selected_index).map(slash_item_key);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
                 }
-                cx.stop_propagation();
-                cx.notify();
-            }
-            SlashKeyAction::AcceptSelected => {
-                self.select_slash_menu_index(overlay.selected_index, window, cx);
-                cx.stop_propagation();
-            }
-            SlashKeyAction::Dismiss => {
-                self.dismiss_slash_menu(cx);
-                cx.stop_propagation();
+                SlashKeyAction::AcceptSelected => {
+                    self.select_slash_menu_index(overlay.selected_index, window, cx);
+                    cx.stop_propagation();
+                }
+                SlashKeyAction::Dismiss => {
+                    self.dismiss_slash_menu(cx);
+                    cx.stop_propagation();
+                }
             }
         }
     }

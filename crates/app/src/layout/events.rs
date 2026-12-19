@@ -543,6 +543,7 @@ impl WorkbenchShell {
                 ..
             } => {
                 let tid = updated_thread.id.clone();
+                self.clear_stop_pending_for(&tid);
                 if let Some((notice_idx, interrupted)) =
                     self.store.apply_turn_stopped(updated_thread, notice_item)
                     && self.store.active_thread_id.as_deref() == Some(tid.as_str())
@@ -600,18 +601,21 @@ impl WorkbenchShell {
                 let is_active = !is_remote_display
                     && self.store.active_thread_id.as_deref() == Some(thread_id.as_str());
                 let right_visible = self.layout.metrics(vw, 900.0).right_panel_visible;
-                let viewing_changes = is_active
-                    && workbench_core::layout::should_auto_mark_changes_read(
-                        window.is_window_active(),
-                        right_visible,
-                        self.right_panel_tab,
-                        is_remote_display,
-                    );
-                self.store
-                    .apply_turn_changes_updated(&thread_id, changes, viewing_changes);
-                if is_active && viewing_changes {
-                    self.dispatch_core_command(UiCommand::MarkChangesRead { thread_id });
+                // E2: never auto-mark changes read merely on arrival; foreground post-paint gate
+                // marks read only when Confirmed Changes is genuinely displayed with no overlay.
+                self.right_files.panel.changes_revision =
+                    self.right_files.panel.changes_revision.saturating_add(1);
+                if self
+                    .right_files
+                    .panel
+                    .presented_changes
+                    .as_ref()
+                    .is_some_and(|(tid, _)| tid == &thread_id)
+                {
+                    self.right_files.panel.presented_changes = None;
                 }
+                self.store
+                    .apply_turn_changes_updated(&thread_id, changes, false);
                 // Never steal an open right-panel tab when new changes arrive; only update the
                 // initial collapsed default if the panel is hidden and unpinned.
                 if is_active
@@ -627,6 +631,9 @@ impl WorkbenchShell {
                         .apply_smart_default_right_panel_tab(true, false, true);
                     if self.right_panel_tab != next {
                         self.right_panel_tab = next;
+                        self.inspector_page =
+                            crate::right_panel::InspectorPage::from_core_tab(next);
+                        self.pending_panel = false;
                     }
                 }
                 true
@@ -644,12 +651,22 @@ impl WorkbenchShell {
                     _ => false,
                 };
                 let is_active = self.store.active_thread_id.as_deref() == Some(thread_id.as_str());
+                let appended_msg_id = match &item.item {
+                    TranscriptItem::UserMessage { id, .. }
+                    | TranscriptItem::AssistantMessage { id, .. } => Some(id.clone()),
+                    _ => None,
+                };
                 if let Some(thread) = self.store.threads.iter_mut().find(|t| t.id == thread_id) {
                     thread.total_transcript_items = thread.total_transcript_items.saturating_add(1);
                     if thread.transcript_loaded {
                         let new_idx = thread.transcript.len();
                         thread.transcript.push(item.item);
                         if is_active {
+                            if let Some(ref mid) = appended_msg_id {
+                                self.transcript.record_detached_message_appended(mid);
+                            } else {
+                                self.transcript.record_detached_tail_changed(false);
+                            }
                             self.transcript.on_user_message_appended(new_idx);
                         }
                     }
@@ -781,6 +798,9 @@ impl WorkbenchShell {
                     .iter()
                     .find(|t| t.id == thread_id)
                     .is_some_and(super::compose::is_thread_running_for_queue);
+                if !state.is_running() {
+                    self.clear_stop_pending_for(&thread_id);
+                }
                 self.store
                     .apply_thread_state_updated(&thread_id, state.clone(), turn_metrics);
                 let has_queued = !self.queued_messages.is_empty_for(&thread_id);
@@ -835,9 +855,31 @@ impl WorkbenchShell {
                 if matches!(item.item, TranscriptItem::AssistantMessage { .. }) {
                     self.flush_pending_stream_deltas(true, cx);
                 }
+                let upserted_msg_id = match &item.item {
+                    TranscriptItem::UserMessage { id, .. }
+                    | TranscriptItem::AssistantMessage { id, .. } => Some(id.clone()),
+                    _ => None,
+                };
+                let already_present = self
+                    .store
+                    .threads
+                    .iter()
+                    .find(|t| t.id == thread_id)
+                    .is_some_and(|t| {
+                        upserted_msg_id
+                            .as_deref()
+                            .is_some_and(|mid| t.transcript.iter().any(|it| it.id() == mid))
+                    });
                 if let Some(res) = self.store.apply_transcript_item_upserted(&thread_id, item)
                     && is_active
                 {
+                    if let Some(ref mid) = upserted_msg_id
+                        && !already_present
+                    {
+                        self.transcript.record_detached_message_appended(mid);
+                    } else {
+                        self.transcript.record_detached_tail_changed(false);
+                    }
                     self.transcript.apply_tail_stream_update(res);
                 }
                 if is_interaction && is_active {
@@ -1373,6 +1415,10 @@ impl WorkbenchShell {
                 if operation == "EditAndRerunAgyMessage" {
                     self.editing_user_message_submitting = false;
                     self.show_toast(crate::theme::ToastTone::Error, message.clone(), cx);
+                }
+                if operation == "StopTurn" {
+                    self.stop_pending_for = None;
+                    self.stop_pending_timeout_task = None;
                 }
                 if operation == "LoadTranscriptUntilSeq" {
                     self.pending_prompt_anchor_jump = None;

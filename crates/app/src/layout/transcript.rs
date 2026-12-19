@@ -283,6 +283,9 @@ impl WorkbenchShell {
             self.transcript
                 .text_views
                 .push_stream_delta(&batch.item_id, &batch.delta, cx);
+            // C1: streaming deltas on the same message only mark `tail_changed`,
+            // never inflating `new_message_count`.
+            self.transcript.record_detached_tail_changed(false);
             self.transcript.apply_tail_stream_update(result);
             if let Some(thread) = self.store.active_display_thread() {
                 self.transcript.sync_with_thread(thread);
@@ -325,6 +328,10 @@ impl WorkbenchShell {
         self.transcript
             .reset_for_thread(self.store.active_display_thread(), focused_interaction_id);
         self.right_files.evict_preview_on_thread_switch();
+        self.right_files.panel.focus_change_path = None;
+        self.right_files.panel.presented_changes = None;
+        self.right_files.panel.changes_revision =
+            self.right_files.panel.changes_revision.saturating_add(1);
         self.sync_right_files_workspace_state(cx);
     }
 
@@ -1141,38 +1148,29 @@ impl WorkbenchShell {
         cx.notify();
     }
 
-    /// Expands the right inspector panel and jumps directly to the "改动" tab, optionally ensuring
-    /// the given diff file paths are expanded (`V4-21`).
+    /// Expands the right inspector panel and jumps directly to the "改动" subpage (`005` / E1 + E2).
     pub fn open_right_panel_changes(
         &mut self,
         focus_diff_paths: &[String],
         cx: &mut Context<Self>,
     ) {
-        let vw = self.last_viewport_width;
-        self.layout.ensure_right_panel_visible(vw);
-        self.last_right_panel_visible = self.layout.metrics(vw, 900.0).right_panel_visible;
-        if self.right_panel_tab != RightPanelTab::Changes {
-            self.right_panel_tab = RightPanelTab::Changes;
-        }
-        self.layout.set_right_panel_tab(RightPanelTab::Changes);
+        self.right_files.panel.change_source = crate::right_panel::ChangeSource::Confirmed;
+        self.right_files.panel.focus_change_path = focus_diff_paths.first().cloned();
         for path in focus_diff_paths {
             self.collapsed_diff_files.remove(path);
         }
-        cx.notify();
+        self.open_inspector(crate::right_panel::InspectorPage::Changes, true, None, cx);
     }
 
-    /// Expands the right inspector panel and jumps directly to the "会话" tab with the background
-    /// task section expanded (`V4-21`).
+    /// Expands the right inspector panel and jumps directly to the "后台任务" subpage (`005` / E1 + E3).
     pub fn open_right_panel_session_background(&mut self, cx: &mut Context<Self>) {
-        let vw = self.last_viewport_width;
-        self.layout.ensure_right_panel_visible(vw);
-        self.last_right_panel_visible = self.layout.metrics(vw, 900.0).right_panel_visible;
-        if self.right_panel_tab != RightPanelTab::Session {
-            self.right_panel_tab = RightPanelTab::Session;
-        }
-        self.layout.set_right_panel_tab(RightPanelTab::Session);
         self.agy_background_card_expanded = true;
-        cx.notify();
+        self.open_inspector(
+            crate::right_panel::InspectorPage::Background,
+            true,
+            None,
+            cx,
+        );
     }
 
     fn lock_tool_anchor(&mut self, row: usize) {
@@ -1279,29 +1277,6 @@ impl WorkbenchShell {
         };
         let local = self.store.active_remote_thread.is_none();
         let expanded = record.expanded;
-        let background = local
-            && expanded
-            && (self
-                .store
-                .agy_background_status_for(&thread_id)
-                .is_some_and(|bg| {
-                    bg.tasks.iter().any(|t| t.tool_item_id == tool_id)
-                        || bg.subagents.iter().any(|s| s.tool_item_id == tool_id)
-                })
-                || (record.category == ToolCategory::Agent
-                    && record.status == ToolStatus::Running));
-        let paths: Vec<_> = match &record.payload {
-            ToolPayload::Diff { files }
-                if local && expanded && record.status == ToolStatus::Succeeded =>
-            {
-                files
-                    .iter()
-                    .filter(|f| f.confirmed)
-                    .map(|f| f.path.clone())
-                    .collect()
-            }
-            _ => Vec::new(),
-        };
         self.lock_tool_anchor(row);
         if expanded {
             self.transcript
@@ -1318,11 +1293,6 @@ impl WorkbenchShell {
                         limit: INITIAL_PAYLOAD_CHUNK_BYTES,
                     },
                 });
-            }
-            if background {
-                self.open_right_panel_session_background(cx);
-            } else if !paths.is_empty() {
-                self.open_right_panel_changes(&paths, cx);
             }
         } else {
             self.transcript.tool_pages.remove(&tool_id);

@@ -504,8 +504,8 @@ pub fn render_slash_autocomplete_popover(
                             .px(px(10.))
                             .py(px(6.))
                             .text_size(px(theme.typo.caption_size))
-                            .text_color(theme.text_faint)
-                            .child("正在扫描工作区与本机已安装 Skills…"),
+                            .text_color(theme.text_muted)
+                            .child("正在扫描工作区与本机已安装 Skills… Esc 关闭后按原文发送"),
                     )
                 })
                 // Section 3: Active harness built-in / protocol commands (WO-009)

@@ -1476,6 +1476,61 @@ impl ToolGroupViewState {
     }
 }
 
+/// Tracks unseen tail activity while the reader is scrolled off the bottom (`005` / C1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DetachedUpdates {
+    pub new_message_count: usize,
+    pub tail_changed: bool,
+    pub last_appended_id: Option<String>,
+    pub seen_appended_ids: BTreeSet<String>,
+    pub is_remote_unreliable: bool,
+}
+
+impl DetachedUpdates {
+    pub fn clear(&mut self) {
+        self.new_message_count = 0;
+        self.tail_changed = false;
+        self.last_appended_id = None;
+        self.seen_appended_ids.clear();
+        self.is_remote_unreliable = false;
+    }
+
+    pub fn record_message_appended(&mut self, item_id: &str) {
+        if self.seen_appended_ids.insert(item_id.to_string()) {
+            self.new_message_count = self.new_message_count.saturating_add(1);
+            self.last_appended_id = Some(item_id.to_string());
+        }
+        self.tail_changed = true;
+    }
+
+    pub fn record_tail_changed(&mut self, is_remote_unreliable: bool) {
+        self.tail_changed = true;
+        if is_remote_unreliable {
+            self.is_remote_unreliable = true;
+        }
+    }
+
+    pub fn format_jump_label(&self, is_running: bool) -> String {
+        if self.new_message_count > 0 {
+            if is_running {
+                format!("{} 条新消息 · 运行中", self.new_message_count)
+            } else {
+                format!("{} 条新消息", self.new_message_count)
+            }
+        } else if self.is_remote_unreliable && self.tail_changed {
+            "有更新".to_string()
+        } else if self.tail_changed && is_running {
+            "有新输出 · 运行中".to_string()
+        } else if self.tail_changed {
+            "有新输出".to_string()
+        } else if is_running {
+            "回到底部 · 运行中".to_string()
+        } else {
+            "回到底部".to_string()
+        }
+    }
+}
+
 /// Stateful GPUI controller bridging `workbench_core`'s pure transcript state machines
 /// (`ScrollAnchorState`, `StreamDeltaBatcher`) with `gpui::ListState` and `gpui-component`
 /// `TextViewState` / window-level `TextSelection` (`V3-11`).
@@ -1483,6 +1538,7 @@ pub struct TranscriptController {
     pub active_thread_id: Option<String>,
     pub list_state: ListState,
     pub scroll_anchor: ScrollAnchorState,
+    pub detached_updates: DetachedUpdates,
     pub selection_scope: TextSelectionScopeId,
     pub text_views: TranscriptTextViewCache,
     pub focused_annotation_id: Option<String>,
@@ -1522,6 +1578,7 @@ impl TranscriptController {
             active_thread_id: initial_thread_id.clone(),
             list_state,
             scroll_anchor: ScrollAnchorState::AtBottom,
+            detached_updates: DetachedUpdates::default(),
             selection_scope: TextSelectionScopeId::default(),
             text_views: TranscriptTextViewCache::default(),
             focused_annotation_id: None,
@@ -1644,6 +1701,7 @@ impl TranscriptController {
         self.tool_pages.clear();
         self.focused_annotation_id = None;
         self.scroll_anchor = ScrollAnchorState::AtBottom;
+        self.detached_updates.clear();
         self.grouping.reset_for_thread(
             &self.list_state,
             &mut self.scroll_anchor,
@@ -1699,6 +1757,51 @@ impl TranscriptController {
 
         self.scroll_anchor
             .on_user_scroll(at_bottom, top_item_id, f32::from(top.offset_in_item));
+        if at_bottom {
+            self.detached_updates.clear();
+        }
+    }
+
+    pub fn record_detached_message_appended(&mut self, item_id: &str) {
+        if !self.scroll_anchor.is_at_bottom() {
+            self.detached_updates.record_message_appended(item_id);
+        }
+    }
+
+    pub fn record_detached_tail_changed(&mut self, is_remote_unreliable: bool) {
+        if !self.scroll_anchor.is_at_bottom() {
+            self.detached_updates
+                .record_tail_changed(is_remote_unreliable);
+        }
+    }
+
+    pub fn jump_to_bottom_label(&self, is_running: bool) -> String {
+        self.detached_updates.format_jump_label(is_running)
+    }
+
+    /// Restores a previously captured top visible item ID + pixel offset after layout/height
+    /// transitions while Detached so reading position never jumps (`005` / C1 + A3 + D2).
+    pub fn restore_top_anchor_snapshot(
+        &mut self,
+        thread: &ThreadSummary,
+        snapshot: Option<(String, f32)>,
+    ) {
+        if self.scroll_anchor.is_at_bottom() {
+            return;
+        }
+        let Some((item_id, offset)) = snapshot else {
+            return;
+        };
+        if let Some(raw_ix) = thread.transcript.iter().position(|it| it.id() == item_id)
+            && let Some(row_ix) = self.scroll_to_transcript_item_in_thread(thread, raw_ix, false)
+        {
+            self.list_state.scroll_to(gpui::ListOffset {
+                item_ix: row_ix,
+                offset_in_item: px(offset),
+            });
+            self.scroll_anchor
+                .on_user_scroll(false, Some(&item_id), offset);
+        }
     }
 
     /// Remeasures the virtual list row containing raw `index` after height-changing state updates
@@ -1751,6 +1854,7 @@ impl TranscriptController {
 
     pub fn jump_to_bottom(&mut self) {
         let _ = self.scroll_anchor.jump_to_bottom();
+        self.detached_updates.clear();
         self.list_state.set_follow_mode(FollowMode::Tail);
         self.list_state.scroll_to_end();
     }
@@ -1832,6 +1936,7 @@ pub struct ThreadSheetProps<'a> {
     pub transcript_focus: FocusHandle,
     pub focus_rings: &'a crate::theme::FocusRingRegistry,
     pub show_jump_to_bottom: bool,
+    pub jump_to_bottom_label: String,
     pub show_load_earlier: bool,
     pub archived_pages_remaining: usize,
     // Retained for the legacy `WorkbenchShell` constructor (`layout/view.rs`); the old top-bar
@@ -2021,6 +2126,7 @@ pub fn render_thread_sheet(
                     props.list_state.clone(),
                     props.transcript_focus.clone(),
                     props.show_jump_to_bottom,
+                    props.jump_to_bottom_label.clone(),
                     props.show_load_earlier,
                     props.archived_pages_remaining,
                     props.viewport_width,
@@ -3086,6 +3192,85 @@ pub fn render_workspace_quick_menu(
                 .on_mouse_down(MouseButton::Right, |_, _, cx| {
                     cx.stop_propagation();
                 })
+                .when(store.active_remote_thread.is_none() && store.active_thread_workspace().is_some(), |card| {
+                    card.child(
+                        div()
+                            .px(px(4.))
+                            .py(px(3.))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .id("btn-quick-ws-open-terminal")
+                                    .flex_1()
+                                    .h(px(28.))
+                                    .px(px(8.))
+                                    .rounded(theme.r_control)
+                                    .bg(theme.inset)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.hover).border_color(theme.line_strong))
+                                    .active(|s| s.bg(theme.active))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(5.))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dismiss_workspace_quick_menu(cx);
+                                        this.open_active_session_terminal(cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(IconName::Terminal.path())
+                                            .size(px(13.))
+                                            .text_color(theme.text_muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme.fonts.caption())
+                                            .text_color(theme.text)
+                                            .child("打开终端"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-quick-ws-open-folder")
+                                    .flex_1()
+                                    .h(px(28.))
+                                    .px(px(8.))
+                                    .rounded(theme.r_control)
+                                    .bg(theme.inset)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.hover).border_color(theme.line_strong))
+                                    .active(|s| s.bg(theme.active))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(5.))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dismiss_workspace_quick_menu(cx);
+                                        this.open_active_session_folder(cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(IconName::FolderOpen.path())
+                                            .size(px(13.))
+                                            .text_color(theme.text_muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme.fonts.caption())
+                                            .text_color(theme.text)
+                                            .child("打开文件夹"),
+                                    ),
+                            ),
+                    )
+                    .child(div().my(px(2.)).h(px(1.)).bg(theme.line))
+                })
                 .child(
                     div()
                         .px(px(8.))
@@ -3493,7 +3678,105 @@ pub fn render_header_more_menu(
                                     .text_size(px(theme.typo.ui_sm_size))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme.text)
-                                    .child("在右栏查看会话详情"),
+                                    .child("在右栏查看上下文"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-header-more-open-changes")
+                            .h(px(30.))
+                            .px(px(8.))
+                            .rounded(theme.r_control)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dismiss_header_more_menu(cx);
+                                this.open_right_panel_changes(&[], cx);
+                            }))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(
+                                svg()
+                                    .path(IconName::GitCompare.path())
+                                    .size(px(13.))
+                                    .text_color(theme.text_muted),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.ui_sm_size))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .child("查看改动 / Git"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-header-more-open-family")
+                            .h(px(30.))
+                            .px(px(8.))
+                            .rounded(theme.r_control)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.dismiss_header_more_menu(cx);
+                                this.open_inspector(
+                                    crate::right_panel::InspectorPage::Family,
+                                    true,
+                                    Some(window),
+                                    cx,
+                                );
+                            }))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(
+                                svg()
+                                    .path(IconName::Layers.path())
+                                    .size(px(13.))
+                                    .text_color(theme.text_muted),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.ui_sm_size))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .child("查看关联会话"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-header-more-open-monitor")
+                            .h(px(30.))
+                            .px(px(8.))
+                            .rounded(theme.r_control)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.dismiss_header_more_menu(cx);
+                                this.open_runtime_monitor(window, cx);
+                            }))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(
+                                svg()
+                                    .path(IconName::Activity.path())
+                                    .size(px(13.))
+                                    .text_color(theme.text_muted),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.ui_sm_size))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .child("运行监控与内存"),
                             ),
                     )
                     .when(active_remote.is_some(), |c| {
@@ -3605,6 +3888,7 @@ fn render_thread_transcript_body(
     list_state: ListState,
     transcript_focus: FocusHandle,
     show_jump_to_bottom: bool,
+    jump_to_bottom_label: String,
     show_load_earlier: bool,
     archived_pages_remaining: usize,
     viewport_width: f32,
@@ -4580,7 +4864,7 @@ fn render_thread_transcript_body(
                                     .text_size(px(theme.typo.ui_sm_size))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme.text)
-                                    .child("回到底部"),
+                                    .child(jump_to_bottom_label.clone()),
                             ),
                     ),
             )

@@ -18,13 +18,186 @@ use crate::sidebar::{
 use super::WorkbenchShell;
 
 use crate::right_panel::files::{GitRow, git_snapshot};
-use crate::right_panel::{self, ReadingPosition, Request, RightPanelViewTab, Target};
+use crate::right_panel::{
+    self, ChangeSource, InspectorPage, ReadingPosition, Request, RightPanelViewTab, Target,
+};
 use crate::thread::annotations::DiffAnchor;
 use gpui_component::input::TextareaState;
 use workbench_core::model::{InteractionResolution, PendingInteractionKind};
 use workbench_core::peer::RemoteInteractionAction;
 
 impl WorkbenchShell {
+    pub(crate) fn current_inspector_scope_id(&self) -> Option<String> {
+        self.store
+            .active_display_thread()
+            .map(|t| t.id.clone())
+    }
+
+    pub(crate) fn inspector_return_page_for_ui(&self) -> Option<InspectorPage> {
+        if self.inspector_page.is_permanent() {
+            return None;
+        }
+        let current_scope = self.current_inspector_scope_id();
+        self.inspector_return_page
+            .as_ref()
+            .filter(|(_, scope)| scope == &current_scope)
+            .map(|(page, _)| *page)
+            .or(Some(self.inspector_permanent_pref))
+    }
+
+    /// Single authoritative right-inspector navigation entry (`005` / E1).
+    pub(crate) fn open_inspector(
+        &mut self,
+        page: InspectorPage,
+        user_initiated: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inspector_page.is_permanent() && !page.is_permanent() {
+            self.inspector_return_page =
+                Some((self.inspector_page, self.current_inspector_scope_id()));
+        } else if page.is_permanent() {
+            self.inspector_return_page = None;
+            if user_initiated {
+                self.inspector_permanent_pref = page;
+            }
+        }
+        self.inspector_page = page;
+        self.pending_panel = page == InspectorPage::Pending;
+        let core_tab = page.to_core_tab();
+        self.right_panel_tab = core_tab;
+
+        if user_initiated {
+            self.initial_panel_pending = false;
+            self.workspace_quick_menu = None;
+            self.header_more_menu_open = false;
+            self.tree_overlay = false;
+            let vw = window
+                .as_ref()
+                .map(|w| f32::from(w.viewport_size().width))
+                .unwrap_or(self.last_viewport_width);
+            if let Some(w) = window.as_deref() {
+                self.capture_overlay_restore_focus(w, cx);
+            }
+            self.layout.ensure_right_panel_visible(vw);
+            self.last_right_panel_visible = self.layout.metrics(vw, 900.0).right_panel_visible;
+            if page.is_permanent() {
+                self.layout.set_right_panel_tab(core_tab);
+            } else {
+                // Temporary subpages sync core tab without overwriting user's permanent preference.
+                self.layout.right_panel_tab = core_tab;
+            }
+        }
+        if page == InspectorPage::Library {
+            self.ensure_right_files_root_loaded(cx);
+        }
+        if page == InspectorPage::Changes
+            && self.right_files.panel.change_source == ChangeSource::Git
+            && self.git_dir() != self.right_files.panel.dir
+        {
+            self.refresh_git(self.right_files.panel.row.clone(), cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_inspector_page(
+        &mut self,
+        page: InspectorPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_inspector(page, true, Some(window), cx);
+    }
+
+    pub(crate) fn return_from_inspector_subpage(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self
+            .inspector_return_page_for_ui()
+            .unwrap_or(self.inspector_permanent_pref);
+        self.inspector_return_page = None;
+        self.right_files.panel.focus_change_path = None;
+        self.open_inspector(target, true, Some(window), cx);
+    }
+
+    pub(crate) fn open_pending_request(
+        &mut self,
+        req: Request,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.right_files.panel.submitting.is_some() {
+            return;
+        }
+        self.right_files.panel.selected = Some(req);
+        self.open_inspector(InspectorPage::Pending, true, Some(window), cx);
+    }
+
+    pub(crate) fn open_pending_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.right_files.panel.submitting.is_some() {
+            return;
+        }
+        self.right_files.panel.selected = None;
+        self.open_inspector(InspectorPage::Pending, true, Some(window), cx);
+    }
+
+    pub(crate) fn set_change_source(
+        &mut self,
+        source: ChangeSource,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let effective = if self.store.active_remote_thread.is_some() {
+            ChangeSource::Confirmed
+        } else {
+            source
+        };
+        self.right_files.panel.change_source = effective;
+        if effective == ChangeSource::Git {
+            self.refresh_git(self.right_files.panel.row.clone(), cx);
+        }
+        cx.notify();
+    }
+
+    /// Post-paint foreground read-mark gate (`005` / E2).
+    pub(crate) fn maybe_mark_changes_read_after_paint(
+        &mut self,
+        expected_thread_id: &str,
+        expected_revision: u64,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !window.is_window_active()
+            || self.store.active_remote_thread.is_some()
+            || !self.last_right_panel_visible
+            || self.inspector_page != InspectorPage::Changes
+            || self.right_files.panel.change_source != ChangeSource::Confirmed
+            || self.has_blocking_modal_overlay()
+            || self.right_files.panel.changes_revision != expected_revision
+            || self.store.active_thread_id.as_deref() != Some(expected_thread_id)
+        {
+            return;
+        }
+        if !workbench_core::layout::should_auto_mark_changes_read(
+            window.is_window_active(),
+            self.last_right_panel_visible,
+            self.inspector_page.to_core_tab(),
+            false,
+        ) {
+            return;
+        }
+        self.right_files.panel.presented_changes =
+            Some((expected_thread_id.to_string(), expected_revision));
+        if self.store.mark_thread_changes_read(expected_thread_id) {
+            self.dispatch_core_command(UiCommand::MarkChangesRead {
+                thread_id: expected_thread_id.to_string(),
+            });
+            cx.notify();
+        }
+    }
+
     pub(super) fn sync_inspector(&mut self, visible: bool, cx: &mut Context<Self>) {
         self.watch_diff_annotations(cx);
         if !visible {
@@ -33,48 +206,60 @@ impl WorkbenchShell {
             return;
         }
         let state = &mut self.right_files.panel;
-        let review = state
-            .selected
-            .as_ref()
-            .filter(|r| !r.key.remote)
-            .map(|r| &r.key.thread);
-        let child = state.child.as_ref();
+        let review = (self.inspector_page == InspectorPage::Pending)
+            .then(|| {
+                state
+                    .selected
+                    .as_ref()
+                    .filter(|r| !r.key.remote)
+                    .map(|r| &r.key.thread)
+            })
+            .flatten();
+        let child = (self.inspector_page == InspectorPage::Family)
+            .then_some(state.child.as_ref())
+            .flatten();
         state
             .pages
             .retain(|id, _| Some(id) == review || Some(id) == child);
         state
             .older
             .retain(|id, _| Some(id) == review || Some(id) == child);
-        if self.pending_panel {
-            if self.right_files.panel.selected.is_none() {
-                self.right_files.panel.selected =
-                    right_panel::requests(&self.store).into_iter().next();
+        match self.inspector_page {
+            InspectorPage::Pending => {
+                if let Some(r) = &self.right_files.panel.selected
+                    && !r.key.remote
+                    && r.kind == PendingInteractionKind::Approval
+                    && !self.right_files.panel.receipts.contains_key(&r.key)
+                    && self.right_files.panel.detail(&self.store, &r.key).is_none()
+                    && r.key.pending(&self.store)
+                {
+                    let id = r.key.thread.clone();
+                    let older = self.right_files.panel.older.contains_key(&id);
+                    self.load_inspector_page(&id, older, cx);
+                }
             }
-            if let Some(r) = &self.right_files.panel.selected
-                && !r.key.remote
-                && r.kind == PendingInteractionKind::Approval
-                && !self.right_files.panel.receipts.contains_key(&r.key)
-                && self.right_files.panel.detail(&self.store, &r.key).is_none()
-                && r.key.pending(&self.store)
-            {
-                let id = r.key.thread.clone();
-                let older = self.right_files.panel.older.contains_key(&id);
-                self.load_inspector_page(&id, older, cx);
+            InspectorPage::Family => {
+                if self.store.active_remote_thread.is_none() {
+                    let options = right_panel::children(&self.store);
+                    let state = &mut self.right_files.panel;
+                    if !options.iter().any(|t| Some(&t.id) == state.child.as_ref()) {
+                        state.child = options.first().map(|t| t.id.clone());
+                    }
+                    if let Some(id) = state.child.clone() {
+                        state.scrolls.entry(id.clone()).or_default();
+                        self.load_inspector_page(&id, false, cx);
+                    }
+                }
             }
-        } else if self.right_panel_tab == RightPanelViewTab::Session {
-            let options = right_panel::children(&self.store);
-            let state = &mut self.right_files.panel;
-            if !options.iter().any(|t| Some(&t.id) == state.child.as_ref()) {
-                state.child = options.get(1).or(options.first()).map(|t| t.id.clone());
+            InspectorPage::Changes => {
+                if self.right_files.panel.change_source == ChangeSource::Git
+                    && self.store.active_remote_thread.is_none()
+                    && self.git_dir() != self.right_files.panel.dir
+                {
+                    self.refresh_git(None, cx);
+                }
             }
-            if let Some(id) = state.child.clone() {
-                state.scrolls.entry(id.clone()).or_default();
-                self.load_inspector_page(&id, false, cx);
-            }
-        } else if self.right_panel_tab == RightPanelViewTab::Changes
-            && self.git_dir() != self.right_files.panel.dir
-        {
-            self.refresh_git(None, cx);
+            InspectorPage::Library | InspectorPage::Context | InspectorPage::Background => {}
         }
     }
 
@@ -103,9 +288,8 @@ impl WorkbenchShell {
             if self.right_files.panel.submitting.is_some() {
                 return false;
             }
-            self.open_right_panel_session_tab(window, cx);
-            self.pending_panel = true;
-            self.review_request(r, cx);
+            self.right_files.panel.selected = Some(r);
+            self.open_inspector(InspectorPage::Pending, true, Some(window), cx);
         } else {
             if host.is_some()
                 || !right_panel::children(&self.store)
@@ -114,8 +298,8 @@ impl WorkbenchShell {
             {
                 return false;
             }
-            self.open_right_panel_session_tab(window, cx);
-            self.choose_child(thread.into(), cx);
+            self.right_files.panel.child = Some(thread.into());
+            self.open_inspector(InspectorPage::Family, true, Some(window), cx);
         }
         true
     }
@@ -123,7 +307,7 @@ impl WorkbenchShell {
     pub(crate) fn review_request(&mut self, r: Request, cx: &mut Context<Self>) {
         if self.right_files.panel.submitting.is_none() {
             self.right_files.panel.selected = Some(r);
-            cx.notify();
+            self.open_inspector(InspectorPage::Pending, true, None, cx);
         }
     }
 
@@ -153,7 +337,7 @@ impl WorkbenchShell {
 
     pub(crate) fn decide(&mut self, key: &Target, approved: bool, cx: &mut Context<Self>) {
         let state = &self.right_files.panel;
-        if !self.pending_panel
+        if self.inspector_page != InspectorPage::Pending
             || !self.last_right_panel_visible
             || state.selected.as_ref().map(|r| &r.key) != Some(key)
             || state.submitting.is_some()
@@ -335,8 +519,7 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         if self.is_any_input_composing(cx)
-            || self.pending_panel
-            || self.right_panel_tab != RightPanelViewTab::Session
+            || self.inspector_page != InspectorPage::Family
             || !self.last_right_panel_visible
             || self.right_files.panel.child.as_deref() != Some(target)
             || !right_panel::children(&self.store)
@@ -366,7 +549,7 @@ impl WorkbenchShell {
         }
         if swap {
             self.right_files.panel.child = Some(origin.into());
-            self.open_right_panel_session_tab(window, cx);
+            self.open_inspector(InspectorPage::Family, true, Some(window), cx);
         } else {
             self.close_right_panel(window, cx);
         }
@@ -410,9 +593,17 @@ impl WorkbenchShell {
             .or_else(|| self.eligible_local_files_root())
     }
 
+    pub(crate) fn refresh_git_current(&mut self, cx: &mut Context<Self>) {
+        let row = self.right_files.panel.row.clone();
+        self.refresh_git(row, cx);
+    }
+
     pub(crate) fn refresh_git(&mut self, row: Option<GitRow>, cx: &mut Context<Self>) {
         let dir = self.git_dir();
+        let expected_scope = self.store.active_thread_id.clone();
         let state = &mut self.right_files.panel;
+        state.git_request_gen = state.git_request_gen.saturating_add(1);
+        let req_gen = state.git_request_gen;
         state.dir = dir.clone();
         if state.row != row {
             state.extra_lines = 0;
@@ -423,12 +614,23 @@ impl WorkbenchShell {
         let Some(dir) = dir else {
             return;
         };
+        let expected_dir = dir.clone();
+        let expected_row = row.clone();
         state.git_task = Some(cx.spawn(async move |weak, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { git_snapshot(&dir, row.as_ref()) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
+                // Guard against stale async Git responses after scope/row/refresh changes (`005` / E2).
+                if this.store.active_remote_thread.is_some()
+                    || this.store.active_thread_id != expected_scope
+                    || this.right_files.panel.git_request_gen != req_gen
+                    || this.right_files.panel.dir.as_deref() != Some(expected_dir.as_str())
+                    || this.right_files.panel.row != expected_row
+                {
+                    return;
+                }
                 this.right_files.panel.snapshot = Some(result);
                 cx.notify();
             });
@@ -441,7 +643,14 @@ impl WorkbenchShell {
     }
 
     pub(crate) fn show_changes(&mut self, confirmed: bool, cx: &mut Context<Self>) {
-        self.right_files.panel.confirmed = confirmed;
+        self.right_files.panel.change_source = if confirmed {
+            ChangeSource::Confirmed
+        } else {
+            ChangeSource::Git
+        };
+        if !confirmed {
+            self.refresh_git(self.right_files.panel.row.clone(), cx);
+        }
         cx.notify();
     }
 

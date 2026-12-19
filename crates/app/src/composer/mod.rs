@@ -175,14 +175,231 @@ pub const COMPOSER_THINKING_POPOVER_WIDTH: f32 = 236.0;
 pub const COMPOSER_THINKING_POPOVER_MAX_WIDTH: f32 = 280.0;
 pub const COMPOSER_THINKING_POPOVER_LIST_MAX_HEIGHT: f32 = 300.0;
 
-/// Hover tooltip strings for the icon-only primary composer action buttons (`WO-016`).
+/// Hover tooltip strings for the icon-only primary composer action buttons (`WO-016` / `005` D1).
 pub const COMPOSER_SEND_TOOLTIP: &str = "发送 (Enter)";
 pub const COMPOSER_SUBMITTING_TOOLTIP: &str = "发送中…";
-pub const COMPOSER_STOP_TOOLTIP: &str = "停止运行 (Esc)";
+pub const COMPOSER_STOP_TOOLTIP: &str = "停止当前回合";
 #[cfg(target_os = "macos")]
 pub const COMPOSER_QUEUE_TOOLTIP: &str = "加入排队 (Cmd+Enter)";
 #[cfg(not(target_os = "macos"))]
 pub const COMPOSER_QUEUE_TOOLTIP: &str = "加入排队 (Ctrl+Enter)";
+
+/// Unified primary action state for the composer dock (`005` / D1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ComposerPrimaryAction {
+    #[default]
+    Send,
+    Queue,
+    Stop,
+    GoPending,
+    Submitting,
+    Stopping,
+    Blocked,
+}
+
+/// Pure, side-effect-free composer action & safety projection (`005` / D1).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ComposerActions {
+    pub primary: ComposerPrimaryAction,
+    pub enter_hint: &'static str,
+    pub can_send_or_queue: bool,
+    pub can_stop: bool,
+    pub stop_pending: bool,
+    pub blocked_reason: Option<String>,
+    pub queued_count: usize,
+}
+
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+pub fn resolve_composer_actions(
+    is_archived: bool,
+    is_remote: bool,
+    remote_disconnected: bool,
+    has_draft_images: bool,
+    has_stale_annotations: bool,
+    has_valid_draft: bool,
+    has_only_references: bool,
+    is_submitting: bool,
+    stop_pending: bool,
+    is_local_running: bool,
+    is_remote_running: bool,
+    is_optimistic_local: bool,
+    has_pending_interaction: bool,
+    queued_count: usize,
+) -> ComposerActions {
+    let can_stop_local = !is_remote && is_local_running && !is_optimistic_local && !is_archived;
+
+    if is_archived {
+        return ComposerActions {
+            primary: ComposerPrimaryAction::Blocked,
+            enter_hint: "会话已归档",
+            can_send_or_queue: false,
+            can_stop: false,
+            stop_pending: false,
+            blocked_reason: Some("已归档会话，取消归档后可继续发送".into()),
+            queued_count,
+        };
+    }
+    if is_remote && remote_disconnected {
+        return ComposerActions {
+            primary: ComposerPrimaryAction::Blocked,
+            enter_hint: "远端未连接",
+            can_send_or_queue: false,
+            can_stop: false,
+            stop_pending: false,
+            blocked_reason: Some("远端主机已断开，请检查连接".into()),
+            queued_count,
+        };
+    }
+    if is_remote && has_draft_images {
+        return ComposerActions {
+            primary: ComposerPrimaryAction::Blocked,
+            enter_hint: "远端暂不支持附图",
+            can_send_or_queue: false,
+            can_stop: false,
+            stop_pending: false,
+            blocked_reason: Some("远端暂不支持发送图片，请先移除图片".into()),
+            queued_count,
+        };
+    }
+    if has_stale_annotations {
+        return ComposerActions {
+            primary: ComposerPrimaryAction::Blocked,
+            enter_hint: "批注已过期",
+            can_send_or_queue: false,
+            can_stop: can_stop_local,
+            stop_pending: stop_pending && can_stop_local,
+            blocked_reason: Some("草稿含过期批注，请重绑或移除后再发送".into()),
+            queued_count,
+        };
+    }
+    if stop_pending && can_stop_local {
+        return ComposerActions {
+            primary: ComposerPrimaryAction::Stopping,
+            enter_hint: "停止中…",
+            can_send_or_queue: false,
+            can_stop: true,
+            stop_pending: true,
+            blocked_reason: None,
+            queued_count,
+        };
+    }
+    if is_submitting {
+        return ComposerActions {
+            primary: ComposerPrimaryAction::Submitting,
+            enter_hint: "发送中…",
+            can_send_or_queue: false,
+            can_stop: false,
+            stop_pending: false,
+            blocked_reason: None,
+            queued_count,
+        };
+    }
+    if has_pending_interaction {
+        return ComposerActions {
+            primary: ComposerPrimaryAction::GoPending,
+            enter_hint: "请先处理待交互",
+            can_send_or_queue: false,
+            can_stop: can_stop_local,
+            stop_pending: false,
+            blocked_reason: Some("当前有待处理交互，请在待处理面板或问题卡中操作".into()),
+            queued_count,
+        };
+    }
+    if can_stop_local {
+        return ComposerActions {
+            primary: ComposerPrimaryAction::Stop,
+            enter_hint: if has_valid_draft {
+                "Enter 排队"
+            } else {
+                "运行中 · 可输入排队"
+            },
+            can_send_or_queue: has_valid_draft,
+            can_stop: true,
+            stop_pending: false,
+            blocked_reason: has_only_references.then(|| "补充任务内容后可加入排队".into()),
+            queued_count,
+        };
+    }
+    if is_remote && is_remote_running {
+        return ComposerActions {
+            primary: ComposerPrimaryAction::Queue,
+            enter_hint: if has_valid_draft {
+                "Enter 排队"
+            } else {
+                "远端运行中"
+            },
+            can_send_or_queue: has_valid_draft,
+            can_stop: false,
+            stop_pending: false,
+            blocked_reason: has_only_references.then(|| "补充任务内容后可加入排队".into()),
+            queued_count,
+        };
+    }
+    if has_only_references {
+        return ComposerActions {
+            primary: ComposerPrimaryAction::Blocked,
+            enter_hint: "补充任务后发送",
+            can_send_or_queue: false,
+            can_stop: false,
+            stop_pending: false,
+            blocked_reason: Some("仅含会话引用，请补充具体任务或指令".into()),
+            queued_count,
+        };
+    }
+    ComposerActions {
+        primary: ComposerPrimaryAction::Send,
+        enter_hint: if has_valid_draft {
+            "Enter 发送"
+        } else {
+            "Enter 发送 · Shift+Enter 换行"
+        },
+        can_send_or_queue: has_valid_draft,
+        can_stop: false,
+        stop_pending: false,
+        blocked_reason: None,
+        queued_count,
+    }
+}
+
+/// Shared height & tray budget for the composer textarea and dock (`005` / D2).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ComposerGeometry {
+    pub line_h: f32,
+    pub max_rows: usize,
+    pub tray_budget: f32,
+    pub dense: bool,
+}
+
+impl ComposerGeometry {
+    pub fn min_height(self) -> f32 {
+        (2.0 * self.line_h).round()
+    }
+
+    pub fn max_height(self) -> f32 {
+        (self.max_rows as f32 * self.line_h).round()
+    }
+}
+
+pub fn compute_composer_geometry(
+    available_h: f32,
+    ui_line_h: f32,
+    fixed_chrome_h: f32,
+    actual_tray_h: f32,
+    is_empty: bool,
+) -> ComposerGeometry {
+    let line_h = ui_line_h.max(24.0);
+    let reserve_prose = if is_empty { 0.0 } else { 144.0 };
+    let tray_budget = (available_h - reserve_prose - fixed_chrome_h - 2.0 * line_h)
+        .clamp(0.0, 112.0);
+    let free_for_input = available_h - reserve_prose - fixed_chrome_h - actual_tray_h.min(tray_budget);
+    let max_rows = (free_for_input / line_h).floor().clamp(2.0, 6.0) as usize;
+    ComposerGeometry {
+        line_h,
+        max_rows,
+        tray_budget,
+        dense: available_h < 560.0 || max_rows <= 3,
+    }
+}
 
 /// Per-render viewport bounds synced from `WorkbenchShell::render` so floating composer popovers
 /// clamp both their width and horizontal/vertical extents inside the visible window (`WO-016`).
@@ -336,6 +553,7 @@ pub struct ComposerQueuedMessagesState {
     pub target: String,
     pub permission: Option<String>,
     pub execution_plan: Option<ComposerExecutionPlanState>,
+    pub actions: ComposerActions,
 }
 
 impl Global for ComposerQueuedMessagesState {}
@@ -682,10 +900,12 @@ pub fn render_composer_card(
         .try_global::<ComposerQueuedMessagesState>()
         .cloned()
         .unwrap_or_default();
-    let show_stop = (props.is_running || queue_state.is_running)
-        && props.placement == ComposerPlacement::BottomDock;
-    let send_enabled = props.can_send && !props.is_composing && !props.is_submitting;
-    let send_enabled = send_enabled && queue_state.stale.is_empty();
+    let actions = &queue_state.actions;
+    let show_stop = actions.can_stop && props.placement == ComposerPlacement::BottomDock;
+    let send_enabled =
+        props.can_send && !props.is_composing && !props.is_submitting && actions.can_send_or_queue;
+    let show_queue_btn = show_stop && send_enabled;
+    let show_go_pending = actions.primary == ComposerPrimaryAction::GoPending;
     let send_btn_id = match props.placement {
         ComposerPlacement::CenteredEmpty => "btn-composer-send-empty",
         ComposerPlacement::BottomDock => "btn-composer-send-dock",
@@ -865,7 +1085,8 @@ pub fn render_composer_card(
         target, props.status_right, props.status_left
     );
     let more_open = props.open_menu == Some(ComposerPopupMenu::More);
-    let tray_open = props.open_menu == Some(ComposerPopupMenu::Tray) && !chips.is_empty();
+    let has_tray_chips = !chips.is_empty();
+    let tray_open = props.open_menu == Some(ComposerPopupMenu::Tray) && has_tray_chips;
     let execution_plan = if !is_empty_placement {
         queue_state
             .execution_plan
@@ -1055,6 +1276,7 @@ pub fn render_composer_card(
                             .child("管理指令模板…"),
                     )
                     .when(!queue_state.items.is_empty(), |el| {
+                        let count = queue_state.items.len();
                         el.child(
                             div()
                                 .id("composer-send-all-queued")
@@ -1067,9 +1289,9 @@ pub fn render_composer_card(
                                     this.send_all_queued(window, cx)
                                 }))
                                 .child(if show_stop {
-                                    "全部插话（含当前草稿）"
+                                    format!("全部插话（含当前草稿 · {count} 条）")
                                 } else {
-                                    "全部发送（含当前草稿）"
+                                    format!("全部发送（含当前草稿 · {count} 条）")
                                 }),
                         )
                     })
@@ -1202,7 +1424,19 @@ pub fn render_composer_card(
                 })
                 .border_1()
                 .border_color(border_color)
-                .shadow(theme.sh_dock.clone())
+                .shadow(if is_focused {
+                    let mut sh = theme.sh_dock.clone();
+                    sh.push(gpui::BoxShadow {
+                        color: theme.brand.opacity(0.32),
+                        offset: gpui::point(px(0.), px(0.)),
+                        blur_radius: px(0.),
+                        spread_radius: px(2.),
+                        inset: false,
+                    });
+                    sh
+                } else {
+                    theme.sh_dock.clone()
+                })
                 .can_drop(|value, _, _| value.is::<DraggedThreadRef>())
                 .drag_over::<DraggedThreadRef>(move |style, _, _, _| {
                     style.border_color(drop_border).bg(drop_bg)
@@ -1311,18 +1545,32 @@ pub fn render_composer_card(
                         )
                         .child({
                             let paste_shell = cx.weak_entity();
+                            let actual_tray_h = if has_dock_shelf {
+                                44.0
+                            } else if has_tray_chips {
+                                32.0
+                            } else {
+                                0.0
+                            };
+                            let geom = compute_composer_geometry(
+                                popover_viewport.viewport_height - 96.0,
+                                (theme.typo.ui_size * 1.5).max(24.0),
+                                64.0,
+                                actual_tray_h,
+                                is_empty_placement,
+                            );
                             div()
                                 .w_full()
                                 .text_size(px(theme.typo.ui_size))
-                                .line_height(px(24.))
-                                .min_h(px(48.))
-                                .max_h(px(120.))
+                                .line_height(px(geom.line_h))
+                                .min_h(px(geom.min_height()))
+                                .max_h(px(geom.max_height()))
                                 .child(
                                     Textarea::new(props.textarea)
                                         .appearance(false)
                                         .bordered(false)
                                         .text_size(px(theme.typo.ui_size))
-                                        .line_height(px(24.))
+                                        .line_height(px(geom.line_h))
                                         .text_color(theme.text)
                                         .bg(gpui::transparent_black())
                                         .on_paste(move |clipboard, _window, cx| {
@@ -1335,6 +1583,17 @@ pub fn render_composer_card(
                                                 .unwrap_or(false)
                                         }),
                                 )
+                        })
+                        .when_some(actions.blocked_reason.clone(), |col, reason| {
+                            col.child(
+                                div()
+                                    .id("composer-blocked-reason")
+                                    .pb(px(4.))
+                                    .text_size(theme.fonts.meta())
+                                    .text_color(theme.signal_pending_ink)
+                                    .truncate()
+                                    .child(reason),
+                            )
                         })
                         .child(
                             div()
@@ -1473,6 +1732,18 @@ pub fn render_composer_card(
                                             }
                                         }),
                                 )
+                                .when(host_width >= 420.0 && !actions.enter_hint.is_empty(), |bar| {
+                                    bar.child(
+                                        div()
+                                            .id("composer-enter-action-hint")
+                                            .px(px(6.))
+                                            .flex_shrink_0()
+                                            .text_size(theme.fonts.meta())
+                                            .text_color(theme.text_muted)
+                                            .whitespace_nowrap()
+                                            .child(actions.enter_hint),
+                                    )
+                                })
                                 .child(menu_button(
                                     theme,
                                     "btn-composer-more",
@@ -1482,89 +1753,156 @@ pub fn render_composer_card(
                                     more_open,
                                     cx,
                                 ))
-                                .child(
-                                    div()
-                                        .id(if show_stop {
-                                            "btn-composer-stop-turn"
-                                        } else {
-                                            send_btn_id
-                                        })
-                                        .size(px(COMPOSER_PRIMARY_BTN_WIDTH))
-                                        .flex_shrink_0()
-                                        .rounded(px(10.))
-                                        .relative()
-                                        .overflow_hidden()
-                                        .when_some(motion_snap.send_button_sweep, |el, p| {
-                                            el.child(
-                                                div()
-                                                    .id("composer-send-bottom-sweep")
-                                                    .absolute()
-                                                    .bottom_0()
-                                                    .left(gpui::relative(
-                                                        (-0.36 + 1.36 * p).clamp(0., 1.),
-                                                    ))
-                                                    .w(gpui::relative(0.36))
-                                                    .h(px(1.5))
-                                                    .bg(theme.signal_running),
-                                            )
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .bg(if show_stop {
-                                            theme.active
-                                        } else if send_enabled {
-                                            theme.brand
-                                        } else {
-                                            theme.raised
-                                        })
-                                        .tooltip({
-                                            let tip = if show_stop {
-                                                COMPOSER_STOP_TOOLTIP
-                                            } else if props.is_submitting {
-                                                COMPOSER_SUBMITTING_TOOLTIP
-                                            } else if !queue_state.stale.is_empty() {
-                                                "批注已过期，请重绑或移除"
+                                .when(show_queue_btn, |bar| {
+                                    bar.child(
+                                        div()
+                                            .id("btn-composer-queue-dock")
+                                            .mr(px(4.))
+                                            .size(px(COMPOSER_PRIMARY_BTN_WIDTH))
+                                            .flex_shrink_0()
+                                            .rounded(px(10.))
+                                            .bg(theme.brand)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .shadow(theme.primary_button_metallic_shadow())
+                                            .hover(|s| s.bg(theme.brand_hover))
+                                            .active(|s| s.bg(theme.brand_press).shadow(Vec::new()))
+                                            .tooltip(|window, cx| {
+                                                Tooltip::new("加入排队 (Enter)").build(window, cx)
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.submit_or_steer_all_queued(window, cx);
+                                            }))
+                                            .child(
+                                                svg()
+                                                    .path(IconName::ArrowUp.path())
+                                                    .size(px(17.))
+                                                    .text_color(theme.brand_fg),
+                                            ),
+                                    )
+                                })
+                                .when(show_go_pending && !show_stop, |bar| {
+                                    bar.child(
+                                        div()
+                                            .id("btn-composer-go-pending")
+                                            .h(px(COMPOSER_PRIMARY_BTN_WIDTH))
+                                            .px(px(10.))
+                                            .flex_shrink_0()
+                                            .rounded(px(10.))
+                                            .bg(theme.caution)
+                                            .text_color(theme.brand_fg)
+                                            .text_size(theme.fonts.caption())
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.opacity(0.92))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_pending_list(window, cx);
+                                            }))
+                                            .child("去处理"),
+                                    )
+                                })
+                                .when(!show_go_pending || show_stop, |bar| {
+                                    bar.child(
+                                        div()
+                                            .id(if show_stop {
+                                                "btn-composer-stop-turn"
                                             } else {
-                                                COMPOSER_SEND_TOOLTIP
-                                            };
-                                            move |window, cx| Tooltip::new(tip).build(window, cx)
-                                        })
-                                        .when(show_stop, |el| {
-                                            el.cursor_pointer()
-                                                .hover(|s| s.bg(theme.hover))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.stop_active_turn(cx)
-                                                }))
-                                        })
-                                        .when(!show_stop && send_enabled, |el| {
-                                            el.cursor_pointer()
-                                                .shadow(theme.primary_button_metallic_shadow())
-                                                .hover(|s| s.bg(theme.brand_hover))
-                                                .active(|s| {
-                                                    s.bg(theme.brand_press).shadow(Vec::new())
-                                                })
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.submit_composer(window, cx)
-                                                }))
-                                        })
-                                        .child(
-                                            svg()
-                                                .path(if show_stop {
-                                                    IconName::Square.path()
+                                                send_btn_id
+                                            })
+                                            .size(px(COMPOSER_PRIMARY_BTN_WIDTH))
+                                            .flex_shrink_0()
+                                            .rounded(px(10.))
+                                            .relative()
+                                            .overflow_hidden()
+                                            .when_some(motion_snap.send_button_sweep, |el, p| {
+                                                el.child(
+                                                    div()
+                                                        .id("composer-send-bottom-sweep")
+                                                        .absolute()
+                                                        .bottom_0()
+                                                        .left(gpui::relative(
+                                                            (-0.36 + 1.36 * p).clamp(0., 1.),
+                                                        ))
+                                                        .w(gpui::relative(0.36))
+                                                        .h(px(1.5))
+                                                        .bg(theme.signal_running),
+                                                )
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(if show_stop {
+                                                if actions.stop_pending {
+                                                    theme.raised
                                                 } else {
-                                                    IconName::ArrowUp.path()
-                                                })
-                                                .size(px(17.))
-                                                .text_color(if show_stop {
-                                                    theme.text
-                                                } else if send_enabled {
-                                                    theme.brand_fg
+                                                    theme.active
+                                                }
+                                            } else if send_enabled {
+                                                theme.brand
+                                            } else {
+                                                theme.raised
+                                            })
+                                            .tooltip({
+                                                let tip = if show_stop {
+                                                    if actions.stop_pending {
+                                                        "停止中，等待引擎确认…"
+                                                    } else {
+                                                        COMPOSER_STOP_TOOLTIP
+                                                    }
+                                                } else if props.is_submitting {
+                                                    COMPOSER_SUBMITTING_TOOLTIP
+                                                } else if !queue_state.stale.is_empty() {
+                                                    "批注已过期，请重绑或移除"
+                                                } else if actions.primary
+                                                    == ComposerPrimaryAction::Queue
+                                                {
+                                                    COMPOSER_QUEUE_TOOLTIP
                                                 } else {
-                                                    theme.text_ghost
-                                                }),
-                                        ),
-                                ),
+                                                    COMPOSER_SEND_TOOLTIP
+                                                };
+                                                move |window, cx| Tooltip::new(tip).build(window, cx)
+                                            })
+                                            .when(show_stop && !actions.stop_pending, |el| {
+                                                el.cursor_pointer()
+                                                    .hover(|s| s.bg(theme.hover))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.stop_active_turn(cx)
+                                                    }))
+                                            })
+                                            .when(!show_stop && send_enabled, |el| {
+                                                el.cursor_pointer()
+                                                    .shadow(theme.primary_button_metallic_shadow())
+                                                    .hover(|s| s.bg(theme.brand_hover))
+                                                    .active(|s| {
+                                                        s.bg(theme.brand_press).shadow(Vec::new())
+                                                    })
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.submit_composer(window, cx)
+                                                    }))
+                                            })
+                                            .child(
+                                                svg()
+                                                    .path(if show_stop {
+                                                        IconName::Square.path()
+                                                    } else {
+                                                        IconName::ArrowUp.path()
+                                                    })
+                                                    .size(px(17.))
+                                                    .text_color(if show_stop {
+                                                        theme.text
+                                                    } else if send_enabled {
+                                                        theme.brand_fg
+                                                    } else {
+                                                        theme.text_ghost
+                                                    }),
+                                            ),
+                                    )
+                                }),
                         ),
                 )
         })

@@ -66,7 +66,7 @@ use workbench_core::theme::ThemeMode;
 
 use crate::AutomationConfig;
 use crate::composer::ComposerPopupMenu;
-use crate::right_panel::RightPanelViewTab;
+use crate::right_panel::{ChangeSource, InspectorPage, RightPanelViewTab};
 use crate::right_panel::files::RightPanelFilesState;
 use crate::sidebar::{
     ArchiveThreadConfirmState, PeerHostGroupState, PeerModalFeedback, RenameThreadModalState,
@@ -914,10 +914,12 @@ pub struct WorkbenchShell {
     slash_menu_manual_open: bool,
     slash_menu_dismissed_text: Option<String>,
     slash_menu_selected_index: usize,
+    slash_selected_key: Option<String>,
     slash_menu_scroll: ScrollHandle,
     slash_menu_scroll_to_selected: bool,
     slash_folded_expanded: bool,
     slash_skills_scanned_key: Option<Option<String>>,
+    slash_scan_gen: u64,
     slash_discovered_skills: Vec<workbench_core::model::SlashSkillEntry>,
     slash_skills_scan_in_flight: bool,
     slash_skills_scan_task: Option<Task<()>>,
@@ -935,14 +937,19 @@ pub struct WorkbenchShell {
     mention_menu_manual_open: bool,
     mention_menu_dismissed_text: Option<String>,
     mention_menu_selected_index: usize,
+    mention_selected_key: Option<String>,
     mention_menu_scroll: ScrollHandle,
     mention_menu_scroll_to_selected: bool,
     mention_scanned_workspace_root: Option<String>,
+    mention_scan_gen: u64,
     mention_scanned_files: Vec<String>,
     mention_files_truncated: bool,
     mention_file_scan_in_flight: bool,
     mention_file_scan_task: Option<Task<()>>,
     mention_pinned_loaded_key: Option<(String, Option<String>)>,
+    stop_pending_for: Option<String>,
+    stop_pending_timeout_task: Option<Task<()>>,
+    last_composer_max_rows: usize,
     collapsed_parent_threads: BTreeSet<String>,
     collapsed_workspaces: BTreeSet<String>,
     peer_host_groups: PeerHostGroupState,
@@ -987,10 +994,16 @@ pub struct WorkbenchShell {
     collapsed_watch_notice_ids: HashSet<String>,
     agy_background_card_expanded: bool,
     right_panel_tab: RightPanelViewTab,
+    inspector_page: InspectorPage,
+    inspector_return_page: Option<(InspectorPage, Option<String>)>,
+    inspector_permanent_pref: InspectorPage,
+    overlay_restore_focus: Option<gpui::WeakFocusHandle>,
     right_files: RightPanelFilesState,
     last_right_panel_visible: bool,
     last_viewport_width: f32,
     resizing_right: bool,
+    resize_grab_offset: f32,
+    resize_start_width: f32,
     cold_start_ignition: ColdStartIgnitionState,
     button_sweep: BottomEdgeSweepState,
     turn_start_sweep: TurnStartSweepState,
@@ -1297,15 +1310,19 @@ impl WorkbenchShell {
                                     window,
                                     cx,
                                 );
-                                return;
                             }
+                            // D4: When mention menu is open with 0 candidates, consume Enter
+                            // instead of accidentally submitting the unfinished `@...` draft.
+                            return;
                         }
                         if !*shift && this.is_slash_menu_open(cx) {
                             let overlay = this.compute_slash_overlay_state(cx);
                             if !overlay.projection.selectable_items().is_empty() {
                                 this.select_slash_menu_index(overlay.selected_index, window, cx);
-                                return;
                             }
+                            // D4: When slash menu is open with 0 candidates, consume Enter
+                            // instead of accidentally submitting the unfinished `/...` draft.
+                            return;
                         }
                         let active_draft_key = this.store.active_composer_draft_key();
                         let has_annotations = !this
@@ -1710,10 +1727,12 @@ impl WorkbenchShell {
             slash_menu_manual_open: false,
             slash_menu_dismissed_text: None,
             slash_menu_selected_index: 0,
+            slash_selected_key: None,
             slash_menu_scroll: ScrollHandle::new(),
             slash_menu_scroll_to_selected: false,
             slash_folded_expanded: false,
             slash_skills_scanned_key: None,
+            slash_scan_gen: 0,
             slash_discovered_skills: Vec::new(),
             slash_skills_scan_in_flight: false,
             slash_skills_scan_task: None,
@@ -1731,14 +1750,19 @@ impl WorkbenchShell {
             mention_menu_manual_open: false,
             mention_menu_dismissed_text: None,
             mention_menu_selected_index: 0,
+            mention_selected_key: None,
             mention_menu_scroll: ScrollHandle::new(),
             mention_menu_scroll_to_selected: false,
             mention_scanned_workspace_root: None,
+            mention_scan_gen: 0,
             mention_scanned_files: Vec::new(),
             mention_files_truncated: false,
             mention_file_scan_in_flight: false,
             mention_file_scan_task: None,
             mention_pinned_loaded_key: None,
+            stop_pending_for: None,
+            stop_pending_timeout_task: None,
+            last_composer_max_rows: 6,
             collapsed_parent_threads: BTreeSet::new(),
             collapsed_workspaces: BTreeSet::new(),
             peer_host_groups: PeerHostGroupState::new(),
@@ -1786,10 +1810,20 @@ impl WorkbenchShell {
             collapsed_watch_notice_ids: HashSet::new(),
             agy_background_card_expanded: false,
             right_panel_tab,
+            inspector_page: InspectorPage::from_core_tab(right_panel_tab),
+            inspector_return_page: None,
+            inspector_permanent_pref: if right_panel_tab == RightPanelViewTab::Session {
+                InspectorPage::Context
+            } else {
+                InspectorPage::Library
+            },
+            overlay_restore_focus: None,
             right_files,
             last_right_panel_visible,
             last_viewport_width: vw,
             resizing_right: false,
+            resize_grab_offset: 0.0,
+            resize_start_width: view::DRAWER_WIDTH,
             cold_start_ignition,
             button_sweep: BottomEdgeSweepState::default(),
             turn_start_sweep: TurnStartSweepState::default(),
@@ -1887,6 +1921,53 @@ impl WorkbenchShell {
         self.composer_textarea.read(cx).focus_handle(cx)
     }
 
+    pub(super) fn capture_overlay_restore_focus(&mut self, window: &Window, cx: &gpui::App) {
+        if self.overlay_restore_focus.is_none()
+            && let Some(focused) = window.focused(cx)
+        {
+            self.overlay_restore_focus = Some(focused.downgrade());
+        }
+    }
+
+    pub(super) fn restore_overlay_focus_or_preferred(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(weak) = self.overlay_restore_focus.take()
+            && let Some(handle) = weak.upgrade()
+        {
+            handle.focus(window, cx);
+            return;
+        }
+        self.preferred_restore_focus_handle(cx).focus(window, cx);
+    }
+
+    /// Focuses the composer textarea and optionally highlights a matching draft text snippet
+    /// (`005` / E5 "定位到输入框").
+    pub fn focus_composer_and_locate(
+        &mut self,
+        needle: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let needle_owned = needle.map(str::to_string);
+        self.composer_textarea.update(cx, |input, cx| {
+            if let Some(ref target) = needle_owned
+                && !target.is_empty()
+                && !input.is_composing()
+            {
+                let text = input.value().to_string();
+                if let Some(start) = text.find(target.as_str()) {
+                    let end = start + target.len();
+                    input.set_selections(vec![(start..end, false)], cx);
+                }
+            }
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
     pub fn is_any_input_composing(&self, cx: &gpui::App) -> bool {
         self.composer_textarea.read(cx).is_composing()
             || self.palette_input.read(cx).is_composing()
@@ -1909,6 +1990,18 @@ impl WorkbenchShell {
                 .question_textareas
                 .values()
                 .any(|ta| ta.read(cx).is_composing())
+            || self
+                .right_files
+                .panel
+                .reasons
+                .values()
+                .any(|ta| ta.read(cx).is_composing())
+            || self
+                .right_files
+                .panel
+                .editors
+                .values()
+                .any(|(_, ta)| ta.read(cx).is_composing())
     }
 
     pub fn show_toast(

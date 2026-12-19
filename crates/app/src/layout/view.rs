@@ -27,7 +27,9 @@ use crate::composer::slash::{SlashTemplateModalProps, render_slash_template_moda
 use crate::composer::{
     ComposerAgyModeState, ComposerModelSyncState, ComposerPopoverViewportState, DraggedThreadRef,
 };
-use crate::right_panel::{RightPanelRenderProps, RightPanelViewTab, render_right_panel};
+use crate::right_panel::{
+    ChangeSource, InspectorPage, RightPanelRenderProps, RightPanelViewTab, render_right_panel,
+};
 use crate::sidebar::{
     SidebarRenderProps, SidebarRowPressTarget, render_archive_thread_confirm_modal,
     render_new_thread_harness_menu, render_rename_thread_modal, render_sidebar,
@@ -90,7 +92,83 @@ enum SignalTab {
     Changes,
 }
 
-/// Guard state controlling global main-window shortcuts (`R-073 N1`).
+/// Pure topbar layout & density budget projection (`005` / A2).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeaderPlan {
+    pub compact: bool,
+    pub show_workspace_label: bool,
+    pub show_search_label: bool,
+    pub show_memory: bool,
+    pub hide_zero_signals: bool,
+    pub collapse_non_pending_signals: bool,
+    pub context_height: f32,
+}
+
+/// Computes the exact topbar layout budget for viewport width `vw`, accounting for window chrome
+/// caption controls, non-zero signals, and optional 34 DIP second context row (`005` / A2).
+pub fn compute_header_plan(
+    vw: f32,
+    chrome: WindowChromeMode,
+    pending_count: usize,
+    children_count: usize,
+    changes_count: usize,
+    has_context_strip: bool,
+) -> HeaderPlan {
+    let chrome_right = match chrome {
+        WindowChromeMode::Custom => 3.0 * CAPTION_WIDTH + 16.0,
+        WindowChromeMode::Native => 16.0,
+    };
+    let available = (vw - chrome_right - 12.0).max(200.0);
+    // Minimum reserved budget for sidebar toggle (28) + title (>=96) + more (26) + margins (40).
+    let base_fixed = 190.0_f32;
+    let mut plan = HeaderPlan {
+        compact: vw < 900.0,
+        show_workspace_label: true,
+        show_search_label: true,
+        show_memory: true,
+        hide_zero_signals: false,
+        collapse_non_pending_signals: false,
+        context_height: if has_context_strip { 34.0 } else { 0.0 },
+    };
+
+    let estimate = |p: &HeaderPlan| -> f32 {
+        let ws_w = if p.show_workspace_label { 140.0 } else { 32.0 };
+        let mem_w = if p.show_memory { 88.0 } else { 0.0 };
+        let search_w = if p.show_search_label { 156.0 } else { 36.0 };
+        let pending_visible = pending_count > 0 || !p.hide_zero_signals;
+        let children_visible =
+            !p.collapse_non_pending_signals && (children_count > 0 || !p.hide_zero_signals);
+        let changes_visible =
+            !p.collapse_non_pending_signals && (changes_count > 0 || !p.hide_zero_signals);
+        let sig_count =
+            usize::from(pending_visible) + usize::from(children_visible) + usize::from(changes_visible);
+        let sig_w = if sig_count == 0 {
+            0.0
+        } else {
+            sig_count as f32 * if p.compact { 70.0 } else { 82.0 } + 10.0
+        };
+        base_fixed + ws_w + mem_w + search_w + sig_w
+    };
+
+    if estimate(&plan) > available {
+        plan.show_memory = false;
+    }
+    if estimate(&plan) > available {
+        plan.show_search_label = false;
+    }
+    if estimate(&plan) > available {
+        plan.hide_zero_signals = true;
+    }
+    if estimate(&plan) > available {
+        plan.show_workspace_label = false;
+    }
+    if estimate(&plan) > available {
+        plan.collapse_non_pending_signals = true;
+    }
+    plan
+}
+
+/// Guard state controlling global main-window shortcuts (`R-073 N1`, extended in `005` / F1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ShellShortcutGuard {
     pub is_composing: bool,
@@ -99,6 +177,11 @@ pub struct ShellShortcutGuard {
     pub dangerous_confirm_open: bool,
     pub palette_open: bool,
     pub annotation_popover_open: bool,
+    pub rename_modal_open: bool,
+    pub archive_confirm_open: bool,
+    pub runtime_monitor_open: bool,
+    pub editing_user_message: bool,
+    pub diff_editor_open: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,7 +235,12 @@ pub fn decide_global_shell_shortcut(
     let modal_or_overlay_blocked = guard.slash_template_modal_open
         || guard.peer_manager_open
         || guard.dangerous_confirm_open
-        || guard.annotation_popover_open;
+        || guard.annotation_popover_open
+        || guard.rename_modal_open
+        || guard.archive_confirm_open
+        || guard.runtime_monitor_open
+        || guard.editing_user_message
+        || guard.diff_editor_open;
 
     if modal_or_overlay_blocked {
         return GlobalShortcutDecision::Blocked;
@@ -284,12 +372,26 @@ impl WorkbenchShell {
         ComposerAgyModeState::from_view(view, pending)
     }
 
+    pub(super) fn has_blocking_modal_overlay(&self) -> bool {
+        self.palette.open
+            || self.runtime_monitor_open
+            || self.peer_manager_open
+            || self.slash_template_modal_open
+            || self.rename_thread_modal.is_some()
+            || self.archive_thread_confirm.is_some()
+            || self.pending_slash_template_delete_confirm.is_some()
+            || self.annotation_popover.is_some()
+    }
+
     pub(super) fn is_viewing_changes_tab(&self, viewport_width: Option<f32>) -> bool {
         let right_visible = match viewport_width {
             Some(vw) => self.layout.metrics(vw, 900.0).right_panel_visible,
             None => self.last_right_panel_visible,
         };
-        right_visible && self.right_panel_tab == RightPanelViewTab::Changes
+        right_visible
+            && self.inspector_page == InspectorPage::Changes
+            && self.right_files.panel.change_source == ChangeSource::Confirmed
+            && !self.has_blocking_modal_overlay()
     }
 
     pub(super) fn clear_active_unread_changes_if_viewing(&mut self, viewport_width: Option<f32>) {
@@ -399,9 +501,7 @@ impl WorkbenchShell {
     }
 
     pub fn open_right_panel_session_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let vw = f32::from(window.viewport_size().width);
-        self.layout.ensure_right_panel_visible(vw);
-        self.select_right_tab(RightPanelViewTab::Session, window, cx);
+        self.open_inspector(InspectorPage::Context, true, Some(window), cx);
     }
 
     pub fn switch_workspace_from_quick_menu(
@@ -442,12 +542,13 @@ impl WorkbenchShell {
         }
     }
 
-    pub fn close_right_panel(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub fn close_right_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let vw = f32::from(window.viewport_size().width);
         self.initial_panel_pending = false;
         self.tree_overlay = false;
         self.layout.close_right_panel(vw);
         self.last_right_panel_visible = false;
+        self.restore_overlay_focus_or_preferred(window, cx);
         cx.notify();
     }
 
@@ -457,6 +558,60 @@ impl WorkbenchShell {
         } else if !self.layout.close_drawer() {
             self.layout.close_right_panel(self.last_viewport_width);
         }
+        cx.notify();
+    }
+
+    /// Cycles keyboard focus across visible shell landmarks (`005` / F1: `F6` / `Shift+F6`).
+    /// Topbar -> Sidebar -> Transcript -> Composer -> Visible Right Inspector.
+    pub(super) fn cycle_shell_region_focus(
+        &mut self,
+        reverse: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let vw = f32::from(window.viewport_size().width);
+        let vh = f32::from(window.viewport_size().height);
+        let frame = shell_metrics(&self.layout, vw, vh);
+
+        // If a drawer overlay is open, keep region focus inside that drawer.
+        if self.tree_overlay || frame.sidebar_is_drawer {
+            self.search_input.read(cx).focus_handle(cx).focus(window, cx);
+            return;
+        }
+        if frame.right_panel_is_drawer {
+            let fh = self.focus_rings.handle("btn-right-v7-tab-0", cx);
+            fh.focus(window, cx);
+            return;
+        }
+
+        let mut handles: Vec<gpui::FocusHandle> = Vec::with_capacity(5);
+        handles.push(self.focus_rings.handle("btn-collapse-sidebar", cx));
+        if frame.sidebar_visible {
+            handles.push(self.search_input.read(cx).focus_handle(cx));
+        }
+        handles.push(self.transcript.focus_handle.clone());
+        handles.push(self.composer_textarea.read(cx).focus_handle(cx));
+        if frame.right_panel_visible {
+            let right_fh = if self.inspector_page.is_permanent() {
+                self.focus_rings.handle("btn-right-v7-tab-0", cx)
+            } else {
+                self.focus_rings.handle("btn-inspector-subpage-back", cx)
+            };
+            handles.push(right_fh);
+        }
+        if handles.is_empty() {
+            return;
+        }
+        let current_ix = handles
+            .iter()
+            .position(|h| h.is_focused(window) || h.contains_focused(window, cx));
+        let next_ix = match current_ix {
+            Some(ix) if reverse => (ix + handles.len() - 1) % handles.len(),
+            Some(ix) => (ix + 1) % handles.len(),
+            None if reverse => handles.len() - 1,
+            None => 0,
+        };
+        handles[next_ix].focus(window, cx);
         cx.notify();
     }
 
@@ -534,6 +689,18 @@ impl WorkbenchShell {
                 .question_textareas
                 .values()
                 .any(|ta| ta.read(cx).focus_handle(cx).is_focused(window))
+            || self
+                .right_files
+                .panel
+                .reasons
+                .values()
+                .any(|ta| ta.read(cx).focus_handle(cx).is_focused(window))
+            || self
+                .right_files
+                .panel
+                .editors
+                .values()
+                .any(|(_, ta)| ta.read(cx).focus_handle(cx).is_focused(window))
     }
 
     pub fn select_right_tab(
@@ -542,17 +709,8 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pending_panel = false;
-        self.initial_panel_pending = false;
-        self.right_panel_tab = tab;
-        if let Some(core_tab) = tab.to_core_tab() {
-            self.layout.set_right_panel_tab(core_tab);
-        }
-        self.clear_active_unread_changes_if_viewing_in_window(window);
-        if tab == RightPanelViewTab::Files {
-            self.ensure_right_files_root_loaded(cx);
-        }
-        cx.notify();
+        let page = InspectorPage::from_core_tab(tab);
+        self.open_inspector(page, true, Some(window), cx);
     }
 
     fn on_shell_key_down(
@@ -589,7 +747,15 @@ impl WorkbenchShell {
                 cx.stop_propagation();
                 return;
             }
+            if let Some(tid) = self.store.active_thread_id.as_deref()
+                && self.right_files.panel.editors.contains_key(tid)
+            {
+                self.finish_diff(false, cx);
+                cx.stop_propagation();
+                return;
+            }
             if self.archive_thread_confirm.take().is_some() {
+                self.restore_overlay_focus_or_preferred(window, cx);
                 cx.stop_propagation();
                 cx.notify();
                 return;
@@ -600,12 +766,14 @@ impl WorkbenchShell {
                 return;
             }
             if self.rename_thread_modal.take().is_some() {
+                self.restore_overlay_focus_or_preferred(window, cx);
                 cx.stop_propagation();
                 cx.notify();
                 return;
             }
             if self.runtime_monitor_open {
                 self.close_runtime_monitor(cx);
+                self.restore_overlay_focus_or_preferred(window, cx);
                 cx.stop_propagation();
                 return;
             }
@@ -698,6 +866,7 @@ impl WorkbenchShell {
                 }
                 MainWindowEscAction::CloseResponsiveDrawer => {
                     self.close_responsive_drawer(cx);
+                    self.restore_overlay_focus_or_preferred(window, cx);
                     cx.stop_propagation();
                 }
                 MainWindowEscAction::DismissToast => {
@@ -832,27 +1001,68 @@ impl WorkbenchShell {
     }
 
     fn show_signal(&mut self, tab: SignalTab, window: &mut Window, cx: &mut Context<Self>) {
-        self.initial_panel_pending = false;
-        self.workspace_quick_menu = None;
-        self.header_more_menu_open = false;
-        self.tree_overlay = false;
-        let vw = f32::from(window.viewport_size().width);
-        self.layout.ensure_right_panel_visible(vw);
-        let target = match tab {
-            SignalTab::Pending | SignalTab::Children => RightPanelViewTab::Session,
-            SignalTab::Changes => RightPanelViewTab::Changes,
+        let page = match tab {
+            SignalTab::Pending => {
+                self.right_files.panel.selected = None;
+                InspectorPage::Pending
+            }
+            SignalTab::Children => InspectorPage::Family,
+            SignalTab::Changes => {
+                self.right_files.panel.change_source = ChangeSource::Confirmed;
+                self.right_files.panel.focus_change_path = None;
+                InspectorPage::Changes
+            }
         };
-        self.select_right_tab(target, window, cx);
-        self.pending_panel = tab == SignalTab::Pending;
-        if tab == SignalTab::Changes {
-            self.refresh_git(self.right_files.panel.row.clone(), cx);
+        self.open_inspector(page, true, Some(window), cx);
+    }
+
+    fn count_direct_children(&self) -> usize {
+        let store = &self.store;
+        if let Some(remote) = store.active_remote_thread() {
+            return store
+                .remote_host_states
+                .get(&remote.host_id)
+                .map(|st| {
+                    st.threads
+                        .iter()
+                        .filter(|t| {
+                            t.parent_thread_id.as_deref() == Some(remote.summary.thread_id.as_str())
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
         }
+        store.active_display_thread().map_or(0, |parent| {
+            store
+                .threads
+                .iter()
+                .filter(|t| t.parent_thread_id.as_deref() == Some(parent.id.as_str()))
+                .count()
+        })
+    }
+
+    fn has_secondary_context_strip(&self) -> bool {
+        let store = &self.store;
+        let remote = store.active_remote_thread();
+        if remote.is_some() {
+            return true;
+        }
+        let Some(thread) = store.active_thread() else {
+            return false;
+        };
+        let worktree = store.thread_worktree_for(&thread.id);
+        let fork = store.thread_fork_for(&thread.id);
+        let plan = (thread.harness == HarnessKind::Agy)
+            .then(|| store.agy_plan_for(&thread.id))
+            .flatten();
+        worktree.is_some() || fork.is_some() || plan.is_some()
     }
 
     fn render_topbar(
         &self,
         theme: &GpuiTheme,
         metrics: &LayoutMetrics,
+        plan: HeaderPlan,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -864,30 +1074,41 @@ impl WorkbenchShell {
             .or_else(|| store.active_thread_workspace().map(|ws| ws.name.as_str()))
             .unwrap_or("选择工作区");
         let title = active.map_or("新建会话", |t| t.title.as_str());
-        let compact = self.last_viewport_width < 900.;
+        let compact = plan.compact;
         let can_rename =
             active.is_some() && remote.is_none() && !store.is_viewing_archived_thread();
         let collapsed =
             metrics.sidebar_width == RAIL_WIDTH && !self.tree_overlay && !metrics.sidebar_is_drawer;
-        let children = active.filter(|_| remote.is_none()).map_or(0, |parent| {
-            store
-                .threads
-                .iter()
-                .filter(|t| t.parent_thread_id.as_deref() == Some(parent.id.as_str()))
-                .count()
-        });
+        let children = self.count_direct_children();
         let changes = active.map_or(0, confirmed_count);
+        let pending_count = store.pending_interaction_count();
         let selected = if !metrics.right_panel_visible {
             None
-        } else if self.pending_panel {
-            Some(SignalTab::Pending)
         } else {
-            match self.right_panel_tab {
-                RightPanelViewTab::Session => Some(SignalTab::Children),
-                RightPanelViewTab::Changes => Some(SignalTab::Changes),
-                RightPanelViewTab::Files => None,
+            match self.inspector_page {
+                InspectorPage::Pending => Some(SignalTab::Pending),
+                InspectorPage::Family => Some(SignalTab::Children),
+                InspectorPage::Changes => Some(SignalTab::Changes),
+                InspectorPage::Library | InspectorPage::Context | InspectorPage::Background => None,
             }
         };
+        let mut visible_signals = Vec::new();
+        for (tab, id, label, count) in [
+            (SignalTab::Pending, "shell-pending", "待处理", pending_count),
+            (SignalTab::Children, "shell-children", "子会话", children),
+            (SignalTab::Changes, "shell-changes", "改动", changes),
+        ] {
+            let show = match tab {
+                SignalTab::Pending => count > 0 || !plan.hide_zero_signals || selected == Some(tab),
+                SignalTab::Children | SignalTab::Changes => {
+                    !plan.collapse_non_pending_signals
+                        && (count > 0 || !plan.hide_zero_signals || selected == Some(tab))
+                }
+            };
+            if show {
+                visible_signals.push((tab, id, label, count));
+            }
+        }
         let mut signals = div()
             .h(px(30.))
             .p(px(2.))
@@ -899,20 +1120,12 @@ impl WorkbenchShell {
             .bg(theme.inset)
             .border_1()
             .border_color(theme.line);
-        for (tab, id, label, count) in [
-            (
-                SignalTab::Pending,
-                "shell-pending",
-                "待处理",
-                store.pending_interaction_count(),
-            ),
-            (SignalTab::Children, "shell-children", "子会话", children),
-            (SignalTab::Changes, "shell-changes", "改动", changes),
-        ] {
+        let has_any_signal = !visible_signals.is_empty();
+        for (sig_ix, (tab, id, label, count)) in visible_signals.into_iter().enumerate() {
             let on = selected == Some(tab);
             let beacon = tab == SignalTab::Pending && count > 0;
             let mark = if beacon { theme.caution } else { theme.brand };
-            if tab != SignalTab::Pending {
+            if sig_ix > 0 {
                 signals = signals.child(div().w(px(1.)).h(px(14.)).bg(theme.line));
             }
             let segment = div()
@@ -995,6 +1208,7 @@ impl WorkbenchShell {
             ));
         }
 
+        let title_tooltip = title.to_owned();
         let title_element = if self.inline_rename {
             div()
                 .id("shell-title-editor")
@@ -1029,7 +1243,7 @@ impl WorkbenchShell {
         } else {
             let button = div()
                 .id("shell-title")
-                .min_w(px(0.))
+                .min_w(px(96.))
                 .px(px(6.))
                 .py(px(2.))
                 .rounded(theme.r_control)
@@ -1037,6 +1251,7 @@ impl WorkbenchShell {
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_size(px(15.))
                 .line_height(px(22.))
+                .tooltip(move |window, cx| Tooltip::new(title_tooltip.clone()).build(window, cx))
                 .child(title.to_owned())
                 .when(can_rename, |el| {
                     el.cursor_pointer()
@@ -1218,50 +1433,104 @@ impl WorkbenchShell {
                     .items_center()
                     .overflow_hidden()
                     .gap(px(6.))
-                    .mx(px(12.))
+                    .mx(px(10.))
                     .text_size(theme.fonts.caption())
                     .line_height(px(20.))
-                    .when(!compact, |group| {
-                        group
-                            .child(
-                                div()
-                                    .id("btn-thread-header-workspace")
-                                    .max_w(px(180.))
-                                    .min_w(px(0.))
-                                    .flex_shrink(3.)
-                                    .truncate()
-                                    .text_color(theme.text_faint)
-                                    .cursor_pointer()
-                                    .hover(|s| s.text_color(theme.text))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_workspace_quick_menu(
-                                            WorkspaceQuickMenuTarget::Header,
-                                            cx,
-                                        )
-                                    }))
-                                    .child(workspace.to_owned()),
-                            )
-                            .child(div().text_color(theme.text_faint.opacity(0.7)).child("/"))
+                    .child({
+                        let ws_tip = workspace.to_owned();
+                        let ws_btn = div()
+                            .id("btn-thread-header-workspace")
+                            .h(px(26.))
+                            .px(px(if plan.show_workspace_label { 6. } else { 5. }))
+                            .max_w(px(180.))
+                            .min_w(px(26.))
+                            .flex_shrink(if plan.show_workspace_label { 3. } else { 0. })
+                            .rounded(theme.r_control)
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .text_color(theme.text_muted)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(format!("工作区：{ws_tip}（点击切换）"))
+                                    .build(window, cx)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_workspace_quick_menu(
+                                    WorkspaceQuickMenuTarget::Header,
+                                    cx,
+                                )
+                            }))
+                            .when(!plan.show_workspace_label, |el| {
+                                el.child(
+                                    svg()
+                                        .path(IconName::Folder.path())
+                                        .size(px(14.))
+                                        .flex_shrink_0(),
+                                )
+                            })
+                            .when(plan.show_workspace_label, |el| {
+                                el.child(div().min_w(px(0.)).truncate().child(workspace.to_owned()))
+                                    .child(
+                                        svg()
+                                            .path(IconName::ChevronDown.path())
+                                            .size(px(11.))
+                                            .flex_shrink_0()
+                                            .text_color(theme.text_faint),
+                                    )
+                            });
+                        crate::theme::with_neutral_focus(
+                            ws_btn,
+                            &self.focus_rings.handle("btn-thread-header-workspace", cx),
+                            theme,
+                        )
+                    })
+                    .when(plan.show_workspace_label, |group| {
+                        group.child(div().text_color(theme.text_faint.opacity(0.7)).child("/"))
                     })
                     .child(title_element)
                     .when_some(remote, |group, remote| {
+                        let host_full = format!(
+                            "远端主机：{} ({})",
+                            remote.host_display_name, remote.host_id
+                        );
                         group.child(
                             div()
-                                .max_w(px(140.))
+                                .id("shell-remote-host-badge")
+                                .max_w(px(130.))
+                                .px(px(6.))
+                                .h(px(22.))
+                                .rounded(theme.r_chip)
+                                .bg(theme.inset)
+                                .border_1()
+                                .border_color(theme.line)
+                                .flex()
+                                .items_center()
                                 .truncate()
-                                .text_color(theme.text_muted)
+                                .text_color(theme.signal_running_ink)
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(host_full.clone()).build(window, cx)
+                                })
                                 .child(remote.host_display_name.clone()),
                         )
                     })
-                    .child(
-                        div()
+                    .child({
+                        let overflow_count = if plan.collapse_non_pending_signals {
+                            children + changes
+                        } else {
+                            0
+                        };
+                        let more_btn = div()
                             .id("btn-thread-header-more")
-                            .w(px(26.))
                             .h(px(26.))
+                            .min_w(px(26.))
+                            .px(px(if overflow_count > 0 { 6. } else { 0. }))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
                             .justify_center()
+                            .gap(px(4.))
                             .rounded(theme.r_control)
                             .cursor_pointer()
                             .hover(|s| s.bg(theme.hover))
@@ -1273,17 +1542,30 @@ impl WorkbenchShell {
                                     .path(IconName::Ellipsis.path())
                                     .size(px(16.))
                                     .text_color(theme.text_muted),
-                            ),
-                    ),
+                            )
+                            .when(overflow_count > 0, |el| {
+                                el.child(
+                                    div()
+                                        .font_features(theme.tabular_nums())
+                                        .text_size(theme.fonts.meta())
+                                        .text_color(theme.text_muted)
+                                        .child(overflow_count.to_string()),
+                                )
+                            });
+                        crate::theme::with_neutral_focus(
+                            more_btn,
+                            &self.focus_rings.handle("btn-thread-header-more", cx),
+                            theme,
+                        )
+                    }),
             )
             .child(drag_spacer(chrome))
-            .child(signals)
+            .when(has_any_signal, |bar| bar.child(signals))
             .child(
                 div()
                     .id("shell-search")
                     .ml(px(8.))
-                    .pl(px(10.))
-                    .pr(px(8.))
+                    .px(px(if plan.show_search_label { 10. } else { 8. }))
                     .bg(theme.subtle_fill())
                     .h(px(30.))
                     .flex_shrink_0()
@@ -1296,6 +1578,7 @@ impl WorkbenchShell {
                     .text_color(theme.text_muted)
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.hover))
+                    .tooltip(|window, cx| Tooltip::new("搜索或命令 (Ctrl+K)").build(window, cx))
                     .on_click(
                         cx.listener(|this, _, window, cx| this.toggle_command_palette(window, cx)),
                     )
@@ -1305,7 +1588,7 @@ impl WorkbenchShell {
                             .size(px(14.))
                             .text_color(theme.text_muted),
                     )
-                    .when(!compact, |el| {
+                    .when(plan.show_search_label, |el| {
                         el.text_size(theme.fonts.caption())
                             .line_height(px(18.))
                             .child("搜索或命令")
@@ -1333,7 +1616,7 @@ impl WorkbenchShell {
                             ))
                     }),
             )
-            .child(mem_pill)
+            .when(plan.show_memory, |bar| bar.child(mem_pill))
             .when(chrome == WindowChromeMode::Custom, |bar| {
                 bar.pr(px(3. * CAPTION_WIDTH + 16.)).child(
                     div()
@@ -1392,12 +1675,9 @@ fn context_strip(
         .and_then(|t| store.agy_plan_for(&t.id).map(|plan| (t.id.clone(), plan)));
     let workspace = store.active_thread_workspace().filter(|_| remote.is_none());
 
-    if worktree.is_none()
-        && fork.is_none()
-        && plan.is_none()
-        && remote.is_none()
-        && local_action_path.is_none()
-    {
+    // A2: Ordinary local sessions (no worktree, fork, plan, or remote) return zero height
+    // to save 34 DIP of vertical reading space; terminal/folder live in Workspace Quick Menu.
+    if worktree.is_none() && fork.is_none() && plan.is_none() && remote.is_none() {
         return div().into_any_element();
     }
 
@@ -2479,9 +2759,7 @@ impl Render for WorkbenchShell {
             self.tree_overlay = true;
         }
         let tree_overlay = metrics.sidebar_is_drawer || self.tree_overlay;
-        if self.right_panel_tab != RightPanelViewTab::Session {
-            self.pending_panel = false;
-        }
+        self.pending_panel = self.inspector_page == InspectorPage::Pending;
         self.last_right_panel_visible = metrics.right_panel_visible;
 
         // Record real GPUI render cadence and delta-to-paint latency when automated bench is active.
@@ -2721,7 +2999,8 @@ impl Render for WorkbenchShell {
         let floating_annotation_selection = transcript_selection.or_else(|| {
             if can_show_floating_annotate
                 && metrics.right_panel_visible
-                && self.right_panel_tab == RightPanelViewTab::Files
+                && self.inspector_page == InspectorPage::Library
+                && self.right_files.preview.is_some()
             {
                 self.right_files
                     .preview
@@ -2747,6 +3026,32 @@ impl Render for WorkbenchShell {
         let is_composing = composer_snapshot.is_composing();
         let open_composer_menu = self.composer_menu;
         let show_jump_to_bottom = self.transcript.show_jump_to_bottom();
+        let jump_to_bottom_label = self
+            .transcript
+            .jump_to_bottom_label(self.is_active_thread_running_for_queue());
+        // D2: sync TextareaState auto_grow rows with unified ComposerGeometry only when
+        // max_rows changes and not IME composing (prevents layout feedback loops).
+        let desired_composer_max_rows = crate::composer::compute_composer_geometry(
+            vh - 96.0,
+            (theme.typo.ui_size * 1.5).max(24.0),
+            64.0,
+            0.0,
+            is_empty_state,
+        )
+        .max_rows;
+        if desired_composer_max_rows != self.last_composer_max_rows && !is_composing {
+            let anchor_before = self
+                .store
+                .active_display_thread()
+                .and_then(|t| self.transcript.top_anchor_snapshot(t));
+            self.last_composer_max_rows = desired_composer_max_rows;
+            self.composer_textarea.update(cx, |ta, cx| {
+                ta.set_auto_grow(2, desired_composer_max_rows, cx);
+            });
+            if let Some(t) = self.store.active_display_thread() {
+                self.transcript.restore_top_anchor_snapshot(t, anchor_before);
+            }
+        }
         if let Some(display_thread) = self.store.active_display_thread() {
             self.transcript.sync_with_thread(display_thread);
         }
@@ -2827,7 +3132,6 @@ impl Render for WorkbenchShell {
         let slash_template_body_textarea = &self.slash_template_body_textarea;
         let slash_template_feedback = self.slash_template_feedback.as_ref();
         let right_files = &self.right_files;
-        let right_panel_tab = self.right_panel_tab;
         let core_error = self.last_core_error.as_deref();
         let list_state = self.transcript.list_state.clone();
         let transcript_focus = self.transcript.focus_handle.clone();
@@ -2855,10 +3159,19 @@ impl Render for WorkbenchShell {
         let prompt_rail_scroll = &self.prompt_rail_scroll;
 
         let local_action_path = self.active_session_local_path();
+        let header_plan = compute_header_plan(
+            vw,
+            chrome_mode,
+            store.pending_interaction_count(),
+            self.count_direct_children(),
+            store.active_display_thread().map_or(0, confirmed_count),
+            self.has_secondary_context_strip(),
+        );
+        let plan_popover_top = TOPBAR_HEIGHT + header_plan.context_height;
         let runtime_monitor_modal = self
             .runtime_monitor_open
             .then(|| self.render_runtime_monitor_modal(&theme, vh, cx));
-        let topbar = self.render_topbar(&theme, &metrics, window, cx);
+        let topbar = self.render_topbar(&theme, &metrics, header_plan, window, cx);
         let context = context_strip(
             &theme,
             store,
@@ -2883,16 +3196,22 @@ impl Render for WorkbenchShell {
             sidebar_scroll,
             focus_rings,
         };
+        let inspector_page = self.inspector_page;
+        let inspector_return_page = self.inspector_return_page_for_ui();
+        let active_confirmed_slash = self.active_confirmed_slash_command();
+        let has_blocking_overlay = self.has_blocking_modal_overlay();
         let right_panel = metrics.right_panel_visible.then(|| {
             let panel = render_right_panel(
                 &theme,
                 RightPanelRenderProps {
                     metrics: &metrics,
-                    pending: self.pending_panel,
-                    active_tab: right_panel_tab,
+                    inspector_page,
+                    return_page: inspector_return_page,
                     store,
+                    confirmed_slash: active_confirmed_slash,
                     collapsed_diff_files,
                     agy_background_expanded,
+                    has_blocking_overlay,
                     files: right_files,
                     copied_key: copied_feedback_key.as_deref(),
                     focus_rings,
@@ -2986,6 +3305,7 @@ impl Render for WorkbenchShell {
                     list_state,
                     transcript_focus,
                     show_jump_to_bottom,
+                    jump_to_bottom_label,
                     show_load_earlier,
                     archived_pages_remaining,
                     agy_plan_expanded: active_agy_plan_expanded,
@@ -3019,7 +3339,7 @@ impl Render for WorkbenchShell {
                             .id("shell-plan-details")
                             .absolute()
                             .occlude()
-                            .top(px(TOPBAR_HEIGHT + 34.))
+                            .top(px(plan_popover_top))
                             .left(px(metrics.sidebar_width + 16.))
                             .w(px(420_f32.min(metrics.main_width - 32.)))
                             .max_h(px(vh * 0.45))
@@ -3040,7 +3360,7 @@ impl Render for WorkbenchShell {
                             }))
                             .on_mouse_down_out(cx.listener(
                                 move |this, event: &MouseDownEvent, _, cx| {
-                                    if f32::from(event.position.y) >= TOPBAR_HEIGHT + 34. {
+                                    if f32::from(event.position.y) >= plan_popover_top {
                                         this.expanded_agy_plan_threads.remove(&tid);
                                         cx.notify();
                                     }

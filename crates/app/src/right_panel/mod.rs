@@ -27,7 +27,7 @@ use workbench_core::theme::{SignalPriority, ThemeMode};
 use crate::cards::render_unified_diff_file;
 use crate::layout::WorkbenchShell;
 use crate::right_panel::files::{
-    AssetKind, GitRow, GitSnapshot, LibraryTabRenderProps, RightPanelFilesState, RightPanelV7Tab,
+    AssetKind, GitRow, GitSnapshot, LibraryTabRenderProps, RightPanelFilesState,
     extract_at_file_mentions, render_library_tab,
 };
 use crate::settings::SettingsSection;
@@ -181,6 +181,65 @@ pub(crate) struct ReadingPosition {
     pub tail_limit: usize,
 }
 
+/// Unified right inspector page (`005` / E1):
+/// - Permanent 2 tabs: `Library` ("文件库") and `Context` ("上下文").
+/// - Temporary subpages with `‹ 返回` header: `Changes`, `Family`, `Background`, `Pending`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InspectorPage {
+    #[default]
+    Library,
+    Context,
+    Changes,
+    Family,
+    Background,
+    Pending,
+}
+
+impl InspectorPage {
+    pub const PERMANENT: [Self; 2] = [Self::Library, Self::Context];
+
+    pub const fn is_permanent(self) -> bool {
+        matches!(self, Self::Library | Self::Context)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Library => "文件库",
+            Self::Context => "上下文",
+            Self::Changes => "改动",
+            Self::Family => "关联会话",
+            Self::Background => "后台任务",
+            Self::Pending => "待处理",
+        }
+    }
+
+    pub const fn to_core_tab(self) -> RightPanelTab {
+        match self {
+            Self::Library => RightPanelTab::Files,
+            Self::Changes => RightPanelTab::Changes,
+            Self::Context | Self::Family | Self::Background | Self::Pending => {
+                RightPanelTab::Session
+            }
+        }
+    }
+
+    pub const fn from_core_tab(tab: RightPanelTab) -> Self {
+        match tab {
+            RightPanelTab::Files => Self::Library,
+            RightPanelTab::Changes => Self::Changes,
+            RightPanelTab::Session => Self::Context,
+        }
+    }
+}
+
+/// Source selector inside the `Changes` inspector page (`005` / E2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChangeSource {
+    #[default]
+    Confirmed,
+    Git,
+}
+
 #[derive(Default)]
 pub(crate) struct PanelState {
     pub selected: Option<Request>,
@@ -195,7 +254,11 @@ pub(crate) struct PanelState {
     pub fetching: BTreeSet<String>,
     pub older: BTreeMap<String, i64>,
     pub scrolls: BTreeMap<String, ScrollHandle>,
-    pub confirmed: bool,
+    pub change_source: ChangeSource,
+    pub focus_change_path: Option<String>,
+    pub git_request_gen: u64,
+    pub changes_revision: u64,
+    pub presented_changes: Option<(String, u64)>,
     pub dir: Option<String>,
     pub row: Option<GitRow>,
     pub extra_lines: usize,
@@ -252,11 +315,13 @@ pub type RightPanelViewTab = RightPanelTab;
 
 pub struct RightPanelRenderProps<'a> {
     pub metrics: &'a LayoutMetrics,
-    pub pending: bool,
-    pub active_tab: RightPanelViewTab,
+    pub inspector_page: InspectorPage,
+    pub return_page: Option<InspectorPage>,
     pub store: &'a WorkbenchStore,
+    pub confirmed_slash: Option<&'a crate::composer::slash::ConfirmedSlashCommand>,
     pub collapsed_diff_files: &'a BTreeSet<String>,
     pub agy_background_expanded: bool,
+    pub has_blocking_overlay: bool,
     pub files: &'a RightPanelFilesState,
     pub copied_key: Option<&'a str>,
     pub focus_rings: &'a crate::theme::FocusRingRegistry,
@@ -432,14 +497,32 @@ pub fn build_session_context(store: &WorkbenchStore) -> RightPanelSessionContext
         if pid.is_empty() {
             return None;
         }
-        if is_remote {
-            Some(SessionLinkItem {
-                thread_id: pid.to_string(),
-                title: format!("远端父会话 {pid}"),
-                harness: t.harness,
-                status_label: "远端".to_string(),
-                clickable: false,
-            })
+        if let Some(remote) = active_remote {
+            let remote_parent = store
+                .remote_host_states
+                .get(&remote.host_id)
+                .and_then(|st| {
+                    st.threads
+                        .iter()
+                        .find(|cand| cand.thread_id == pid)
+                });
+            if let Some(parent) = remote_parent {
+                Some(SessionLinkItem {
+                    thread_id: parent.thread_id.clone(),
+                    title: parent.title.clone(),
+                    harness: parent.harness,
+                    status_label: parent.state.label().to_string(),
+                    clickable: true,
+                })
+            } else {
+                Some(SessionLinkItem {
+                    thread_id: pid.to_string(),
+                    title: format!("远端父会话 {pid}"),
+                    harness: t.harness,
+                    status_label: "远端".to_string(),
+                    clickable: false,
+                })
+            }
         } else if let Some(parent) = store.threads.iter().find(|cand| cand.id == pid) {
             Some(SessionLinkItem {
                 thread_id: parent.id.clone(),
@@ -459,29 +542,45 @@ pub fn build_session_context(store: &WorkbenchStore) -> RightPanelSessionContext
         }
     });
 
-    let child_threads = if !is_remote {
-        if let Some(current) = active_thread {
-            store
-                .threads
-                .iter()
-                .filter(|cand| cand.parent_thread_id.as_deref() == Some(current.id.as_str()))
-                .map(|child| {
-                    let badge = child
-                        .delegation_badge()
-                        .map(DelegationBadge::label)
-                        .unwrap_or_else(|| child.state.label());
-                    SessionLinkItem {
-                        thread_id: child.id.clone(),
+    let child_threads = if let Some(remote) = active_remote {
+        store
+            .remote_host_states
+            .get(&remote.host_id)
+            .map(|st| {
+                st.threads
+                    .iter()
+                    .filter(|cand| {
+                        cand.parent_thread_id.as_deref() == Some(remote.summary.thread_id.as_str())
+                    })
+                    .map(|child| SessionLinkItem {
+                        thread_id: child.thread_id.clone(),
                         title: child.title.clone(),
                         harness: child.harness,
-                        status_label: badge.to_string(),
+                        status_label: child.state.label().to_string(),
                         clickable: true,
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else if let Some(current) = active_thread {
+        store
+            .threads
+            .iter()
+            .filter(|cand| cand.parent_thread_id.as_deref() == Some(current.id.as_str()))
+            .map(|child| {
+                let badge = child
+                    .delegation_badge()
+                    .map(DelegationBadge::label)
+                    .unwrap_or_else(|| child.state.label());
+                SessionLinkItem {
+                    thread_id: child.id.clone(),
+                    title: child.title.clone(),
+                    harness: child.harness,
+                    status_label: badge.to_string(),
+                    clickable: true,
+                }
+            })
+            .collect()
     } else {
         Vec::new()
     };
@@ -572,13 +671,43 @@ pub struct ContextTokenSegment {
     pub tokens: u64,
 }
 
+/// Source of the reported context window limit (`005` / E5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenWindowSource {
+    HarnessReported,
+    ModelCatalog,
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextTokenBreakdown {
     pub total_tokens: u64,
     pub window_tokens: u64,
+    pub window_source: TokenWindowSource,
     pub utilization_pct: f32,
     pub is_estimated: bool,
+    pub segments_estimated: bool,
     pub segments: [ContextTokenSegment; 4],
+}
+
+/// Origin of a mounted context item (`005` / E5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountedContextOrigin {
+    DraftAttachment,
+    ConfirmedSlash,
+    DraftText,
+    History,
+}
+
+/// Action semantics for a mounted context item (`005` / E5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountedContextAction {
+    /// Truly removes the item from the next-send draft payload.
+    Remove,
+    /// Focuses and locates the text mention inside the composer textarea.
+    Locate,
+    /// Hides a historical record in the current view only (never alters history or tokens).
+    Hide,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -595,6 +724,9 @@ pub struct MountedContextItem {
     pub label: String,
     pub badge: &'static str,
     pub icon: IconName,
+    pub origin: MountedContextOrigin,
+    pub action: MountedContextAction,
+    pub locate_needle: Option<String>,
     pub kind: MountedContextKind,
 }
 
@@ -654,23 +786,58 @@ pub fn extract_skill_mentions(text: &str) -> Vec<String> {
     out
 }
 
+/// Builds a unique scope key for view-only dismissed history items (`005` / E5).
+pub fn context_dismiss_scope_key(store: &WorkbenchStore) -> String {
+    if let Some(remote) = store.active_remote_thread() {
+        format!(
+            "remote::{}::{}::{}",
+            remote.host_id, remote.shared_workspace_id, remote.summary.thread_id
+        )
+    } else if let Some(tid) = store.active_thread_id.as_deref() {
+        format!("local::{tid}")
+    } else {
+        format!("draft::{}", store.active_workspace_id)
+    }
+}
+
 /// Collects all mounted files, Skills, thread references, and draft images for the active session,
-/// filtering out any items the user explicitly dismissed via one-click remove.
+/// cleanly separating editable next-send draft items from view-only historical records (`005` / E5).
 pub fn collect_mounted_context_items(
     store: &WorkbenchStore,
-    dismissed: Option<&BTreeSet<String>>,
+    confirmed_slash: Option<&crate::composer::slash::ConfirmedSlashCommand>,
+    dismissed_history: Option<&BTreeSet<String>>,
 ) -> Vec<MountedContextItem> {
-    let is_dismissed = |k: &str| dismissed.is_some_and(|set| set.contains(k));
+    let is_hidden_history = |k: &str| dismissed_history.is_some_and(|set| set.contains(k));
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut items: Vec<MountedContextItem> = Vec::new();
 
     let draft_key = store.active_composer_draft_key();
     let active_thread = store.active_display_thread();
+    let draft_text = store.draft_for(draft_key.as_deref());
 
-    // 1. Active composer draft thread references (real removable draft items).
+    // 1. Active confirmed slash command chip (real removable draft item).
+    if let Some(cmd) = confirmed_slash {
+        let key = format!("draft:slash:{}", cmd.name.to_ascii_lowercase());
+        if seen.insert(key.clone()) {
+            items.push(MountedContextItem {
+                key,
+                label: format!("指令 · {}", cmd.display_command()),
+                badge: "指令",
+                icon: IconName::Sparkles,
+                origin: MountedContextOrigin::ConfirmedSlash,
+                action: MountedContextAction::Remove,
+                locate_needle: None,
+                kind: MountedContextKind::Skill {
+                    name: cmd.name.clone(),
+                },
+            });
+        }
+    }
+
+    // 2. Active composer draft thread references (real removable draft items).
     for reference in store.draft_references_for(draft_key.as_deref()) {
-        let key = format!("ref:{}", reference.uri);
-        if is_dismissed(&key) || !seen.insert(key.clone()) {
+        let key = format!("draft:ref:{}", reference.uri);
+        if !seen.insert(key.clone()) {
             continue;
         }
         items.push(MountedContextItem {
@@ -678,6 +845,9 @@ pub fn collect_mounted_context_items(
             label: sanitize_reference_short_label(&reference.title),
             badge: "引用",
             icon: IconName::MessageSquare,
+            origin: MountedContextOrigin::DraftAttachment,
+            action: MountedContextAction::Remove,
+            locate_needle: None,
             kind: MountedContextKind::ThreadRef {
                 uri: reference.uri.clone(),
                 is_draft: true,
@@ -685,10 +855,10 @@ pub fn collect_mounted_context_items(
         });
     }
 
-    // 2. Active composer draft image attachments (real removable draft items).
+    // 3. Active composer draft image attachments (real removable draft items).
     for att in store.draft_images_for(draft_key.as_deref()) {
-        let key = format!("img:{}", att.id);
-        if is_dismissed(&key) || !seen.insert(key.clone()) {
+        let key = format!("draft:img:{}", att.id);
+        if !seen.insert(key.clone()) {
             continue;
         }
         items.push(MountedContextItem {
@@ -696,41 +866,59 @@ pub fn collect_mounted_context_items(
             label: att.display_name(),
             badge: "图片",
             icon: IconName::Palette,
+            origin: MountedContextOrigin::DraftAttachment,
+            action: MountedContextAction::Remove,
+            locate_needle: None,
             kind: MountedContextKind::DraftImage {
                 attachment_id: att.id.clone(),
             },
         });
     }
 
-    // 3. Mounted Skills (`/skill` or `$skill`) in active draft & user turns.
-    let mut skill_sources: Vec<&str> = vec![store.draft_for(draft_key.as_deref())];
-    if let Some(thread) = active_thread {
-        for item in &thread.transcript {
-            if let TranscriptItem::UserMessage { content, .. } = item {
-                skill_sources.push(content.as_str());
-            }
+    // 4. Draft inline text mentions (`@file` or `/skill`) -> Locate in composer, never fake-remove.
+    for skill in extract_skill_mentions(draft_text) {
+        let key = format!("draft_text:skill:{}", skill.to_ascii_lowercase());
+        if !seen.insert(key.clone()) {
+            continue;
         }
+        let needle = if draft_text.contains(&format!("/{skill}")) {
+            format!("/{skill}")
+        } else {
+            format!("${skill}")
+        };
+        items.push(MountedContextItem {
+            key,
+            label: format!("Skill · /{skill}"),
+            badge: "草稿文本",
+            icon: IconName::Sparkles,
+            origin: MountedContextOrigin::DraftText,
+            action: MountedContextAction::Locate,
+            locate_needle: Some(needle),
+            kind: MountedContextKind::Skill { name: skill },
+        });
     }
-    for src in skill_sources {
-        for skill in extract_skill_mentions(src) {
-            let key = format!("skill:{}", skill.to_ascii_lowercase());
-            if is_dismissed(&key) || !seen.insert(key.clone()) {
-                continue;
-            }
-            items.push(MountedContextItem {
-                key,
-                label: format!("Skill · /{skill}"),
-                badge: "Skill",
-                icon: IconName::Sparkles,
-                kind: MountedContextKind::Skill { name: skill },
-            });
+    for path in extract_at_file_mentions(draft_text) {
+        let norm = path.replace('\\', "/");
+        let key = format!("draft_text:file:{}", norm.to_ascii_lowercase());
+        if !seen.insert(key.clone()) {
+            continue;
         }
+        let icon = AssetKind::from_path(&norm).icon_name();
+        items.push(MountedContextItem {
+            key,
+            label: norm.clone(),
+            badge: "草稿文本",
+            icon,
+            origin: MountedContextOrigin::DraftText,
+            action: MountedContextAction::Locate,
+            locate_needle: Some(format!("@{path}")),
+            kind: MountedContextKind::File { path: norm },
+        });
     }
 
-    // 4. Mounted `@file` references & read files in active draft and transcript.
-    let mut file_candidates: Vec<String> =
-        extract_at_file_mentions(store.draft_for(draft_key.as_deref()));
+    // 5. Historical transcript Skills, references, and read/mentioned files -> View-only Hide.
     if let Some(thread) = active_thread {
+        let mut hist_files: Vec<String> = Vec::new();
         for item in &thread.transcript {
             match item {
                 TranscriptItem::UserMessage {
@@ -738,10 +926,26 @@ pub fn collect_mounted_context_items(
                     references,
                     ..
                 } => {
-                    file_candidates.extend(extract_at_file_mentions(content));
+                    for skill in extract_skill_mentions(content) {
+                        let key = format!("hist:skill:{}", skill.to_ascii_lowercase());
+                        if is_hidden_history(&key) || !seen.insert(key.clone()) {
+                            continue;
+                        }
+                        items.push(MountedContextItem {
+                            key,
+                            label: format!("Skill · /{skill}"),
+                            badge: "Skill",
+                            icon: IconName::Sparkles,
+                            origin: MountedContextOrigin::History,
+                            action: MountedContextAction::Hide,
+                            locate_needle: None,
+                            kind: MountedContextKind::Skill { name: skill },
+                        });
+                    }
+                    hist_files.extend(extract_at_file_mentions(content));
                     for reference in references {
-                        let key = format!("ref:{}", reference.uri);
-                        if is_dismissed(&key) || !seen.insert(key.clone()) {
+                        let key = format!("hist:ref:{}", reference.uri);
+                        if is_hidden_history(&key) || !seen.insert(key.clone()) {
                             continue;
                         }
                         items.push(MountedContextItem {
@@ -749,6 +953,9 @@ pub fn collect_mounted_context_items(
                             label: sanitize_reference_short_label(&reference.title),
                             badge: "引用",
                             icon: IconName::MessageSquare,
+                            origin: MountedContextOrigin::History,
+                            action: MountedContextAction::Hide,
+                            locate_needle: None,
                             kind: MountedContextKind::ThreadRef {
                                 uri: reference.uri.clone(),
                                 is_draft: false,
@@ -758,52 +965,58 @@ pub fn collect_mounted_context_items(
                 }
                 TranscriptItem::ToolCall(rec) => {
                     if let ToolPayload::ReadResult { path, .. } = &rec.payload {
-                        file_candidates.push(path.clone());
+                        hist_files.push(path.clone());
                     }
                 }
                 _ => {}
             }
         }
-    }
-    for path in file_candidates {
-        let norm = path.replace('\\', "/");
-        let key = format!("file:{}", norm.to_ascii_lowercase());
-        if is_dismissed(&key) || !seen.insert(key.clone()) {
-            continue;
+        for path in hist_files {
+            let norm = path.replace('\\', "/");
+            let key = format!("hist:file:{}", norm.to_ascii_lowercase());
+            if is_hidden_history(&key) || !seen.insert(key.clone()) {
+                continue;
+            }
+            let icon = AssetKind::from_path(&norm).icon_name();
+            items.push(MountedContextItem {
+                key,
+                label: norm.clone(),
+                badge: "文件",
+                icon,
+                origin: MountedContextOrigin::History,
+                action: MountedContextAction::Hide,
+                locate_needle: None,
+                kind: MountedContextKind::File { path: norm },
+            });
         }
-        let icon = AssetKind::from_path(&norm).icon_name();
-        items.push(MountedContextItem {
-            key,
-            label: norm.clone(),
-            badge: "文件",
-            icon,
-            kind: MountedContextKind::File { path: norm },
-        });
     }
 
     items
 }
 
-/// Computes the 4-bucket Token context window distribution for the active session.
-/// Uses real `turn_metrics.context_used_tokens` / `context_window_tokens` whenever reported by the
-/// harness, falling back cleanly to a transparent content-weighted estimate when unreported.
+/// Computes the 4-bucket Token context window distribution for the active session (`005` / E5).
+/// Hiding history records in the UI view NEVER alters token estimates or reported metrics.
+/// When neither harness metrics nor model catalog reports a context window, reports `Unknown`
+/// (`window_tokens = 0`) instead of fabricating a 128K window.
 pub fn compute_context_token_breakdown(
     store: &WorkbenchStore,
-    dismissed: Option<&BTreeSet<String>>,
+    _dismissed: Option<&BTreeSet<String>>,
 ) -> ContextTokenBreakdown {
     let metrics = store.active_turn_metrics();
-    let window_tokens = metrics
-        .context_window_tokens
+    let (window_tokens, window_source) = if let Some(w) = metrics.context_window_tokens.filter(|&w| w > 0) {
+        (w, TokenWindowSource::HarnessReported)
+    } else if let Some(w) = store
+        .selected_model()
+        .and_then(|m| m.context_window_tokens)
         .filter(|&w| w > 0)
-        .or_else(|| {
-            store
-                .selected_model()
-                .and_then(|m| m.context_window_tokens)
-                .filter(|&w| w > 0)
-        })
-        .unwrap_or(128_000);
+    {
+        (w, TokenWindowSource::ModelCatalog)
+    } else {
+        (0, TokenWindowSource::Unknown)
+    };
 
-    let mounted = collect_mounted_context_items(store, dismissed);
+    // Always compute from real session content (ignore UI-hidden history records).
+    let mounted = collect_mounted_context_items(store, None, None);
     let mut history_chars: u64 = 0;
     let mut tool_chars: u64 = 0;
     let mut ref_chars: u64 = (mounted.len() as u64) * 3_200;
@@ -966,8 +1179,10 @@ pub fn compute_context_token_breakdown(
     ContextTokenBreakdown {
         total_tokens,
         window_tokens,
+        window_source,
         utilization_pct,
         is_estimated,
+        segments_estimated: true,
         segments,
     }
 }
@@ -1036,52 +1251,94 @@ fn action(
         .child(div().min_w(px(0.)).truncate().child(label))
 }
 
-fn header(
+fn render_subpage_header(
     theme: &GpuiTheme,
-    title: String,
-    subtitle: String,
+    page: InspectorPage,
+    return_page: Option<InspectorPage>,
+    subtitle: Option<String>,
     cx: &mut Context<WorkbenchShell>,
-) -> gpui::Div {
+) -> gpui::Stateful<gpui::Div> {
+    let back_target = return_page
+        .filter(|p| p.is_permanent())
+        .unwrap_or(InspectorPage::Library);
+    let back_label = format!("‹ 返回{}", back_target.label());
     div()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .px(px(16.))
-        .h(px(64.))
+        .id("right-panel-subpage-header")
+        .min_h(px(36.))
+        .px(px(12.))
+        .py(px(6.))
         .flex_shrink_0()
         .bg(theme.panel)
         .border_b_1()
         .border_color(theme.line)
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            div()
+                .id("btn-inspector-subpage-back")
+                .h(px(28.))
+                .px(px(8.))
+                .flex_shrink_0()
+                .rounded(theme.r_control)
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                .active(|s| s.bg(theme.active))
+                .flex()
+                .items_center()
+                .text_size(theme.fonts.caption())
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.text_muted)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.return_from_inspector_subpage(window, cx);
+                }))
+                .child(back_label),
+        )
+        .child(div().w(px(1.)).h(px(14.)).bg(theme.line).flex_shrink_0())
         .child(
             div()
                 .flex_1()
                 .min_w(px(0.))
                 .flex()
                 .flex_col()
-                .gap(px(3.))
                 .child(
                     div()
                         .truncate()
+                        .text_size(theme.fonts.caption())
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_size(px(15.))
-                        .child(title),
+                        .text_color(theme.text)
+                        .child(page.label()),
                 )
+                .when_some(subtitle, |col, sub| {
+                    col.child(
+                        div()
+                            .truncate()
+                            .text_size(theme.fonts.meta())
+                            .text_color(theme.text_muted)
+                            .child(sub),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .id("btn-close-right-panel")
+                .w(px(28.))
+                .h(px(28.))
+                .flex_shrink_0()
+                .rounded(theme.r_control)
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover))
+                .active(|s| s.bg(theme.active))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, window, cx| this.close_right_panel(window, cx)))
                 .child(
-                    div()
-                        .truncate()
-                        .text_color(theme.text_muted)
-                        .text_size(px(theme.typo.caption_size))
-                        .child(subtitle),
+                    svg()
+                        .path(IconName::PanelRightClose.path())
+                        .size(px(15.))
+                        .text_color(theme.text_muted),
                 ),
-        )
-        .child(
-            action(theme, "btn-back-to-library", "Library").on_click(cx.listener(
-                |this, _, window, cx| this.select_right_tab(RightPanelTab::Files, window, cx),
-            )),
-        )
-        .child(
-            action(theme, "btn-close-right-panel", "✕")
-                .on_click(cx.listener(|this, _, window, cx| this.close_right_panel(window, cx))),
         )
 }
 
@@ -1125,7 +1382,7 @@ fn drawer_glass<T: Styled>(el: T, theme: &GpuiTheme) -> T {
 pub fn render_right_panel(
     theme: &GpuiTheme,
     props: RightPanelRenderProps<'_>,
-    _window: &Window,
+    window: &mut Window,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     let store = props.store;
@@ -1155,40 +1412,68 @@ pub fn render_right_panel(
         })
         .child(lightbox_entity);
 
-    // Lightweight inline pending-approval handler when explicitly reviewing a pending request.
-    if props.pending {
-        if props.files.panel.selected.is_none() {
-            return panel.child(crate::sidebar::render_pending_panel(theme, store, true, cx));
+    // Unified single-writer routing on `props.inspector_page` (`005` / E1).
+    match props.inspector_page {
+        InspectorPage::Pending => {
+            if props.files.panel.selected.is_none() {
+                return panel
+                    .child(render_subpage_header(
+                        theme,
+                        InspectorPage::Pending,
+                        props.return_page,
+                        None,
+                        cx,
+                    ))
+                    .child(crate::sidebar::render_pending_panel(
+                        theme, store, true, cx,
+                    ));
+            }
+            return panel.child(pending(theme, &props, cx));
         }
-        return panel.child(pending(theme, &props, cx));
-    }
-
-    // Resolve the 2-tab v7 view (`Library` default, `上下文`) while staying zero-breaking with `RightPanelTab`.
-    let (active_v7_tab, needs_sync) = {
-        let lib = library_entity.read(cx);
-        let resolved = lib.resolve_v7_tab(props.active_tab);
-        let needs_sync =
-            lib.synced_core_tab != Some(props.active_tab) || lib.active_tab != resolved;
-        (resolved, needs_sync)
-    };
-    if needs_sync {
-        let lib_sync = library_entity.clone();
-        let next_core = props.active_tab;
-        cx.defer(move |cx| {
-            lib_sync.update(cx, |lib, _| {
-                lib.active_tab = active_v7_tab;
-                lib.synced_core_tab = Some(next_core);
-            });
-        });
+        InspectorPage::Changes => {
+            return panel
+                .child(render_subpage_header(
+                    theme,
+                    InspectorPage::Changes,
+                    props.return_page,
+                    None,
+                    cx,
+                ))
+                .child(render_changes_page(theme, &props, window, cx));
+        }
+        InspectorPage::Family => {
+            return panel
+                .child(render_subpage_header(
+                    theme,
+                    InspectorPage::Family,
+                    props.return_page,
+                    None,
+                    cx,
+                ))
+                .child(render_family_page(theme, &props, cx));
+        }
+        InspectorPage::Background => {
+            return panel
+                .child(render_subpage_header(
+                    theme,
+                    InspectorPage::Background,
+                    props.return_page,
+                    None,
+                    cx,
+                ))
+                .child(render_background_page(theme, &props, cx));
+        }
+        InspectorPage::Library | InspectorPage::Context => {}
     }
 
     let pending_list = requests(store);
 
-    // 1. Clean 2-tab v7.2 header bar (`Library` | `上下文` + collapse button)
-    panel = panel.child(render_v7_tab_bar(
+    // 1. Clean 2-tab permanent header bar (`文件库` | `上下文` + collapse button)
+    panel = panel.child(render_permanent_tab_bar(
         theme,
-        active_v7_tab,
+        props.inspector_page,
         &library_entity,
+        props.focus_rings,
         cx,
     ));
 
@@ -1207,8 +1492,8 @@ pub fn render_right_panel(
                 .border_color(sig.border)
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.hover))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.review_request(first_req.clone(), cx);
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_pending_request(first_req.clone(), window, cx);
                 }))
                 .flex()
                 .items_center()
@@ -1233,7 +1518,7 @@ pub fn render_right_panel(
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(sig.ink)
                                 .truncate()
-                                .child(format!("{pending_count} 项待审批交互")),
+                                .child(format!("{pending_count} 项待处理交互")),
                         ),
                 )
                 .child(
@@ -1247,9 +1532,9 @@ pub fn render_right_panel(
         );
     }
 
-    // 3. Body: strictly `Library` (default) or `上下文`.
-    match active_v7_tab {
-        RightPanelV7Tab::Library => {
+    // 3. Body: strictly `Library` ("文件库") or `Context` ("上下文").
+    match props.inspector_page {
+        InspectorPage::Library => {
             let ws = store.active_thread_workspace().filter(|_| remote.is_none());
             panel = panel.child(
                 div()
@@ -1273,31 +1558,34 @@ pub fn render_right_panel(
                     )),
             );
         }
-        RightPanelV7Tab::Context => {
+        InspectorPage::Context => {
             panel = panel.child(render_context_tab(
                 theme,
                 store,
+                props.confirmed_slash,
                 &library_entity,
                 props.copied_key,
                 props.focus_rings,
                 cx,
             ));
         }
+        _ => {}
     }
 
     panel
 }
 
-fn render_v7_tab_bar(
+fn render_permanent_tab_bar(
     theme: &GpuiTheme,
-    active_tab: RightPanelV7Tab,
+    active_page: InspectorPage,
     library_entity: &Entity<files::LibraryPanelState>,
+    focus_rings: &crate::theme::FocusRingRegistry,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     div()
         .id("right-panel-v7-tabs")
-        .h(px(53.))
-        .px(px(14.))
+        .h(px(48.))
+        .px(px(12.))
         .flex_shrink_0()
         .bg(theme.panel)
         .border_b_1()
@@ -1305,32 +1593,27 @@ fn render_v7_tab_bar(
         .flex()
         .items_center()
         .gap(px(6.))
-        .children(RightPanelV7Tab::ALL.into_iter().enumerate().map(|(ix, tab)| {
-            let is_active = tab == active_tab;
-            let icon = match tab {
-                RightPanelV7Tab::Library => IconName::Folder,
-                RightPanelV7Tab::Context => IconName::Layers,
+        .children(InspectorPage::PERMANENT.into_iter().enumerate().map(|(ix, page)| {
+            let is_active = page == active_page;
+            let icon = match page {
+                InspectorPage::Library => IconName::Folder,
+                _ => IconName::Layers,
             };
             let lib_click = library_entity.clone();
-            div()
+            let fh = focus_rings.handle(&format!("btn-right-v7-tab-{ix}"), cx);
+            let tab_el = div()
                 .id(("btn-right-v7-tab", ix))
+                .relative()
                 .flex_1()
                 .min_w(px(0.))
-                .h(px(32.))
+                .h(px(34.))
                 .px(px(10.))
-                .rounded(px(7.))
-                .border_1()
-                .border_color(if is_active {
-                    theme.line_strong
-                } else {
-                    theme.panel.opacity(0.0)
-                })
+                .rounded(theme.r_control)
                 .bg(if is_active {
                     theme.raised
                 } else {
                     theme.panel.opacity(0.0)
                 })
-                .when(is_active, |el| el.shadow(theme.sh_xs.clone()))
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.hover).text_color(theme.text))
                 .active(|s| s.bg(theme.active))
@@ -1340,12 +1623,10 @@ fn render_v7_tab_bar(
                 .gap(px(7.))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     lib_click.update(cx, |lib, cx| {
-                        lib.active_tab = tab;
-                        lib.synced_core_tab = Some(tab.to_core_tab());
                         lib.html_detail_key = None;
                         cx.notify();
                     });
-                    this.select_right_tab(tab.to_core_tab(), window, cx);
+                    this.select_inspector_page(page, window, cx);
                 }))
                 .child(
                     svg()
@@ -1372,8 +1653,21 @@ fn render_v7_tab_bar(
                             theme.text_muted
                         })
                         .truncate()
-                        .child(tab.label()),
+                        .child(page.label()),
                 )
+                .when(is_active, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .bottom(px(0.))
+                            .left(px(12.))
+                            .right(px(12.))
+                            .h(px(2.))
+                            .rounded_full()
+                            .bg(theme.brand),
+                    )
+                });
+            crate::theme::with_neutral_focus(tab_el, &fh, theme)
         }))
         .child(
             div()
@@ -1399,28 +1693,993 @@ fn render_v7_tab_bar(
 }
 
 // ============================================================================
+// E2: Changes Subpage (`会话已确认 N` | `工作区 Git`) + Foreground Read-Mark Gate
+// ============================================================================
+
+fn render_changes_page(
+    theme: &GpuiTheme,
+    props: &RightPanelRenderProps<'_>,
+    window: &mut Window,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let store = props.store;
+    let is_remote = store.active_remote_thread().is_some();
+    let active_thread = store.active_display_thread();
+    let confirmed_files = active_thread
+        .map(|t| t.confirmed_file_changes())
+        .unwrap_or_default();
+    let confirmed_len = confirmed_files.len();
+    let source = if is_remote {
+        ChangeSource::Confirmed
+    } else {
+        props.files.panel.change_source
+    };
+
+    // Foreground post-paint read-mark gate (`005` / E2):
+    // Only mark changes read after confirmed changes are actually painted in foreground
+    // with no upper blocking overlay, never on Git view or remote threads.
+    if !is_remote
+        && source == ChangeSource::Confirmed
+        && !props.has_blocking_overlay
+        && window.is_window_active()
+        && let Some(thread) = active_thread
+        && thread.has_unread_changes
+    {
+        let tid = thread.id.clone();
+        let rev = props.files.panel.changes_revision;
+        if props.files.panel.presented_changes.as_ref() != Some(&(tid.clone(), rev)) {
+            let weak = props.shell.clone();
+            window.on_next_frame(move |window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.maybe_mark_changes_read_after_paint(&tid, rev, window, cx);
+                });
+            });
+        }
+    }
+
+    let segmented = div()
+        .id("changes-source-segmented")
+        .h(px(36.))
+        .px(px(12.))
+        .flex_shrink_0()
+        .border_b_1()
+        .border_color(theme.line)
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .child(
+            div()
+                .id("btn-changes-source-confirmed")
+                .flex_1()
+                .h(px(28.))
+                .px(px(8.))
+                .rounded(theme.r_control)
+                .cursor_pointer()
+                .bg(if source == ChangeSource::Confirmed {
+                    theme.raised
+                } else {
+                    theme.panel.opacity(0.0)
+                })
+                .border_1()
+                .border_color(if source == ChangeSource::Confirmed {
+                    theme.line_strong
+                } else {
+                    theme.panel.opacity(0.0)
+                })
+                .hover(|s| s.bg(theme.hover))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(5.))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.set_change_source(ChangeSource::Confirmed, window, cx);
+                }))
+                .child(
+                    div()
+                        .text_size(theme.fonts.caption())
+                        .font_weight(if source == ChangeSource::Confirmed {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(if source == ChangeSource::Confirmed {
+                            theme.text
+                        } else {
+                            theme.text_muted
+                        })
+                        .child(format!("会话已确认 {confirmed_len}")),
+                ),
+        )
+        .child(
+            div()
+                .id("btn-changes-source-git")
+                .flex_1()
+                .h(px(28.))
+                .px(px(8.))
+                .rounded(theme.r_control)
+                .when(!is_remote, |el| {
+                    el.cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_change_source(ChangeSource::Git, window, cx);
+                        }))
+                })
+                .bg(if source == ChangeSource::Git {
+                    theme.raised
+                } else {
+                    theme.panel.opacity(0.0)
+                })
+                .border_1()
+                .border_color(if source == ChangeSource::Git {
+                    theme.line_strong
+                } else {
+                    theme.panel.opacity(0.0)
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .text_size(theme.fonts.caption())
+                        .font_weight(if source == ChangeSource::Git {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(if is_remote {
+                            theme.text_faint
+                        } else if source == ChangeSource::Git {
+                            theme.text
+                        } else {
+                            theme.text_muted
+                        })
+                        .child(if is_remote {
+                            "远端不读本地 Git"
+                        } else {
+                            "工作区 Git"
+                        }),
+                ),
+        );
+
+    let body = match source {
+        ChangeSource::Confirmed => {
+            let mut list = scroll("changes-confirmed-scroll");
+            if let Some(focus_path) = props.files.panel.focus_change_path.as_deref()
+                && !confirmed_files.iter().any(|f| f.path == focus_path)
+            {
+                list = list.child(
+                    div()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(theme.r_md)
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
+                        .text_size(theme.fonts.caption())
+                        .text_color(theme.text_muted)
+                        .child(format!("该文件不在本次已确认改动中：{focus_path}")),
+                );
+            }
+            if confirmed_files.is_empty() {
+                list = list.child(
+                    div()
+                        .py(px(20.))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(theme.fonts.caption())
+                                .text_color(theme.text_muted)
+                                .child("当前会话暂无已确认改动"),
+                        )
+                        .when(!is_remote, |col| {
+                            col.child(
+                                action(theme, "btn-empty-confirmed-to-git", "查看工作区 Git 状态")
+                                    .bg(theme.raised)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.set_change_source(ChangeSource::Git, window, cx);
+                                    })),
+                            )
+                        }),
+                );
+            } else {
+                let scope_tid = active_thread
+                    .map(|t| t.id.as_str())
+                    .unwrap_or("draft");
+                for (ix, file) in confirmed_files.iter().enumerate() {
+                    let path_key = file.path.clone();
+                    let collapsed = props.collapsed_diff_files.contains(&path_key);
+                    let full_key = crate::layout::diff_full_expand_key(
+                        &format!("confirmed:{scope_tid}"),
+                        &file.path,
+                    );
+                    let full_expanded = props.collapsed_diff_files.contains(&full_key);
+                    let toggle_path = path_key.clone();
+                    let toggle_full = full_key.clone();
+                    let shell_toggle = props.shell.clone();
+                    let shell_full = props.shell.clone();
+                    let is_focused = props
+                        .files
+                        .panel
+                        .focus_change_path
+                        .as_deref()
+                        == Some(file.path.as_str());
+                    list = list.child(
+                        div()
+                            .when(is_focused, |w| {
+                                w.rounded(theme.r_md)
+                                    .border_1()
+                                    .border_color(theme.brand)
+                            })
+                            .child(render_unified_diff_file(
+                                theme,
+                                format!("confirmed-change-{ix}").into(),
+                                file,
+                                collapsed,
+                                Some((shell_toggle, toggle_path)),
+                                true,
+                                full_expanded,
+                                Some((shell_full, toggle_full)),
+                            )),
+                    );
+                }
+            }
+            list.into_any_element()
+        }
+        ChangeSource::Git => {
+            let mut list = scroll("changes-git-scroll");
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(theme.fonts.meta())
+                            .text_color(theme.text_muted)
+                            .truncate()
+                            .child(
+                                props
+                                    .files
+                                    .panel
+                                    .dir
+                                    .as_deref()
+                                    .unwrap_or("未绑定本地目录")
+                                    .to_string(),
+                            ),
+                    )
+                    .child(
+                        action(theme, "btn-git-refresh", "刷新")
+                            .bg(theme.raised)
+                            .border_1()
+                            .border_color(theme.line)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_git_current(cx);
+                            })),
+                    ),
+            );
+            match &props.files.panel.snapshot {
+                None => {
+                    if props.files.panel.dir.is_none() {
+                        list = list.child(
+                            div()
+                                .py(px(16.))
+                                .text_size(theme.fonts.caption())
+                                .text_color(theme.text_muted)
+                                .child("当前未绑定本地工作区目录"),
+                        );
+                    } else {
+                        list = list.child(
+                            div()
+                                .py(px(16.))
+                                .text_size(theme.fonts.caption())
+                                .text_color(theme.text_muted)
+                                .child("正在读取工作区 Git 状态…"),
+                        );
+                    }
+                }
+                Some(Err(err)) => {
+                    let not_repo = err.to_ascii_lowercase().contains("not a git repository");
+                    list = list.child(
+                        card(theme)
+                            .child(
+                                div()
+                                    .text_size(theme.fonts.caption())
+                                    .text_color(theme.text)
+                                    .child(if not_repo {
+                                        "此目录不是 Git 仓库".to_string()
+                                    } else {
+                                        format!("读取 Git 失败：{err}")
+                                    }),
+                            )
+                            .child(
+                                action(theme, "btn-git-err-to-confirmed", "看会话改动")
+                                    .bg(theme.inset)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.set_change_source(ChangeSource::Confirmed, window, cx);
+                                    })),
+                            ),
+                    );
+                }
+                Some(Ok(snapshot)) => {
+                    if snapshot.rows.is_empty() {
+                        list = list.child(
+                            div()
+                                .py(px(16.))
+                                .text_size(theme.fonts.caption())
+                                .text_color(theme.text_muted)
+                                .child("工作区干净，暂无未提交改动"),
+                        );
+                    } else {
+                        for group in files::GitGroup::ALL {
+                            let group_rows: Vec<&GitRow> = snapshot
+                                .rows
+                                .iter()
+                                .filter(|r| r.group == group)
+                                .collect();
+                            if group_rows.is_empty() {
+                                continue;
+                            }
+                            list = list.child(
+                                div()
+                                    .text_size(theme.fonts.meta())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_muted)
+                                    .child(format!("{} ({})", group.label(), group_rows.len())),
+                            );
+                            for (ix, row) in group_rows.into_iter().enumerate() {
+                                let is_sel = props.files.panel.row.as_ref() == Some(row);
+                                let click_row = row.clone();
+                                let row_path = row.path.clone();
+                                list = list.child(
+                                    div()
+                                        .id(("git-row", (group as usize) * 1000 + ix))
+                                        .h(px(32.))
+                                        .px(px(8.))
+                                        .rounded(theme.r_control)
+                                        .bg(if is_sel { theme.raised } else { theme.panel })
+                                        .border_1()
+                                        .border_color(if is_sel {
+                                            theme.brand
+                                        } else {
+                                            theme.line
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.hover))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.refresh_git(Some(click_row.clone()), cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .w(px(18.))
+                                                .flex_shrink_0()
+                                                .font(theme.fonts.mono_font.clone())
+                                                .text_size(theme.fonts.meta())
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(theme.brand)
+                                                .child(row.status.to_string()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .truncate()
+                                                .text_size(theme.fonts.caption())
+                                                .text_color(theme.text)
+                                                .child(row_path),
+                                        ),
+                                );
+                            }
+                        }
+                        if let Some(patch_res) = &snapshot.patch {
+                            match patch_res {
+                                Ok(diff_file) => {
+                                    let full_key = crate::layout::diff_full_expand_key(
+                                        "git-patch",
+                                        &diff_file.path,
+                                    );
+                                    let full_expanded =
+                                        props.collapsed_diff_files.contains(&full_key);
+                                    let shell_full = props.shell.clone();
+                                    list = list.child(render_unified_diff_file(
+                                        theme,
+                                        "git-selected-patch".into(),
+                                        diff_file,
+                                        false,
+                                        None,
+                                        true,
+                                        full_expanded,
+                                        Some((shell_full, full_key)),
+                                    ));
+                                }
+                                Err(err) => {
+                                    list = list.child(
+                                        div()
+                                            .p(px(10.))
+                                            .rounded(theme.r_md)
+                                            .bg(theme.inset)
+                                            .text_size(theme.fonts.caption())
+                                            .text_color(theme.text_muted)
+                                            .child(err.clone()),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            list.into_any_element()
+        }
+    };
+
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(segmented)
+        .child(body)
+        .into_any_element()
+}
+
+// ============================================================================
+// E3: Family (Parent / Child Comparison) & Background Tasks Subpages
+// ============================================================================
+
+fn render_family_page(
+    theme: &GpuiTheme,
+    props: &RightPanelRenderProps<'_>,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let store = props.store;
+    // Remote host family view (002 alignment: read-only jump, zero local swap/SQLite fetch).
+    if let Some(remote) = store.active_remote_thread() {
+        let ctx = build_session_context(store);
+        let host_id = remote.host_id.clone();
+        let ws_id = remote.shared_workspace_id.clone();
+        let mut body = scroll("family-remote-scroll");
+        if ctx.parent_thread.is_none() && ctx.child_threads.is_empty() {
+            body = body.child(
+                div()
+                    .py(px(20.))
+                    .text_size(theme.fonts.caption())
+                    .text_color(theme.text_muted)
+                    .child("当前未载入关联会话"),
+            );
+            return body.into_any_element();
+        }
+        if let Some(parent) = ctx.parent_thread {
+            let h = host_id.clone();
+            let w = ws_id.clone();
+            let tid = parent.thread_id.clone();
+            body = body.child(
+                card(theme)
+                    .child(
+                        div()
+                            .text_size(theme.fonts.meta())
+                            .text_color(theme.text_faint)
+                            .child("父会话（远端）"),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.fonts.caption())
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.text)
+                            .child(parent.title),
+                    )
+                    .when(parent.clickable, |c| {
+                        c.child(
+                            action(theme, "btn-open-remote-parent", "在主区打开")
+                                .bg(theme.inset)
+                                .border_1()
+                                .border_color(theme.line)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_remote_thread(
+                                        h.clone(),
+                                        tid.clone(),
+                                        Some(w.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    }),
+            );
+        }
+        for (ix, child) in ctx.child_threads.into_iter().enumerate() {
+            let h = host_id.clone();
+            let w = ws_id.clone();
+            let tid = child.thread_id.clone();
+            body = body.child(
+                card(theme)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(theme.fonts.meta())
+                                    .text_color(theme.text_faint)
+                                    .child(format!("子会话 #{}", ix + 1)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme.fonts.meta())
+                                    .text_color(theme.text_muted)
+                                    .child(child.status_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.fonts.caption())
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.text)
+                            .child(child.title),
+                    )
+                    .child(
+                        action(theme, format!("btn-open-remote-child-{ix}"), "在主区打开")
+                            .bg(theme.inset)
+                            .border_1()
+                            .border_color(theme.line)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_remote_thread(
+                                    h.clone(),
+                                    tid.clone(),
+                                    Some(w.clone()),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
+            );
+        }
+        return body.into_any_element();
+    }
+
+    let options = children(store);
+    let Some(main_thread) = store.active_thread() else {
+        return scroll("family-empty-scroll")
+            .child(
+                div()
+                    .py(px(20.))
+                    .text_size(theme.fonts.caption())
+                    .text_color(theme.text_muted)
+                    .child("当前未载入关联会话"),
+            )
+            .into_any_element();
+    };
+    if options.is_empty() {
+        return scroll("family-empty-scroll")
+            .child(
+                div()
+                    .py(px(20.))
+                    .text_size(theme.fonts.caption())
+                    .text_color(theme.text_muted)
+                    .child("当前未载入关联会话"),
+            )
+            .into_any_element();
+    }
+
+    let state = &props.files.panel;
+    let selected = state
+        .child
+        .as_deref()
+        .and_then(|id| options.iter().copied().find(|t| t.id == id))
+        .or_else(|| options.first().copied());
+
+    let selector_bar = div()
+        .id("family-selector-bar")
+        .min_h(px(36.))
+        .px(px(12.))
+        .py(px(6.))
+        .flex_shrink_0()
+        .border_b_1()
+        .border_color(theme.line)
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.))
+        .children(options.iter().enumerate().map(|(ix, rel)| {
+            let is_parent = main_thread.parent_thread_id.as_deref() == Some(rel.id.as_str());
+            let role = if is_parent { "父会话" } else { "子会话" };
+            let is_sel = selected.is_some_and(|s| s.id == rel.id);
+            let rel_id = rel.id.clone();
+            let pending_cnt = rel.pending_interactions.len();
+            let label = if pending_cnt > 0 {
+                format!("{role} · {} ({pending_cnt})", rel.title)
+            } else {
+                format!("{role} · {}", rel.title)
+            };
+            div()
+                .id(("btn-family-select", ix))
+                .h(px(28.))
+                .max_w(px(220.))
+                .px(px(8.))
+                .rounded(theme.r_control)
+                .bg(if is_sel { theme.raised } else { theme.inset })
+                .border_1()
+                .border_color(if is_sel { theme.brand } else { theme.line })
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover))
+                .flex()
+                .items_center()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.choose_child(rel_id.clone(), cx);
+                }))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(theme.fonts.meta())
+                        .font_weight(if is_sel {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(if is_sel {
+                            theme.text
+                        } else {
+                            theme.text_muted
+                        })
+                        .child(label),
+                )
+        }));
+
+    let mut body = scroll("family-preview-scroll");
+    let mut footer: Option<gpui::Div> = None;
+
+    if let Some(target) = selected {
+        let items = state.transcript(target);
+        let fetching = state.fetching.contains(&target.id);
+        let has_older = state.older.contains_key(&target.id);
+        let target_id_for_older = target.id.clone();
+
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(theme.fonts.meta())
+                        .text_color(theme.text_muted)
+                        .child(format!(
+                            "{} · {}",
+                            target.harness.label(),
+                            target.state.label()
+                        )),
+                )
+                .when(has_older, |row| {
+                    row.child(
+                        action(theme, "btn-family-load-older", "加载更早")
+                            .bg(theme.raised)
+                            .border_1()
+                            .border_color(theme.line)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.load_inspector_page(&target_id_for_older, true, cx);
+                            })),
+                    )
+                }),
+        );
+
+        if fetching && items.is_empty() {
+            body = body.child(
+                div()
+                    .py(px(16.))
+                    .text_size(theme.fonts.caption())
+                    .text_color(theme.text_muted)
+                    .child("正在载入对照消息…"),
+            );
+        } else if items.is_empty() {
+            body = body.child(
+                div()
+                    .py(px(16.))
+                    .text_size(theme.fonts.caption())
+                    .text_color(theme.text_muted)
+                    .child("暂无可预览消息"),
+            );
+        } else {
+            for (ix, item) in items.iter().enumerate() {
+                let (role_label, text) = match item {
+                    TranscriptItem::UserMessage { content, .. } => ("用户", content.as_str()),
+                    TranscriptItem::AssistantMessage { content, .. } => ("助手", content.as_str()),
+                    TranscriptItem::ToolCall(rec) => ("工具", rec.summary.as_str()),
+                    TranscriptItem::Interaction { card, .. } => ("交互", card.summary.as_str()),
+                    TranscriptItem::SystemNotice { content, .. } => ("系统", content.as_str()),
+                };
+                body = body.child(
+                    div()
+                        .id(("family-msg-row", ix))
+                        .p(px(10.))
+                        .rounded(theme.r_md)
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_size(theme.fonts.meta())
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text_muted)
+                                .child(role_label),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme.fonts.caption())
+                                .text_color(theme.text)
+                                .whitespace_normal()
+                                .child(text.chars().take(600).collect::<String>()),
+                        ),
+                );
+            }
+        }
+
+        let origin_open = main_thread.id.clone();
+        let target_open = target.id.clone();
+        let origin_swap = main_thread.id.clone();
+        let target_swap = target.id.clone();
+        footer = Some(
+            div()
+                .h(px(48.))
+                .px(px(12.))
+                .flex_shrink_0()
+                .border_t_1()
+                .border_color(theme.line)
+                .bg(theme.panel)
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(8.))
+                .child(
+                    action(theme, "btn-family-open-main", "在主区打开")
+                        .bg(theme.raised)
+                        .border_1()
+                        .border_color(theme.line)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.switch_comparison(
+                                &origin_open,
+                                &target_open,
+                                false,
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+                .child(
+                    action(theme, "btn-family-swap-main", "与主区交换")
+                        .bg(theme.brand)
+                        .text_color(theme.brand_fg)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.switch_comparison(&origin_swap, &target_swap, true, window, cx);
+                        })),
+                ),
+        );
+    }
+
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(selector_bar)
+        .child(body)
+        .children(footer)
+        .into_any_element()
+}
+
+fn render_background_page(
+    theme: &GpuiTheme,
+    props: &RightPanelRenderProps<'_>,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let ctx = build_session_context(props.store);
+    let mut body = scroll("background-tasks-scroll");
+    let has_agy_bg = ctx.agy_background.as_ref().is_some_and(|bg| {
+        !bg.tasks.is_empty() || !bg.subagents.is_empty() || !bg.summary.trim().is_empty()
+    });
+    if !has_agy_bg && ctx.running_tools.is_empty() {
+        return body
+            .child(
+                div()
+                    .py(px(20.))
+                    .text_size(theme.fonts.caption())
+                    .text_color(theme.text_muted)
+                    .child("当前会话暂无后台任务或运行中子代理"),
+            )
+            .into_any_element();
+    }
+
+    if let Some(bg) = ctx.agy_background {
+        if !bg.summary.trim().is_empty() {
+            body = body.child(
+                div()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(theme.r_md)
+                    .bg(theme.inset)
+                    .border_1()
+                    .border_color(theme.line)
+                    .text_size(theme.fonts.caption())
+                    .text_color(theme.text)
+                    .child(format!("{} · {}", bg.summary, bg.native_status)),
+            );
+        }
+        for (ix, task) in bg.tasks.into_iter().enumerate() {
+            let tool_id = task.tool_item_id.clone();
+            let can_jump = !tool_id.trim().is_empty();
+            body = body.child(
+                card(theme)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(theme.fonts.caption())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.text)
+                                    .child(task.tool_name),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme.fonts.meta())
+                                    .text_color(theme.text_muted)
+                                    .child(task.status),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.fonts.caption())
+                            .text_color(theme.text_muted)
+                            .child(task.summary),
+                    )
+                    .when(can_jump, |c| {
+                        c.child(
+                            action(theme, format!("btn-bg-task-jump-{ix}"), "定位原工具卡")
+                                .bg(theme.inset)
+                                .border_1()
+                                .border_color(theme.line)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.jump_to_transcript_tool_item(tool_id.clone(), cx);
+                                })),
+                        )
+                    }),
+            );
+        }
+        for (ix, sub) in bg.subagents.into_iter().enumerate() {
+            let tool_id = sub.tool_item_id.clone();
+            let can_jump = !tool_id.trim().is_empty();
+            let role_label = sub.role.unwrap_or_else(|| "子代理".to_string());
+            body = body.child(
+                card(theme)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(theme.fonts.caption())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.text)
+                                    .child(role_label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme.fonts.meta())
+                                    .text_color(theme.text_muted)
+                                    .child(sub.status),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.fonts.caption())
+                            .text_color(theme.text_muted)
+                            .child(sub.description),
+                    )
+                    .when(can_jump, |c| {
+                        c.child(
+                            action(theme, format!("btn-bg-sub-jump-{ix}"), "定位原工具卡")
+                                .bg(theme.inset)
+                                .border_1()
+                                .border_color(theme.line)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.jump_to_transcript_tool_item(tool_id.clone(), cx);
+                                })),
+                        )
+                    }),
+            );
+        }
+    }
+
+    for (ix, tool) in ctx.running_tools.into_iter().enumerate() {
+        let tool_id = tool.tool_item_id.clone();
+        body = body.child(
+            card(theme)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(theme.fonts.caption())
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child(tool.tool_name),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme.fonts.meta())
+                                .text_color(theme.signal_running_ink)
+                                .child("运行中"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(theme.fonts.caption())
+                        .text_color(theme.text_muted)
+                        .child(tool.summary),
+                )
+                .child(
+                    action(theme, format!("btn-run-tool-jump-{ix}"), "定位原工具卡")
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.jump_to_transcript_tool_item(tool_id.clone(), cx);
+                        })),
+                ),
+        );
+    }
+
+    body.into_any_element()
+}
+
+// ============================================================================
 // AC-3: `上下文` Tab (Token Window Distribution + Mounted Context + Shortcuts)
 // ============================================================================
 
 fn render_context_tab(
     theme: &GpuiTheme,
     store: &WorkbenchStore,
+    confirmed_slash: Option<&crate::composer::slash::ConfirmedSlashCommand>,
     library_entity: &Entity<files::LibraryPanelState>,
     copied_key: Option<&str>,
     focus_rings: &crate::theme::FocusRingRegistry,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
-    let thread_scope = store
-        .active_display_thread()
-        .map(|t| t.id.clone())
-        .unwrap_or_else(|| "__draft__".to_string());
+    let thread_scope = context_dismiss_scope_key(store);
     let dismissed_opt = library_entity
         .read(cx)
         .dismissed_context_keys
         .get(&thread_scope)
         .cloned();
+    let hidden_count = dismissed_opt.as_ref().map_or(0, BTreeSet::len);
     let breakdown = compute_context_token_breakdown(store, dismissed_opt.as_ref());
-    let mounted = collect_mounted_context_items(store, dismissed_opt.as_ref());
+    let mounted = collect_mounted_context_items(store, confirmed_slash, dismissed_opt.as_ref());
+    let (next_send_items, history_items): (Vec<MountedContextItem>, Vec<MountedContextItem>) =
+        mounted
+            .into_iter()
+            .partition(|item| item.origin != MountedContextOrigin::History);
     let ctx = build_session_context(store);
     let fh_open_monitor = focus_rings.handle("btn-session-open-monitor", cx);
     let press_bg = theme.press_bg();
@@ -1446,6 +2705,150 @@ fn render_context_tab(
     };
     let path_copied = copied_key == Some("context-worktree-path");
     let summary_markdown = build_session_summary_markdown(store);
+
+    let render_mounted_row = |ix: usize,
+                              group_tag: &'static str,
+                              item: MountedContextItem,
+                              lib_rm: Entity<files::LibraryPanelState>,
+                              scope_rm: String,
+                              cx: &mut Context<WorkbenchShell>| {
+        let key_rm = item.key.clone();
+        let label_rm = item.label.clone();
+        let kind_rm = item.kind.clone();
+        let action_kind = item.action;
+        let needle = item.locate_needle.clone();
+        let (action_label, action_icon) = match action_kind {
+            MountedContextAction::Remove => ("从草稿移除", IconName::X),
+            MountedContextAction::Locate => ("定位到输入框", IconName::ArrowRight),
+            MountedContextAction::Hide => ("隐藏记录", IconName::EyeOff),
+        };
+        div()
+            .id(SharedString::from(format!("context-mounted-{group_tag}-{ix}")))
+            .w_full()
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(7.))
+            .bg(theme.raised)
+            .border_1()
+            .border_color(theme.line)
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                svg()
+                    .path(item.icon.path())
+                    .size(px(14.))
+                    .flex_shrink_0()
+                    .text_color(theme.text_muted),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_size(theme.fonts.meta())
+                    .text_color(theme.text)
+                    .truncate()
+                    .child(item.label),
+            )
+            .child(
+                div()
+                    .px(px(5.))
+                    .h(px(18.))
+                    .rounded(px(4.))
+                    .bg(theme.inset)
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .text_size(theme.fonts.meta())
+                    .text_color(theme.text_muted)
+                    .child(item.badge),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "btn-context-unmount-{group_tag}-{ix}"
+                    )))
+                    .h(px(24.))
+                    .px(px(6.))
+                    .flex_shrink_0()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                    .active(|s| s.bg(theme.active))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_size(theme.fonts.meta())
+                    .text_color(theme.text_muted)
+                    .on_click(cx.listener(move |this, _, window, cx| match action_kind {
+                        MountedContextAction::Remove => {
+                            match &kind_rm {
+                                MountedContextKind::ThreadRef {
+                                    uri,
+                                    is_draft: true,
+                                } => {
+                                    this.remove_draft_reference(uri.clone(), cx);
+                                }
+                                MountedContextKind::DraftImage { attachment_id } => {
+                                    this.remove_draft_image(attachment_id.clone(), cx);
+                                }
+                                MountedContextKind::Skill { .. } => {
+                                    this.clear_active_confirmed_slash_command(window, cx);
+                                }
+                                _ => {}
+                            }
+                            this.show_toast(
+                                ToastTone::Info,
+                                format!("已从草稿移除：{label_rm}"),
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                        MountedContextAction::Locate => {
+                            this.focus_composer_and_locate(needle.as_deref(), window, cx);
+                        }
+                        MountedContextAction::Hide => {
+                            lib_rm.update(cx, |lib, cx| {
+                                lib.dismiss_context_item(scope_rm.clone(), key_rm.clone());
+                                cx.notify();
+                            });
+                            this.show_toast(
+                                ToastTone::Info,
+                                format!("已隐藏历史记录（仅当前视图）：{label_rm}"),
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        svg()
+                            .path(action_icon.path())
+                            .size(px(12.))
+                            .text_color(theme.text_muted),
+                    )
+                    .child(action_label),
+            )
+    };
+
+    let lib_restore = library_entity.clone();
+    let scope_restore = thread_scope.clone();
+    let total_prefix = if breakdown.is_estimated {
+        "约 "
+    } else {
+        "引擎上报 "
+    };
+    let window_label = match breakdown.window_source {
+        TokenWindowSource::Unknown => "窗口未知".to_string(),
+        TokenWindowSource::HarnessReported | TokenWindowSource::ModelCatalog => {
+            format!("/ {}", format_tokens_with_commas(breakdown.window_tokens))
+        }
+    };
+    let pct_label = match breakdown.window_source {
+        TokenWindowSource::Unknown => "—".to_string(),
+        TokenWindowSource::HarnessReported | TokenWindowSource::ModelCatalog => {
+            format!("{:.1}%", breakdown.utilization_pct)
+        }
+    };
 
     scroll("right-panel-context-tab")
         .gap(px(0.))
@@ -1480,26 +2883,28 @@ fn render_context_tab(
                                 .child(
                                     div()
                                         .text_size(theme.fonts.meta())
-                                        .text_color(theme.text_faint)
+                                        .text_color(theme.text_muted)
                                         .child("Tokens"),
                                 ),
                         )
-                        .when(breakdown.is_estimated, |row| {
-                            row.child(
-                                div()
-                                    .px(px(6.))
-                                    .h(px(20.))
-                                    .rounded(theme.r_chip)
-                                    .bg(theme.inset)
-                                    .border_1()
-                                    .border_color(theme.line)
-                                    .flex()
-                                    .items_center()
-                                    .text_size(theme.fonts.engine_badge())
-                                    .text_color(theme.text_faint)
-                                    .child("估算"),
-                            )
-                        }),
+                        .child(
+                            div()
+                                .px(px(6.))
+                                .h(px(20.))
+                                .rounded(theme.r_chip)
+                                .bg(theme.inset)
+                                .border_1()
+                                .border_color(theme.line)
+                                .flex()
+                                .items_center()
+                                .text_size(theme.fonts.meta())
+                                .text_color(theme.text_muted)
+                                .child(if breakdown.is_estimated {
+                                    "总量约估 · 估算分布"
+                                } else {
+                                    "总量实报 · 估算分布"
+                                }),
+                        ),
                 )
                 // Total / Window + Percentage readout
                 .child(
@@ -1520,23 +2925,23 @@ fn render_context_tab(
                                         .text_size(theme.fonts.caption())
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme.text)
-                                        .child(format_tokens_with_commas(breakdown.total_tokens)),
+                                        .child(format!(
+                                            "{total_prefix}{}",
+                                            format_tokens_with_commas(breakdown.total_tokens)
+                                        )),
                                 )
                                 .child(
                                     div()
                                         .text_size(theme.fonts.meta())
-                                        .text_color(theme.text_faint)
-                                        .child(format!(
-                                            "/ {}",
-                                            format_tokens_with_commas(breakdown.window_tokens)
-                                        )),
+                                        .text_color(theme.text_muted)
+                                        .child(window_label),
                                 ),
                         )
                         .child(
                             div()
                                 .text_size(theme.fonts.meta())
                                 .text_color(theme.text_muted)
-                                .child(format!("{:.1}%", breakdown.utilization_pct)),
+                                .child(pct_label),
                         ),
                 )
                 // Stacked horizontal distribution bar (.ctxbar)
@@ -1554,11 +2959,16 @@ fn render_context_tab(
                         .flex_row()
                         .gap(px(2.))
                         .children(breakdown.segments.into_iter().filter_map(|seg| {
-                            if seg.tokens == 0 || breakdown.window_tokens == 0 {
+                            let denom = if breakdown.window_tokens > 0 {
+                                breakdown.window_tokens
+                            } else {
+                                breakdown.total_tokens
+                            };
+                            if seg.tokens == 0 || denom == 0 {
                                 return None;
                             }
-                            let frac = ((seg.tokens as f64) / (breakdown.window_tokens as f64))
-                                .clamp(0.015, 1.0) as f32;
+                            let frac = ((seg.tokens as f64) / (denom as f64)).clamp(0.015, 1.0)
+                                as f32;
                             Some(
                                 div()
                                     .h_full()
@@ -1604,16 +3014,16 @@ fn render_context_tab(
                         })),
                 ),
         )
-        // Section 2: Mounted Files / Skills / Thread References / Draft Images (one-click remove)
+        // Section 2A: Next-send editable draft items (`下次发送`)
         .child(
             div()
-                .id("context-section-mounted")
-                .py(px(18.))
+                .id("context-section-next-send")
+                .py(px(16.))
                 .border_b_1()
                 .border_color(theme.line)
                 .flex()
                 .flex_col()
-                .gap(px(10.))
+                .gap(px(8.))
                 .child(
                     div()
                         .flex()
@@ -1624,7 +3034,7 @@ fn render_context_tab(
                                 .text_size(theme.fonts.ui_sm())
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.text)
-                                .child("已挂载"),
+                                .child("下次发送"),
                         )
                         .child(
                             div()
@@ -1638,117 +3048,118 @@ fn render_context_tab(
                                 .font_features(theme.tabular_nums())
                                 .text_size(theme.fonts.meta())
                                 .text_color(theme.text_muted)
-                                .child(mounted.len().to_string()),
+                                .child(next_send_items.len().to_string()),
                         ),
                 )
-                .when(mounted.is_empty(), |sec| {
+                .when(next_send_items.is_empty(), |sec| {
                     sec.child(
                         div()
-                            .py(px(6.))
+                            .py(px(4.))
                             .text_size(theme.fonts.meta())
-                            .text_color(theme.text_faint)
-                            .child("暂无挂载项（在输入坞使用 @ 文件或 / Skill 挂载上下文）"),
+                            .text_color(theme.text_muted)
+                            .child("草稿暂无附加图片、引用或指令（可使用 @ 或 / 添加）"),
                     )
                 })
-                .children(mounted.into_iter().enumerate().map(|(ix, item)| {
-                    let lib_rm = library_entity.clone();
-                    let scope_rm = thread_scope.clone();
-                    let key_rm = item.key.clone();
-                    let label_rm = item.label.clone();
-                    let kind_rm = item.kind.clone();
+                .children(next_send_items.into_iter().enumerate().map(|(ix, item)| {
+                    render_mounted_row(
+                        ix,
+                        "draft",
+                        item,
+                        library_entity.clone(),
+                        thread_scope.clone(),
+                        cx,
+                    )
+                })),
+        )
+        // Section 2B: Historical session records (`会话中出现过`, view-only hide)
+        .child(
+            div()
+                .id("context-section-mounted")
+                .py(px(16.))
+                .border_b_1()
+                .border_color(theme.line)
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
                     div()
-                        .id(("context-mounted-row", ix))
-                        .w_full()
-                        .px(px(10.))
-                        .py(px(6.))
-                        .rounded(px(7.))
-                        .bg(theme.raised)
-                        .border_1()
-                        .border_color(theme.line)
                         .flex()
                         .items_center()
+                        .justify_between()
                         .gap(px(8.))
                         .child(
-                            svg()
-                                .path(item.icon.path())
-                                .size(px(14.))
-                                .flex_shrink_0()
-                                .text_color(theme.text_muted),
-                        )
-                        .child(
                             div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .text_size(theme.fonts.meta())
-                                .text_color(theme.text)
-                                .truncate()
-                                .child(item.label),
-                        )
-                        .child(
-                            div()
-                                .px(px(5.))
-                                .h(px(18.))
-                                .rounded(px(4.))
-                                .bg(theme.inset)
-                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
-                                .text_size(theme.fonts.engine_badge())
-                                .text_color(theme.text_faint)
-                                .child(item.badge),
-                        )
-                        .child(
-                            div()
-                                .id(("btn-context-unmount", ix))
-                                .w(px(22.))
-                                .h(px(22.))
-                                .flex_shrink_0()
-                                .rounded(px(5.))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.hover))
-                                .active(|s| s.bg(theme.active))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    match &kind_rm {
-                                        MountedContextKind::ThreadRef {
-                                            uri,
-                                            is_draft: true,
-                                        } => {
-                                            this.remove_draft_reference(uri.clone(), cx);
-                                        }
-                                        MountedContextKind::DraftImage { attachment_id } => {
-                                            this.remove_draft_image(attachment_id.clone(), cx);
-                                        }
-                                        MountedContextKind::Skill { .. } => {
-                                            this.clear_active_confirmed_slash_command(window, cx);
-                                        }
-                                        MountedContextKind::File { .. }
-                                        | MountedContextKind::ThreadRef { is_draft: false, .. } => {
-                                        }
-                                    }
-                                    lib_rm.update(cx, |lib, cx| {
-                                        lib.dismiss_context_item(
-                                            scope_rm.clone(),
-                                            key_rm.clone(),
-                                        );
-                                        cx.notify();
-                                    });
-                                    this.show_toast(
-                                        ToastTone::Info,
-                                        format!("已移除上下文：{label_rm}"),
-                                        cx,
-                                    );
-                                    cx.notify();
-                                }))
+                                .gap(px(8.))
                                 .child(
-                                    svg()
-                                        .path(IconName::X.path())
-                                        .size(px(12.))
-                                        .text_color(theme.text_faint),
+                                    div()
+                                        .text_size(theme.fonts.ui_sm())
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.text)
+                                        .child("会话中出现过"),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.))
+                                        .h(px(20.))
+                                        .rounded(px(5.))
+                                        .bg(theme.hover)
+                                        .flex()
+                                        .items_center()
+                                        .font(theme.fonts.mono_font.clone())
+                                        .font_features(theme.tabular_nums())
+                                        .text_size(theme.fonts.meta())
+                                        .text_color(theme.text_muted)
+                                        .child(history_items.len().to_string()),
                                 ),
                         )
+                        .when(hidden_count > 0, |row| {
+                            row.child(
+                                div()
+                                    .id("btn-context-restore-hidden")
+                                    .px(px(6.))
+                                    .h(px(22.))
+                                    .rounded(theme.r_control)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.hover))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(theme.fonts.meta())
+                                    .text_color(theme.brand)
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        lib_restore.update(cx, |lib, cx| {
+                                            lib.dismissed_context_keys.remove(&scope_restore);
+                                            cx.notify();
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(format!("恢复隐藏 {hidden_count} 项")),
+                            )
+                        }),
+                )
+                .when(history_items.is_empty(), |sec| {
+                    sec.child(
+                        div()
+                            .py(px(4.))
+                            .text_size(theme.fonts.meta())
+                            .text_color(theme.text_muted)
+                            .child(if hidden_count > 0 {
+                                "历史记录已在当前视图隐藏（不影响模型上下文与 Token）"
+                            } else {
+                                "历史消息中尚未记录文件、Skill 或会话引用"
+                            }),
+                    )
+                })
+                .children(history_items.into_iter().enumerate().map(|(ix, item)| {
+                    render_mounted_row(
+                        ix,
+                        "hist",
+                        item,
+                        library_entity.clone(),
+                        thread_scope.clone(),
+                        cx,
+                    )
                 })),
         )
         // Section 3: Compact Session Environment + Quick Actions
@@ -1962,12 +3373,17 @@ fn pending(
     let state = &p.files.panel;
     let selected = state.selected.as_ref().unwrap();
     let key = &selected.key;
-    let mut root = div().size_full().flex().flex_col().child(header(
-        theme,
-        selected.title.clone(),
-        selected.subtitle.clone(),
-        cx,
-    ));
+    let mut root = div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .child(render_subpage_header(
+            theme,
+            InspectorPage::Pending,
+            p.return_page,
+            Some(selected.title.clone()),
+            cx,
+        ));
     let list = requests(p.store);
     let mut body = scroll(format!("approval-evidence-{:?}", selected.key));
     let detail = state.detail(p.store, key);
@@ -1978,12 +3394,22 @@ fn pending(
         .any(|r| &r.key == key && r.kind == selected.kind);
     if let Some(msg) = receipt {
         body = body.child(card(theme).child(msg.clone()));
-    } else if busy || !live {
-        body = body.child(card(theme).child(if busy {
-            "正在提交 · 等待回执"
-        } else {
-            "请求已失效 · 不可操作"
-        }));
+    } else if busy {
+        body = body.child(card(theme).child("正在提交 · 等待回执"));
+    } else if !live {
+        body = body.child(
+            card(theme)
+                .child("请求已失效 · 不可操作")
+                .child(
+                    action(theme, "btn-expired-back-to-pending", "返回待处理")
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_pending_list(window, cx);
+                        })),
+                ),
+        );
     } else if selected.kind == PendingInteractionKind::Question {
         let k = key.clone();
         body = body.child(card(theme).child(selected.summary.clone()).child(
@@ -2182,7 +3608,9 @@ fn other_requests(
             )
             .flex_shrink_0()
             .bg(theme.raised)
-            .on_click(cx.listener(move |this, _, _, cx| this.review_request(req.clone(), cx))),
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_pending_request(req.clone(), window, cx);
+            })),
         );
     }
     body
@@ -2424,41 +3852,59 @@ mod tests {
 
     #[test]
     fn wo051_v7_tabs_default_to_library_and_context_tab_computes_tokens_and_unmount() {
-        let state = files::LibraryPanelState::default();
-        assert_eq!(state.active_tab, RightPanelV7Tab::Library);
+        // E1: InspectorPage is the single source of truth; Changes no longer maps to Library.
+        assert_eq!(InspectorPage::default(), InspectorPage::Library);
         assert_eq!(
-            state.resolve_v7_tab(RightPanelTab::Session),
-            RightPanelV7Tab::Library
+            InspectorPage::from_core_tab(RightPanelTab::Changes),
+            InspectorPage::Changes
         );
         assert_eq!(
-            RightPanelV7Tab::from_core_tab(RightPanelTab::Changes),
-            RightPanelV7Tab::Library
+            InspectorPage::from_core_tab(RightPanelTab::Files),
+            InspectorPage::Library
         );
         assert_eq!(
-            RightPanelV7Tab::from_core_tab(RightPanelTab::Files),
-            RightPanelV7Tab::Library
-        );
-        assert_eq!(
-            RightPanelV7Tab::from_core_tab(RightPanelTab::Session),
-            RightPanelV7Tab::Context
+            InspectorPage::from_core_tab(RightPanelTab::Session),
+            InspectorPage::Context
         );
 
+        // E5: Draft text mentions get Locate action; history items get Hide action without
+        // mutating token breakdown totals.
         let mut store = WorkbenchStore::with_demo_data();
         let active_key = store.active_composer_draft_key();
         store.set_draft(active_key.as_deref(), "/review 检查 @src/main.rs".into());
-        let mounted = collect_mounted_context_items(&store, None);
-        assert!(mounted.iter().any(|m| m.badge == "Skill"));
-        assert!(mounted.iter().any(|m| m.label == "src/main.rs"));
+        let confirmed = crate::composer::slash::ConfirmedSlashCommand {
+            name: "deploy".into(),
+            kind: crate::composer::slash::ConfirmedSlashKind::Template,
+        };
+        let mounted = collect_mounted_context_items(&store, Some(&confirmed), None);
+        assert!(mounted.iter().any(|m| {
+            m.origin == MountedContextOrigin::ConfirmedSlash
+                && m.action == MountedContextAction::Remove
+        }));
+        assert!(mounted.iter().any(|m| {
+            m.origin == MountedContextOrigin::DraftText
+                && m.action == MountedContextAction::Locate
+                && m.label == "src/main.rs"
+        }));
 
-        let mut dismissed = BTreeSet::new();
-        dismissed.insert("file:src/main.rs".to_string());
-        let after = collect_mounted_context_items(&store, Some(&dismissed));
-        assert!(!after.iter().any(|m| m.label == "src/main.rs"));
-
-        let breakdown = compute_context_token_breakdown(&store, None);
-        let seg_sum: u64 = breakdown.segments.iter().map(|s| s.tokens).sum();
-        assert_eq!(seg_sum, breakdown.total_tokens);
-        assert!(breakdown.window_tokens > 0);
+        // Hiding a historical record removes it from the history list but NEVER alters token totals.
+        let hist_item = mounted
+            .iter()
+            .find(|m| m.origin == MountedContextOrigin::History)
+            .cloned();
+        let breakdown_before = compute_context_token_breakdown(&store, None);
+        let seg_sum: u64 = breakdown_before.segments.iter().map(|s| s.tokens).sum();
+        assert_eq!(seg_sum, breakdown_before.total_tokens);
+        assert!(breakdown_before.window_tokens > 0);
+        assert!(breakdown_before.segments_estimated);
+        if let Some(hist) = hist_item {
+            let mut dismissed = BTreeSet::new();
+            dismissed.insert(hist.key.clone());
+            let after = collect_mounted_context_items(&store, Some(&confirmed), Some(&dismissed));
+            assert!(!after.iter().any(|m| m.key == hist.key));
+            let breakdown_after = compute_context_token_breakdown(&store, Some(&dismissed));
+            assert_eq!(breakdown_before.total_tokens, breakdown_after.total_tokens);
+        }
         assert_eq!(format_tokens_with_commas(128_000), "128,000");
         assert_eq!(format_tokens_with_commas(842), "842");
     }
