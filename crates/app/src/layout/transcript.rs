@@ -313,6 +313,7 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         self.annotation_popover = None;
+        self.contextual_error = None;
         self.editing_user_message = None;
         self.editing_user_message_submitting = false;
         self.hovered_prompt_anchor_index = None;

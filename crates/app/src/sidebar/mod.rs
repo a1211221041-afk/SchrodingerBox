@@ -2090,14 +2090,16 @@ pub(crate) fn render_rail(
         .flex_col()
         .items_center()
         .gap(px(8.))
-        .child(
+        .child(crate::theme::with_neutral_focus(
             button("rail-new", IconName::Plus, "新建会话")
                 .bg(theme.raised)
                 .shadow(theme.sh_xs.clone())
                 .on_click(
                     cx.listener(|this, _, window, cx| this.start_new_thread(None, window, cx)),
                 ),
-        )
+            &focus.handle("rail-new", cx),
+            theme,
+        ))
         .child(
             button("rail-search", IconName::Search, "筛选侧栏会话")
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar_filter(window, cx))),

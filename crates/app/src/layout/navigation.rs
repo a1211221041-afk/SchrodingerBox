@@ -1858,9 +1858,6 @@ impl WorkbenchShell {
                     }
                 } else {
                     self.ensure_question_inputs_for_active_thread(window, cx);
-                    self.clear_active_unread_changes_if_viewing(Some(f32::from(
-                        window.viewport_size().width,
-                    )));
                 }
             }
             self.sync_composer_from_store_draft(window, cx);
@@ -1932,9 +1929,6 @@ impl WorkbenchShell {
                 }
             } else {
                 self.ensure_question_inputs_for_active_thread(window, cx);
-                self.clear_active_unread_changes_if_viewing(Some(f32::from(
-                    window.viewport_size().width,
-                )));
                 let _ = self.reveal_active_search_jump_target(cx);
             }
             self.sync_composer_from_store_draft(window, cx);
@@ -2236,9 +2230,6 @@ impl WorkbenchShell {
                 }
             }
             self.ensure_question_inputs_for_active_thread(window, cx);
-            self.clear_active_unread_changes_if_viewing(Some(f32::from(
-                window.viewport_size().width,
-            )));
         }
         self.sync_composer_from_store_draft(window, cx);
         self.sync_right_files_workspace_state(cx);

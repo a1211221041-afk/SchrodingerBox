@@ -323,6 +323,7 @@ pub struct RightPanelRenderProps<'a> {
     pub agy_background_expanded: bool,
     pub has_blocking_overlay: bool,
     pub files: &'a RightPanelFilesState,
+    pub library_search_input: &'a gpui::Entity<gpui_component::input::InputState>,
     pub copied_key: Option<&'a str>,
     pub focus_rings: &'a crate::theme::FocusRingRegistry,
     pub shell: WeakEntity<WorkbenchShell>,
@@ -1256,6 +1257,7 @@ fn render_subpage_header(
     page: InspectorPage,
     return_page: Option<InspectorPage>,
     subtitle: Option<String>,
+    back_fh: &gpui::FocusHandle,
     cx: &mut Context<WorkbenchShell>,
 ) -> gpui::Stateful<gpui::Div> {
     let back_target = return_page
@@ -1274,7 +1276,7 @@ fn render_subpage_header(
         .flex()
         .items_center()
         .gap(px(8.))
-        .child(
+        .child(crate::theme::with_neutral_focus(
             div()
                 .id("btn-inspector-subpage-back")
                 .h(px(28.))
@@ -1293,7 +1295,9 @@ fn render_subpage_header(
                     this.return_from_inspector_subpage(window, cx);
                 }))
                 .child(back_label),
-        )
+            back_fh,
+            theme,
+        ))
         .child(div().w(px(1.)).h(px(14.)).bg(theme.line).flex_shrink_0())
         .child(
             div()
@@ -1413,6 +1417,7 @@ pub fn render_right_panel(
         .child(lightbox_entity);
 
     // Unified single-writer routing on `props.inspector_page` (`005` / E1).
+    let back_fh = props.focus_rings.handle("btn-inspector-subpage-back", cx);
     match props.inspector_page {
         InspectorPage::Pending => {
             if props.files.panel.selected.is_none() {
@@ -1422,6 +1427,7 @@ pub fn render_right_panel(
                         InspectorPage::Pending,
                         props.return_page,
                         None,
+                        &back_fh,
                         cx,
                     ))
                     .child(crate::sidebar::render_pending_panel(
@@ -1437,6 +1443,7 @@ pub fn render_right_panel(
                     InspectorPage::Changes,
                     props.return_page,
                     None,
+                    &back_fh,
                     cx,
                 ))
                 .child(render_changes_page(theme, &props, window, cx));
@@ -1448,6 +1455,7 @@ pub fn render_right_panel(
                     InspectorPage::Family,
                     props.return_page,
                     None,
+                    &back_fh,
                     cx,
                 ))
                 .child(render_family_page(theme, &props, cx));
@@ -1459,6 +1467,7 @@ pub fn render_right_panel(
                     InspectorPage::Background,
                     props.return_page,
                     None,
+                    &back_fh,
                     cx,
                 ))
                 .child(render_background_page(theme, &props, cx));
@@ -1552,6 +1561,7 @@ pub fn render_right_panel(
                             workspace_path: ws.map(|w| w.path.as_str()),
                             panel_width: props.metrics.right_panel_width,
                             files: props.files,
+                            library_search_input: props.library_search_input,
                             shell: props.shell.clone(),
                         },
                         cx,
@@ -2091,16 +2101,23 @@ fn render_changes_page(
                                     );
                                     let full_expanded =
                                         props.collapsed_diff_files.contains(&full_key);
-                                    let shell_full = props.shell.clone();
-                                    list = list.child(render_unified_diff_file(
+                                    let selected_group = props
+                                        .files
+                                        .panel
+                                        .row
+                                        .as_ref()
+                                        .map(|r| r.group)
+                                        .unwrap_or(files::GitGroup::Unstaged);
+                                    list = list.child(render_git_diff_with_annotations(
                                         theme,
-                                        "git-selected-patch".into(),
+                                        props,
+                                        &snapshot.root,
+                                        &snapshot.base,
+                                        selected_group,
                                         diff_file,
-                                        false,
-                                        None,
-                                        true,
                                         full_expanded,
-                                        Some((shell_full, full_key)),
+                                        full_key,
+                                        cx,
                                     ));
                                 }
                                 Err(err) => {
@@ -2131,6 +2148,516 @@ fn render_changes_page(
         .child(segmented)
         .child(body)
         .into_any_element()
+}
+
+/// Interactive Git Diff patch view with inline row-click annotation, save/cancel editor,
+/// and stale-anchor rebind/remove controls (`005` / C5).
+#[allow(clippy::too_many_arguments)]
+fn render_git_diff_with_annotations(
+    theme: &GpuiTheme,
+    props: &RightPanelRenderProps<'_>,
+    root: &str,
+    base: &str,
+    group: files::GitGroup,
+    file: &workbench_core::model::UnifiedDiffFile,
+    show_all_lines: bool,
+    full_key: String,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let store = props.store;
+    let is_remote = store.active_remote_thread().is_some();
+    let is_archived = store.is_viewing_archived_thread();
+    let active_tid = store.active_thread_id.as_deref();
+    let can_annotate = !is_remote && !is_archived && active_tid.is_some();
+
+    let added_bg = match theme.mode {
+        ThemeMode::Light => theme.good.opacity(0.11),
+        ThemeMode::Dark => theme.good.opacity(0.16),
+    };
+    let removed_bg = match theme.mode {
+        ThemeMode::Light => theme.bad.opacity(0.11),
+        ThemeMode::Dark => theme.bad.opacity(0.16),
+    };
+
+    let plan = crate::cards::plan_diff_render_lines(
+        file,
+        (!show_all_lines).then_some(crate::cards::DEFAULT_DIFF_MAX_RENDER_LINES),
+    );
+
+    // Collect existing diff annotations belonging to this file in the active local thread.
+    let file_annotations: Vec<(
+        String,
+        crate::thread::annotations::DiffAnchor,
+        String,
+        Option<crate::thread::annotations::DiffAnchor>,
+    )> = active_tid
+        .filter(|_| !is_remote)
+        .map(|tid| {
+            store
+                .draft_annotations_for(Some(tid))
+                .iter()
+                .filter_map(|ann| {
+                    let anchor = crate::thread::annotations::DiffAnchor::decode(ann)?;
+                    if anchor.thread == tid && anchor.root == root && anchor.path == file.path {
+                        let rebind_target = props
+                            .files
+                            .panel
+                            .current_lines
+                            .get(&ann.id)
+                            .and_then(Option::as_ref)
+                            .cloned();
+                        Some((ann.id.clone(), anchor, ann.note.clone(), rebind_target))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let active_editor = active_tid
+        .and_then(|tid| props.files.panel.editors.get(tid))
+        .filter(|(anchor, _)| anchor.root == root && anchor.path == file.path);
+
+    let mut wrapper = div()
+        .id("git-selected-patch-wrap")
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(8.));
+
+    // 1. Existing Diff annotations (with stale rebind & remove actions)
+    if !file_annotations.is_empty() {
+        let mut ann_list = div()
+            .id("git-diff-annotations-list")
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.));
+        for (ix, (ann_id, anchor, note, rebind_target)) in file_annotations.into_iter().enumerate()
+        {
+            let tid_for_remove = anchor.thread.clone();
+            let id_for_remove = ann_id.clone();
+            let id_for_rebind = ann_id.clone();
+            let is_stale = anchor.stale;
+            let sig = theme.signal(if is_stale {
+                SignalPriority::Error
+            } else {
+                SignalPriority::Pending
+            });
+            ann_list = ann_list.child(
+                div()
+                    .id(("git-diff-ann-card", ix))
+                    .w_full()
+                    .p(px(8.))
+                    .rounded(theme.r_control)
+                    .bg(theme.raised)
+                    .border_1()
+                    .border_color(if is_stale { sig.border } else { theme.line })
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .font(theme.fonts.mono_font.clone())
+                                    .text_size(theme.fonts.meta())
+                                    .text_color(if is_stale { sig.ink } else { theme.text_muted })
+                                    .child(if is_stale {
+                                        format!("已过期 · {}", anchor.label())
+                                    } else {
+                                        anchor.label()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .when_some(rebind_target.filter(|_| is_stale), |row, next| {
+                                        let id_rb = id_for_rebind.clone();
+                                        row.child(
+                                            div()
+                                                .id(("btn-rebind-diff-ann", ix))
+                                                .h(px(22.))
+                                                .px(px(6.))
+                                                .rounded(theme.r_chip)
+                                                .bg(theme.brand.opacity(0.14))
+                                                .text_size(theme.fonts.meta())
+                                                .text_color(theme.brand)
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(theme.brand.opacity(0.22)))
+                                                .flex()
+                                                .items_center()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.rebind_diff(&id_rb, &next, cx);
+                                                }))
+                                                .child("重新绑定"),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id(("btn-remove-diff-ann", ix))
+                                            .h(px(22.))
+                                            .px(px(6.))
+                                            .rounded(theme.r_chip)
+                                            .text_size(theme.fonts.meta())
+                                            .text_color(theme.text_muted)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                                            .flex()
+                                            .items_center()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.remove_diff(
+                                                    &tid_for_remove,
+                                                    &id_for_remove,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("移除"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.fonts.caption())
+                            .text_color(theme.text)
+                            .child(note),
+                    ),
+            );
+        }
+        wrapper = wrapper.child(ann_list);
+    }
+
+    // 2. Active inline Diff annotation editor (`finish_diff(true)` / `finish_diff(false)`)
+    if let Some((editing_anchor, editor_state)) = active_editor {
+        wrapper = wrapper.child(
+            div()
+                .id("git-diff-inline-editor")
+                .w_full()
+                .p(px(10.))
+                .rounded(theme.r_control)
+                .bg(theme.raised)
+                .border_1()
+                .border_color(theme.brand.opacity(0.45))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .font(theme.fonts.mono_font.clone())
+                        .text_size(theme.fonts.meta())
+                        .text_color(theme.text_muted)
+                        .truncate()
+                        .child(format!("批注 {}", editing_anchor.label())),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_h(px(64.))
+                        .max_h(px(120.))
+                        .rounded(theme.r_control)
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
+                        .px(px(6.))
+                        .py(px(4.))
+                        .child(
+                            gpui_component::input::Textarea::new(editor_state)
+                                .appearance(false)
+                                .bordered(false)
+                                .text_size(theme.fonts.caption())
+                                .text_color(theme.text),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .id("btn-cancel-diff-ann")
+                                .h(px(26.))
+                                .px(px(10.))
+                                .rounded(theme.r_control)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover))
+                                .flex()
+                                .items_center()
+                                .text_size(theme.fonts.caption())
+                                .text_color(theme.text_muted)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.finish_diff(false, cx);
+                                }))
+                                .child("取消"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-save-diff-ann")
+                                .h(px(26.))
+                                .px(px(10.))
+                                .rounded(theme.r_control)
+                                .bg(theme.brand)
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.92))
+                                .flex()
+                                .items_center()
+                                .text_size(theme.fonts.caption())
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.brand_fg)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.finish_diff(true, cx);
+                                }))
+                                .child("保存批注"),
+                        ),
+                ),
+        );
+    }
+
+    // 3. Diff patch card where each line is clickable to add a DiffAnchor annotation (`edit_diff`).
+    let mut card = div()
+        .id("git-selected-patch")
+        .w_full()
+        .rounded(theme.r_control)
+        .bg(theme.inset)
+        .border_1()
+        .border_color(theme.line)
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .h(px(32.))
+                .px(px(10.))
+                .bg(theme.raised)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .font(theme.fonts.mono_font.clone())
+                        .text_size(px(theme.typo.caption_size))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text)
+                        .truncate()
+                        .child(file.path.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .when(can_annotate, |row| {
+                            row.child(
+                                div()
+                                    .text_size(theme.fonts.meta())
+                                    .text_color(theme.text_faint)
+                                    .child("点击行添加批注"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .font(theme.fonts.mono_font.clone())
+                                .font_features(theme.tabular_nums())
+                                .text_size(theme.fonts.meta())
+                                .text_color(theme.good_ink)
+                                .child(format!("+{}", file.additions)),
+                        )
+                        .child(
+                            div()
+                                .font(theme.fonts.mono_font.clone())
+                                .font_features(theme.tabular_nums())
+                                .text_size(theme.fonts.meta())
+                                .text_color(theme.bad)
+                                .child(format!("-{}", file.deletions)),
+                        ),
+                ),
+        );
+
+    let mut lines_box = div()
+        .w_full()
+        .border_t_1()
+        .border_color(theme.line)
+        .bg(theme.inset)
+        .font(theme.fonts.mono_font.clone())
+        .text_size(px(theme.typo.caption_size))
+        .line_height(px(theme.typo.caption_line_height))
+        .flex()
+        .flex_col();
+
+    let mut global_row_ix = 0usize;
+    for (vis_ix, (hunk_ix, line_limit)) in plan.visible_hunks.into_iter().enumerate() {
+        let hunk = &file.hunks[hunk_ix];
+        let mut hunk_el = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .when(vis_ix > 0, |el| el.border_t_1().border_color(theme.line))
+            .child(
+                div()
+                    .px(px(10.))
+                    .py(px(3.))
+                    .bg(theme.raised.opacity(0.65))
+                    .text_size(px(theme.typo.caption_size))
+                    .text_color(theme.text_faint)
+                    .truncate()
+                    .child(hunk.header.clone()),
+            );
+
+        for line in hunk.lines.iter().take(line_limit) {
+            let row_ix = global_row_ix;
+            global_row_ix += 1;
+            let (row_bg, marker, marker_color, text_color) = match line.kind {
+                workbench_core::model::DiffLineKind::Added => {
+                    (Some(added_bg), "+", theme.good_ink, theme.text)
+                }
+                workbench_core::model::DiffLineKind::Removed => {
+                    (Some(removed_bg), "-", theme.bad, theme.text)
+                }
+                workbench_core::model::DiffLineKind::Context => {
+                    (None, " ", theme.text_ghost, theme.text_muted)
+                }
+            };
+            let (is_old, num_opt) = match line.kind {
+                workbench_core::model::DiffLineKind::Removed => (true, line.old_line),
+                workbench_core::model::DiffLineKind::Added
+                | workbench_core::model::DiffLineKind::Context => {
+                    if line.new_line.is_some() {
+                        (false, line.new_line)
+                    } else {
+                        (true, line.old_line)
+                    }
+                }
+            };
+            let line_no_str = num_opt
+                .map(|n| format!("{n:>4}"))
+                .unwrap_or_else(|| "    ".to_string());
+            let code_text = if line.content.is_empty() {
+                " ".to_string()
+            } else {
+                line.content.clone()
+            };
+            let click_anchor = if can_annotate {
+                active_tid.zip(num_opt).map(|(tid, number)| {
+                    crate::thread::annotations::DiffAnchor {
+                        thread: tid.to_string(),
+                        root: root.to_string(),
+                        path: file.path.clone(),
+                        base: base.to_string(),
+                        group,
+                        old: is_old,
+                        number,
+                        original: line.content.clone(),
+                        stale: false,
+                    }
+                })
+            } else {
+                None
+            };
+            let row_el = div()
+                .id(("git-diff-line", row_ix))
+                .w_full()
+                .px(px(8.))
+                .py(px(1.))
+                .when_some(row_bg, |r, bg| r.bg(bg))
+                .when_some(click_anchor, |r, anchor| {
+                    r.cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.edit_diff(anchor.clone(), window, cx);
+                        }))
+                })
+                .flex()
+                .items_start()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .w(px(34.))
+                        .flex_shrink_0()
+                        .font_features(theme.tabular_nums())
+                        .text_color(theme.text_ghost)
+                        .child(line_no_str),
+                )
+                .child(
+                    div()
+                        .w(px(10.))
+                        .flex_shrink_0()
+                        .text_color(marker_color)
+                        .child(marker),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_color(text_color)
+                        .child(code_text),
+                );
+            hunk_el = hunk_el.child(row_el);
+        }
+        lines_box = lines_box.child(hunk_el);
+    }
+
+    card = card.child(lines_box);
+
+    if plan.omitted_lines > 0 || (show_all_lines && plan.total_lines > crate::cards::DEFAULT_DIFF_MAX_RENDER_LINES) {
+        let toggle_key = full_key;
+        let btn_label = if plan.omitted_lines > 0 {
+            format!("显示全部 {} 行", plan.total_lines)
+        } else {
+            format!("收起至前 {} 行", crate::cards::DEFAULT_DIFF_MAX_RENDER_LINES)
+        };
+        card = card.child(
+            div()
+                .w_full()
+                .px(px(10.))
+                .py(px(6.))
+                .border_t_1()
+                .border_color(theme.line)
+                .bg(theme.raised.opacity(0.75))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(theme.fonts.meta())
+                        .text_color(theme.text_muted)
+                        .child(format!("共 {} 行", plan.total_lines)),
+                )
+                .child(
+                    div()
+                        .id("btn-git-diff-expand-all")
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(theme.r_control)
+                        .bg(theme.panel)
+                        .border_1()
+                        .border_color(theme.line_strong)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .text_size(theme.fonts.meta())
+                        .text_color(theme.text)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_diff_file_full_expand(toggle_key.clone(), cx);
+                        }))
+                        .child(btn_label),
+                ),
+        );
+    }
+
+    wrapper.child(card).into_any_element()
 }
 
 // ============================================================================
@@ -3373,6 +3900,7 @@ fn pending(
     let state = &p.files.panel;
     let selected = state.selected.as_ref().unwrap();
     let key = &selected.key;
+    let back_fh = p.focus_rings.handle("btn-inspector-subpage-back", cx);
     let mut root = div()
         .size_full()
         .flex()
@@ -3382,6 +3910,7 @@ fn pending(
             InspectorPage::Pending,
             p.return_page,
             Some(selected.title.clone()),
+            &back_fh,
             cx,
         ));
     let list = requests(p.store);

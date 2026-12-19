@@ -1463,6 +1463,7 @@ pub struct LibraryPanelState {
     pub query: String,
     pub selected_asset_key: Option<String>,
     pub visible_start: usize,
+    pub scroll: gpui::ScrollHandle,
     pub html_detail_key: Option<String>,
     pub last_thread_key: Option<String>,
     pub dismissed_context_keys: BTreeMap<String, BTreeSet<String>>,
@@ -2483,6 +2484,7 @@ pub struct LibraryTabRenderProps<'a> {
     pub workspace_path: Option<&'a str>,
     pub panel_width: f32,
     pub files: &'a RightPanelFilesState,
+    pub library_search_input: &'a Entity<gpui_component::input::InputState>,
     pub shell: WeakEntity<WorkbenchShell>,
 }
 
@@ -2557,7 +2559,16 @@ pub fn render_library_tab(
     let all_assets = collect_session_assets(props.store, props.workspace_path);
 
     // Snapshot state from LibraryPanelState without mutating during render.
-    let (active_filter, stored_view_mode, user_chose_view_mode, query, visible_start, html_detail_key, last_thread_key) = {
+    let (
+        active_filter,
+        stored_view_mode,
+        user_chose_view_mode,
+        query,
+        stored_visible_start,
+        scroll_handle,
+        html_detail_key,
+        last_thread_key,
+    ) = {
         let lib = library_entity.read(cx);
         (
             lib.filter,
@@ -2565,6 +2576,7 @@ pub fn render_library_tab(
             lib.user_chose_view_mode,
             lib.query.clone(),
             lib.visible_start,
+            lib.scroll.clone(),
             lib.html_detail_key.clone(),
             lib.last_thread_key.clone(),
         )
@@ -2575,6 +2587,31 @@ pub fn render_library_tab(
     } else {
         stored_view_mode
     };
+    // Exact 16:10 thumbnail height derived from panel width.
+    let inner_w = (props.panel_width - 32.0).max(240.0);
+    let col_w = ((inner_w - 10.0) / 2.0).max(112.0);
+    let thumb_h = (col_w * 10.0 / 16.0).round().clamp(72.0, 156.0);
+    // E4: Compute viewport-driven `visible_start` from actual scroll offset so scrolling past
+    // item 24 advances the lazy 24-item prefetch window.
+    let scroll_y = (-f32::from(scroll_handle.offset().y)).max(0.0);
+    let est_row_h = if view_mode == LibraryViewMode::Grid {
+        thumb_h + 62.0
+    } else {
+        52.0
+    };
+    let visible_start = if view_mode == LibraryViewMode::Grid {
+        ((scroll_y / est_row_h).floor() as usize).saturating_mul(2)
+    } else {
+        (scroll_y / est_row_h).floor() as usize
+    };
+    if visible_start != stored_visible_start {
+        let lib_sync = library_entity.clone();
+        cx.defer(move |cx| {
+            lib_sync.update(cx, |lib, _| {
+                lib.visible_start = visible_start;
+            });
+        });
+    }
 
     // Reset thread-scoped inline HTML detail when active thread changes (deferred cleanly).
     if last_thread_key.as_deref() != Some(thread_scope.as_str()) {
@@ -2616,7 +2653,8 @@ pub fn render_library_tab(
         .collect();
 
     // Schedule lazy non-blocking background loads around the current viewport window (max 24/batch, E4).
-    {
+    // Remote sessions strictly skip ALL local disk reads including attachment thumbnails.
+    if !props.is_remote {
         let lib_snap = library_entity.read(cx);
         let mut to_load_images: Vec<(String, PathBuf)> = Vec::new();
         let mut to_load_attachments: Vec<(String, ImageAttachment)> = Vec::new();
@@ -2633,7 +2671,7 @@ pub fn render_library_tab(
                 }
                 continue;
             }
-            if props.is_remote || view_mode != LibraryViewMode::Grid {
+            if view_mode != LibraryViewMode::Grid {
                 continue;
             }
             let Some(ref path) = asset.resolved_path else {
@@ -2740,12 +2778,8 @@ pub fn render_library_tab(
         }
     }
 
-    // Exact 16:10 thumbnail height derived from panel width.
-    let inner_w = (props.panel_width - 32.0).max(240.0);
-    let col_w = ((inner_w - 10.0) / 2.0).max(112.0);
-    let thumb_h = (col_w * 10.0 / 16.0).round().clamp(72.0, 156.0);
-
-    // Sticky top header: `会话文件` + `shown / total` + 4 filter chips + `网格 / 列表` segmented switch.
+    // Sticky top header: `会话文件` + `shown / total` + inline search + 4 filter chips + `网格 / 列表` switch.
+    let has_library_query = !query.trim().is_empty();
     let header_bar = div()
         .id("library-head")
         .flex_shrink_0()
@@ -2779,6 +2813,69 @@ pub fn render_library_tab(
                         .text_color(theme.text_faint)
                         .child(format!("{} / {}", filtered.len(), all_assets.len())),
                 ),
+        )
+        .child(
+            div()
+                .id("library-search-box")
+                .h(px(32.))
+                .px(px(8.))
+                .rounded(theme.r_control)
+                .bg(theme.inset)
+                .border_1()
+                .border_color(theme.line)
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    svg()
+                        .path(IconName::Search.path())
+                        .size(px(13.))
+                        .flex_shrink_0()
+                        .text_color(theme.text_faint),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(
+                            gpui_component::input::Input::new(props.library_search_input)
+                                .appearance(false)
+                                .bordered(false)
+                                .text_size(theme.fonts.caption())
+                                .text_color(theme.text),
+                        ),
+                )
+                .when(has_library_query, |row| {
+                    let lib_clear = library_entity.clone();
+                    row.child(
+                        div()
+                            .id("btn-clear-library-search")
+                            .size(px(20.))
+                            .rounded(theme.r_chip)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.library_search_input.update(cx, |inp, cx| {
+                                    inp.set_value("", window, cx);
+                                });
+                                lib_clear.update(cx, |lib, cx| {
+                                    lib.query.clear();
+                                    lib.visible_start = 0;
+                                    cx.notify();
+                                });
+                                cx.notify();
+                            }))
+                            .child(
+                                svg()
+                                    .path(IconName::X.path())
+                                    .size(px(11.))
+                                    .text_color(theme.text_faint),
+                            ),
+                    )
+                }),
         )
         .child(
             div()
@@ -2970,6 +3067,7 @@ pub fn render_library_tab(
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()
+                .track_scroll(&scroll_handle)
                 .px(px(16.))
                 .py(px(12.))
                 .child(body_content),

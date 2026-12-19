@@ -1822,6 +1822,25 @@ impl TranscriptController {
         self.grouping.mark_tail_dirty(&[], true);
     }
 
+    /// Appends a tail item (assistant message, background Delegation/WatchWake receipt,
+    /// queued dispatch, or remote update) while strictly respecting the user's current
+    /// scroll anchor (`005` / C1): never hijacks a `Detached` reader back to bottom.
+    pub fn on_tail_item_appended_respecting_anchor(
+        &mut self,
+        item_id: Option<&str>,
+        is_remote_unreliable: bool,
+    ) {
+        let should_follow = self.scroll_anchor.on_tail_appended() == ScrollCommand::ScrollToBottom;
+        if !should_follow {
+            if let Some(id) = item_id {
+                self.record_detached_message_appended(id);
+            } else {
+                self.record_detached_tail_changed(is_remote_unreliable);
+            }
+        }
+        self.grouping.mark_tail_dirty(&[], should_follow);
+    }
+
     /// Updates virtualized rows after stopping an active turn (remeasures interrupted tools
     /// and synchronizes the stop audit notice on next render sync).
     pub fn on_turn_stopped(&mut self, _notice_index: usize, interrupted_tools: &[usize]) {
@@ -2091,6 +2110,7 @@ pub fn render_thread_sheet(
                 &active_models,
                 &active_thinking_levels,
                 props.workspace_quick_menu == Some(WorkspaceQuickMenuTarget::EmptyState),
+                props.core_error.is_some(),
                 status_left.clone(),
                 status_right.clone(),
                 window,
@@ -2890,6 +2910,7 @@ fn render_empty_state(
     active_models: &[workbench_core::model::ModelOption],
     active_thinking_levels: &[workbench_core::model::ThinkingLevel],
     workspace_menu_open: bool,
+    has_core_error: bool,
     status_left: String,
     status_right: String,
     window: &mut Window,
@@ -3135,7 +3156,7 @@ fn render_empty_state(
                     let qs_mode = derive_quick_start_mode(
                         !store.workspaces.is_empty(),
                         has_any_draft,
-                        false,
+                        has_core_error,
                     );
                     let ws_name = workspace_name.to_string();
                     match qs_mode {

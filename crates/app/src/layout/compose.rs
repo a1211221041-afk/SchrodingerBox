@@ -475,8 +475,10 @@ pub(super) fn apply_queued_message_to_store_in_memory(
 #[derive(Debug, Clone)]
 pub(super) struct OptimisticRollbackPayload {
     pub temp_thread_id: String,
+    pub saved_workspace_id: String,
     pub saved_draft_text: String,
     pub saved_draft_references: Vec<ThreadReference>,
+    pub saved_draft_annotations: Vec<DraftAnnotation>,
     pub saved_draft_images: Vec<ImageAttachment>,
     pub saved_confirmed_slash: Option<ConfirmedSlashCommand>,
 }
@@ -486,8 +488,10 @@ pub(super) struct OptimisticRollbackPayload {
 pub(super) enum PendingSubmitKind {
     OptimisticNewLocal {
         temp_thread_id: String,
+        saved_workspace_id: String,
         saved_draft_text: String,
         saved_draft_references: Vec<ThreadReference>,
+        saved_draft_annotations: Vec<DraftAnnotation>,
         saved_draft_images: Vec<ImageAttachment>,
         saved_confirmed_slash: Option<ConfirmedSlashCommand>,
     },
@@ -619,8 +623,10 @@ impl SubmitGuardState {
                     kind:
                         PendingSubmitKind::OptimisticNewLocal {
                             temp_thread_id,
+                            saved_workspace_id,
                             saved_draft_text,
                             saved_draft_references,
+                            saved_draft_annotations,
                             saved_draft_images,
                             saved_confirmed_slash,
                         },
@@ -631,8 +637,10 @@ impl SubmitGuardState {
                 };
                 Some(OptimisticRollbackPayload {
                     temp_thread_id,
+                    saved_workspace_id,
                     saved_draft_text,
                     saved_draft_references,
+                    saved_draft_annotations,
                     saved_draft_images,
                     saved_confirmed_slash,
                 })
@@ -687,7 +695,110 @@ pub(crate) fn slash_item_key(item: &SlashMenuItem) -> String {
     }
 }
 
+/// Scoped rollback for a failed optimistic new-thread submission (`005` / D1):
+/// restores text, references, **annotations**, images, and confirmed slash command strictly to
+/// the originating workspace draft without overwriting another workspace's or newly typed draft.
+/// Returns `true` iff the user was still viewing the optimistic placeholder and was switched back
+/// to the restored empty-state draft.
+pub(super) fn apply_optimistic_rollback_scoped(
+    store: &mut WorkbenchStore,
+    empty_drafts: &mut super::navigation::WorkspaceEmptyDraftCache,
+    confirmed_slash_commands: &mut BTreeMap<Option<String>, ConfirmedSlashCommand>,
+    payload: OptimisticRollbackPayload,
+) -> bool {
+    let was_viewing_temp = store.active_remote_thread.is_none()
+        && store.active_thread_id.as_deref() == Some(payload.temp_thread_id.as_str());
+    store.threads.retain(|t| t.id != payload.temp_thread_id);
+    if was_viewing_temp {
+        store.active_thread_id = None;
+    }
+
+    let mut recovered = store.draft_payload_for(None);
+    recovered.text = payload.saved_draft_text;
+    recovered.references = payload.saved_draft_references;
+    recovered.annotations = payload.saved_draft_annotations;
+    recovered.images = payload.saved_draft_images;
+    recovered.version = store.draft_version_for(None).saturating_add(1);
+
+    let current_none = store.draft_payload_for(None);
+    let current_none_empty = current_none.text.is_empty()
+        && current_none.references.is_empty()
+        && current_none.annotations.is_empty()
+        && current_none.images.is_empty()
+        && !confirmed_slash_commands.contains_key(&None);
+    let same_workspace = !payload.saved_workspace_id.is_empty()
+        && store.active_workspace_id == payload.saved_workspace_id;
+    let owner_matches = empty_drafts.owner_workspace_id.is_none()
+        || empty_drafts.owner_workspace_id.as_deref() == Some(payload.saved_workspace_id.as_str());
+
+    if same_workspace && owner_matches && current_none_empty {
+        store.hydrate_draft_from_db(None, Some(recovered));
+        if let Some(chip) = payload.saved_confirmed_slash {
+            confirmed_slash_commands.insert(None, chip);
+        }
+        empty_drafts.owner_workspace_id = Some(payload.saved_workspace_id);
+        was_viewing_temp
+    } else if !payload.saved_workspace_id.is_empty() {
+        empty_drafts
+            .stashed
+            .entry(payload.saved_workspace_id)
+            .or_insert(super::navigation::StashedEmptyDraft {
+                payload: recovered,
+                confirmed_slash: payload.saved_confirmed_slash,
+            });
+        was_viewing_temp
+    } else {
+        if current_none_empty {
+            store.hydrate_draft_from_db(None, Some(recovered));
+            if let Some(chip) = payload.saved_confirmed_slash {
+                confirmed_slash_commands.insert(None, chip);
+            }
+        }
+        was_viewing_temp
+    }
+}
+
 impl WorkbenchShell {
+    pub(super) fn set_submit_contextual_error(
+        &mut self,
+        operation: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        self.contextual_error = Some(crate::theme::ContextualError {
+            scope: self
+                .current_inspector_scope_id()
+                .unwrap_or_else(|| "__draft__".to_string()),
+            operation: operation.into(),
+            message: message.into(),
+            preserved_note: Some("草稿与附件已保留，可直接重试".into()),
+            retry_kind: None,
+        });
+    }
+
+    pub fn preview_draft_image(
+        &mut self,
+        att: ImageAttachment,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fallback_img = self.draft_thumb_cache.get(&att.sha256).cloned();
+        let disk_path = {
+            let candidate = self.attachments_dir.join(&att.rel_path);
+            candidate.exists().then_some(candidate)
+        };
+        let title = att.display_name();
+        let display_path = format!(
+            "{}×{} · {}",
+            att.width,
+            att.height,
+            att.format_size()
+        );
+        self.right_files.lightbox.update(cx, |lb, cx| {
+            lb.open_path(title, display_path, disk_path, fallback_img, window, cx);
+        });
+        cx.notify();
+    }
+
     fn arm_submit_guard_timeout(
         &mut self,
         guard_id: u64,
@@ -703,8 +814,10 @@ impl WorkbenchShell {
                 this.submit_guard_timeout_task = None;
                 if let PendingSubmitKind::OptimisticNewLocal {
                     temp_thread_id,
+                    saved_workspace_id,
                     saved_draft_text,
                     saved_draft_references,
+                    saved_draft_annotations,
                     saved_draft_images,
                     saved_confirmed_slash,
                 } = expired.kind
@@ -712,8 +825,10 @@ impl WorkbenchShell {
                     this.rollback_optimistic_new_thread_ui(
                         OptimisticRollbackPayload {
                             temp_thread_id,
+                            saved_workspace_id,
                             saved_draft_text,
                             saved_draft_references,
+                            saved_draft_annotations,
                             saved_draft_images,
                             saved_confirmed_slash,
                         },
@@ -721,6 +836,10 @@ impl WorkbenchShell {
                         cx,
                     );
                 }
+                this.set_submit_contextual_error(
+                    "SubmitPrompt",
+                    "提交响应超时，已解除发送锁定，请重试",
+                );
                 this.last_core_error = Some("提交响应超时，已解除发送锁定，请重试".to_string());
                 cx.notify();
             });
@@ -739,15 +858,12 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let switched_back = self.store.rollback_optimistic_new_thread_with_images(
-            &payload.temp_thread_id,
-            payload.saved_draft_text,
-            payload.saved_draft_references,
-            payload.saved_draft_images,
+        let switched_back = apply_optimistic_rollback_scoped(
+            &mut self.store,
+            &mut self.empty_drafts,
+            &mut self.confirmed_slash_commands,
+            payload,
         );
-        if let Some(chip) = payload.saved_confirmed_slash {
-            self.confirmed_slash_commands.insert(None, chip);
-        }
         if switched_back {
             self.reset_transcript_for_thread_switch(None, window, cx);
             self.sync_composer_from_store_draft(window, cx);
@@ -1427,8 +1543,10 @@ impl WorkbenchShell {
             self.submit_guard_timeout_task = None;
             if let PendingSubmitKind::OptimisticNewLocal {
                 temp_thread_id,
+                saved_workspace_id,
                 saved_draft_text,
                 saved_draft_references,
+                saved_draft_annotations,
                 saved_draft_images,
                 saved_confirmed_slash,
             } = expired.kind
@@ -1436,8 +1554,10 @@ impl WorkbenchShell {
                 self.rollback_optimistic_new_thread_ui(
                     OptimisticRollbackPayload {
                         temp_thread_id,
+                        saved_workspace_id,
                         saved_draft_text,
                         saved_draft_references,
+                        saved_draft_annotations,
                         saved_draft_images,
                         saved_confirmed_slash,
                     },
@@ -1452,6 +1572,28 @@ impl WorkbenchShell {
             return;
         }
         let textarea_text = self.composer_textarea.read(cx).value().to_string();
+        // D1 unified action gate: `send_or_queue` shares the exact same `resolve_composer_actions`
+        // state machine as the rendered buttons/hints so stopping, disconnected remote hosts,
+        // pending interactions, archived threads, remote images, and stale annotations NEVER
+        // enqueue or wipe the draft.
+        let actions = self.compute_composer_actions(Some(&textarea_text));
+        if !actions.can_send_or_queue {
+            if actions.stop_pending {
+                self.show_toast(
+                    crate::theme::ToastTone::Info,
+                    "正在停止当前运行，请稍候",
+                    cx,
+                );
+            } else if let Some(reason) = actions.blocked_reason {
+                let tone = if actions.primary == crate::composer::ComposerPrimaryAction::GoPending {
+                    crate::theme::ToastTone::Info
+                } else {
+                    crate::theme::ToastTone::Error
+                };
+                self.show_toast(tone, reason, cx);
+            }
+            return;
+        }
         let active_draft_key = self.store.active_composer_draft_key();
         let active_harness = self.store.active_harness();
         let confirmed_slash = self
@@ -1470,23 +1612,6 @@ impl WorkbenchShell {
             .draft_images_for(active_draft_key.as_deref())
             .is_empty();
         if raw.trim().is_empty() && annotations.is_empty() && !has_images {
-            return;
-        }
-        // B-2 read-only guard: block both core and demo submissions when previewing an archived thread.
-        if self.store.is_viewing_archived_thread() {
-            self.show_toast(
-                crate::theme::ToastTone::Error,
-                "已归档会话仅支持查看，请先取消归档再继续对话",
-                cx,
-            );
-            return;
-        }
-        if self.store.active_remote_thread.is_some() && has_images {
-            self.show_toast(
-                crate::theme::ToastTone::Error,
-                "远端会话不支持图片附件，已保留草稿",
-                cx,
-            );
             return;
         }
         // Recheck Git once per action, before clearing the draft or cancelling its save.
@@ -1580,15 +1705,20 @@ impl WorkbenchShell {
                         draft_version: draft_payload.version,
                     }
                 };
-                if self.try_dispatch_core_command(cmd).is_ok() {
-                    self.button_sweep.trigger(
-                        crate::theme::motion::BottomEdgeSweepState::COMPOSER_SEND_KEY,
-                        Instant::now(),
-                        cx.reduce_motion(),
-                    );
-                    self.arm_submit_guard_timeout(guard_id, window, cx);
-                } else {
-                    self.submit_guard.cancel_active();
+                match self.try_dispatch_core_command(cmd) {
+                    Ok(()) => {
+                        self.contextual_error = None;
+                        self.button_sweep.trigger(
+                            crate::theme::motion::BottomEdgeSweepState::COMPOSER_SEND_KEY,
+                            Instant::now(),
+                            cx.reduce_motion(),
+                        );
+                        self.arm_submit_guard_timeout(guard_id, window, cx);
+                    }
+                    Err(err) => {
+                        self.submit_guard.cancel_active();
+                        self.set_submit_contextual_error("SendRemoteThreadPrompt", err);
+                    }
                 }
             }
             cx.notify();
@@ -1642,21 +1772,28 @@ impl WorkbenchShell {
                 let Some(guard_id) = self.submit_guard.try_begin(
                     PendingSubmitKind::OptimisticNewLocal {
                         temp_thread_id: temp_thread_id.clone(),
+                        saved_workspace_id: workspace_id.clone(),
                         saved_draft_text: textarea_text.clone(),
                         saved_draft_references: references.clone(),
+                        saved_draft_annotations: annotations.clone(),
                         saved_draft_images: images.clone(),
                         saved_confirmed_slash: saved_confirmed_slash.clone(),
                     },
                     Instant::now(),
                 ) else {
-                    if let Some(chip) = saved_confirmed_slash {
-                        self.confirmed_slash_commands.insert(None, chip);
-                    }
-                    self.store.rollback_optimistic_new_thread_with_images(
-                        &temp_thread_id,
-                        textarea_text,
-                        references,
-                        images,
+                    let _ = apply_optimistic_rollback_scoped(
+                        &mut self.store,
+                        &mut self.empty_drafts,
+                        &mut self.confirmed_slash_commands,
+                        OptimisticRollbackPayload {
+                            temp_thread_id,
+                            saved_workspace_id: workspace_id,
+                            saved_draft_text: textarea_text,
+                            saved_draft_references: references,
+                            saved_draft_annotations: annotations,
+                            saved_draft_images: images,
+                            saved_confirmed_slash,
+                        },
                     );
                     return;
                 };
@@ -1690,42 +1827,55 @@ impl WorkbenchShell {
                         images,
                     }
                 };
-                if self.try_dispatch_core_command(new_thread_cmd).is_ok() {
-                    if let Some(mode_id) = new_session_mode {
-                        crate::theme::record_last_new_session_mode_preference(harness, mode_id, cx);
+                match self.try_dispatch_core_command(new_thread_cmd) {
+                    Ok(()) => {
+                        self.contextual_error = None;
+                        if let Some(mode_id) = new_session_mode {
+                            crate::theme::record_last_new_session_mode_preference(
+                                harness, mode_id, cx,
+                            );
+                        }
+                        let now = Instant::now();
+                        let reduced = cx.reduce_motion();
+                        self.button_sweep.trigger(
+                            crate::theme::motion::BottomEdgeSweepState::COMPOSER_SEND_KEY,
+                            now,
+                            reduced,
+                        );
+                        self.turn_start_sweep.trigger(&temp_thread_id, now, reduced);
+                        self.arm_submit_guard_timeout(guard_id, window, cx);
                     }
-                    let now = Instant::now();
-                    let reduced = cx.reduce_motion();
-                    self.button_sweep.trigger(
-                        crate::theme::motion::BottomEdgeSweepState::COMPOSER_SEND_KEY,
-                        now,
-                        reduced,
-                    );
-                    self.turn_start_sweep.trigger(&temp_thread_id, now, reduced);
-                    self.arm_submit_guard_timeout(guard_id, window, cx);
-                } else if let Some(PendingSubmitGuard {
-                    kind:
-                        PendingSubmitKind::OptimisticNewLocal {
-                            temp_thread_id,
-                            saved_draft_text,
-                            saved_draft_references,
-                            saved_draft_images,
-                            saved_confirmed_slash,
-                        },
-                    ..
-                }) = self.submit_guard.cancel_active()
-                {
-                    self.rollback_optimistic_new_thread_ui(
-                        OptimisticRollbackPayload {
-                            temp_thread_id,
-                            saved_draft_text,
-                            saved_draft_references,
-                            saved_draft_images,
-                            saved_confirmed_slash,
-                        },
-                        window,
-                        cx,
-                    );
+                    Err(err) => {
+                        if let Some(PendingSubmitGuard {
+                            kind:
+                                PendingSubmitKind::OptimisticNewLocal {
+                                    temp_thread_id,
+                                    saved_workspace_id,
+                                    saved_draft_text,
+                                    saved_draft_references,
+                                    saved_draft_annotations,
+                                    saved_draft_images,
+                                    saved_confirmed_slash,
+                                },
+                            ..
+                        }) = self.submit_guard.cancel_active()
+                        {
+                            self.rollback_optimistic_new_thread_ui(
+                                OptimisticRollbackPayload {
+                                    temp_thread_id,
+                                    saved_workspace_id,
+                                    saved_draft_text,
+                                    saved_draft_references,
+                                    saved_draft_annotations,
+                                    saved_draft_images,
+                                    saved_confirmed_slash,
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                        self.set_submit_contextual_error("SubmitPrompt", err);
+                    }
                 }
                 cx.notify();
                 return;
@@ -1777,15 +1927,20 @@ impl WorkbenchShell {
                     annotations,
                 }
             };
-            if self.try_dispatch_core_command(cmd).is_ok() {
-                self.button_sweep.trigger(
-                    crate::theme::motion::BottomEdgeSweepState::COMPOSER_SEND_KEY,
-                    Instant::now(),
-                    cx.reduce_motion(),
-                );
-                self.arm_submit_guard_timeout(guard_id, window, cx);
-            } else {
-                self.submit_guard.cancel_active();
+            match self.try_dispatch_core_command(cmd) {
+                Ok(()) => {
+                    self.contextual_error = None;
+                    self.button_sweep.trigger(
+                        crate::theme::motion::BottomEdgeSweepState::COMPOSER_SEND_KEY,
+                        Instant::now(),
+                        cx.reduce_motion(),
+                    );
+                    self.arm_submit_guard_timeout(guard_id, window, cx);
+                }
+                Err(err) => {
+                    self.submit_guard.cancel_active();
+                    self.set_submit_contextual_error("SubmitPrompt", err);
+                }
             }
             cx.notify();
             return;
@@ -1869,6 +2024,88 @@ impl WorkbenchShell {
         }
     }
 
+    pub(super) fn compute_composer_actions(
+        &self,
+        live_text_override: Option<&str>,
+    ) -> crate::composer::ComposerActions {
+        let thread_key = self.active_queue_key();
+        let queued_count = thread_key
+            .as_deref()
+            .map(|k| self.queued_messages.previews_for(k).len())
+            .unwrap_or(0);
+        let key = self.store.active_composer_draft_key();
+        let has_stale = self
+            .store
+            .draft_annotations_for(key.as_deref())
+            .iter()
+            .any(|ann| self.annotation_is_stale(key.as_deref(), ann));
+        let is_remote = self.store.active_remote_thread.is_some();
+        let remote_disconnected = self.store.active_remote_thread.as_ref().is_some_and(|r| {
+            self.store
+                .remote_host_states
+                .get(&r.host_id)
+                .is_some_and(|st| {
+                    matches!(
+                        st.status,
+                        workbench_core::model::PeerConnectionStatus::Offline
+                            | workbench_core::model::PeerConnectionStatus::Revoked
+                    )
+                })
+        });
+        let is_archived = self.store.is_viewing_archived_thread();
+        let draft_text_non_empty = match live_text_override {
+            Some(text) => !text.trim().is_empty(),
+            None => !self.store.draft_for(key.as_deref()).trim().is_empty(),
+        };
+        let has_images = !self.store.draft_images_for(key.as_deref()).is_empty();
+        let has_annotations = !self.store.draft_annotations_for(key.as_deref()).is_empty();
+        let has_refs = !self.store.draft_references_for(key.as_deref()).is_empty();
+        let has_slash = self.active_confirmed_slash_command().is_some();
+        let has_valid_draft = draft_text_non_empty || has_images || has_annotations || has_slash;
+        let has_only_references = has_refs && !has_valid_draft;
+        // D1: Local threads in `NeedsAttention` (awaiting approval/question) remain stoppable so
+        // users never lose the Stop affordance while blocked on an active interaction.
+        let is_local_stoppable = !is_remote
+            && self.store.active_thread().is_some_and(|t| {
+                is_thread_running_for_queue(t)
+                    || matches!(t.state, ThreadRunState::NeedsAttention)
+            });
+        let is_remote_running = self
+            .store
+            .active_remote_thread
+            .as_ref()
+            .is_some_and(|r| r.summary.state.is_running());
+        let is_optimistic_local = !is_remote
+            && self
+                .store
+                .active_thread_id
+                .as_deref()
+                .is_some_and(WorkbenchStore::is_optimistic_thread_id);
+        let stop_pending = !is_remote
+            && self.store.active_thread_id.is_some()
+            && self.stop_pending_for == self.store.active_thread_id;
+        let has_pending_interaction = self
+            .store
+            .active_display_thread()
+            .is_some_and(|t| t.has_pending_interactions());
+        crate::composer::resolve_composer_actions(
+            is_archived,
+            is_remote,
+            remote_disconnected,
+            has_images,
+            has_stale,
+            has_valid_draft,
+            has_only_references,
+            self.submit_guard.is_submitting(),
+            stop_pending,
+            is_local_stoppable,
+            is_remote_running,
+            is_optimistic_local,
+            has_pending_interaction,
+            queued_count,
+        )
+    }
+
     pub(super) fn build_composer_queued_messages_state(&self) -> ComposerQueuedMessagesState {
         let thread_key = self.active_queue_key();
         let is_running = self.is_active_thread_running_for_queue();
@@ -1902,67 +2139,7 @@ impl WorkbenchShell {
         } else {
             None
         };
-
-        let is_remote = self.store.active_remote_thread.is_some();
-        let remote_disconnected = self.store.active_remote_thread.as_ref().is_some_and(|r| {
-            self.store
-                .remote_host_states
-                .get(&r.host_id)
-                .is_some_and(|st| {
-                    matches!(
-                        st.status,
-                        workbench_core::model::PeerConnectionStatus::Offline
-                            | workbench_core::model::PeerConnectionStatus::Revoked
-                    )
-                })
-        });
-        let is_archived = self.store.is_viewing_archived_thread();
-        let draft_text_non_empty = !self.store.draft_for(key.as_deref()).trim().is_empty();
-        let has_images = !self.store.draft_images_for(key.as_deref()).is_empty();
-        let has_annotations = !self.store.draft_annotations_for(key.as_deref()).is_empty();
-        let has_refs = !self.store.draft_references_for(key.as_deref()).is_empty();
-        let has_slash = self.active_confirmed_slash_command().is_some();
-        let has_valid_draft = draft_text_non_empty || has_images || has_annotations || has_slash;
-        let has_only_references = has_refs && !has_valid_draft;
-        let is_local_running = !is_remote
-            && self
-                .store
-                .active_thread()
-                .is_some_and(is_thread_running_for_queue);
-        let is_remote_running = self
-            .store
-            .active_remote_thread
-            .as_ref()
-            .is_some_and(|r| r.summary.state.is_running());
-        let is_optimistic_local = !is_remote
-            && self
-                .store
-                .active_thread_id
-                .as_deref()
-                .is_some_and(WorkbenchStore::is_optimistic_thread_id);
-        let stop_pending = !is_remote
-            && self.store.active_thread_id.is_some()
-            && self.stop_pending_for == self.store.active_thread_id;
-        let has_pending_interaction = self
-            .store
-            .active_display_thread()
-            .is_some_and(|t| t.has_pending_interactions());
-        let actions = crate::composer::resolve_composer_actions(
-            is_archived,
-            is_remote,
-            remote_disconnected,
-            has_images,
-            !stale.is_empty(),
-            has_valid_draft,
-            has_only_references,
-            self.submit_guard.is_submitting(),
-            stop_pending,
-            is_local_running,
-            is_remote_running,
-            is_optimistic_local,
-            has_pending_interaction,
-            items.len(),
-        );
+        let actions = self.compute_composer_actions(None);
         ComposerQueuedMessagesState {
             is_running,
             items,
@@ -2501,9 +2678,14 @@ impl WorkbenchShell {
         let draft = self.store.draft_for(key.as_deref());
         // Even equal strings need an undo boundary when the editor changes owner.
         if restore.is_some() || snapshot.value().as_ref() != draft {
+            let sync_rows = if self.last_composer_max_rows >= 2 {
+                self.last_composer_max_rows.clamp(2, 6)
+            } else {
+                6
+            };
             self.composer_textarea.update(cx, |input, cx| {
                 if first_sync {
-                    input.set_auto_grow(2, 5, cx);
+                    input.set_auto_grow(2, sync_rows, cx);
                 }
                 input.set_value(draft.to_string(), window, cx);
                 if let Some(selection) = restore.filter(|ranges| !ranges.is_empty()) {
@@ -2983,11 +3165,11 @@ impl WorkbenchShell {
         if mention_overlay.open {
             let items = mention_overlay.projection.selectable_items();
             let selectable_len = items.len();
-            // D4: When menu is open with 0 candidates, plain Enter is consumed (no accidental submit).
-            if selectable_len == 0
-                && !shift_held
-                && !ctrl_or_alt_held
+            // D4: When menu is open, plain Enter with 0 candidates AND Ctrl/Cmd+Enter (even with
+            // candidates or 0 candidates) are consumed so unfinished `@` triggers never submit or queue.
+            if !shift_held
                 && key.eq_ignore_ascii_case("enter")
+                && (selectable_len == 0 || ctrl_or_alt_held)
             {
                 return true;
             }
@@ -3034,10 +3216,10 @@ impl WorkbenchShell {
         if slash_overlay.open {
             let items = slash_overlay.projection.selectable_items();
             let selectable_len = items.len();
-            if selectable_len == 0
-                && !shift_held
-                && !ctrl_or_alt_held
+            // D4: Consume Enter with 0 candidates AND Ctrl/Cmd+Enter while `/` menu is open.
+            if !shift_held
                 && key.eq_ignore_ascii_case("enter")
+                && (selectable_len == 0 || ctrl_or_alt_held)
             {
                 return true;
             }
@@ -3154,6 +3336,12 @@ impl WorkbenchShell {
             }
             return;
         }
+        // F1/D3: While any Composer picker popover (Model/Thinking/Mode/Harness/Plus/Tray) is open,
+        // Enter must never accidentally submit the composer draft.
+        if self.composer_menu.is_some() && !self.is_any_input_composing(cx) {
+            cx.stop_propagation();
+            return;
+        }
         if self.apply_autocomplete_key_action("enter", action.shift, action.secondary, window, cx) {
             cx.stop_propagation();
         }
@@ -3178,6 +3366,8 @@ impl WorkbenchShell {
             return;
         }
         if self.composer_menu.take().is_some() {
+            self.composer_textarea
+                .update(cx, |ta, cx| ta.focus(window, cx));
             cx.stop_propagation();
             cx.notify();
             return;
@@ -3360,6 +3550,22 @@ impl WorkbenchShell {
         if is_composing {
             return;
         }
+        // F1/D3: While any Composer picker popover is open, block Enter from submitting the draft
+        // and let Escape close the popover while restoring focus to the composer textarea.
+        if self.composer_menu.is_some() {
+            if event.keystroke.key.eq_ignore_ascii_case("escape") {
+                self.composer_menu = None;
+                self.composer_textarea
+                    .update(cx, |ta, cx| ta.focus(window, cx));
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if event.keystroke.key.eq_ignore_ascii_case("enter") {
+                cx.stop_propagation();
+                return;
+            }
+        }
         // Local Ctrl+V screenshot / image paste (`V3-14`): intercept only when clipboard holds
         // image content; ordinary text paste falls through untouched to Textarea.
         if (mods.control || mods.platform)
@@ -3409,10 +3615,9 @@ impl WorkbenchShell {
         if mention_overlay.open {
             let items = mention_overlay.projection.selectable_items();
             let selectable_len = items.len();
-            if selectable_len == 0
-                && !mods.shift
-                && !ctrl_or_alt
+            if !mods.shift
                 && event.keystroke.key.eq_ignore_ascii_case("enter")
+                && (selectable_len == 0 || ctrl_or_alt)
             {
                 cx.stop_propagation();
                 return;
@@ -3472,10 +3677,9 @@ impl WorkbenchShell {
         if overlay.open {
             let items = overlay.projection.selectable_items();
             let selectable_len = items.len();
-            if selectable_len == 0
-                && !mods.shift
-                && !ctrl_or_alt
+            if !mods.shift
                 && event.keystroke.key.eq_ignore_ascii_case("enter")
+                && (selectable_len == 0 || ctrl_or_alt)
             {
                 cx.stop_propagation();
                 return;

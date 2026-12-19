@@ -893,6 +893,7 @@ pub struct WorkbenchShell {
     reclaim_reports_seen: u64,
     memory_reports_seen: u64,
     search_input: Entity<InputState>,
+    pub(crate) library_search_input: Entity<InputState>,
     sidebar_filter_open: bool,
     sidebar_scroll_before_filter: Option<gpui::Point<gpui::Pixels>>,
     palette_input: Entity<InputState>,
@@ -1134,6 +1135,11 @@ impl WorkbenchShell {
                 .placeholder("搜索标题与聊天正文…")
                 .clean_on_escape()
         });
+        let library_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("搜索本会话文件…")
+                .clean_on_escape()
+        });
         let palette_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("搜索会话标题与正文，或输入 > 执行应用命令…")
@@ -1212,11 +1218,15 @@ impl WorkbenchShell {
             cx.observe_window_activation(window, |this, window, cx| {
                 let active = window.is_window_active();
                 this.window_is_active = active;
+                if !active {
+                    this.right_files.panel.presented_changes = None;
+                }
                 this.on_window_activation_changed(active, cx);
                 if active {
                     cx.defer(|cx| {
                         let _ = crate::theme::sync_system_reduce_motion(cx);
                     });
+                    cx.notify();
                 }
             }),
             cx.subscribe_in(&search_input, window, |this, state, event: &InputEvent, _, cx| {
@@ -1225,6 +1235,23 @@ impl WorkbenchShell {
                     this.on_search_query_changed(query, cx);
                 }
             }),
+            cx.subscribe_in(
+                &library_search_input,
+                window,
+                |this, state, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let query = state.read(cx).value().to_string();
+                        this.right_files.library.update(cx, |lib, cx| {
+                            if lib.query != query {
+                                lib.query = query;
+                                lib.visible_start = 0;
+                                cx.notify();
+                            }
+                        });
+                        cx.notify();
+                    }
+                },
+            ),
             cx.subscribe_in(&palette_input, window, |this, state, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) && this.palette.open {
                     let query = state.read(cx).value().to_string();
@@ -1301,30 +1328,42 @@ impl WorkbenchShell {
                         if is_composing {
                             return;
                         }
-                        if *secondary && !*shift {
-                            this.submit_or_steer_all_queued(window, cx);
+                        // F1/D3: Never submit/queue the composer draft while a Composer picker
+                        // popover (Model/Thinking/Mode/Harness/Plus/Tray) is open.
+                        if this.composer_menu.is_some() {
                             return;
                         }
+                        // D4: Autocomplete menus ALWAYS take precedence over both plain Enter and
+                        // Ctrl/Cmd+Enter (`secondary`), including when there are 0 candidates, so
+                        // an unfinished `@...` or `/...` trigger can never be submitted or queued.
                         if !*shift && this.is_mention_menu_open(cx) {
-                            let overlay = this.compute_mention_overlay_state(cx);
-                            if !overlay.projection.selectable_items().is_empty() {
-                                this.select_mention_menu_index(
-                                    overlay.selected_index,
-                                    window,
-                                    cx,
-                                );
+                            if !*secondary {
+                                let overlay = this.compute_mention_overlay_state(cx);
+                                if !overlay.projection.selectable_items().is_empty() {
+                                    this.select_mention_menu_index(
+                                        overlay.selected_index,
+                                        window,
+                                        cx,
+                                    );
+                                }
                             }
-                            // D4: When mention menu is open with 0 candidates, consume Enter
-                            // instead of accidentally submitting the unfinished `@...` draft.
                             return;
                         }
                         if !*shift && this.is_slash_menu_open(cx) {
-                            let overlay = this.compute_slash_overlay_state(cx);
-                            if !overlay.projection.selectable_items().is_empty() {
-                                this.select_slash_menu_index(overlay.selected_index, window, cx);
+                            if !*secondary {
+                                let overlay = this.compute_slash_overlay_state(cx);
+                                if !overlay.projection.selectable_items().is_empty() {
+                                    this.select_slash_menu_index(
+                                        overlay.selected_index,
+                                        window,
+                                        cx,
+                                    );
+                                }
                             }
-                            // D4: When slash menu is open with 0 candidates, consume Enter
-                            // instead of accidentally submitting the unfinished `/...` draft.
+                            return;
+                        }
+                        if *secondary && !*shift {
+                            this.submit_or_steer_all_queued(window, cx);
                             return;
                         }
                         let active_draft_key = this.store.active_composer_draft_key();
@@ -1709,6 +1748,7 @@ impl WorkbenchShell {
             reclaim_reports_seen: 0,
             memory_reports_seen: 0,
             search_input,
+            library_search_input,
             sidebar_filter_open: false,
             sidebar_scroll_before_filter: None,
             palette_input,
@@ -1768,7 +1808,7 @@ impl WorkbenchShell {
             mention_pinned_loaded_key: None,
             stop_pending_for: None,
             stop_pending_timeout_task: None,
-            last_composer_max_rows: 6,
+            last_composer_max_rows: 0,
             collapsed_parent_threads: BTreeSet::new(),
             collapsed_workspaces: BTreeSet::new(),
             peer_host_groups: PeerHostGroupState::new(),
@@ -1978,6 +2018,7 @@ impl WorkbenchShell {
         self.composer_textarea.read(cx).is_composing()
             || self.palette_input.read(cx).is_composing()
             || self.search_input.read(cx).is_composing()
+            || self.library_search_input.read(cx).is_composing()
             || self.workspace_path_input.read(cx).is_composing()
             || self.rename_thread_input.read(cx).is_composing()
             || self.pairing_code_input.read(cx).is_composing()

@@ -660,8 +660,10 @@ fn wo_033_optimistic_new_thread_commit_rollback_and_background_isolation() {
             .try_begin(
                 PendingSubmitKind::OptimisticNewLocal {
                     temp_thread_id: temp_id.clone(),
+                    saved_workspace_id: store.active_workspace_id.clone(),
                     saved_draft_text: draft_before.text.clone(),
                     saved_draft_references: draft_before.references.clone(),
+                    saved_draft_annotations: Vec::new(),
                     saved_draft_images: Vec::new(),
                     saved_confirmed_slash: None,
                 },
@@ -851,8 +853,10 @@ fn wo_033_optimistic_new_thread_commit_rollback_and_background_isolation() {
             .try_begin(
                 PendingSubmitKind::OptimisticNewLocal {
                     temp_thread_id: temp_fail_id.clone(),
+                    saved_workspace_id: store.active_workspace_id.clone(),
                     saved_draft_text: draft_fail.text.clone(),
                     saved_draft_references: draft_fail.references.clone(),
+                    saved_draft_annotations: Vec::new(),
                     saved_draft_images: Vec::new(),
                     saved_confirmed_slash: None,
                 },
@@ -1599,8 +1603,10 @@ fn v3_14_image_only_composer_bypass_and_optimistic_rollback_restores_images() {
             .try_begin(
                 PendingSubmitKind::OptimisticNewLocal {
                     temp_thread_id: temp_id.clone(),
+                    saved_workspace_id: store.active_workspace_id.clone(),
                     saved_draft_text: String::new(),
                     saved_draft_references: Vec::new(),
+                    saved_draft_annotations: Vec::new(),
                     saved_draft_images: vec![sample_img.clone()],
                     saved_confirmed_slash: None,
                 },
@@ -5251,7 +5257,7 @@ fn wo_005_e1_e2_e5_inspector_routing_and_honest_context_tokens() {
         TokenWindowSource, collect_mounted_context_items, compute_context_token_breakdown,
     };
     use workbench_core::layout::RightPanelTab;
-    use workbench_core::model::{ThreadSummary, TranscriptItem, WorkbenchStore};
+    use workbench_core::model::{TranscriptItem, WorkbenchStore};
 
     assert_eq!(InspectorPage::from_core_tab(RightPanelTab::Changes), InspectorPage::Changes);
     assert_eq!(InspectorPage::from_core_tab(RightPanelTab::Files), InspectorPage::Library);
@@ -5375,7 +5381,7 @@ fn wo_005_c1_c3_c5_detached_updates_tool_failures_and_annotation_reachability() 
     use crate::thread::DetachedUpdates;
     use crate::thread::annotations::{AnnotationReachability, classify_annotation_reachability};
     use workbench_core::model::{
-        DraftAnnotation, ThreadSummary, ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem,
+        DraftAnnotation, ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem,
     };
     use workbench_core::theme::ToolCategory;
 
@@ -5495,4 +5501,318 @@ fn wo_005_f2_d6_e6_palette_quickstart_and_settings_scope() {
     }
     assert_eq!(FieldSaveStatus::SessionOnly.label(), "仅本次生效");
     assert_eq!(FieldSaveStatus::Unsaved.label(), "未保存");
+}
+
+#[test]
+fn wo_005_r005_optimistic_rollback_preserves_annotations_and_isolates_workspace() {
+    use super::compose::{OptimisticRollbackPayload, apply_optimistic_rollback_scoped};
+    use super::navigation::WorkspaceEmptyDraftCache;
+    use workbench_core::model::{DraftAnnotation, WorkbenchStore};
+
+    // Case 1: User stays on optimistic temp thread in same workspace -> restores text + annotations.
+    let mut store = WorkbenchStore::with_demo_data();
+    store.active_thread_id = None;
+    let ws1 = store.active_workspace_id.clone();
+    let ann = DraftAnnotation {
+        id: "ann-keep-1".into(),
+        target_item_id: "file-preview".into(),
+        source_start: 0,
+        source_end: 4,
+        extra_ranges: Vec::new(),
+        quote: "code".into(),
+        note: "must not drop on rollback".into(),
+    };
+    let temp1 = store
+        .begin_optimistic_new_thread_with_images("hello ws1", Vec::new(), Vec::new())
+        .expect("optimistic temp thread 1");
+    let mut cache = WorkspaceEmptyDraftCache {
+        owner_workspace_id: Some(ws1.clone()),
+        stashed: BTreeMap::new(),
+    };
+    let mut slashes = BTreeMap::new();
+    let switched = apply_optimistic_rollback_scoped(
+        &mut store,
+        &mut cache,
+        &mut slashes,
+        OptimisticRollbackPayload {
+            temp_thread_id: temp1.clone(),
+            saved_workspace_id: ws1.clone(),
+            saved_draft_text: "hello ws1".into(),
+            saved_draft_references: Vec::new(),
+            saved_draft_annotations: vec![ann.clone()],
+            saved_draft_images: Vec::new(),
+            saved_confirmed_slash: None,
+        },
+    );
+    assert!(switched);
+    assert!(store.active_thread_id.is_none());
+    assert!(!store.threads.iter().any(|t| t.id == temp1));
+    assert_eq!(store.draft_for(None), "hello ws1");
+    assert_eq!(store.draft_annotations_for(None), std::slice::from_ref(&ann));
+
+    // Case 2: User already switched to workspace W2 and started typing a new draft ->
+    // rollback MUST NOT overwrite W2's active draft; instead it stashes W1's payload + annotations.
+    let ws2 = store
+        .workspaces
+        .iter()
+        .find(|w| w.id != ws1)
+        .map(|w| w.id.clone())
+        .unwrap_or_else(|| "ws-other-2".to_string());
+    let temp2 = store
+        .begin_optimistic_new_thread_with_images("from ws1", Vec::new(), Vec::new())
+        .expect("optimistic temp thread 2");
+    store.active_workspace_id = ws2.clone();
+    store.active_thread_id = None;
+    cache.owner_workspace_id = Some(ws2.clone());
+    store.set_draft_text(None, "fresh draft in ws2".into());
+
+    let switched2 = apply_optimistic_rollback_scoped(
+        &mut store,
+        &mut cache,
+        &mut slashes,
+        OptimisticRollbackPayload {
+            temp_thread_id: temp2.clone(),
+            saved_workspace_id: ws1.clone(),
+            saved_draft_text: "from ws1".into(),
+            saved_draft_references: Vec::new(),
+            saved_draft_annotations: vec![ann.clone()],
+            saved_draft_images: Vec::new(),
+            saved_confirmed_slash: None,
+        },
+    );
+    assert!(!switched2);
+    assert!(!store.threads.iter().any(|t| t.id == temp2));
+    assert_eq!(store.draft_for(None), "fresh draft in ws2");
+    assert!(store.draft_annotations_for(None).is_empty());
+    let stashed_w1 = cache
+        .stashed
+        .get(&ws1)
+        .expect("failed ws1 draft must be stashed under ws1");
+    assert_eq!(stashed_w1.payload.text, "from ws1");
+    assert_eq!(stashed_w1.payload.annotations, vec![ann]);
+}
+
+#[test]
+fn wo_005_r005_d1_needs_attention_stop_and_send_or_queue_action_gate() {
+    use crate::composer::{ComposerPrimaryAction, resolve_composer_actions};
+
+    // NeedsAttention (with pending interaction) keeps BOTH GoPending AND can_stop = true.
+    let pending_stoppable = resolve_composer_actions(
+        false, false, false, false, false, true, false, false, false, true, false, false, true, 0,
+    );
+    assert_eq!(pending_stoppable.primary, ComposerPrimaryAction::GoPending);
+    assert!(pending_stoppable.can_stop);
+    assert!(!pending_stoppable.can_send_or_queue);
+
+    // Stopping pending blocks queueing/sending.
+    let stopping = resolve_composer_actions(
+        false, false, false, false, false, true, false, false, true, true, false, false, false, 0,
+    );
+    assert_eq!(stopping.primary, ComposerPrimaryAction::Stopping);
+    assert!(!stopping.can_send_or_queue);
+    assert!(stopping.stop_pending);
+
+    // Remote disconnected blocks queueing/sending.
+    let disconnected = resolve_composer_actions(
+        false, true, true, false, false, true, false, false, false, false, true, false, false, 0,
+    );
+    assert_eq!(disconnected.primary, ComposerPrimaryAction::Blocked);
+    assert!(!disconnected.can_send_or_queue);
+
+    // Source wiring: `send_or_queue` delegates to `compute_composer_actions`, and `composer/mod.rs`
+    // does NOT hide GoPending when `show_stop` is true.
+    let compose_src = include_str!("compose.rs");
+    let send_fn = compose_src
+        .split("fn send_or_queue(")
+        .nth(1)
+        .and_then(|s| s.split("pub(super) fn active_queue_key(").next())
+        .expect("send_or_queue body");
+    assert!(send_fn.contains("self.compute_composer_actions(Some(&textarea_text))"));
+    assert!(send_fn.contains("if !actions.can_send_or_queue"));
+    assert!(compose_src.contains("matches!(t.state, ThreadRunState::NeedsAttention)"));
+
+    let composer_src = include_str!("../composer/mod.rs");
+    assert!(composer_src.contains(".when(show_go_pending, |bar|"));
+    assert!(!composer_src.contains(".when(show_go_pending && !show_stop"));
+}
+
+#[test]
+fn wo_005_r005_p0_enter_guards_f6_bindings_e2_no_sync_bypass_d2_shared_geometry() {
+    use crate::composer::{compute_composer_geometry, estimate_composer_tray_height};
+
+    // P0-1 & P0-5: PressEnter checks composer_menu and mention/slash BEFORE secondary Ctrl+Enter.
+    let mod_src = include_str!("mod.rs");
+    let press_enter_block = mod_src
+        .split("InputEvent::PressEnter { secondary, shift } =>")
+        .nth(1)
+        .and_then(|s| s.split("InputEvent::Focus | InputEvent::Blur").next())
+        .expect("PressEnter block");
+    let menu_pos = press_enter_block
+        .find("this.composer_menu.is_some()")
+        .expect("composer_menu guard");
+    let mention_pos = press_enter_block
+        .find("this.is_mention_menu_open(cx)")
+        .expect("mention guard");
+    let slash_pos = press_enter_block
+        .find("this.is_slash_menu_open(cx)")
+        .expect("slash guard");
+    let secondary_pos = press_enter_block
+        .find("if *secondary && !*shift")
+        .expect("secondary submit");
+    assert!(menu_pos < secondary_pos);
+    assert!(mention_pos < secondary_pos);
+    assert!(slash_pos < secondary_pos);
+
+    // P0-2: Real FocusHandle bindings for F6 landmarks.
+    let view_src = include_str!("view.rs");
+    assert!(view_src.contains("&self.focus_rings.handle(\"btn-collapse-sidebar\", cx)"));
+    assert!(view_src.contains("fn sidebar_region_focus_handle("));
+    let right_src = include_str!("../right_panel/mod.rs");
+    assert!(right_src.contains("btn-inspector-subpage-back"));
+    assert!(right_src.contains("with_neutral_focus("));
+    let sidebar_src = include_str!("../sidebar/mod.rs");
+    assert!(sidebar_src.contains("&focus.handle(\"rail-new\", cx)"));
+
+    // P0-6: No synchronous `clear_active_unread_changes_if_viewing` bypasses in events/nav/toggle.
+    let events_src = include_str!("events.rs");
+    let nav_src = include_str!("navigation.rs");
+    assert!(!events_src.contains("clear_active_unread_changes_if_viewing"));
+    assert!(!nav_src.contains("clear_active_unread_changes_if_viewing"));
+    let toggle_rp = view_src
+        .split("pub fn toggle_right_panel(")
+        .nth(1)
+        .and_then(|s| s.split("pub fn toggle_workspace_quick_menu(").next())
+        .expect("toggle_right_panel");
+    assert!(!toggle_rp.contains("clear_active_unread_changes_if_viewing"));
+
+    // P0-7: Shared ComposerGeometry shrinks max_rows when tray/shelf height grows.
+    let tray_small = estimate_composer_tray_height(false, 0, 0, false, false);
+    let tray_large = estimate_composer_tray_height(true, 3, 2, true, false);
+    assert!(tray_large > tray_small);
+    let g_small = compute_composer_geometry(420.0, 24.0, 64.0, tray_small, false);
+    let g_large = compute_composer_geometry(420.0, 24.0, 64.0, tray_large, false);
+    assert!(g_large.max_rows <= g_small.max_rows);
+    assert!(mod_src.contains("last_composer_max_rows: 0"));
+    assert!(view_src.contains("ComposerGeometryState(shared_composer_geom)"));
+}
+
+#[test]
+fn wo_005_r005_c1_detached_scroll_never_hijacked_by_non_user_or_remote() {
+    use crate::thread::DetachedUpdates;
+    use workbench_core::model::{ScrollAnchorState, ScrollCommand};
+
+    let mut anchor = ScrollAnchorState::Detached {
+        anchor_item_id: "msg-anchor".into(),
+        offset_px: 24.0,
+    };
+    let mut updates = DetachedUpdates::default();
+    assert!(anchor.show_jump_to_bottom());
+
+    // Assistant / background / queued / remote item appends MUST NOT reset Detached anchor.
+    assert_eq!(anchor.on_tail_appended(), ScrollCommand::KeepAnchored);
+    assert!(anchor.show_jump_to_bottom());
+    updates.record_message_appended("msg-bg-1");
+    assert_eq!(updates.format_jump_label(false), "1 条新消息");
+
+    assert_eq!(anchor.on_tail_appended(), ScrollCommand::KeepAnchored);
+    updates.record_message_appended("msg-bg-2");
+    assert_eq!(updates.format_jump_label(false), "2 条新消息");
+
+    // Remote resync while detached degrades cleanly to unreliable label without yanking scroll.
+    let mut remote_updates = DetachedUpdates::default();
+    remote_updates.record_tail_changed(true);
+    assert!(anchor.show_jump_to_bottom());
+    assert_eq!(remote_updates.format_jump_label(false), "有更新");
+
+    // Explicit jump_to_bottom clears detached state and count.
+    let _ = anchor.jump_to_bottom();
+    updates.clear();
+    assert!(!anchor.show_jump_to_bottom());
+
+    // Source wiring: TranscriptItemAppended, background PromptSubmitted, and RemoteThreadUpdated/Resynced
+    // use anchor-respecting paths and NEVER unconditionally call `on_user_message_appended`.
+    let events_src = include_str!("events.rs");
+    let appended_arm = events_src
+        .split("CoreEvent::TranscriptItemAppended")
+        .nth(1)
+        .and_then(|s| s.split("CoreEvent::PayloadBlobStored").next())
+        .expect("TranscriptItemAppended arm");
+    assert!(appended_arm.contains("on_tail_item_appended_respecting_anchor"));
+    assert!(!appended_arm.contains("on_user_message_appended"));
+
+    let remote_arm = events_src
+        .split("CoreEvent::RemoteThreadUpdated")
+        .nth(1)
+        .and_then(|s| s.split("CoreEvent::RemoteThreadClosed").next())
+        .expect("RemoteThreadUpdated/Resynced arms");
+    assert!(remote_arm.contains("record_detached_message_appended"));
+    assert!(remote_arm.contains("record_detached_tail_changed(true)"));
+}
+
+#[test]
+fn wo_005_r005_p1_wiring_e4_c5_e6_f3_d5_d6() {
+    use crate::theme::{ThemePreferenceState, apply_theme_preference_update};
+    use workbench_core::theme::ThemeMode;
+
+    // E6: Theme write failure propagates error into `ThemePreferenceState::last_persist_error`
+    // and clears once a valid writable path succeeds.
+    let unique = format!(
+        "wo005-r005-theme-err-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let temp_dir = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+    // Pointing persistence_path at an existing directory forces a deterministic write Err.
+    let mut state = ThemePreferenceState {
+        mode: ThemeMode::Dark,
+        persistence_path: Some(temp_dir.clone()),
+        last_persisted: None,
+        last_persist_error: None,
+    };
+    apply_theme_preference_update(&mut state, ThemeMode::Light, true);
+    assert!(
+        state.last_persist_error.is_some(),
+        "writing theme to a directory path must populate last_persist_error"
+    );
+
+    // Pointing to a valid file path clears the error and persists.
+    state.persistence_path = Some(temp_dir.join("theme-preference.txt"));
+    apply_theme_preference_update(&mut state, ThemeMode::Light, true);
+    assert!(state.last_persist_error.is_none());
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    // E4: Remote zero-local-read guard precedes attachment thumbnail queue & search/scroll wired.
+    let files_src = include_str!("../right_panel/files.rs");
+    let remote_guard_pos = files_src
+        .find("if !props.is_remote {")
+        .expect("outer remote guard");
+    let att_queue_pos = files_src
+        .find("to_load_attachments.push")
+        .expect("attachment queue");
+    assert!(remote_guard_pos < att_queue_pos);
+    assert!(files_src.contains("library-search-box"));
+    assert!(files_src.contains(".track_scroll(&scroll_handle)"));
+
+    // C5: Diff annotation UI calls edit_diff / finish_diff / rebind_diff / remove_diff.
+    let right_src = include_str!("../right_panel/mod.rs");
+    assert!(right_src.contains("this.edit_diff("));
+    assert!(right_src.contains("this.finish_diff(true"));
+    assert!(right_src.contains("this.finish_diff(false"));
+    assert!(right_src.contains("this.rebind_diff("));
+    assert!(right_src.contains("this.remove_diff("));
+
+    // D5: Expanded image tray opens Lightbox preview.
+    let composer_src = include_str!("../composer/mod.rs");
+    assert!(composer_src.contains("this.preview_draft_image("));
+
+    // F3: Submit failure writes contextual_error.
+    let events_src = include_str!("events.rs");
+    assert!(events_src.contains("self.set_submit_contextual_error("));
+
+    // D6: Empty state passes real `has_core_error` instead of hardcoded `false`.
+    let thread_src = include_str!("../thread/mod.rs");
+    assert!(thread_src.contains("derive_quick_start_mode(\n                        !store.workspaces.is_empty(),\n                        has_any_draft,\n                        has_core_error,"));
 }

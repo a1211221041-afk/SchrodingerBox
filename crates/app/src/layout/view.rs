@@ -383,6 +383,7 @@ impl WorkbenchShell {
             || self.annotation_popover.is_some()
     }
 
+    #[allow(dead_code)]
     pub(super) fn is_viewing_changes_tab(&self, viewport_width: Option<f32>) -> bool {
         let right_visible = match viewport_width {
             Some(vw) => self.layout.metrics(vw, 900.0).right_panel_visible,
@@ -394,6 +395,7 @@ impl WorkbenchShell {
             && !self.has_blocking_modal_overlay()
     }
 
+    #[allow(dead_code)]
     pub(super) fn clear_active_unread_changes_if_viewing(&mut self, viewport_width: Option<f32>) {
         if self.store.active_remote_thread.is_some()
             || !self.window_is_active
@@ -409,6 +411,7 @@ impl WorkbenchShell {
         }
     }
 
+    #[allow(dead_code)]
     pub(super) fn clear_active_unread_changes_if_viewing_in_window(&mut self, window: &Window) {
         if self.store.active_remote_thread.is_some() || !window.is_window_active() {
             return;
@@ -449,7 +452,9 @@ impl WorkbenchShell {
         self.initial_panel_pending = false;
         self.layout.toggle_right_panel(vw);
         self.last_right_panel_visible = self.layout.metrics(vw, 900.0).right_panel_visible;
-        self.clear_active_unread_changes_if_viewing_in_window(window);
+        if !self.last_right_panel_visible {
+            self.right_files.panel.presented_changes = None;
+        }
         cx.notify();
     }
 
@@ -561,8 +566,32 @@ impl WorkbenchShell {
         cx.notify();
     }
 
+    fn sidebar_region_focus_handle(
+        &mut self,
+        is_rail: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::FocusHandle {
+        if !is_rail
+            && (self.sidebar_filter_open || !self.store.filter.search_query.trim().is_empty())
+        {
+            self.search_input.read(cx).focus_handle(cx)
+        } else if is_rail {
+            self.focus_rings.handle("rail-new", cx)
+        } else {
+            self.focus_rings.handle("btn-new-thread", cx)
+        }
+    }
+
+    fn right_panel_region_focus_handle(&mut self, cx: &mut Context<Self>) -> gpui::FocusHandle {
+        if self.inspector_page.is_permanent() {
+            self.focus_rings.handle("btn-right-v7-tab-0", cx)
+        } else {
+            self.focus_rings.handle("btn-inspector-subpage-back", cx)
+        }
+    }
+
     /// Cycles keyboard focus across visible shell landmarks (`005` / F1: `F6` / `Shift+F6`).
-    /// Topbar -> Sidebar -> Transcript -> Composer -> Visible Right Inspector.
+    /// Topbar -> Visible Sidebar -> Transcript -> Composer -> Visible Right Inspector.
     pub(super) fn cycle_shell_region_focus(
         &mut self,
         reverse: bool,
@@ -573,13 +602,14 @@ impl WorkbenchShell {
         let vh = f32::from(window.viewport_size().height);
         let frame = shell_metrics(&self.layout, vw, vh);
 
-        // If a drawer overlay is open, keep region focus inside that drawer.
+        // If a drawer overlay is open, keep region focus inside that drawer on an actually rendered control.
         if self.tree_overlay || frame.sidebar_is_drawer {
-            self.search_input.read(cx).focus_handle(cx).focus(window, cx);
+            let fh = self.sidebar_region_focus_handle(false, cx);
+            fh.focus(window, cx);
             return;
         }
         if frame.right_panel_is_drawer {
-            let fh = self.focus_rings.handle("btn-right-v7-tab-0", cx);
+            let fh = self.right_panel_region_focus_handle(cx);
             fh.focus(window, cx);
             return;
         }
@@ -587,17 +617,13 @@ impl WorkbenchShell {
         let mut handles: Vec<gpui::FocusHandle> = Vec::with_capacity(5);
         handles.push(self.focus_rings.handle("btn-collapse-sidebar", cx));
         if frame.sidebar_visible {
-            handles.push(self.search_input.read(cx).focus_handle(cx));
+            let is_rail = (frame.sidebar_width - RAIL_WIDTH).abs() < 1.0;
+            handles.push(self.sidebar_region_focus_handle(is_rail, cx));
         }
         handles.push(self.transcript.focus_handle.clone());
         handles.push(self.composer_textarea.read(cx).focus_handle(cx));
         if frame.right_panel_visible {
-            let right_fh = if self.inspector_page.is_permanent() {
-                self.focus_rings.handle("btn-right-v7-tab-0", cx)
-            } else {
-                self.focus_rings.handle("btn-inspector-subpage-back", cx)
-            };
-            handles.push(right_fh);
+            handles.push(self.right_panel_region_focus_handle(cx));
         }
         if handles.is_empty() {
             return;
@@ -631,6 +657,11 @@ impl WorkbenchShell {
 
     fn is_any_text_input_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
         self.search_input.read(cx).focus_handle(cx).is_focused(window)
+            || self
+                .library_search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
             || self
                 .workspace_path_input
                 .read(cx)
@@ -1434,7 +1465,7 @@ impl WorkbenchShell {
                         ),
                 )
             })
-            .child(
+            .child(crate::theme::with_neutral_focus(
                 div()
                     .id("btn-collapse-sidebar")
                     .w(px(28.))
@@ -1457,7 +1488,9 @@ impl WorkbenchShell {
                             .path(),
                         ),
                     ),
-            )
+                &self.focus_rings.handle("btn-collapse-sidebar", cx),
+                theme,
+            ))
             .child(
                 div()
                     .min_w(px(0.))
@@ -2887,7 +2920,10 @@ impl Render for WorkbenchShell {
         cx.set_global(crate::composer::slash::ConfirmedSlashCommandState {
             active: self.active_confirmed_slash_command().cloned(),
         });
-        cx.set_global(self.build_composer_queued_messages_state());
+        let queue_state = self.build_composer_queued_messages_state();
+        let queue_has_plan = queue_state.execution_plan.is_some();
+        let queue_item_count = queue_state.items.len();
+        cx.set_global(queue_state);
         self.sync_composer_placeholder(window, cx);
         let active_draft_key = self.store.active_composer_draft_key();
         // Sync persistent annotation & search jump range highlights for the active thread and
@@ -3061,16 +3097,37 @@ impl Render for WorkbenchShell {
         let jump_to_bottom_label = self
             .transcript
             .jump_to_bottom_label(self.is_active_thread_running_for_queue());
-        // D2: sync TextareaState auto_grow rows with unified ComposerGeometry only when
-        // max_rows changes and not IME composing (prevents layout feedback loops).
-        let desired_composer_max_rows = crate::composer::compute_composer_geometry(
+        // D2: Compute a single shared ComposerGeometry incorporating actual dock shelf / tray chip
+        // height, publish it for `render_composer_card`, and sync `TextareaState::set_auto_grow`
+        // whenever `max_rows` changes (and not IME composing).
+        let active_draft_refs_count = self
+            .store
+            .draft_references_for(active_draft_key_for_send.as_deref())
+            .len();
+        let active_draft_anns_count = self
+            .store
+            .draft_annotations_for(active_draft_key_for_send.as_deref())
+            .len();
+        let has_tray_chips = has_draft_images
+            || active_draft_refs_count > 0
+            || has_confirmed_slash
+            || (is_empty_state && active_draft_anns_count > 0);
+        let actual_tray_h = crate::composer::estimate_composer_tray_height(
+            queue_has_plan,
+            queue_item_count,
+            active_draft_anns_count,
+            has_tray_chips,
+            is_empty_state,
+        );
+        let shared_composer_geom = crate::composer::compute_composer_geometry(
             vh - 96.0,
             (theme.typo.ui_size * 1.5).max(24.0),
             64.0,
-            0.0,
+            actual_tray_h,
             is_empty_state,
-        )
-        .max_rows;
+        );
+        cx.set_global(crate::composer::ComposerGeometryState(shared_composer_geom));
+        let desired_composer_max_rows = shared_composer_geom.max_rows;
         if desired_composer_max_rows != self.last_composer_max_rows && !is_composing {
             let anchor_before = self
                 .store
@@ -3256,6 +3313,7 @@ impl Render for WorkbenchShell {
                     agy_background_expanded,
                     has_blocking_overlay,
                     files: right_files,
+                    library_search_input: &self.library_search_input,
                     copied_key: copied_feedback_key.as_deref(),
                     focus_rings,
                     shell: weak_shell.clone(),

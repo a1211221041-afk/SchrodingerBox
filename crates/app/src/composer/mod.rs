@@ -380,6 +380,48 @@ impl ComposerGeometry {
     }
 }
 
+impl Default for ComposerGeometry {
+    fn default() -> Self {
+        compute_composer_geometry(804.0, 24.0, 64.0, 0.0, false)
+    }
+}
+
+/// Shared per-frame `ComposerGeometry` published by `WorkbenchShell::render` so
+/// `TextareaState::set_auto_grow` and `render_composer_card`'s outer min/max height
+/// stay 100% locked to the exact same calculation (`005` / D2).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ComposerGeometryState(pub ComposerGeometry);
+
+impl Global for ComposerGeometryState {}
+
+/// Estimates the vertical height (DIP) currently consumed by the dock shelf (execution plan,
+/// queued rows, inline annotations) and composer tray chips so `ComposerGeometry` reserves
+/// the real height consistently across both `TextareaState` and outer layout (`005` / D2).
+pub fn estimate_composer_tray_height(
+    has_execution_plan: bool,
+    queued_count: usize,
+    annotation_count: usize,
+    has_tray_chips: bool,
+    is_empty: bool,
+) -> f32 {
+    let mut h = 0.0_f32;
+    if !is_empty {
+        if has_execution_plan {
+            h += 38.0;
+        }
+        if queued_count > 0 {
+            h += (queued_count.min(3) as f32) * 32.0 + 12.0;
+        }
+        if annotation_count > 0 {
+            h += 36.0;
+        }
+    }
+    if has_tray_chips {
+        h += 32.0;
+    }
+    h
+}
+
 pub fn compute_composer_geometry(
     available_h: f32,
     ui_line_h: f32,
@@ -1614,20 +1656,25 @@ pub fn render_composer_card(
                         )
                         .child({
                             let paste_shell = cx.weak_entity();
-                            let actual_tray_h = if has_dock_shelf {
-                                44.0
-                            } else if has_tray_chips {
-                                32.0
-                            } else {
-                                0.0
-                            };
-                            let geom = compute_composer_geometry(
-                                popover_viewport.viewport_height - 96.0,
-                                (theme.typo.ui_size * 1.5).max(24.0),
-                                64.0,
-                                actual_tray_h,
+                            let actual_tray_h = estimate_composer_tray_height(
+                                execution_plan.is_some(),
+                                queue_state.items.len(),
+                                props.annotations.len(),
+                                has_tray_chips,
                                 is_empty_placement,
                             );
+                            let geom = cx
+                                .try_global::<ComposerGeometryState>()
+                                .map(|s| s.0)
+                                .unwrap_or_else(|| {
+                                    compute_composer_geometry(
+                                        popover_viewport.viewport_height - 96.0,
+                                        (theme.typo.ui_size * 1.5).max(24.0),
+                                        64.0,
+                                        actual_tray_h,
+                                        is_empty_placement,
+                                    )
+                                });
                             div()
                                 .w_full()
                                 .text_size(px(theme.typo.ui_size))
@@ -1886,7 +1933,7 @@ pub fn render_composer_card(
                                                 Tooltip::new("加入排队 (Enter)").build(window, cx)
                                             })
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.submit_or_steer_all_queued(window, cx);
+                                                this.submit_composer(window, cx);
                                             }))
                                             .child(
                                                 svg()
@@ -1896,7 +1943,7 @@ pub fn render_composer_card(
                                             ),
                                     )
                                 })
-                                .when(show_go_pending && !show_stop, |bar| {
+                                .when(show_go_pending, |bar| {
                                     bar.child(
                                         div()
                                             .id("btn-composer-go-pending")
@@ -2839,6 +2886,7 @@ fn render_image_chips_slot(
                 .gap(px(8.))
                 .children(images.iter().enumerate().map(|(idx, att)| {
                     let remove_id = att.id.clone();
+                    let preview_att = att.clone();
                     let thumb = thumbnails.get(&att.sha256).cloned();
                     let name = att.display_name();
                     let meta_label =
@@ -2858,47 +2906,64 @@ fn render_image_chips_slot(
                         .gap(px(8.))
                         .child(
                             div()
-                                .w(px(44.))
-                                .h(px(44.))
-                                .rounded(theme.r_chip)
-                                .bg(theme.raised)
-                                .border_1()
-                                .border_color(theme.line)
-                                .overflow_hidden()
-                                .flex_shrink_0()
+                                .id(SharedString::from(format!("composer-img-preview-{idx}")))
                                 .flex()
+                                .flex_row()
                                 .items_center()
-                                .justify_center()
-                                .when_some(thumb, |box_el, thumb_img| {
-                                    box_el.child(
-                                        img(thumb_img)
-                                            .w(px(44.))
-                                            .h(px(44.))
-                                            .object_fit(ObjectFit::Cover),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .max_w(px(148.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
+                                .gap(px(8.))
+                                .rounded(theme.r_chip)
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("点击预览大图").build(window, cx)
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.preview_draft_image(preview_att.clone(), window, cx);
+                                }))
                                 .child(
                                     div()
-                                        .text_size(px(theme.typo.caption_size))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme.text)
-                                        .truncate()
-                                        .child(name),
+                                        .w(px(44.))
+                                        .h(px(44.))
+                                        .rounded(theme.r_chip)
+                                        .bg(theme.raised)
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .overflow_hidden()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when_some(thumb, |box_el, thumb_img| {
+                                            box_el.child(
+                                                img(thumb_img)
+                                                    .w(px(44.))
+                                                    .h(px(44.))
+                                                    .object_fit(ObjectFit::Cover),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()
-                                        .font_features(theme.tabular_nums())
-                                        .text_size(px(theme.typo.caption_size))
-                                        .text_color(theme.text_faint)
-                                        .truncate()
-                                        .child(meta_label),
+                                        .max_w(px(148.))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(px(theme.typo.caption_size))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.text)
+                                                .truncate()
+                                                .child(name),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_features(theme.tabular_nums())
+                                                .text_size(px(theme.typo.caption_size))
+                                                .text_color(theme.text_faint)
+                                                .truncate()
+                                                .child(meta_label),
+                                        ),
                                 ),
                         )
                         .child(
@@ -2915,6 +2980,7 @@ fn render_image_chips_slot(
                                 .justify_center()
                                 .flex_shrink_0()
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
                                     this.remove_draft_image(remove_id.clone(), cx);
                                 }))
                                 .child(

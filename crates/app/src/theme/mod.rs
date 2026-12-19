@@ -1456,7 +1456,8 @@ impl GpuiTheme {
 pub struct ThemePreferenceState {
     pub mode: ThemeMode,
     pub persistence_path: Option<PathBuf>,
-    last_persisted: Option<ThemeMode>,
+    pub(crate) last_persisted: Option<ThemeMode>,
+    pub last_persist_error: Option<String>,
 }
 
 impl Global for ThemePreferenceState {}
@@ -1633,6 +1634,7 @@ pub fn init_theme_preference(
         mode: initial_mode,
         persistence_path,
         last_persisted: loaded.or(Some(initial_mode)),
+        last_persist_error: None,
     });
     cx.set_global(UiPreferencesState {
         prefs: ui_prefs,
@@ -1649,6 +1651,64 @@ pub fn ui_preferences_persist_status(cx: &App) -> (bool, Option<String>) {
     cx.try_global::<UiPreferencesState>()
         .map(|s| (s.persistence_path.is_some(), s.last_persist_error.clone()))
         .unwrap_or((false, None))
+}
+
+/// Returns combined `(has_any_persistence_path, combined_error)` covering BOTH theme mode
+/// persistence (`theme-preference.txt`) and UI preferences (`ui-preferences.json`) (`005` / E6).
+pub fn combined_preferences_persist_status(cx: &App) -> (bool, Option<String>) {
+    let (has_ui, ui_err) = ui_preferences_persist_status(cx);
+    let (has_theme, theme_err) = cx
+        .try_global::<ThemePreferenceState>()
+        .map(|s| (s.persistence_path.is_some(), s.last_persist_error.clone()))
+        .unwrap_or((false, None));
+    let combined_err = match (theme_err, ui_err) {
+        (Some(t), Some(u)) => Some(format!("{t}；{u}")),
+        (Some(t), None) => Some(t),
+        (None, Some(u)) => Some(u),
+        (None, None) => None,
+    };
+    (has_ui || has_theme, combined_err)
+}
+
+/// Retries persisting current theme mode to disk and updates `ThemePreferenceState::last_persist_error` (`005` / E6).
+pub fn retry_persist_theme_preference(cx: &mut App) -> Result<(), String> {
+    let Some((path, mode)) = cx
+        .try_global::<ThemePreferenceState>()
+        .and_then(|s| s.persistence_path.clone().map(|p| (p, s.mode)))
+    else {
+        return Ok(());
+    };
+    match persist_theme_mode_to_path(&path, mode) {
+        Ok(()) => {
+            if cx.has_global::<ThemePreferenceState>() {
+                let st = cx.global_mut::<ThemePreferenceState>();
+                st.last_persisted = Some(mode);
+                st.last_persist_error = None;
+            }
+            rebuild_theme_and_refresh_windows(cx);
+            Ok(())
+        }
+        Err(err) => {
+            let msg = format!("写入主题偏好失败：{err}");
+            if cx.has_global::<ThemePreferenceState>() {
+                cx.global_mut::<ThemePreferenceState>().last_persist_error = Some(msg.clone());
+            }
+            rebuild_theme_and_refresh_windows(cx);
+            Err(msg)
+        }
+    }
+}
+
+/// Retries persisting both failed theme mode and UI preferences to disk (`005` / E6).
+pub fn retry_all_preferences_persistence(cx: &mut App) -> Result<(), String> {
+    let theme_res = retry_persist_theme_preference(cx);
+    let ui_res = retry_persist_ui_preferences(cx);
+    match (theme_res, ui_res) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(t), Err(u)) => Err(format!("{t}；{u}")),
+        (Err(t), Ok(())) => Err(t),
+        (Ok(()), Err(u)) => Err(u),
+    }
 }
 
 /// Retries persisting current UI preferences to disk and updates `last_persist_error` (`005` / E6).
@@ -1977,11 +2037,18 @@ pub(crate) fn apply_theme_preference_update(
 ) {
     state.mode = mode;
     if persist
-        && state.last_persisted != Some(mode)
+        && (state.last_persisted != Some(mode) || state.last_persist_error.is_some())
         && let Some(path) = state.persistence_path.clone()
-        && persist_theme_mode_to_path(&path, mode).is_ok()
     {
-        state.last_persisted = Some(mode);
+        match persist_theme_mode_to_path(&path, mode) {
+            Ok(()) => {
+                state.last_persisted = Some(mode);
+                state.last_persist_error = None;
+            }
+            Err(err) => {
+                state.last_persist_error = Some(format!("写入主题偏好失败：{err}"));
+            }
+        }
     }
 }
 
@@ -1991,6 +2058,7 @@ fn sync_shared_theme_preference(mode: ThemeMode, persist: bool, cx: &mut App) {
             mode,
             persistence_path: None,
             last_persisted: None,
+            last_persist_error: None,
         });
         return;
     }
@@ -2525,6 +2593,7 @@ mod tests {
             mode: ThemeMode::Light,
             persistence_path: Some(pref_path.clone()),
             last_persisted: load_persisted_theme_mode(Some(&pref_path)),
+            last_persist_error: None,
         };
 
         // Simulating `--theme light` at startup (`persist = false`): in-memory mode becomes Light,

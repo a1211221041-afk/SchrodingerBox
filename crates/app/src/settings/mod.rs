@@ -2370,11 +2370,11 @@ impl Render for SettingsWindow {
             this.dismiss_toast(cx);
         });
         let on_retry_persist = cx.listener(|this, _, _, cx| {
-            match crate::theme::retry_persist_ui_preferences(cx) {
+            match crate::theme::retry_all_preferences_persistence(cx) {
                 Ok(()) => {
                     this.show_toast(
                         crate::theme::ToastTone::Success,
-                        "偏好已保存到磁盘",
+                        "偏好与主题已保存到磁盘",
                         cx,
                     );
                 }
@@ -2389,7 +2389,8 @@ impl Render for SettingsWindow {
             &theme,
             window,
         );
-        let (has_pref_persist, pref_persist_error) = crate::theme::ui_preferences_persist_status(cx);
+        let (has_pref_persist, pref_persist_error) =
+            crate::theme::combined_preferences_persist_status(cx);
         let page_content = pages::render_active_page(active_section, &theme, self, window, cx);
 
         div()

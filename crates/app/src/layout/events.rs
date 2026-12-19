@@ -207,11 +207,6 @@ impl WorkbenchShell {
                 self.mention_pinned_loaded_key = None;
                 self.reset_transcript_for_thread_switch(None, window, cx);
                 self.ensure_question_inputs_for_active_thread(window, cx);
-                if window.is_window_active() && self.store.active_remote_thread.is_none() {
-                    self.clear_active_unread_changes_if_viewing(Some(f32::from(
-                        window.viewport_size().width,
-                    )));
-                }
                 self.sync_composer_from_store_draft(window, cx);
                 true
             }
@@ -231,11 +226,6 @@ impl WorkbenchShell {
                 self.reset_transcript_for_thread_switch(focused_id.as_deref(), window, cx);
                 let _ = self.reveal_active_search_jump_target(cx);
                 self.ensure_question_inputs_for_active_thread(window, cx);
-                if window.is_window_active() && self.store.active_remote_thread.is_none() {
-                    self.clear_active_unread_changes_if_viewing(Some(f32::from(
-                        window.viewport_size().width,
-                    )));
-                }
                 self.sync_composer_from_store_draft(window, cx);
                 self.restore_reading_position(&selected_tid, cx);
                 self.request_thread_prompt_anchors(&selected_tid);
@@ -501,17 +491,28 @@ impl WorkbenchShell {
                 }
 
                 if origin.is_user() {
+                    self.contextual_error = None;
                     let is_active_target = outcome.switched_active_thread
                         || self.store.active_thread_id.as_deref()
                             == Some(target_thread_id.as_str());
+                    let is_queued_origin = super::compose::is_queued_submit_origin(&origin);
                     if outcome.switched_active_thread {
                         self.reset_transcript_for_thread_switch(None, window, cx);
                         crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
                     } else if is_active_target && let Some(idx) = outcome.appended_index {
-                        self.transcript.on_user_message_appended(idx);
+                        if is_queued_origin {
+                            let item_id = self
+                                .store
+                                .active_thread()
+                                .and_then(|t| t.transcript.get(idx))
+                                .map(|it| it.id().to_string());
+                            self.transcript
+                                .on_tail_item_appended_respecting_anchor(item_id.as_deref(), false);
+                        } else {
+                            self.transcript.on_user_message_appended(idx);
+                        }
                     }
                     self.layout.set_sidebar_nav(self.store.nav_tab);
-                    let is_queued_origin = super::compose::is_queued_submit_origin(&origin);
                     if !is_queued_origin && outcome.cleared_matching_draft {
                         self.confirmed_slash_commands
                             .remove(&Some(target_thread_id.clone()));
@@ -533,8 +534,15 @@ impl WorkbenchShell {
                     && let Some(idx) = outcome.appended_index
                 {
                     // Background origin (Delegation / WatchWake): NEVER switch active thread,
-                    // NEVER reset transcript, NEVER touch composer_textarea or user drafts.
-                    self.transcript.on_user_message_appended(idx);
+                    // NEVER reset transcript, NEVER touch composer_textarea, and NEVER hijack
+                    // a detached reader back to bottom (`005` / C1).
+                    let item_id = self
+                        .store
+                        .active_thread()
+                        .and_then(|t| t.transcript.get(idx))
+                        .map(|it| it.id().to_string());
+                    self.transcript
+                        .on_tail_item_appended_respecting_anchor(item_id.as_deref(), false);
                 }
                 if is_real_user_prompt
                     && self.store.active_thread_id.as_deref() == Some(target_thread_id.as_str())
@@ -665,15 +673,12 @@ impl WorkbenchShell {
                 if let Some(thread) = self.store.threads.iter_mut().find(|t| t.id == thread_id) {
                     thread.total_transcript_items = thread.total_transcript_items.saturating_add(1);
                     if thread.transcript_loaded {
-                        let new_idx = thread.transcript.len();
                         thread.transcript.push(item.item);
                         if is_active {
-                            if let Some(ref mid) = appended_msg_id {
-                                self.transcript.record_detached_message_appended(mid);
-                            } else {
-                                self.transcript.record_detached_tail_changed(false);
-                            }
-                            self.transcript.on_user_message_appended(new_idx);
+                            self.transcript.on_tail_item_appended_respecting_anchor(
+                                appended_msg_id.as_deref(),
+                                false,
+                            );
                         }
                     }
                 }
@@ -1144,10 +1149,31 @@ impl WorkbenchShell {
                         | RemoteThreadViewUpdate::TranscriptItemAppended { .. }
                         | RemoteThreadViewUpdate::TranscriptItemUpserted { .. }
                 );
+                let remote_detached_event = match &update {
+                    RemoteThreadViewUpdate::TranscriptItemAppended { item }
+                    | RemoteThreadViewUpdate::TranscriptItemUpserted { item } => match &item.item {
+                        TranscriptItem::UserMessage { id, .. }
+                        | TranscriptItem::AssistantMessage { id, .. } => Some(Some(id.clone())),
+                        _ => Some(None),
+                    },
+                    RemoteThreadViewUpdate::StreamTextDelta { item_id, .. } => {
+                        Some(Some(item_id.clone()))
+                    }
+                    RemoteThreadViewUpdate::ReasoningDelta { .. }
+                    | RemoteThreadViewUpdate::ToolOutputDelta { .. } => Some(None),
+                    _ => None,
+                };
                 if let Some(res) =
                     self.store
                         .apply_remote_thread_updated(&host_id, &thread_id, &update)
                 {
+                    if let Some(opt_id) = remote_detached_event {
+                        if let Some(ref id) = opt_id {
+                            self.transcript.record_detached_message_appended(id);
+                        } else {
+                            self.transcript.record_detached_tail_changed(false);
+                        }
+                    }
                     self.transcript.apply_tail_stream_update(res);
                     if let Some(display_thread) = self.store.active_display_thread() {
                         self.transcript.sync_with_thread(display_thread);
@@ -1187,12 +1213,34 @@ impl WorkbenchShell {
                 reason,
                 ..
             } => {
+                let was_detached_same = self
+                    .store
+                    .active_remote_thread
+                    .as_ref()
+                    .is_some_and(|r| r.host_id == host_id && r.summary.thread_id == thread_id)
+                    && self.transcript.show_jump_to_bottom();
+                let anchor_before = if was_detached_same {
+                    self.store
+                        .active_display_thread()
+                        .and_then(|t| self.transcript.top_anchor_snapshot(t))
+                } else {
+                    None
+                };
                 if self
                     .store
                     .apply_remote_thread_resynced(&host_id, &thread_id, items, reason)
                 {
-                    let focused_id = self.store.focused_interaction_id.clone();
-                    self.reset_transcript_for_thread_switch(focused_id.as_deref(), window, cx);
+                    if was_detached_same {
+                        if let Some(display_thread) = self.store.active_display_thread() {
+                            self.transcript.sync_with_thread(display_thread);
+                            self.transcript
+                                .restore_top_anchor_snapshot(display_thread, anchor_before);
+                        }
+                        self.transcript.record_detached_tail_changed(true);
+                    } else {
+                        let focused_id = self.store.focused_interaction_id.clone();
+                        self.reset_transcript_for_thread_switch(focused_id.as_deref(), window, cx);
+                    }
                     self.ensure_question_inputs_for_active_thread(window, cx);
                 }
                 true
@@ -1253,6 +1301,7 @@ impl WorkbenchShell {
                 let is_queued_origin =
                     draft_key.starts_with(super::compose::QUEUED_SUBMIT_ORIGIN_PREFIX);
                 if !is_queued_origin {
+                    self.contextual_error = None;
                     let cleared = self
                         .store
                         .clear_draft_if_version_matches(Some(&draft_key), draft_version);
@@ -1460,6 +1509,12 @@ impl WorkbenchShell {
                 }
                 if operation == "LoadTranscriptUntilSeq" {
                     self.pending_prompt_anchor_jump = None;
+                }
+                if matches!(operation.as_str(), "SubmitPrompt" | "SubmitMediaPrompt")
+                    || operation.starts_with("SendRemoteThreadPrompt")
+                    || operation.starts_with("SendRemoteAnnotatedPrompt")
+                {
+                    self.set_submit_contextual_error(operation.clone(), message.clone());
                 }
                 self.last_core_error = Some(format!("{operation}: {message}"));
                 true
