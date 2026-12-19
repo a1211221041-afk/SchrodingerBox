@@ -5164,18 +5164,7 @@ pub(crate) fn can_show_user_message_edit_button(
 /// Computes the v7.2 misty blue-gray user bubble palette directly from `theme.mode`
 /// so WO-050 stays zero-dependency with parallel theme work (`WO-048`).
 fn user_bubble_colors(theme: &GpuiTheme) -> (Hsla, Hsla, Hsla) {
-    match theme.mode {
-        ThemeMode::Dark => (
-            gpui::Hsla::from(gpui::rgb(0x202634)),
-            gpui::Hsla::from(gpui::rgb(0x8aa5e8)).opacity(0.24),
-            gpui::Hsla::from(gpui::rgb(0x91bce7)),
-        ),
-        ThemeMode::Light => (
-            gpui::Hsla::from(gpui::rgb(0xe0e6f0)),
-            gpui::Hsla::from(gpui::rgb(0x4a669c)).opacity(0.22),
-            gpui::Hsla::from(gpui::rgb(0x2f5080)),
-        ),
-    }
+    theme.user_bubble_colors()
 }
 
 /// Computes the v7.2 harness signature accent color for the left-aligned AI byline.
@@ -5404,7 +5393,15 @@ fn render_user_message(
             div()
                 .group("message")
                 .relative()
-                .max_w(gpui::relative(0.74))
+                // C2: Keep short user prompts compact at 74%, but relax to full reading lane
+                // when the message contains fenced code blocks or image attachments.
+                .max_w(gpui::relative(
+                    if content.contains("```") || !images.is_empty() {
+                        1.0
+                    } else {
+                        0.74
+                    },
+                ))
                 .min_w(px(0.))
                 .px(px(15.))
                 .pt(px(10.))

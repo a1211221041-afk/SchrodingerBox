@@ -986,6 +986,59 @@ impl WorkspaceEmptyDraftCache {
 }
 
 impl WorkbenchShell {
+    /// Toggles the inline sidebar tree filter (`005` / B1), preserving pre-filter scroll position
+    /// and never mixing results into the global `Ctrl+K` Command Palette.
+    pub fn toggle_sidebar_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let vw = f32::from(window.viewport_size().width);
+        let frame = super::view::shell_metrics(&self.layout, vw, 900.0);
+        if self.sidebar_filter_open {
+            self.close_sidebar_filter(window, cx);
+        } else {
+            if frame.sidebar_auto_collapsed {
+                self.tree_overlay = true;
+            } else {
+                self.layout.ensure_sidebar_visible(vw);
+            }
+            self.sidebar_scroll_before_filter = Some(self.sidebar_scroll.offset());
+            self.sidebar_filter_open = true;
+            self.search_input.update(cx, |inp, cx| inp.focus(window, cx));
+            cx.notify();
+        }
+    }
+
+    pub fn close_sidebar_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let has_query = !self.search_input.read(cx).value().trim().is_empty();
+        if has_query {
+            self.search_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+            self.on_search_query_changed(String::new(), cx);
+            return;
+        }
+        self.sidebar_filter_open = false;
+        if let Some(prev_offset) = self.sidebar_scroll_before_filter.take() {
+            self.sidebar_scroll.set_offset(prev_offset);
+        }
+        self.preferred_restore_focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_sidebar_inbox_filter(&mut self, cx: &mut Context<Self>) {
+        self.store.filter.inbox_only = !self.store.filter.inbox_only;
+        let q = self.store.filter.search_query.clone();
+        self.on_search_query_changed(q, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_new_thread_menu(&mut self, cx: &mut Context<Self>) {
+        self.workspace_quick_menu = None;
+        self.header_more_menu_open = false;
+        self.composer_menu = None;
+        self.thread_context_menu = None;
+        self.workspace_context_menu = None;
+        self.new_thread_menu_open = !self.new_thread_menu_open;
+        cx.notify();
+    }
+
     /// Expands or collapses delegated child rows beneath `parent_thread_id` (`M4-07`).
     pub fn toggle_parent_thread_collapsed(
         &mut self,

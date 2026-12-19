@@ -892,6 +892,8 @@ pub struct WorkbenchShell {
     reclaim_reports_seen: u64,
     memory_reports_seen: u64,
     search_input: Entity<InputState>,
+    sidebar_filter_open: bool,
+    sidebar_scroll_before_filter: Option<gpui::Point<gpui::Pixels>>,
     palette_input: Entity<InputState>,
     palette: palette::CommandPaletteState,
     palette_search_task: Option<Task<()>>,
@@ -1705,6 +1707,8 @@ impl WorkbenchShell {
             reclaim_reports_seen: 0,
             memory_reports_seen: 0,
             search_input,
+            sidebar_filter_open: false,
+            sidebar_scroll_before_filter: None,
             palette_input,
             palette: palette::CommandPaletteState::default(),
             palette_search_task: None,
@@ -2590,6 +2594,10 @@ impl WorkbenchShell {
             self.store.clear_disconnect_banner(&thread_id);
         }
         cx.notify();
+    }
+
+    pub fn is_diff_file_full_expanded(&self, full_key: &str) -> bool {
+        self.collapsed_diff_files.contains(full_key)
     }
 
     pub fn toggle_diff_file_full_expand(&mut self, full_key: String, cx: &mut Context<Self>) {

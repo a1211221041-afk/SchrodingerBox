@@ -29,11 +29,26 @@ use crate::theme::GpuiTheme;
 pub struct PeerHostGroupState {
     pub local_collapsed: bool,
     pub expanded_remote_hosts: BTreeSet<String>,
+    /// Last verified successful sync time label (HH:MM) per host ID (`005` / B3).
+    pub last_success_at: std::collections::BTreeMap<String, String>,
 }
 
 impl PeerHostGroupState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn record_host_success(&mut self, host_id: &str, time_label: String) {
+        self.last_success_at.insert(host_id.to_string(), time_label);
+    }
+
+    pub fn last_success_label(&self, host_id: &str) -> Option<&str> {
+        self.last_success_at.get(host_id).map(String::as_str)
+    }
+
+    pub fn clear_host(&mut self, host_id: &str) {
+        self.expanded_remote_hosts.remove(host_id);
+        self.last_success_at.remove(host_id);
     }
 
     pub fn is_remote_expanded(&self, host_id: &str) -> bool {

@@ -1250,6 +1250,32 @@ impl GpuiTheme {
     }
 
     /// Immediate next-frame press background for neutral surface controls (`V4-08`).
+    /// Derived role colors for user message bubbles `(bg, border, label)` (`005` / A1).
+    pub fn user_bubble_colors(&self) -> (Hsla, Hsla, Hsla) {
+        match self.mode {
+            ThemeMode::Dark => (
+                Hsla::from(gpui::rgb(0x202634)),
+                Hsla::from(gpui::rgb(0x8aa5e8)).opacity(0.24),
+                Hsla::from(gpui::rgb(0x91bce7)),
+            ),
+            ThemeMode::Light => (
+                Hsla::from(gpui::rgb(0xe0e6f0)),
+                Hsla::from(gpui::rgb(0x4a669c)).opacity(0.22),
+                Hsla::from(gpui::rgb(0x2f5080)),
+            ),
+        }
+    }
+
+    /// Derived role color for assistant byline & necessary secondary copy (>=4.5:1 on panel) (`005` / A1).
+    pub fn secondary_necessary_color(&self) -> Hsla {
+        self.text_muted
+    }
+
+    /// Derived role color for genuinely disabled controls (distinct from active/selected) (`005` / A1).
+    pub fn disabled_text_color(&self) -> Hsla {
+        self.text_ghost
+    }
+
     pub fn press_bg(&self) -> Hsla {
         self.active
     }

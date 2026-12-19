@@ -1867,6 +1867,9 @@ pub struct SidebarRenderProps<'a> {
     pub width: f32,
     pub store: &'a WorkbenchStore,
     pub local_connected: bool,
+    pub default_new_thread_harness: HarnessKind,
+    pub filter_open: bool,
+    pub search_input: &'a Entity<InputState>,
     pub inline_workspace_path_open: bool,
     pub collapsed_workspaces: &'a BTreeSet<String>,
     pub stashed_empty_draft_workspaces: &'a BTreeSet<String>,
@@ -2096,8 +2099,8 @@ pub(crate) fn render_rail(
                 ),
         )
         .child(
-            button("rail-search", IconName::Search, "搜索 · Ctrl K")
-                .on_click(cx.listener(|this, _, window, cx| this.open_command_palette(window, cx))),
+            button("rail-search", IconName::Search, "筛选侧栏会话")
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar_filter(window, cx))),
         )
         .child(div().w(px(24.)).h(px(1.)).bg(theme.line))
         .child(family)
@@ -2256,6 +2259,9 @@ pub fn render_sidebar(
     };
     let toggle_theme = footer_button("btn-toggle-theme", theme_icon, "切换明暗主题");
     let settings = footer_button("btn-sidebar-nav-settings", IconName::Settings, "设置");
+    let default_engine_label = props.default_new_thread_harness.label();
+    let filter_active =
+        props.filter_open || !props.store.filter.search_query.trim().is_empty() || props.store.filter.inbox_only;
     let footer_status = format_sidebar_footer_status(props.store, props.local_connected);
     div()
         .id("workbench-sidebar")
@@ -2273,15 +2279,13 @@ pub fn render_sidebar(
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .mb(px(10.))
+                .mb(px(8.))
                 .flex_shrink_0()
-                .child(crate::theme::with_neutral_focus(
+                .child(
                     div()
-                        .id("btn-new-thread")
                         .flex_1()
                         .min_w(px(0.))
                         .h(px(34.))
-                        .px(px(10.))
                         .rounded(px(8.))
                         .bg(theme.raised)
                         .border_1()
@@ -2289,45 +2293,76 @@ pub fn render_sidebar(
                         .shadow(theme.sh_xs.clone())
                         .flex()
                         .items_center()
-                        .gap(px(7.))
-                        .text_size(theme.fonts.caption())
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme.text)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.hover).border_color(theme.line_strong))
-                        .active(|s| s.bg(theme.inset))
-                        .tooltip(|window, cx| {
-                            Tooltip::new("新建本机会话 · Ctrl+N，选择引擎 · Ctrl+Shift+N")
-                                .build(window, cx)
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.start_new_thread(None, window, cx)
-                        }))
-                        .child(
-                            svg()
-                                .path(IconName::Plus.path())
-                                .size(px(14.))
-                                .flex_shrink_0(),
-                        )
-                        .child(div().flex_1().min_w(px(0.)).truncate().child("新建会话"))
-                        .child(
+                        .overflow_hidden()
+                        .child(crate::theme::with_neutral_focus(
                             div()
-                                .px(px(5.))
-                                .h(px(18.))
-                                .rounded(px(4.))
-                                .border_1()
-                                .border_color(theme.line)
+                                .id("btn-new-thread")
+                                .flex_1()
+                                .min_w(px(0.))
+                                .h_full()
+                                .px(px(9.))
                                 .flex()
                                 .items_center()
+                                .gap(px(6.))
+                                .text_size(theme.fonts.caption())
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.inset))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(format!(
+                                        "按当前默认引擎（{default_engine_label}）新建会话 · Ctrl+N"
+                                    ))
+                                    .build(window, cx)
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.start_new_thread(None, window, cx)
+                                }))
+                                .child(
+                                    svg()
+                                        .path(IconName::Plus.path())
+                                        .size(px(14.))
+                                        .flex_shrink_0(),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .truncate()
+                                        .child(format!("新建 · {default_engine_label}")),
+                                ),
+                            &focus.handle("btn-new-thread", cx),
+                            theme,
+                        ))
+                        .child(div().w(px(1.)).h(px(16.)).bg(theme.line).flex_shrink_0())
+                        .child(crate::theme::with_neutral_focus(
+                            div()
+                                .id("btn-new-thread-picker")
+                                .w(px(26.))
+                                .h_full()
                                 .flex_shrink_0()
-                                .font(theme.fonts.mono_font.clone())
-                                .text_size(theme.fonts.micro_label())
-                                .text_color(theme.text_faint)
-                                .child("Ctrl N"),
-                        ),
-                    &focus.handle("btn-new-thread", cx),
-                    theme,
-                ))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_color(theme.text_muted)
+                                .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("选择引擎新建 · Ctrl+Shift+N").build(window, cx)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_new_thread_menu(cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path(IconName::ChevronDown.path())
+                                        .size(px(12.)),
+                                ),
+                            &focus.handle("btn-new-thread-picker", cx),
+                            theme,
+                        )),
+                )
                 .child(crate::theme::with_neutral_focus(
                     div()
                         .id("btn-sidebar-search")
@@ -2335,25 +2370,151 @@ pub fn render_sidebar(
                         .flex_shrink_0()
                         .rounded(px(8.))
                         .border_1()
-                        .border_color(theme.line)
-                        .bg(theme.subtle_fill())
+                        .border_color(if filter_active {
+                            theme.brand
+                        } else {
+                            theme.line
+                        })
+                        .bg(if filter_active {
+                            theme.accent_soft
+                        } else {
+                            theme.subtle_fill()
+                        })
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_color(theme.text_muted)
+                        .text_color(if filter_active {
+                            theme.brand
+                        } else {
+                            theme.text_muted
+                        })
                         .cursor_pointer()
                         .hover(|s| s.bg(theme.ghost_hover()).text_color(theme.text))
-                        .tooltip(|window, cx| Tooltip::new("搜索会话 · Ctrl+K").build(window, cx))
-                        .on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.open_command_palette(window, cx)
-                            }),
-                        )
+                        .tooltip(|window, cx| {
+                            Tooltip::new("筛选当前侧栏会话（全局搜索请用 Ctrl+K）")
+                                .build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_sidebar_filter(window, cx)
+                        }))
                         .child(svg().path(IconName::Search.path()).size(px(14.))),
                     &focus.handle("btn-sidebar-search", cx),
                     theme,
                 )),
         )
+        // B1: Inline tree filter box (32 DIP) + All / Pending toggle, isolated from Ctrl+K palette.
+        .when(props.filter_open || !props.store.filter.search_query.trim().is_empty(), |col| {
+            let has_text = !props.store.filter.search_query.trim().is_empty();
+            let inbox = props.store.filter.inbox_only;
+            col.child(
+                div()
+                    .id("sidebar-inline-filter-bar")
+                    .mb(px(8.))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .h(px(32.))
+                            .px(px(8.))
+                            .rounded(theme.r_control)
+                            .bg(theme.inset)
+                            .border_1()
+                            .border_color(theme.line_strong)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                svg()
+                                    .path(IconName::Search.path())
+                                    .size(px(13.))
+                                    .flex_shrink_0()
+                                    .text_color(theme.text_muted),
+                            )
+                            .child(
+                                div().flex_1().min_w(px(0.)).child(
+                                    Input::new(props.search_input)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .text_size(theme.fonts.caption()),
+                                ),
+                            )
+                            .when(has_text, |bar| {
+                                bar.child(
+                                    div()
+                                        .id("btn-sidebar-filter-clear-query")
+                                        .size(px(20.))
+                                        .rounded(theme.r_chip)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.hover))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.clear_sidebar_filters(window, cx);
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(IconName::X.path())
+                                                .size(px(12.))
+                                                .text_color(theme.text_muted),
+                                        ),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .id("btn-sidebar-filter-all")
+                                    .flex_1()
+                                    .h(px(24.))
+                                    .rounded(theme.r_chip)
+                                    .bg(if !inbox { theme.raised } else { theme.inset })
+                                    .border_1()
+                                    .border_color(if !inbox { theme.line_strong } else { theme.line })
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(theme.fonts.meta())
+                                    .text_color(if !inbox { theme.text } else { theme.text_muted })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.store().filter.inbox_only {
+                                            this.toggle_sidebar_inbox_filter(cx);
+                                        }
+                                    }))
+                                    .child("全部"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-sidebar-filter-pending")
+                                    .flex_1()
+                                    .h(px(24.))
+                                    .rounded(theme.r_chip)
+                                    .bg(if inbox { theme.raised } else { theme.inset })
+                                    .border_1()
+                                    .border_color(if inbox { theme.caution } else { theme.line })
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(theme.fonts.meta())
+                                    .text_color(if inbox { theme.text } else { theme.text_muted })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !this.store().filter.inbox_only {
+                                            this.toggle_sidebar_inbox_filter(cx);
+                                        }
+                                    }))
+                                    .child("待处理"),
+                            ),
+                    ),
+            )
+        })
         .child(
             div()
                 .id("sidebar-scroll-body")
@@ -2873,6 +3034,19 @@ fn render_remote_host_group(
     let remote_families =
         build_sidebar_remote_host_families(&filtered_threads, &host_id, collapsed_parents);
     let truth_pending_label = remote_host_pending_truth_label(store, peer);
+    let last_sync = peer_host_groups.last_success_label(&host_id);
+    let transport_label = store
+        .remote_host_states
+        .get(&host_id)
+        .and_then(|s| s.active_transport.map(|t| t.label()))
+        .unwrap_or_else(|| workbench_core::model::infer_peer_transport_kind(peer).label());
+    let pending_summary = truth_pending_label
+        .clone()
+        .unwrap_or_else(|| "待处理未知".to_string());
+    let subtitle_line = match last_sync {
+        Some(ts) => format!("{transport_label} · {pending_summary} · 同步 {ts}"),
+        None => format!("{transport_label} · {pending_summary}"),
+    };
 
     div()
         .id(SharedString::from(format!("remote-host-group-{idx}")))
@@ -2882,67 +3056,93 @@ fn render_remote_host_group(
             div()
                 .id(SharedString::from(format!("btn-host-group-remote-{idx}")))
                 .px(px(8.))
-                .h(px(26.))
+                .py(px(4.))
                 .cursor_pointer()
-                .text_size(theme.fonts.micro_label())
-                .line_height(px(16.))
-                .text_color(theme.text_faint)
-                .hover(|s| s.text_color(theme.text_muted))
+                .rounded(theme.r_control)
+                .hover(|s| s.bg(theme.ghost_hover()))
                 .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(5.))
+                .flex_col()
+                .gap(px(2.))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.toggle_remote_host_group(host_toggle.clone(), cx);
                 }))
                 .child(
-                    svg()
-                        .path(if expanded {
-                            IconName::ChevronDown.path()
-                        } else {
-                            IconName::ChevronRight.path()
-                        })
-                        .size(px(11.))
-                        .flex_shrink_0()
-                        .text_color(theme.text_faint),
-                )
-                .child(render_peer_status_dot(theme, status))
-                .child(
                     div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .truncate()
-                        .child(peer.display_name.to_uppercase()),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_size(theme.fonts.micro_label())
+                        .line_height(px(16.))
+                        .text_color(theme.text_muted)
+                        .child(
+                            svg()
+                                .path(if expanded {
+                                    IconName::ChevronDown.path()
+                                } else {
+                                    IconName::ChevronRight.path()
+                                })
+                                .size(px(11.))
+                                .flex_shrink_0()
+                                .text_color(theme.text_faint),
+                        )
+                        .child(render_peer_status_dot(theme, status))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .truncate()
+                                .child(peer.display_name.to_uppercase()),
+                        )
+                        .child(if peer.revoked {
+                            "已吊销".to_owned()
+                        } else {
+                            status.label().to_owned()
+                        })
+                        .when(expanded && !peer.revoked && !loading, |row| {
+                            row.child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "btn-refresh-remote-host-{idx}"
+                                    )))
+                                    .w(px(20.))
+                                    .h(px(20.))
+                                    .rounded(theme.r_chip)
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .hover(|s| s.bg(theme.hover))
+                                    .active(|s| s.bg(theme.active))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("刷新远端会话列表").build(window, cx)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.refresh_remote_host_threads(host_refresh.clone(), cx);
+                                        cx.stop_propagation();
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(IconName::RotateCcw.path())
+                                            .size(px(11.))
+                                            .text_color(theme.text_muted),
+                                    ),
+                            )
+                        }),
                 )
-                .child(truth_pending_label.unwrap_or_else(|| status.label().to_owned()))
-                .when(expanded && !peer.revoked, |row| {
-                    row.child(
+                .when(!peer.revoked, |header_col| {
+                    header_col.child(
                         div()
-                            .id(SharedString::from(format!("btn-refresh-remote-host-{idx}")))
-                            .w(px(18.))
-                            .h(px(18.))
-                            .rounded(theme.r_chip)
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .hover(|s| s.bg(theme.hover))
-                            .active(|s| s.bg(theme.active))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.refresh_remote_host_threads(host_refresh.clone(), cx);
-                                cx.stop_propagation();
-                            }))
-                            .child(
-                                svg()
-                                    .path(IconName::RotateCcw.path())
-                                    .size(px(10.))
-                                    .text_color(theme.text_faint),
-                            ),
+                            .pl(px(16.))
+                            .text_size(theme.fonts.meta())
+                            .text_color(theme.text_faint)
+                            .truncate()
+                            .child(subtitle_line),
                     )
                 }),
         )
@@ -2960,24 +3160,70 @@ fn render_remote_host_group(
                                 .bg(theme.signal_error.opacity(0.08))
                                 .border_1()
                                 .border_color(theme.signal_error.opacity(0.35))
-                                .text_size(px(theme.typo.caption_size))
-                                .text_color(theme.signal_error_ink)
-                                .child("该主机已吊销，请在「多主机联动」中恢复或解除配对。"),
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .text_color(theme.signal_error_ink)
+                                        .child("该主机已吊销，不显示历史缓存。"),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "btn-manage-revoked-host-{idx}"
+                                        )))
+                                        .h(px(24.))
+                                        .px(px(8.))
+                                        .rounded(theme.r_chip)
+                                        .bg(theme.panel)
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.hover))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(theme.fonts.meta())
+                                        .text_color(theme.text)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_settings(
+                                                Some(crate::settings::SettingsSection::Peers),
+                                                cx,
+                                            );
+                                        }))
+                                        .child("打开多主机管理"),
+                                ),
                         )
                     })
                     .when(!peer.revoked && loading && filtered_threads.is_empty(), |inner| {
+                        // B3: 2-row skeleton on first load; background refresh preserves cached tree!
                         inner.child(
                             div()
                                 .px(px(8.))
-                                .py(px(7.))
-                                .rounded(theme.r_control)
-                                .bg(theme.inset)
-                                .text_size(px(theme.typo.caption_size))
-                                .text_color(theme.text_faint)
-                                .child("正在按需拉取远程会话…"),
+                                .py(px(6.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .h(px(22.))
+                                        .w_full()
+                                        .rounded(theme.r_chip)
+                                        .bg(theme.inset),
+                                )
+                                .child(
+                                    div()
+                                        .h(px(22.))
+                                        .w(gpui::relative(0.75))
+                                        .rounded(theme.r_chip)
+                                        .bg(theme.inset),
+                                ),
                         )
                     })
                     .when_some(last_error.filter(|_| !peer.revoked), |inner, err| {
+                        let has_cache = !filtered_threads.is_empty();
                         inner.child(
                             div()
                                 .px(px(8.))
@@ -2998,7 +3244,11 @@ fn render_remote_host_group(
                                         .text_size(px(theme.typo.caption_size))
                                         .text_color(theme.signal_error_ink)
                                         .truncate()
-                                        .child(err),
+                                        .child(if has_cache {
+                                            format!("旧数据 · {err}")
+                                        } else {
+                                            err
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -3027,7 +3277,7 @@ fn render_remote_host_group(
                                             div()
                                                 .text_size(px(theme.typo.caption_size))
                                                 .text_color(theme.text_muted)
-                                                .child("重试"),
+                                                .child(if has_cache { "重试" } else { "刷新列表" }),
                                         ),
                                 ),
                         )
@@ -3796,24 +4046,30 @@ fn tree_status(
 
 fn render_tree_status(theme: &GpuiTheme, status: TreeStatus) -> AnyElement {
     match status {
+        // B2: Distinct non-color-only shapes — Pending diamond/shield, Running ring+core,
+        // Done check, Error alert.
         TreeStatus::Pending => div()
-            .size(px(6.))
-            .rounded_full()
+            .size(px(7.))
+            .rounded(px(2.))
             .bg(theme.signal_pending)
             .into_any_element(),
         TreeStatus::Running => div()
-            .size(px(8.))
+            .size(px(10.))
             .rounded_full()
             .border(px(1.5))
             .border_color(theme.brand)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(div().size(px(4.)).rounded_full().bg(theme.brand))
             .into_any_element(),
         TreeStatus::Done => svg()
             .path(IconName::Check.path())
             .size(px(12.))
-            .text_color(theme.text_faint)
+            .text_color(theme.text_muted)
             .into_any_element(),
         TreeStatus::Error => svg()
-            .path(IconName::X.path())
+            .path(IconName::CircleAlert.path())
             .size(px(12.))
             .text_color(theme.bad)
             .into_any_element(),

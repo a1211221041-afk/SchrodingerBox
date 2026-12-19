@@ -786,6 +786,8 @@ pub struct ToolCallGroupSummary {
     pub headline: String,
     pub subtitle: String,
     pub active_tool_name: Option<String>,
+    pub first_failed_id: Option<String>,
+    pub first_failed_reason: Option<String>,
     pub diff_stats: Option<(usize, usize)>,
     pub total_duration_label: Option<String>,
 }
@@ -815,6 +817,7 @@ pub fn summarize_tool_call_group(records: &[ToolCallRecord]) -> ToolCallGroupSum
     let mut total_duration_ms = 0u64;
     let mut has_duration = false;
     let mut latest_running: Option<&ToolCallRecord> = None;
+    let mut first_failed: Option<&ToolCallRecord> = None;
     let mut latest_failed: Option<&ToolCallRecord> = None;
 
     for record in records {
@@ -825,6 +828,9 @@ pub fn summarize_tool_call_group(records: &[ToolCallRecord]) -> ToolCallGroupSum
             }
             ToolStatus::Failed => {
                 failed_count += 1;
+                if first_failed.is_none() {
+                    first_failed = Some(record);
+                }
                 latest_failed = Some(record);
             }
             ToolStatus::Succeeded => {
@@ -913,6 +919,16 @@ pub fn summarize_tool_call_group(records: &[ToolCallRecord]) -> ToolCallGroupSum
         }
     };
 
+    let first_failed_id = first_failed.map(|r| r.id.clone());
+    let first_failed_reason = first_failed.map(|r| {
+        let s = r.collapsed_summary();
+        if s.is_empty() {
+            r.tool_name.clone()
+        } else {
+            format!("{} · {s}", r.tool_name)
+        }
+    });
+
     ToolCallGroupSummary {
         total_count,
         running_count,
@@ -924,6 +940,8 @@ pub fn summarize_tool_call_group(records: &[ToolCallRecord]) -> ToolCallGroupSum
         headline,
         subtitle,
         active_tool_name,
+        first_failed_id,
+        first_failed_reason,
         diff_stats: has_diff.then_some((total_add, total_del)),
         total_duration_label: has_duration.then(|| format_group_duration_ms(total_duration_ms)),
     }
@@ -1808,13 +1826,67 @@ impl RenderOnce for ToolBody {
             .flex()
             .flex_col();
         if let ToolPayload::Diff { files } = &record.payload {
+            let scope = format!("tool:{}:{}", self.thread, self.id);
+            let is_local = shell.store().active_remote_thread.is_none();
+            let confirmed_paths: Vec<String> = files
+                .iter()
+                .filter(|f| f.confirmed)
+                .map(|f| f.path.clone())
+                .collect();
+            let can_open_changes =
+                is_local && record.status == ToolStatus::Succeeded && !confirmed_paths.is_empty();
+            let shell_open = self.shell.clone();
             return well
                 .id(SharedString::from(format!("tool-diffs-{}", self.id)))
-                .max_h(px(220.))
+                .max_h(px(260.))
                 .overflow_y_scroll()
                 .p(px(10.))
                 .gap(px(8.))
+                .when(can_open_changes, |col| {
+                    let paths = confirmed_paths.clone();
+                    col.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(theme.fonts.meta())
+                                    .text_color(theme.text_muted)
+                                    .child(format!("已确认改动 {} 个文件", paths.len())),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "btn-tool-open-changes-{}",
+                                        self.id
+                                    )))
+                                    .px(px(8.))
+                                    .h(px(24.))
+                                    .rounded(theme.r_control)
+                                    .bg(theme.raised)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.hover).text_color(theme.brand))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(theme.fonts.meta())
+                                    .text_color(theme.text)
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = shell_open.update(cx, |this, cx| {
+                                            this.open_right_panel_changes(&paths, cx);
+                                        });
+                                    })
+                                    .child("看改动 ↗"),
+                            ),
+                    )
+                })
                 .children(files.iter().enumerate().map(|(i, file)| {
+                    let full_key = crate::layout::diff_full_expand_key(&scope, &file.path);
+                    let show_all = shell.is_diff_file_full_expanded(&full_key);
                     render_unified_diff_file(
                         theme,
                         SharedString::from(format!("tool-diff-{}-{i}", self.id)),
@@ -1822,8 +1894,8 @@ impl RenderOnce for ToolBody {
                         false,
                         None,
                         false,
-                        false,
-                        None,
+                        show_all,
+                        Some((self.shell.clone(), full_key)),
                     )
                 }))
                 .into_any_element();
@@ -1961,7 +2033,32 @@ impl RenderOnce for ToolBody {
                     div()
                         .flex_1()
                         .truncate()
-                        .child(format!("已显示 {lines} 行 · {end} B")),
+                        .child(if more {
+                            format!("已显示 {lines} 行 · {end} B（已截断）")
+                        } else {
+                            format!("已显示 {lines} 行 · {end} B")
+                        }),
+                )
+                .when(
+                    record.category == ToolCategory::Agent
+                        && shell.store().active_remote_thread.is_none(),
+                    |el| {
+                        let shell_bg = self.shell.clone();
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("btn-tool-bg-{}", self.id)))
+                                .cursor_pointer()
+                                .text_color(theme.brand)
+                                .hover(|s| s.underline())
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = shell_bg.update(cx, |this, cx| {
+                                        this.open_right_panel_session_background(cx);
+                                    });
+                                })
+                                .child("查看后台 ↗"),
+                        )
+                    },
                 )
                 .when(loading, |el| el.child("加载中…"))
                 .when(more && !loading, |el| {
@@ -1989,7 +2086,11 @@ impl RenderOnce for ToolBody {
                         .tab_stop(true)
                         .focus_visible(|s| s.bg(theme.active))
                         .cursor_pointer()
-                        .child("复制")
+                        .child(if more {
+                            "复制已展示内容"
+                        } else {
+                            "复制输出"
+                        })
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
                             let _ = self.shell.update(cx, |shell, cx| {

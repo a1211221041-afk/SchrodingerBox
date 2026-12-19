@@ -684,6 +684,25 @@ impl WorkbenchShell {
         });
 
         let Some((thread_id, row_ix, raw_content, is_streaming, anchor_max)) = target_lookup else {
+            // C5: Distinguish missing unloaded history page from truly unavailable/stale quote.
+            let has_more_history = self
+                .store
+                .active_thread()
+                .is_some_and(|t| t.has_more_history());
+            if has_more_history {
+                self.show_toast(
+                    crate::theme::ToastTone::Info,
+                    "批注目标位于更早历史中，正在加载更早页…",
+                    cx,
+                );
+                self.load_earlier_history(cx);
+            } else {
+                self.show_toast(
+                    crate::theme::ToastTone::Error,
+                    "当前视图中未找到该批注对应的消息",
+                    cx,
+                );
+            }
             return;
         };
 

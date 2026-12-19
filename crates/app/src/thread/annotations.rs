@@ -25,6 +25,49 @@ use crate::theme::GpuiTheme;
 
 use crate::right_panel::files::{GitGroup, git_base, git_patch};
 
+/// Reachability classification for a draft annotation (`005` / C5):
+/// cleanly separates unloaded history pages (`NeedPage`) from genuinely mutated/stale quotes (`Stale`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnnotationReachability {
+    Ready,
+    NeedPage,
+    Loading,
+    Stale,
+    Unavailable,
+}
+
+pub fn classify_annotation_reachability(
+    ann: &DraftAnnotation,
+    thread: Option<&ThreadSummary>,
+    is_stale: bool,
+    is_loading_page: bool,
+) -> AnnotationReachability {
+    if is_stale {
+        return AnnotationReachability::Stale;
+    }
+    if workbench_core::model::parse_file_preview_annotation_target(&ann.target_item_id).is_some()
+        || DiffAnchor::decode(ann).is_some()
+    {
+        return AnnotationReachability::Ready;
+    }
+    let Some(thread) = thread else {
+        return AnnotationReachability::Unavailable;
+    };
+    if thread
+        .transcript
+        .iter()
+        .any(|it| it.id() == ann.target_item_id)
+    {
+        AnnotationReachability::Ready
+    } else if is_loading_page {
+        AnnotationReachability::Loading
+    } else if thread.has_more_history() {
+        AnnotationReachability::NeedPage
+    } else {
+        AnnotationReachability::Unavailable
+    }
+}
+
 /// Versioned target ID travels through the existing SQLite draft and queue codecs.
 /// The human-readable quote is also sent to the harness, which does not see target IDs.
 const DIFF_TARGET: &str = "workbench-diff-v1|";

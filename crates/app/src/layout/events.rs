@@ -1053,6 +1053,22 @@ impl WorkbenchShell {
             }
             CoreEvent::RemoteHostThreadsLoaded(page) => {
                 self.remote_sync.mark_finished(&page.host_id);
+                // B3: Verify scope before recording last_success_at so stale queries never
+                // overwrite host freshness or cross-pollute another host.
+                let query_matches = page
+                    .search
+                    .trim()
+                    .eq_ignore_ascii_case(self.store.filter.search_query.trim());
+                if query_matches {
+                    let secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let mins = (secs / 60) % (24 * 60);
+                    let hh = (mins / 60) % 24;
+                    let mm = mins % 60;
+                    self.peer_host_groups
+                        .record_host_success(&page.host_id, format!("{hh:02}:{mm:02}"));
+                }
                 self.store.apply_remote_host_threads_loaded(page);
                 true
             }

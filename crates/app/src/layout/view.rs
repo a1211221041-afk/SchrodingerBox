@@ -742,6 +742,24 @@ impl WorkbenchShell {
         }
 
         if event.keystroke.key.eq_ignore_ascii_case("escape") {
+            if self.resizing_right {
+                self.resizing_right = false;
+                self.layout.right_panel_desired_width = self.resize_start_width;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if self.sidebar_filter_open
+                && self
+                    .search_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            {
+                self.close_sidebar_filter(window, cx);
+                cx.stop_propagation();
+                return;
+            }
             if self.editing_user_message.is_some() {
                 self.cancel_edit_user_message(cx);
                 cx.stop_propagation();
@@ -892,6 +910,12 @@ impl WorkbenchShell {
             self.reset_right_panel_width(window, cx);
             return;
         }
+        let vw = f32::from(window.viewport_size().width);
+        let vh = f32::from(window.viewport_size().height);
+        let current_width = shell_metrics(&self.layout, vw, vh).right_panel_width;
+        self.resize_start_width = current_width;
+        // A3: Grab offset eliminates initial jump when pressing either edge of the 8 DIP handle.
+        self.resize_grab_offset = (vw - f32::from(event.position.x)) - current_width;
         self.resizing_right = true;
         cx.notify();
     }
@@ -909,8 +933,16 @@ impl WorkbenchShell {
         }
         let vw = f32::from(window.viewport_size().width);
         let pointer_x = f32::from(event.position.x);
-        self.layout.right_panel_desired_width = (vw - pointer_x)
-            .clamp(360., (vw - RAIL_WIDTH - MIN_CANVAS).max(360.)).round();
+        let anchor_before = self
+            .store
+            .active_display_thread()
+            .and_then(|t| self.transcript.top_anchor_snapshot(t));
+        self.layout.right_panel_desired_width = (vw - pointer_x - self.resize_grab_offset)
+            .clamp(360., (vw - RAIL_WIDTH - MIN_CANVAS).max(360.))
+            .round();
+        if let Some(t) = self.store.active_display_thread() {
+            self.transcript.restore_top_anchor_snapshot(t, anchor_before);
+        }
         cx.notify();
     }
 
@@ -3187,6 +3219,9 @@ impl Render for WorkbenchShell {
                 .core_handle
                 .as_ref()
                 .is_some_and(|core| core.is_running()),
+            default_new_thread_harness,
+            filter_open: self.sidebar_filter_open,
+            search_input: &self.search_input,
             inline_workspace_path_open,
             collapsed_workspaces,
             stashed_empty_draft_workspaces: &stashed_empty_draft_workspaces,
@@ -3405,29 +3440,80 @@ impl Render for WorkbenchShell {
                 }
             })
             .when(metrics.right_panel_resizable && !tree_overlay, |root| {
-                root.child(
-                    div()
-                        .id("right-panel-resizer")
-                        .absolute()
-                        .right(px(metrics.right_panel_width - 4.))
-                        .w(px(8.))
-                        .top(px(TOPBAR_HEIGHT))
-                        .bottom(px(0.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor(CursorStyle::ResizeLeftRight)
-                        .group("resizer")
-                        .on_mouse_down(MouseButton::Left, cx.listener(Self::on_resizer_mouse_down))
-                        .child(
+                let resizer_fh = focus_rings.handle("right-panel-resizer", cx);
+                let live_width = metrics.right_panel_width.round() as i32;
+                let resizer = div()
+                    .id("right-panel-resizer")
+                    .absolute()
+                    .right(px(metrics.right_panel_width - 4.))
+                    .w(px(8.))
+                    .top(px(TOPBAR_HEIGHT))
+                    .bottom(px(0.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .group("resizer")
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_resizer_mouse_down))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        let vw = f32::from(window.viewport_size().width);
+                        let max_w = (vw - RAIL_WIDTH - MIN_CANVAS).max(360.);
+                        match event.keystroke.key.as_str() {
+                            "left" => {
+                                this.layout.right_panel_desired_width =
+                                    (this.layout.right_panel_desired_width + 16.).clamp(360., max_w);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                            "right" => {
+                                this.layout.right_panel_desired_width =
+                                    (this.layout.right_panel_desired_width - 16.).clamp(360., max_w);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                            "home" => {
+                                this.reset_right_panel_width(window, cx);
+                                cx.stop_propagation();
+                            }
+                            _ => {}
+                        }
+                    }))
+                    .child(
+                        div()
+                            .w(px(2.))
+                            .h(px(48.))
+                            .rounded_full()
+                            .when(resizing, |el| el.bg(theme.brand))
+                            .group_hover("resizer", |s| s.bg(theme.brand.opacity(0.75))),
+                    )
+                    .when(resizing, |el| {
+                        el.child(
                             div()
-                                .w(px(2.))
-                                .h(px(48.))
-                                .rounded_full()
-                                .when(resizing, |el| el.bg(theme.brand))
-                                .group_hover("resizer", |s| s.bg(theme.brand.opacity(0.75))),
-                        ),
-                )
+                                .id("resizer-width-pill")
+                                .absolute()
+                                .right(px(14.))
+                                .px(px(8.))
+                                .h(px(24.))
+                                .rounded(theme.r_control)
+                                .bg(theme.floating)
+                                .border_1()
+                                .border_color(theme.brand)
+                                .shadow(theme.sh_floating.clone())
+                                .flex()
+                                .items_center()
+                                .font(theme.fonts.mono_font.clone())
+                                .font_features(theme.tabular_nums())
+                                .text_size(theme.fonts.meta())
+                                .text_color(theme.text)
+                                .whitespace_nowrap()
+                                .child(format!("{live_width} DIP")),
+                        )
+                    });
+                root.child(crate::theme::with_neutral_focus(
+                    resizer,
+                    &resizer_fh,
+                    &theme,
+                ))
             })
             .when(tree_overlay, |root| {
                 root.child(
