@@ -134,7 +134,11 @@ pub fn apply_sanitized_harness_env(cmd: &mut Command, extra_env: &[(String, Stri
     #[cfg(target_os = "linux")]
     {
         if !has_explicit_proxy_env(extra_env) {
+            let skip_no_proxy = has_explicit_no_proxy_env(extra_env);
             for (key, value) in detect_linux_desktop_proxy_env() {
+                if skip_no_proxy && key.eq_ignore_ascii_case("NO_PROXY") {
+                    continue;
+                }
                 cmd.env(key, value);
             }
         }
@@ -169,19 +173,116 @@ fn has_explicit_proxy_env(extra_env: &[(String, String)]) -> bool {
     })
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn has_explicit_no_proxy_env(extra_env: &[(String, String)]) -> bool {
+    const NO_PROXY_KEYS: &[&str] = &["NO_PROXY", "no_proxy"];
+    let in_process_env = NO_PROXY_KEYS.iter().any(|key| {
+        std::env::var_os(key)
+            .and_then(|v| v.into_string().ok())
+            .is_some_and(|v| !v.trim().is_empty())
+    });
+    if in_process_env {
+        return true;
+    }
+    extra_env.iter().any(|(k, v)| {
+        !v.trim().is_empty() && NO_PROXY_KEYS.iter().any(|pk| k.eq_ignore_ascii_case(pk))
+    })
+}
+
+#[cfg(target_os = "linux")]
+const LINUX_DESKTOP_PROXY_DETECT_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(1500);
+
+#[cfg(any(target_os = "linux", test))]
+fn run_command_stdout_with_timeout(
+    cmd: &mut Command,
+    timeout: std::time::Duration,
+) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+
+    let kill_and_reap = |child: &mut std::process::Child| {
+        #[cfg(unix)]
+        {
+            let pid = child.id() as libc::pid_t;
+            if pid > 1 {
+                // SAFETY: child was spawned with `process_group(0)` so `-pid` targets only its group.
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_and_reap(&mut child);
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                kill_and_reap(&mut child);
+                break None;
+            }
+        }
+    };
+
+    let exit_status = status?;
+    if !exit_status.success() {
+        return None;
+    }
+    reader.join().ok()
+}
+
 #[cfg(target_os = "linux")]
 fn detect_linux_desktop_proxy_env() -> Vec<(String, String)> {
-    let Ok(output) = Command::new("gsettings")
-        .args(["list-recursively", "org.gnome.system.proxy"])
-        .output()
+    let mut cmd = Command::new("gsettings");
+    cmd.args(["list-recursively", "org.gnome.system.proxy"]);
+    let Some(stdout) =
+        run_command_stdout_with_timeout(&mut cmd, LINUX_DESKTOP_PROXY_DETECT_TIMEOUT)
     else {
         return Vec::new();
     };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = String::from_utf8_lossy(&stdout);
     parse_gnome_system_proxy_gsettings(&text)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn percent_encode_userinfo_component(raw: &str) -> String {
+    let mut encoded = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut encoded, "%{byte:02X}");
+        }
+    }
+    encoded
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -206,14 +307,60 @@ fn format_proxy_endpoint(
     let credentials = auth
         .filter(|(u, _)| !u.is_empty())
         .map(|(u, p)| {
+            let enc_u = percent_encode_userinfo_component(u);
             if p.is_empty() {
-                format!("{u}@")
+                format!("{enc_u}@")
             } else {
-                format!("{u}:{p}@")
+                let enc_p = percent_encode_userinfo_component(p);
+                format!("{enc_u}:{enc_p}@")
             }
         })
         .unwrap_or_default();
     Some(format!("{scheme}://{credentials}{formatted_host}:{port}"))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn unescape_gvariant_string(inner: &str) -> String {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let Some(esc) = chars.next() else {
+            out.push('\\');
+            break;
+        };
+        match esc {
+            '\\' => out.push('\\'),
+            '\'' => out.push('\''),
+            '"' => out.push('"'),
+            'a' => out.push('\x07'),
+            'b' => out.push('\x08'),
+            'f' => out.push('\x0c'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'v' => out.push('\x0b'),
+            'u' | 'U' => {
+                let expected = if esc == 'u' { 4 } else { 8 };
+                let hex: String = chars.by_ref().take(expected).collect();
+                if hex.len() == expected
+                    && let Ok(code) = u32::from_str_radix(&hex, 16)
+                    && let Some(decoded) = char::from_u32(code)
+                {
+                    out.push(decoded);
+                } else {
+                    out.push('\\');
+                    out.push(esc);
+                    out.push_str(&hex);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -223,7 +370,7 @@ fn unquote_gsettings_string(raw: &str) -> String {
         && ((trimmed.starts_with('\'') && trimmed.ends_with('\''))
             || (trimmed.starts_with('"') && trimmed.ends_with('"')))
     {
-        trimmed[1..trimmed.len() - 1].to_string()
+        unescape_gvariant_string(&trimmed[1..trimmed.len() - 1])
     } else {
         trimmed.to_string()
     }
@@ -238,12 +385,40 @@ fn parse_gsettings_string_array(raw: &str) -> Vec<String> {
     else {
         return Vec::new();
     };
-    inner
-        .split(',')
-        .map(unquote_gsettings_string)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if let Some(q) = quote {
+            current.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            current.push(ch);
+        } else if ch == ',' {
+            let parsed = unquote_gsettings_string(&current);
+            let trimmed_item = parsed.trim();
+            if !trimmed_item.is_empty() {
+                items.push(trimmed_item.to_string());
+            }
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+    let parsed = unquote_gsettings_string(&current);
+    let trimmed_item = parsed.trim();
+    if !trimmed_item.is_empty() {
+        items.push(trimmed_item.to_string());
+    }
+    items
 }
 
 /// Parses `gsettings list-recursively org.gnome.system.proxy` output into standard proxy
@@ -1005,15 +1180,15 @@ org.gnome.system.proxy.http port 7897
 ";
         assert!(parse_gnome_system_proxy_gsettings(disabled).is_empty());
 
-        // Separate HTTPS host (IPv6) + HTTP auth credentials.
-        let split_auth = "\
+        // Separate HTTPS host (IPv6) + HTTP auth credentials with special characters and GVariant escapes.
+        let split_auth = r"
 org.gnome.system.proxy mode 'manual'
 org.gnome.system.proxy use-same-proxy false
 org.gnome.system.proxy.http host '10.0.0.2'
 org.gnome.system.proxy.http port 8080
 org.gnome.system.proxy.http use-authentication true
-org.gnome.system.proxy.http authentication-user 'alice'
-org.gnome.system.proxy.http authentication-password 'secret'
+org.gnome.system.proxy.http authentication-user 'alice@corp/dev'
+org.gnome.system.proxy.http authentication-password 'p:a/s@s%w\'o\\rd'
 org.gnome.system.proxy.https host '::1'
 org.gnome.system.proxy.https port 8443
 ";
@@ -1021,7 +1196,7 @@ org.gnome.system.proxy.https port 8443
             parse_gnome_system_proxy_gsettings(split_auth).into_iter().collect();
         assert_eq!(
             split_map.get("HTTP_PROXY").map(String::as_str),
-            Some("http://alice:secret@10.0.0.2:8080")
+            Some("http://alice%40corp%2Fdev:p%3Aa%2Fs%40s%25w%27o%5Crd@10.0.0.2:8080")
         );
         assert_eq!(
             split_map.get("HTTPS_PROXY").map(String::as_str),
@@ -1030,7 +1205,7 @@ org.gnome.system.proxy.https port 8443
     }
 
     #[test]
-    fn wo001_has_explicit_proxy_env_respects_extra_env_and_process_env() {
+    fn wo001_has_explicit_proxy_and_no_proxy_env_respects_extra_env_and_process_env() {
         let _lock = ENV_TEST_LOCK.lock().unwrap();
         let saved: Vec<(OsString, Option<OsString>)> = [
             "HTTP_PROXY",
@@ -1039,6 +1214,8 @@ org.gnome.system.proxy.https port 8443
             "https_proxy",
             "ALL_PROXY",
             "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
         ]
         .into_iter()
         .map(|k| {
@@ -1057,14 +1234,57 @@ org.gnome.system.proxy.https port 8443
             "https_proxy".to_string(),
             "http://127.0.0.1:9999".to_string()
         )]));
+        assert!(!has_explicit_no_proxy_env(&[]));
+        assert!(has_explicit_no_proxy_env(&[(
+            "NO_PROXY".to_string(),
+            "localhost,.internal".to_string()
+        )]));
+
+        // Explicit NO_PROXY in process env must survive `apply_sanitized_harness_env` untouched.
+        // SAFETY: guarded by `ENV_TEST_LOCK`.
+        unsafe {
+            std::env::set_var("NO_PROXY", "custom.local");
+        }
+        assert!(has_explicit_no_proxy_env(&[]));
+        let mut cmd = Command::new("true");
+        apply_sanitized_harness_env(&mut cmd, &[]);
+        assert!(
+            !cmd.get_envs()
+                .any(|(k, v)| k.to_string_lossy().eq_ignore_ascii_case("NO_PROXY") && v.is_some()),
+            "explicit process NO_PROXY must not be overwritten by desktop proxy fallback"
+        );
 
         for (k, prev) in saved {
             // SAFETY: guarded by `ENV_TEST_LOCK`.
             unsafe {
-                if let Some(v) = prev {
-                    std::env::set_var(&k, v);
+                match prev {
+                    Some(v) => std::env::set_var(&k, v),
+                    None => std::env::remove_var(&k),
                 }
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wo001_run_command_stdout_with_timeout_kills_hanging_child_and_returns_stdout_when_fast() {
+        use std::time::{Duration, Instant};
+
+        let mut fast = Command::new("sh");
+        fast.args(["-c", "printf 'hello-gsettings'"]);
+        let out = run_command_stdout_with_timeout(&mut fast, Duration::from_secs(2))
+            .expect("fast command must return stdout");
+        assert_eq!(out, b"hello-gsettings");
+
+        let mut slow = Command::new("sh");
+        slow.args(["-c", "sleep 30"]);
+        let started = Instant::now();
+        let timed_out = run_command_stdout_with_timeout(&mut slow, Duration::from_millis(120));
+        assert!(timed_out.is_none(), "hanging command must time out and degrade to None");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timed out command must be killed & reaped promptly, took {:?}",
+            started.elapsed()
+        );
     }
 }

@@ -437,9 +437,8 @@ impl HarnessModelSyncState {
     }
 
     pub fn on_refresh_models_error(&mut self, preferred_harness: Option<HarnessKind>) {
-        if let Some(h) = preferred_harness
-            && self.in_flight.remove(&h).is_some()
-        {
+        if let Some(h) = preferred_harness {
+            self.in_flight.remove(&h);
             return;
         }
         if let Some(oldest_harness) = self

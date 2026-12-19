@@ -3760,13 +3760,19 @@ fn wo_001_auto_sync_dedup_and_new_session_default_model_policies() {
     let mut cross_sync = HarnessModelSyncState::default();
     assert!(cross_sync.try_begin_auto_sync(HarnessKind::Codex, t0));
     assert!(cross_sync.try_begin_auto_sync(HarnessKind::Agy, t0));
-    let failed = infer_refresh_models_error_harness("Codex 进程启动失败")
-        .unwrap_or(HarnessKind::Agy);
-    cross_sync.on_refresh_models_error(Some(failed));
+    let failed = infer_refresh_models_error_harness("Codex 进程启动失败");
+    cross_sync.on_refresh_models_error(failed);
     assert!(!cross_sync.is_syncing(HarnessKind::Codex, t0));
     assert!(
         cross_sync.is_syncing(HarnessKind::Agy, t0),
         "Codex RefreshModels error must not clear Agy's in-flight sync state"
+    );
+    // A late/duplicate error explicitly naming Codex when Codex is no longer in flight
+    // MUST NOT evict Agy's active in-flight lock.
+    cross_sync.on_refresh_models_error(Some(HarnessKind::Codex));
+    assert!(
+        cross_sync.is_syncing(HarnessKind::Agy, t0),
+        "explicit error for non-in-flight harness must not clear another harness's lock"
     );
 }
 
