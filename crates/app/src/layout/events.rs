@@ -1321,7 +1321,9 @@ impl WorkbenchShell {
                 let is_queued_origin =
                     draft_key.starts_with(super::compose::QUEUED_SUBMIT_ORIGIN_PREFIX);
                 if !is_queued_origin {
-                    self.clear_contextual_error_if_scope_matches(&thread_id);
+                    let remote_scope =
+                        super::compose::remote_contextual_error_scope(&host_id, &thread_id);
+                    self.clear_contextual_error_if_scope_matches(&remote_scope);
                     let cleared = self
                         .store
                         .clear_draft_if_version_matches(Some(&draft_key), draft_version);
@@ -1534,13 +1536,18 @@ impl WorkbenchShell {
                     || operation.starts_with("SendRemoteThreadPrompt")
                     || operation.starts_with("SendRemoteAnnotatedPrompt")
                 {
-                    let err_scope = submit_error_scope
-                        .unwrap_or_else(|| self.current_contextual_error_scope());
-                    self.set_submit_contextual_error_for_scope(
-                        err_scope,
-                        operation.clone(),
-                        message.clone(),
-                    );
+                    // F3: Attribute submit errors strictly to the matched originating submission
+                    // scope or explicit `host_id/thread_id` target; never blindly attach an
+                    // unmatched late error to whichever unrelated thread the user switched to.
+                    let resolved_scope = submit_error_scope
+                        .or_else(|| super::compose::parse_remote_submit_error_scope(&operation));
+                    if let Some(err_scope) = resolved_scope {
+                        self.set_submit_contextual_error_for_scope(
+                            err_scope,
+                            operation.clone(),
+                            message.clone(),
+                        );
+                    }
                 }
                 self.last_core_error = Some(format!("{operation}: {message}"));
                 true

@@ -174,7 +174,7 @@ impl WorkbenchShell {
             || !self.last_right_panel_visible
             || self.inspector_page != InspectorPage::Changes
             || self.right_files.panel.change_source != ChangeSource::Confirmed
-            || self.has_blocking_modal_overlay()
+            || self.has_blocking_modal_overlay(cx)
             || self.right_files.panel.changes_revision != expected_revision
             || self.store.active_thread_id.as_deref() != Some(expected_thread_id)
         {

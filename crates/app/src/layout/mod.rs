@@ -1325,7 +1325,7 @@ impl WorkbenchShell {
                             let snapshot = state.read(cx);
                             (snapshot.is_composing(), !snapshot.value().trim().is_empty())
                         };
-                        if is_composing {
+                        if is_composing || this.is_lightbox_open(cx) {
                             return;
                         }
                         // F1/D3/D5: Self-clear an empty Tray menu first; never submit/queue the

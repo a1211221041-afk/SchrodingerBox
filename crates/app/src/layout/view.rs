@@ -404,7 +404,26 @@ impl WorkbenchShell {
         ComposerAgyModeState::from_view(view, pending)
     }
 
-    pub(super) fn has_blocking_modal_overlay(&self) -> bool {
+    pub(super) fn is_lightbox_open(&self, cx: &gpui::App) -> bool {
+        self.right_files.lightbox.read(cx).is_open()
+    }
+
+    pub(super) fn close_lightbox_with_focus_restore(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let restored = self
+            .right_files
+            .lightbox
+            .update(cx, |lb, cx| lb.close_and_restore_focus(window, cx));
+        if !restored {
+            self.restore_overlay_focus_or_preferred(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn has_blocking_modal_overlay(&self, cx: &gpui::App) -> bool {
         self.palette.open
             || self.runtime_monitor_open
             || self.peer_manager_open
@@ -413,10 +432,11 @@ impl WorkbenchShell {
             || self.archive_thread_confirm.is_some()
             || self.pending_slash_template_delete_confirm.is_some()
             || self.annotation_popover.is_some()
+            || self.is_lightbox_open(cx)
     }
 
     #[allow(dead_code)]
-    pub(super) fn is_viewing_changes_tab(&self, viewport_width: Option<f32>) -> bool {
+    pub(super) fn is_viewing_changes_tab(&self, viewport_width: Option<f32>, cx: &gpui::App) -> bool {
         let right_visible = match viewport_width {
             Some(vw) => self.layout.metrics(vw, 900.0).right_panel_visible,
             None => self.last_right_panel_visible,
@@ -424,14 +444,14 @@ impl WorkbenchShell {
         right_visible
             && self.inspector_page == InspectorPage::Changes
             && self.right_files.panel.change_source == ChangeSource::Confirmed
-            && !self.has_blocking_modal_overlay()
+            && !self.has_blocking_modal_overlay(cx)
     }
 
     #[allow(dead_code)]
-    pub(super) fn clear_active_unread_changes_if_viewing(&mut self, viewport_width: Option<f32>) {
+    pub(super) fn clear_active_unread_changes_if_viewing(&mut self, viewport_width: Option<f32>, cx: &gpui::App) {
         if self.store.active_remote_thread.is_some()
             || !self.window_is_active
-            || !self.is_viewing_changes_tab(viewport_width)
+            || !self.is_viewing_changes_tab(viewport_width, cx)
         {
             return;
         }
@@ -444,13 +464,13 @@ impl WorkbenchShell {
     }
 
     #[allow(dead_code)]
-    pub(super) fn clear_active_unread_changes_if_viewing_in_window(&mut self, window: &Window) {
+    pub(super) fn clear_active_unread_changes_if_viewing_in_window(&mut self, window: &Window, cx: &gpui::App) {
         if self.store.active_remote_thread.is_some() || !window.is_window_active() {
             return;
         }
         self.window_is_active = true;
         let vw = f32::from(window.viewport_size().width);
-        self.clear_active_unread_changes_if_viewing(Some(vw));
+        self.clear_active_unread_changes_if_viewing(Some(vw), cx);
     }
 
     pub fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -630,6 +650,9 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_lightbox_open(cx) {
+            return;
+        }
         let vw = f32::from(window.viewport_size().width);
         let vh = f32::from(window.viewport_size().height);
         let frame = shell_metrics(&self.layout, vw, vh);
@@ -821,6 +844,11 @@ impl WorkbenchShell {
         }
 
         if event.keystroke.key.eq_ignore_ascii_case("escape") {
+            if self.is_lightbox_open(cx) {
+                self.close_lightbox_with_focus_restore(window, cx);
+                cx.stop_propagation();
+                return;
+            }
             if self.resizing_right {
                 self.resizing_right = false;
                 self.layout.right_panel_desired_width = self.resize_start_width;
@@ -3345,7 +3373,7 @@ impl Render for WorkbenchShell {
         let inspector_page = self.inspector_page;
         let inspector_return_page = self.inspector_return_page_for_ui();
         let active_confirmed_slash = self.active_confirmed_slash_command();
-        let has_blocking_overlay = self.has_blocking_modal_overlay();
+        let has_blocking_overlay = self.has_blocking_modal_overlay(cx);
         let right_panel = metrics.right_panel_visible.then(|| {
             let panel = render_right_panel(
                 &theme,

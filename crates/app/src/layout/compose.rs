@@ -483,7 +483,7 @@ pub(super) struct OptimisticRollbackPayload {
     pub saved_confirmed_slash: Option<ConfirmedSlashCommand>,
 }
 
-/// Computes the canonical `ContextualError::scope` key for a thread or workspace empty draft
+/// Computes the canonical `ContextualError::scope` key for a local thread or workspace empty draft
 /// (`005` / F3) so errors stay attached strictly to their originating session/workspace.
 pub(super) fn contextual_error_scope_for(thread_id: Option<&str>, workspace_id: &str) -> String {
     match thread_id {
@@ -493,6 +493,36 @@ pub(super) fn contextual_error_scope_for(thread_id: Option<&str>, workspace_id: 
     }
 }
 
+/// Computes the canonical `ContextualError::scope` key for a remote thread (`005` / F3),
+/// carrying both `host_id` and `thread_id` so two hosts with colliding thread IDs stay isolated.
+pub(super) fn remote_contextual_error_scope(host_id: &str, thread_id: &str) -> String {
+    format!("remote::{host_id}::{thread_id}")
+}
+
+/// Extracts `(host_id, thread_id)` from remote prompt error operations such as
+/// `SendRemoteThreadPrompt(host_id/thread_id)` or `SendRemoteAnnotatedPrompt(host_id/thread_id)`
+/// and returns its canonical `remote::{host_id}::{thread_id}` scope (`005` / F3).
+pub(super) fn parse_remote_submit_error_scope(operation: &str) -> Option<String> {
+    let inner = operation
+        .strip_prefix("SendRemoteThreadPrompt(")
+        .or_else(|| operation.strip_prefix("SendRemoteAnnotatedPrompt("))?
+        .strip_suffix(')')?;
+    let (host_id, thread_id) = inner.split_once('/')?;
+    if host_id.is_empty() || thread_id.is_empty() {
+        return None;
+    }
+    Some(remote_contextual_error_scope(host_id, thread_id))
+}
+
+/// Pure predicate deciding whether manual queue steer / send-all is blocked because the active
+/// thread is awaiting an approval/question (`NeedsAttention` or pending interactions) (`005` / D1).
+pub(super) fn is_queue_dispatch_blocked_by_attention(
+    has_pending_interactions: bool,
+    state: &ThreadRunState,
+) -> bool {
+    has_pending_interactions || matches!(state, ThreadRunState::NeedsAttention)
+}
+
 impl PendingSubmitKind {
     pub(super) fn origin_scope(&self) -> String {
         match self {
@@ -500,7 +530,9 @@ impl PendingSubmitKind {
                 saved_workspace_id, ..
             } => contextual_error_scope_for(None, saved_workspace_id),
             Self::ExistingLocal { thread_id } => thread_id.clone(),
-            Self::Remote { thread_id, .. } => thread_id.clone(),
+            Self::Remote {
+                host_id, thread_id, ..
+            } => remote_contextual_error_scope(host_id, thread_id),
         }
     }
 }
@@ -684,10 +716,20 @@ impl SubmitGuardState {
                     rollback: None,
                 })
             }
-            (PendingSubmitKind::Remote { .. }, op)
-                if op.starts_with("SendRemoteThreadPrompt")
-                    || op.starts_with("SendRemoteAnnotatedPrompt") =>
+            (
+                PendingSubmitKind::Remote {
+                    host_id, thread_id, ..
+                },
+                op,
+            ) if op.starts_with("SendRemoteThreadPrompt")
+                || op.starts_with("SendRemoteAnnotatedPrompt") =>
             {
+                let expected = remote_contextual_error_scope(host_id, thread_id);
+                if let Some(parsed) = parse_remote_submit_error_scope(op)
+                    && parsed != expected
+                {
+                    return None;
+                }
                 let origin_scope = self.active.take()?.kind.origin_scope();
                 Some(SubmitCoreErrorMatch {
                     origin_scope,
@@ -827,8 +869,19 @@ pub(super) fn should_close_empty_tray_menu(
 
 impl WorkbenchShell {
     pub(super) fn current_contextual_error_scope(&self) -> String {
-        let tid = self.current_inspector_scope_id();
-        contextual_error_scope_for(tid.as_deref(), &self.store.active_workspace_id)
+        if let Some(remote) = self.store.active_remote_thread.as_ref() {
+            return remote_contextual_error_scope(&remote.host_id, &remote.summary.thread_id);
+        }
+        contextual_error_scope_for(
+            self.store.active_thread_id.as_deref(),
+            &self.store.active_workspace_id,
+        )
+    }
+
+    pub(super) fn is_active_thread_blocked_by_attention(&self) -> bool {
+        self.store.active_display_thread().is_some_and(|t| {
+            is_queue_dispatch_blocked_by_attention(t.has_pending_interactions(), &t.state)
+        })
     }
 
     pub(super) fn set_submit_contextual_error_for_scope(
@@ -888,6 +941,7 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.capture_overlay_restore_focus(window, cx);
         let fallback_img = self.draft_thumb_cache.get(&att.sha256).cloned();
         let disk_path = {
             let candidate = self.attachments_dir.join(&att.rel_path);
@@ -1806,7 +1860,8 @@ impl WorkbenchShell {
                 ) else {
                     return;
                 };
-                let origin_scope = remote.summary.thread_id.clone();
+                let origin_scope =
+                    remote_contextual_error_scope(&remote.host_id, &remote.summary.thread_id);
                 let cmd = if draft_payload.annotations.is_empty() {
                     UiCommand::SendRemoteThreadPrompt {
                         host_id: remote.host_id,
@@ -2413,6 +2468,25 @@ impl WorkbenchShell {
             );
             return;
         }
+        if self.is_active_thread_blocked_by_attention() {
+            self.show_toast(
+                crate::theme::ToastTone::Info,
+                "当前有待处理交互，请在待处理面板或问题卡中操作",
+                cx,
+            );
+            return;
+        }
+        if self.store.active_remote_thread.is_none()
+            && self.store.active_thread_id.is_some()
+            && self.stop_pending_for == self.store.active_thread_id
+        {
+            self.show_toast(
+                crate::theme::ToastTone::Info,
+                "正在停止当前运行，请稍候",
+                cx,
+            );
+            return;
+        }
         let Some(thread_key) = self.active_queue_key() else {
             return;
         };
@@ -2460,6 +2534,25 @@ impl WorkbenchShell {
             self.show_toast(
                 crate::theme::ToastTone::Error,
                 "已归档会话仅支持查看，请先取消归档再继续对话",
+                cx,
+            );
+            return;
+        }
+        if self.is_active_thread_blocked_by_attention() {
+            self.show_toast(
+                crate::theme::ToastTone::Info,
+                "当前有待处理交互，请在待处理面板或问题卡中操作",
+                cx,
+            );
+            return;
+        }
+        if self.store.active_remote_thread.is_none()
+            && self.store.active_thread_id.is_some()
+            && self.stop_pending_for == self.store.active_thread_id
+        {
+            self.show_toast(
+                crate::theme::ToastTone::Info,
+                "正在停止当前运行，请稍候",
                 cx,
             );
             return;
@@ -3460,6 +3553,10 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_lightbox_open(cx) {
+            cx.stop_propagation();
+            return;
+        }
         if self.palette.open {
             if !self.palette_input.read(cx).is_composing()
                 && !action.shift
@@ -3490,6 +3587,11 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         if self.is_any_input_composing(cx) {
+            return;
+        }
+        if self.is_lightbox_open(cx) {
+            self.close_lightbox_with_focus_restore(window, cx);
+            cx.stop_propagation();
             return;
         }
         if self.palette.open {
@@ -3564,6 +3666,25 @@ impl WorkbenchShell {
         }
         let mods = &event.keystroke.modifiers;
 
+        // F1/D5: While the full-window image Lightbox is open, trap Escape (close + restore focus),
+        // F6/Shift+F6, Enter, and global shell shortcuts; let lightbox zoom keys pass to lightbox.
+        if self.is_lightbox_open(cx) {
+            if event.keystroke.key.eq_ignore_ascii_case("escape") {
+                self.close_lightbox_with_focus_restore(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if event.keystroke.key.eq_ignore_ascii_case("f6")
+                || event.keystroke.key.eq_ignore_ascii_case("enter")
+                || mods.control
+                || mods.platform
+                || mods.alt
+            {
+                cx.stop_propagation();
+            }
+            return;
+        }
+
         // R-073 N1 + 005 F1: Single-point global shortcut dispatch in capture phase so template/modal/
         // overlay guards cannot be bypassed via bubble phase (`on_shell_key_down`).
         let diff_editor_open = self
@@ -3589,7 +3710,7 @@ impl WorkbenchShell {
             && !mods.alt
             && !mods.platform
             && event.keystroke.key.eq_ignore_ascii_case("f6")
-            && !self.has_blocking_modal_overlay()
+            && !self.has_blocking_modal_overlay(cx)
             && !self.editing_user_message.is_some()
         {
             self.cycle_shell_region_focus(mods.shift, window, cx);
@@ -3673,7 +3794,7 @@ impl WorkbenchShell {
             return;
         }
 
-        if self.slash_template_modal_open || self.peer_manager_open {
+        if self.slash_template_modal_open || self.peer_manager_open || self.is_lightbox_open(cx) {
             return;
         }
         let textarea_read = self.composer_textarea.read(cx);

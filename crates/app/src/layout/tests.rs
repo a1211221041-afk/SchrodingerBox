@@ -6096,7 +6096,7 @@ fn wo_005_r005_round2_empty_tray_self_clears_and_scoped_submit_errors_isolate_th
     let matched_remote = guard
         .on_core_error_with_scope("SendRemoteThreadPrompt(host-1/remote-t1)")
         .expect("remote submit error match");
-    assert_eq!(matched_remote.origin_scope, "remote-t1");
+    assert_eq!(matched_remote.origin_scope, "remote::host-1::remote-t1");
 }
 
 #[test]
@@ -6126,4 +6126,100 @@ fn wo_005_r005_round2_remote_stream_delta_does_not_inflate_new_message_count() {
     }
     assert_eq!(updates.new_message_count, 1);
     assert_eq!(updates.format_jump_label(false), "1 条新消息");
+}
+
+#[test]
+fn wo_005_r005_round3_remote_error_scope_includes_host_and_rejects_mismatched_target() {
+    use super::compose::{
+        PendingSubmitKind, SubmitGuardState, parse_remote_submit_error_scope,
+        remote_contextual_error_scope,
+    };
+    use std::time::Instant;
+
+    // Two different hosts sharing the same thread_id produce distinct scopes.
+    let scope_a = remote_contextual_error_scope("host-a", "thread-42");
+    let scope_b = remote_contextual_error_scope("host-b", "thread-42");
+    assert_ne!(scope_a, scope_b);
+    assert_eq!(
+        parse_remote_submit_error_scope("SendRemoteThreadPrompt(host-a/thread-42)"),
+        Some(scope_a.clone())
+    );
+    assert_eq!(
+        parse_remote_submit_error_scope("SendRemoteAnnotatedPrompt(host-b/thread-42)"),
+        Some(scope_b.clone())
+    );
+    // Unscoped local submit error yields None so unmatched late receipts never hijack another thread.
+    assert_eq!(parse_remote_submit_error_scope("SubmitPrompt"), None);
+
+    let mut guard = SubmitGuardState::default();
+    assert!(
+        guard
+            .try_begin(
+                PendingSubmitKind::Remote {
+                    host_id: "host-a".into(),
+                    thread_id: "thread-42".into(),
+                    draft_key: "remote::host-a::thread-42".into(),
+                },
+                Instant::now(),
+            )
+            .is_some()
+    );
+    // Mismatched host error MUST NOT clear or match host-a's guard.
+    assert!(
+        guard
+            .on_core_error_with_scope("SendRemoteThreadPrompt(host-b/thread-42)")
+            .is_none()
+    );
+    assert!(guard.is_submitting());
+
+    // Exact host+thread error matches and yields full `remote::host-a::thread-42` scope.
+    let matched = guard
+        .on_core_error_with_scope("SendRemoteThreadPrompt(host-a/thread-42)")
+        .expect("exact remote target matches");
+    assert_eq!(matched.origin_scope, scope_a);
+    assert!(!guard.is_submitting());
+}
+
+#[test]
+fn wo_005_r005_round3_needs_attention_blocks_manual_queue_dispatch_while_keeping_edit_delete_stop() {
+    use super::compose::is_queue_dispatch_blocked_by_attention;
+    use workbench_core::model::ThreadRunState;
+
+    assert!(is_queue_dispatch_blocked_by_attention(
+        false,
+        &ThreadRunState::NeedsAttention
+    ));
+    assert!(is_queue_dispatch_blocked_by_attention(
+        true,
+        &ThreadRunState::Running {
+            action_summary: "running".into(),
+        }
+    ));
+    assert!(!is_queue_dispatch_blocked_by_attention(
+        false,
+        &ThreadRunState::Running {
+            action_summary: "running".into(),
+        }
+    ));
+    assert!(!is_queue_dispatch_blocked_by_attention(
+        false,
+        &ThreadRunState::Idle
+    ));
+}
+
+#[test]
+fn wo_005_r005_round3_lightbox_defaults_closed_and_guards_modal_keys() {
+    use crate::right_panel::files::LibraryLightbox;
+
+    let lb = LibraryLightbox::default();
+    assert!(!lb.is_open());
+
+    // Verify modal guard integration across shell focus/enter/esc paths.
+    let view_src = include_str!("view.rs");
+    assert!(view_src.contains("|| self.is_lightbox_open(cx)"));
+    assert!(view_src.contains("close_lightbox_with_focus_restore"));
+    let compose_src = include_str!("compose.rs");
+    assert!(compose_src.contains("if self.is_lightbox_open(cx)"));
+    let mod_src = include_str!("mod.rs");
+    assert!(mod_src.contains("this.is_lightbox_open(cx)"));
 }

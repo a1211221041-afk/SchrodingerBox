@@ -1319,17 +1319,35 @@ pub fn render_composer_card(
                     )
                     .when(!queue_state.items.is_empty(), |el| {
                         let count = queue_state.items.len();
+                        let send_all_blocked = show_go_pending || actions.stop_pending;
                         el.child(
                             div()
                                 .id("composer-send-all-queued")
                                 .p(px(8.))
-                                .cursor_pointer()
-                                .text_color(theme.text)
+                                .rounded(theme.r_control)
                                 .text_size(px(theme.typo.ui_sm_size))
-                                .hover(|s| s.bg(theme.hover))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.send_all_queued(window, cx)
-                                }))
+                                .text_color(if send_all_blocked {
+                                    theme.text_faint
+                                } else {
+                                    theme.text
+                                })
+                                .when(!send_all_blocked, |btn| {
+                                    btn.cursor_pointer()
+                                        .hover(|s| s.bg(theme.hover))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.send_all_queued(window, cx)
+                                        }))
+                                })
+                                .when(send_all_blocked, |btn| {
+                                    let tip = if actions.stop_pending {
+                                        "停止中，暂不可发送队列"
+                                    } else {
+                                        "当前有待处理交互，请先处理后再发送队列"
+                                    };
+                                    btn.tooltip(move |window, cx| {
+                                        Tooltip::new(tip).build(window, cx)
+                                    })
+                                })
                                 .child(if show_stop {
                                     format!("全部插话（含当前草稿 · {count} 条）")
                                 } else {
@@ -2481,6 +2499,9 @@ fn render_queued_messages_tray(
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     let is_running = state.is_running;
+    let steer_blocked = state.actions.primary == ComposerPrimaryAction::GoPending
+        || state.actions.stop_pending;
+    let stop_pending = state.actions.stop_pending;
     let press_bg = theme.press_bg();
     let press_danger_bg = theme.press_danger_bg();
 
@@ -2669,8 +2690,15 @@ fn render_queued_messages_tray(
                                                 .text_color(theme.text_muted),
                                         ),
                                 )
-                                // 3. Immediate Steer / Send
-                                .child(
+                                // 3. Immediate Steer / Send (disabled while NeedsAttention / pending interaction / stopping)
+                                .child({
+                                    let effective_tip = if stop_pending {
+                                        "停止中，暂不可立即发送"
+                                    } else if steer_blocked {
+                                        "当前有待处理交互，请先处理后再发送"
+                                    } else {
+                                        steer_tooltip
+                                    };
                                     div()
                                         .id(SharedString::from(format!("btn-queued-steer-{idx}")))
                                         .w(px(28.))
@@ -2678,26 +2706,36 @@ fn render_queued_messages_tray(
                                         .rounded(theme.r_control)
                                         .bg(theme.panel)
                                         .border_1()
-                                        .border_color(theme.line_strong)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(theme.active))
-                                        .active(move |s| s.bg(press_bg))
+                                        .border_color(if steer_blocked {
+                                            theme.line
+                                        } else {
+                                            theme.line_strong
+                                        })
+                                        .when(!steer_blocked, |btn| {
+                                            btn.cursor_pointer()
+                                                .hover(|s| s.bg(theme.active))
+                                                .active(move |s| s.bg(press_bg))
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.steer_queued_message(msg_id, window, cx);
+                                                }))
+                                        })
                                         .tooltip(move |window, cx| {
-                                            Tooltip::new(steer_tooltip).build(window, cx)
+                                            Tooltip::new(effective_tip).build(window, cx)
                                         })
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.steer_queued_message(msg_id, window, cx);
-                                        }))
                                         .child(
                                             svg()
                                                 .path(IconName::ArrowUp.path())
                                                 .size(px(14.))
-                                                .text_color(theme.text),
-                                        ),
-                                ),
+                                                .text_color(if steer_blocked {
+                                                    theme.text_faint
+                                                } else {
+                                                    theme.text
+                                                }),
+                                        )
+                                }),
                         )
                 })),
         )

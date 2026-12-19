@@ -1758,10 +1758,15 @@ pub struct LibraryLightbox {
     pan: Point<Pixels>,
     drag: Option<Point<Pixels>>,
     focus: Option<FocusHandle>,
+    restore_focus: Option<gpui::WeakFocusHandle>,
     load_task: Option<Task<()>>,
 }
 
 impl LibraryLightbox {
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
     pub fn open_draft_attachment(
         &mut self,
         attachment_id: String,
@@ -1807,6 +1812,9 @@ impl LibraryLightbox {
         self.zoom = 0;
         self.pan = Default::default();
         self.drag = None;
+        if self.restore_focus.is_none() {
+            self.restore_focus = window.focused(cx).map(|h| h.downgrade());
+        }
         let focus = self.focus.get_or_insert_with(|| cx.focus_handle()).clone();
         window.focus(&focus, cx);
 
@@ -1859,6 +1867,7 @@ impl LibraryLightbox {
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.open = false;
         self.source_attachment_id = None;
+        self.restore_focus = None;
         self.loading = false;
         self.load_task = None;
         self.drag = None;
@@ -1869,6 +1878,19 @@ impl LibraryLightbox {
         }
         self.owns_image_asset = false;
         cx.notify();
+    }
+
+    /// Closes the lightbox and restores focus to the control that was focused before opening
+    /// (`005` / F1+D5). Returns `true` if a live `WeakFocusHandle` was restored.
+    pub fn close_and_restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let prior = self.restore_focus.take();
+        self.close(cx);
+        if let Some(handle) = prior.and_then(|w| w.upgrade()) {
+            handle.focus(window, cx);
+            true
+        } else {
+            false
+        }
     }
 
     fn set_zoom(&mut self, zoom: usize, cx: &mut Context<Self>) {
@@ -1907,10 +1929,12 @@ impl Render for LibraryLightbox {
             .h(viewport.height)
             .overflow_hidden()
             .bg(gpui::rgba(0x07080be8))
-            .on_key_down(cx.listener(|view, ev: &gpui::KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|view, ev: &gpui::KeyDownEvent, window, cx| {
                 cx.stop_propagation();
                 match ev.keystroke.key.as_str() {
-                    "escape" => view.close(cx),
+                    "escape" => {
+                        let _ = view.close_and_restore_focus(window, cx);
+                    }
                     "0" => view.set_zoom(0, cx),
                     "+" | "=" => view.set_zoom((view.zoom + 1).min(3), cx),
                     "-" => view.set_zoom(view.zoom.saturating_sub(1), cx),
@@ -2105,9 +2129,9 @@ impl Render for LibraryLightbox {
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
-                                    .on_click(cx.listener(|view, _, _, cx| {
+                                    .on_click(cx.listener(|view, _, window, cx| {
                                         cx.stop_propagation();
-                                        view.close(cx);
+                                        let _ = view.close_and_restore_focus(window, cx);
                                     }))
                                     .child("关闭 · Esc"),
                             ),
