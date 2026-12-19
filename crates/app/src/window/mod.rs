@@ -5,9 +5,9 @@ pub mod tray;
 
 use gpui::{
     AnyElement, App, Bounds, CursorStyle, Decorations, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, ResizeEdge, Styled, Tiling, TitlebarOptions, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind, WindowOptions, div,
-    prelude::FluentBuilder as _, px, size, svg,
+    MouseButton, ParentElement, ResizeEdge, StatefulInteractiveElement, Styled, Tiling,
+    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
+    WindowKind, WindowOptions, div, prelude::FluentBuilder as _, px, size, svg,
 };
 use gpui_kit_assets::IconName;
 use workbench_core::layout::{RightPanelTab, WindowChromeMode};
@@ -323,15 +323,39 @@ pub fn build_settings_window_options(section_title: &str, cx: &App) -> WindowOpt
 }
 
 /// Empty flexible spacer inside top bars that acts as a Windows `HTCAPTION` drag / double-click
-/// maximize / Aero snap handle in custom chrome mode.
+/// maximize / Aero snap handle in custom chrome mode, and wires `start_window_move` /
+/// `zoom_window` / `show_window_menu` on non-Windows platforms where `WindowControlArea` is not
+/// intercepted by Win32 `WM_NCHITTEST`.
 pub fn drag_spacer(chrome_mode: WindowChromeMode) -> impl IntoElement {
-    div()
+    let el = div()
         .flex_1()
         .h_full()
         .min_w(px(16.))
         .when(chrome_mode == WindowChromeMode::Custom, |el| {
             el.window_control_area(WindowControlArea::Drag)
+        });
+
+    #[cfg(not(target_os = "windows"))]
+    let el = el.when(chrome_mode == WindowChromeMode::Custom, |el| {
+        el.on_mouse_down(MouseButton::Left, |event, window, cx| {
+            cx.stop_propagation();
+            if event.click_count >= 2 {
+                if window.is_fullscreen() {
+                    window.toggle_fullscreen();
+                } else {
+                    window.zoom_window();
+                }
+            } else {
+                window.start_window_move();
+            }
         })
+        .on_mouse_down(MouseButton::Right, |event, window, cx| {
+            cx.stop_propagation();
+            window.show_window_menu(event.position);
+        })
+    });
+
+    el
 }
 
 /// Renders invisible outer edge/corner resize handles when the window uses client-side
@@ -424,7 +448,7 @@ fn resize_handle(edge: ResizeEdge) -> impl IntoElement {
 /// Uses `WindowControlArea::Min / Max / Close` so `gpui-pre-windows` returns `HTMINBUTTON`,
 /// `HTMAXBUTTON` (enabling native Windows 11 Snap Layouts flyout on hover), and `HTCLOSE`.
 pub fn render_window_controls(theme: &GpuiTheme, window: &Window) -> impl IntoElement {
-    let is_maximized = window.is_maximized();
+    let is_maximized = window.is_maximized() || window.is_fullscreen();
     let is_active = window.is_window_active();
     let icon_color = if is_active {
         theme.text_muted
@@ -483,7 +507,7 @@ fn caption_button(
     hover_bg: gpui::Hsla,
     hover_fg: gpui::Hsla,
 ) -> impl IntoElement {
-    div()
+    let btn = div()
         .id(id)
         .w(px(CAPTION_WIDTH))
         .h(px(TOPBAR_HEIGHT))
@@ -494,7 +518,26 @@ fn caption_button(
         .text_color(fg)
         .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
         .window_control_area(area)
-        .child(svg().path(icon.path()).size(px(14.)).text_color(fg))
+        .child(svg().path(icon.path()).size(px(14.)).text_color(fg));
+
+    #[cfg(not(target_os = "windows"))]
+    let btn = btn.cursor_pointer().on_click(move |_, window, cx| {
+        cx.stop_propagation();
+        match area {
+            WindowControlArea::Min => window.minimize_window(),
+            WindowControlArea::Max => {
+                if window.is_fullscreen() {
+                    window.toggle_fullscreen();
+                } else {
+                    window.zoom_window();
+                }
+            }
+            WindowControlArea::Close => window.remove_window(),
+            WindowControlArea::Drag => {}
+        }
+    });
+
+    btn
 }
 
 #[cfg(test)]

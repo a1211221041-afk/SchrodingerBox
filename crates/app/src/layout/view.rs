@@ -566,6 +566,17 @@ impl WorkbenchShell {
         }
         let mods = &event.keystroke.modifiers;
 
+        if !mods.control
+            && !mods.alt
+            && !mods.shift
+            && !mods.platform
+            && event.keystroke.key.eq_ignore_ascii_case("f11")
+        {
+            window.toggle_fullscreen();
+            cx.stop_propagation();
+            return;
+        }
+
         // Ctrl+C copies active window-level TextView selection ONLY when no text input has focus.
         if mods.control
             && !mods.alt
