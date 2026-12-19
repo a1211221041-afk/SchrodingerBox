@@ -2375,6 +2375,7 @@ impl Render for SettingsWindow {
             .child(
                 div()
                     .id("settings-window-body")
+                    .relative()
                     .flex_1()
                     .min_h(px(0.))
                     .w_full()
@@ -2413,270 +2414,274 @@ impl Render for SettingsWindow {
                                 )
                             })
                             .child(page_content),
-                    ),
+                    )
+                    .when_some(pending_unpair, |body, (host_id, display_name)| {
+                        let err_sig = theme.signal(SignalPriority::Error);
+                        let host_confirm = host_id.clone();
+                        body.child(
+                            div()
+                                .id("settings-unpair-confirm-backdrop")
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .bg(theme.bg.opacity(0.68))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .p(px(24.))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.cancel_unpair_confirmation(cx);
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .id("settings-unpair-confirm-dialog")
+                                        .w(px(420.))
+                                        .max_w_full()
+                                        .p(px(16.))
+                                        .rounded(theme.r_dock)
+                                        .bg(theme.floating)
+                                        .border_1()
+                                        .border_color(err_sig.border)
+                                        .shadow(theme.sh_dock.clone())
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(12.))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(8.))
+                                                .child(
+                                                    svg()
+                                                        .path(IconName::ShieldAlert.path())
+                                                        .size(px(16.))
+                                                        .text_color(err_sig.ink),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(theme.typo.ui_size))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(theme.text)
+                                                        .child("确认解除远程主机配对？"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(theme.typo.ui_sm_size))
+                                                .text_color(theme.text_muted)
+                                                .child(format!(
+                                                    "将永久解除与「{display_name}」（{host_id}）的双向 mTLS 信任并清理本地缓存。若主窗口当前正在查看该主机的远端会话，将立即安全退出并返回本地视图。"
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_end()
+                                                .gap(px(8.))
+                                                .child(
+                                                    div()
+                                                        .id("btn-cancel-unpair-confirm")
+                                                        .min_w(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
+                                                        .h(px(30.))
+                                                        .px(px(12.))
+                                                        .rounded(theme.r_control)
+                                                        .bg(theme.panel)
+                                                        .border_1()
+                                                        .border_color(theme.line_strong)
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(theme.hover))
+                                                        .active(|s| s.bg(theme.active))
+                                                        .flex()
+                                                        .items_center()
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.cancel_unpair_confirmation(cx);
+                                                        }))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(theme.typo.caption_size))
+                                                                .text_color(theme.text)
+                                                                .child("取消"),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("btn-confirm-unpair-peer")
+                                                        .min_w(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
+                                                        .h(px(30.))
+                                                        .px(px(12.))
+                                                        .rounded(theme.r_control)
+                                                        .bg(err_sig.bg)
+                                                        .border_1()
+                                                        .border_color(err_sig.border)
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.opacity(0.88))
+                                                        .active(|s| s.bg(theme.press_danger_bg()))
+                                                        .flex()
+                                                        .items_center()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.unpair_peer(
+                                                                    host_confirm.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(theme.typo.caption_size))
+                                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                .text_color(err_sig.ink)
+                                                                .child("确认解除配对"),
+                                                        ),
+                                                ),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when_some(pending_delete_tpl, |body, tpl_name| {
+                        let err_sig = theme.signal(SignalPriority::Error);
+                        let confirm_name = tpl_name.clone();
+                        body.child(
+                            div()
+                                .id("settings-delete-template-confirm-backdrop")
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .bg(theme.bg.opacity(0.68))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .p(px(24.))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.cancel_delete_template_confirmation(cx);
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .id("settings-delete-template-confirm-dialog")
+                                        .w(px(400.))
+                                        .max_w_full()
+                                        .p(px(16.))
+                                        .rounded(theme.r_dock)
+                                        .bg(theme.floating)
+                                        .border_1()
+                                        .border_color(err_sig.border)
+                                        .shadow(theme.sh_dock.clone())
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(12.))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(8.))
+                                                .child(
+                                                    svg()
+                                                        .path(IconName::ShieldAlert.path())
+                                                        .size(px(16.))
+                                                        .text_color(err_sig.ink),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(theme.typo.ui_size))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(theme.text)
+                                                        .child(format!("确认删除自定义 `/` 模板 /{tpl_name}？")),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(theme.typo.ui_sm_size))
+                                                .text_color(theme.text_muted)
+                                                .child("将从本地配置移除该自定义模板，并立即同步主窗口的 `/` 补全列表，删除后无法撤销。"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_end()
+                                                .gap(px(8.))
+                                                .child(
+                                                    div()
+                                                        .id("btn-cancel-delete-tpl-confirm")
+                                                        .min_w(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
+                                                        .h(px(30.))
+                                                        .px(px(12.))
+                                                        .rounded(theme.r_control)
+                                                        .bg(theme.panel)
+                                                        .border_1()
+                                                        .border_color(theme.line_strong)
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(theme.hover))
+                                                        .active(|s| s.bg(theme.active))
+                                                        .flex()
+                                                        .items_center()
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.cancel_delete_template_confirmation(cx);
+                                                        }))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(theme.typo.caption_size))
+                                                                .text_color(theme.text)
+                                                                .child("取消"),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("btn-confirm-delete-tpl")
+                                                        .min_w(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
+                                                        .h(px(30.))
+                                                        .px(px(12.))
+                                                        .rounded(theme.r_control)
+                                                        .bg(err_sig.bg)
+                                                        .border_1()
+                                                        .border_color(err_sig.border)
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.opacity(0.88))
+                                                        .active(|s| s.bg(theme.press_danger_bg()))
+                                                        .flex()
+                                                        .items_center()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.delete_slash_template(
+                                                                    confirm_name.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(theme.typo.caption_size))
+                                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                .text_color(err_sig.ink)
+                                                                .child("确认删除"),
+                                                        ),
+                                                ),
+                                        ),
+                                ),
+                        )
+                    }),
             )
-            .when_some(pending_unpair, |root, (host_id, display_name)| {
-                let err_sig = theme.signal(SignalPriority::Error);
-                let host_confirm = host_id.clone();
-                root.child(
-                    div()
-                        .id("settings-unpair-confirm-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .bg(theme.bg.opacity(0.68))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p(px(24.))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.cancel_unpair_confirmation(cx);
-                            }),
-                        )
-                        .child(
-                            div()
-                                .id("settings-unpair-confirm-dialog")
-                                .w(px(420.))
-                                .max_w_full()
-                                .p(px(16.))
-                                .rounded(theme.r_dock)
-                                .bg(theme.floating)
-                                .border_1()
-                                .border_color(err_sig.border)
-                                .shadow(theme.sh_dock.clone())
-                                .flex()
-                                .flex_col()
-                                .gap(px(12.))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(8.))
-                                        .child(
-                                            svg()
-                                                .path(IconName::ShieldAlert.path())
-                                                .size(px(16.))
-                                                .text_color(err_sig.ink),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(theme.typo.ui_size))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(theme.text)
-                                                .child("确认解除远程主机配对？"),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(theme.typo.ui_sm_size))
-                                        .text_color(theme.text_muted)
-                                        .child(format!(
-                                            "将永久解除与「{display_name}」（{host_id}）的双向 mTLS 信任并清理本地缓存。若主窗口当前正在查看该主机的远端会话，将立即安全退出并返回本地视图。"
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_end()
-                                        .gap(px(8.))
-                                        .child(
-                                            div()
-                                                .id("btn-cancel-unpair-confirm")
-                                                .min_w(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
-                                                .h(px(30.))
-                                                .px(px(12.))
-                                                .rounded(theme.r_control)
-                                                .bg(theme.panel)
-                                                .border_1()
-                                                .border_color(theme.line_strong)
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(theme.hover))
-                                                .active(|s| s.bg(theme.active))
-                                                .flex()
-                                                .items_center()
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.cancel_unpair_confirmation(cx);
-                                                }))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(theme.typo.caption_size))
-                                                        .text_color(theme.text)
-                                                        .child("取消"),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("btn-confirm-unpair-peer")
-                                                .min_w(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
-                                                .h(px(30.))
-                                                .px(px(12.))
-                                                .rounded(theme.r_control)
-                                                .bg(err_sig.bg)
-                                                .border_1()
-                                                .border_color(err_sig.border)
-                                                .cursor_pointer()
-                                                .hover(|s| s.opacity(0.88))
-                                                .active(|s| s.bg(theme.press_danger_bg()))
-                                                .flex()
-                                                .items_center()
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.unpair_peer(
-                                                            host_confirm.clone(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(theme.typo.caption_size))
-                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .text_color(err_sig.ink)
-                                                        .child("确认解除配对"),
-                                                ),
-                                        ),
-                                ),
-                        ),
-                )
-            })
-            .when_some(pending_delete_tpl, |root, tpl_name| {
-                let err_sig = theme.signal(SignalPriority::Error);
-                let confirm_name = tpl_name.clone();
-                root.child(
-                    div()
-                        .id("settings-delete-template-confirm-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .bg(theme.bg.opacity(0.68))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p(px(24.))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.cancel_delete_template_confirmation(cx);
-                            }),
-                        )
-                        .child(
-                            div()
-                                .id("settings-delete-template-confirm-dialog")
-                                .w(px(400.))
-                                .max_w_full()
-                                .p(px(16.))
-                                .rounded(theme.r_dock)
-                                .bg(theme.floating)
-                                .border_1()
-                                .border_color(err_sig.border)
-                                .shadow(theme.sh_dock.clone())
-                                .flex()
-                                .flex_col()
-                                .gap(px(12.))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(8.))
-                                        .child(
-                                            svg()
-                                                .path(IconName::ShieldAlert.path())
-                                                .size(px(16.))
-                                                .text_color(err_sig.ink),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(theme.typo.ui_size))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(theme.text)
-                                                .child(format!("确认删除自定义 `/` 模板 /{tpl_name}？")),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(theme.typo.ui_sm_size))
-                                        .text_color(theme.text_muted)
-                                        .child("将从本地配置移除该自定义模板，并立即同步主窗口的 `/` 补全列表，删除后无法撤销。"),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_end()
-                                        .gap(px(8.))
-                                        .child(
-                                            div()
-                                                .id("btn-cancel-delete-tpl-confirm")
-                                                .min_w(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
-                                                .h(px(30.))
-                                                .px(px(12.))
-                                                .rounded(theme.r_control)
-                                                .bg(theme.panel)
-                                                .border_1()
-                                                .border_color(theme.line_strong)
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(theme.hover))
-                                                .active(|s| s.bg(theme.active))
-                                                .flex()
-                                                .items_center()
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.cancel_delete_template_confirmation(cx);
-                                                }))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(theme.typo.caption_size))
-                                                        .text_color(theme.text)
-                                                        .child("取消"),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("btn-confirm-delete-tpl")
-                                                .min_w(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
-                                                .h(px(30.))
-                                                .px(px(12.))
-                                                .rounded(theme.r_control)
-                                                .bg(err_sig.bg)
-                                                .border_1()
-                                                .border_color(err_sig.border)
-                                                .cursor_pointer()
-                                                .hover(|s| s.opacity(0.88))
-                                                .active(|s| s.bg(theme.press_danger_bg()))
-                                                .flex()
-                                                .items_center()
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.delete_slash_template(
-                                                            confirm_name.clone(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(theme.typo.caption_size))
-                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .text_color(err_sig.ink)
-                                                        .child("确认删除"),
-                                                ),
-                                        ),
-                                ),
-                        ),
-                )
-            })
             .when_some(active_toast, |root, toast_item| {
                 root.child(crate::theme::render_toast_overlay(
                     &theme,
