@@ -493,6 +493,7 @@ impl SettingsWindow {
                         let _ = crate::theme::sync_system_reduce_motion(cx);
                     });
                 }
+                cx.notify();
             }),
             cx.on_release(|this, cx| {
                 this.force_stop_monitor_live_on_release(cx);
@@ -2349,6 +2350,12 @@ impl Render for SettingsWindow {
         let on_dismiss_toast = cx.listener(|this, _, _, cx| {
             this.dismiss_toast(cx);
         });
+        let custom_titlebar = crate::window::render_secondary_window_titlebar(
+            "settings-window-titlebar",
+            active_section.window_title(),
+            &theme,
+            window,
+        );
         let page_content = pages::render_active_page(active_section, &theme, self, window, cx);
 
         div()
@@ -2360,42 +2367,53 @@ impl Render for SettingsWindow {
             .text_color(theme.text)
             .font(theme.fonts.ui_font.clone())
             .flex()
-            .flex_row()
+            .flex_col()
             .overflow_hidden()
             .capture_action(on_capture_escape)
             .on_key_down(on_key_down)
-            .child(nav_col)
+            .when_some(custom_titlebar, |root, bar| root.child(bar))
             .child(
                 div()
-                    .id("settings-page-scroll")
+                    .id("settings-window-body")
                     .flex_1()
-                    .h_full()
-                    .min_w(px(0.))
-                    .p(px(20.))
-                    .overflow_y_scroll()
+                    .min_h(px(0.))
+                    .w_full()
                     .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .when_some(feedback, |col, (is_error, msg)| {
-                        let sig = theme.signal(if is_error {
-                            workbench_core::theme::SignalPriority::Error
-                        } else {
-                            workbench_core::theme::SignalPriority::Success
-                        });
-                        col.child(
-                            div()
-                                .px(px(10.))
-                                .py(px(8.))
-                                .rounded(theme.r_control)
-                                .bg(sig.bg)
-                                .border_1()
-                                .border_color(sig.border)
-                                .text_size(px(theme.typo.caption_size))
-                                .text_color(sig.ink)
-                                .child(msg),
-                        )
-                    })
-                    .child(page_content),
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(nav_col)
+                    .child(
+                        div()
+                            .id("settings-page-scroll")
+                            .flex_1()
+                            .h_full()
+                            .min_w(px(0.))
+                            .p(px(20.))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.))
+                            .when_some(feedback, |col, (is_error, msg)| {
+                                let sig = theme.signal(if is_error {
+                                    workbench_core::theme::SignalPriority::Error
+                                } else {
+                                    workbench_core::theme::SignalPriority::Success
+                                });
+                                col.child(
+                                    div()
+                                        .px(px(10.))
+                                        .py(px(8.))
+                                        .rounded(theme.r_control)
+                                        .bg(sig.bg)
+                                        .border_1()
+                                        .border_color(sig.border)
+                                        .text_size(px(theme.typo.caption_size))
+                                        .text_color(sig.ink)
+                                        .child(msg),
+                                )
+                            })
+                            .child(page_content),
+                    ),
             )
             .when_some(pending_unpair, |root, (host_id, display_name)| {
                 let err_sig = theme.signal(SignalPriority::Error);
@@ -2667,6 +2685,7 @@ impl Render for SettingsWindow {
                     on_dismiss_toast,
                 ))
             })
+            .children(crate::window::render_client_resize_handles(window))
     }
 }
 

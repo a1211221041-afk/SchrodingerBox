@@ -343,18 +343,21 @@ fn resolve_chrome_mode(
     }
 }
 
-/// Empty flexible spacer inside top bars that acts as a Windows `HTCAPTION` drag / double-click
-/// maximize / Aero snap handle in custom chrome mode, and wires `start_window_move` /
-/// `zoom_window` / `show_window_menu` on non-Windows platforms where `WindowControlArea` is not
-/// intercepted by Win32 `WM_NCHITTEST`.
-pub fn drag_spacer(chrome_mode: WindowChromeMode) -> impl IntoElement {
-    let el = div()
-        .flex_1()
-        .h_full()
-        .min_w(px(16.))
-        .when(chrome_mode == WindowChromeMode::Custom, |el| {
-            el.window_control_area(WindowControlArea::Drag)
-        });
+/// Returns whether a secondary window configured for native chrome must render an in-window
+/// custom titlebar (e.g. under Linux Wayland/X11 CSD where the compositor provides no
+/// server-side frame, drag area, or min/max/close buttons).
+pub fn secondary_window_needs_custom_titlebar(window: &Window) -> bool {
+    secondary_window_uses_custom_titlebar(window.window_decorations())
+}
+
+fn secondary_window_uses_custom_titlebar(decorations: Decorations) -> bool {
+    resolve_chrome_mode(WindowChromeMode::Native, decorations) == WindowChromeMode::Custom
+}
+
+fn attach_drag_behavior(el: gpui::Div, chrome_mode: WindowChromeMode) -> gpui::Div {
+    let el = el.when(chrome_mode == WindowChromeMode::Custom, |el| {
+        el.window_control_area(WindowControlArea::Drag)
+    });
 
     #[cfg(not(target_os = "windows"))]
     let el = el.when(chrome_mode == WindowChromeMode::Custom, |el| {
@@ -377,6 +380,74 @@ pub fn drag_spacer(chrome_mode: WindowChromeMode) -> impl IntoElement {
     });
 
     el
+}
+
+/// Empty flexible spacer inside top bars that acts as a Windows `HTCAPTION` drag / double-click
+/// maximize / Aero snap handle in custom chrome mode, and wires `start_window_move` /
+/// `zoom_window` / `show_window_menu` on non-Windows platforms where `WindowControlArea` is not
+/// intercepted by Win32 `WM_NCHITTEST`.
+pub fn drag_spacer(chrome_mode: WindowChromeMode) -> impl IntoElement {
+    attach_drag_behavior(div().flex_1().h_full().min_w(px(16.)), chrome_mode)
+}
+
+/// Renders a full-width client-side titlebar for secondary windows (such as Settings) when the
+/// compositor uses client-side decorations (`Decorations::Client`).
+///
+/// Returns `None` under server-side decorations (Windows, macOS, X11/Wayland SSD) so the OS
+/// native titlebar is never duplicated.
+pub fn render_secondary_window_titlebar(
+    id: &'static str,
+    title: impl Into<gpui::SharedString>,
+    theme: &GpuiTheme,
+    window: &Window,
+) -> Option<AnyElement> {
+    if !secondary_window_needs_custom_titlebar(window) {
+        return None;
+    }
+
+    let title_color = if window.is_window_active() {
+        theme.text
+    } else {
+        theme.text_muted
+    };
+
+    let drag_region = attach_drag_behavior(
+        div()
+            .flex_1()
+            .h_full()
+            .min_w(px(16.))
+            .pl(px(14.))
+            .pr(px(8.))
+            .flex()
+            .items_center()
+            .overflow_hidden(),
+        WindowChromeMode::Custom,
+    )
+    .child(
+        div()
+            .truncate()
+            .text_size(px(theme.typo.ui_sm_size))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(title_color)
+            .child(title.into()),
+    );
+
+    Some(
+        div()
+            .id(id)
+            .w_full()
+            .h(px(TOPBAR_HEIGHT))
+            .flex_shrink_0()
+            .bg(theme.inset)
+            .border_b_1()
+            .border_color(theme.line)
+            .flex()
+            .flex_row()
+            .items_center()
+            .child(drag_region)
+            .child(render_window_controls(theme, window))
+            .into_any_element(),
+    )
 }
 
 /// Renders invisible outer edge/corner resize handles when the window uses client-side
@@ -724,5 +795,16 @@ mod tests {
             resolve_chrome_mode(WindowChromeMode::Custom, Decorations::Server),
             WindowChromeMode::Custom
         );
+    }
+
+    #[test]
+    fn secondary_window_uses_custom_titlebar_only_under_client_decorations() {
+        assert!(secondary_window_uses_custom_titlebar(Decorations::Client {
+            tiling: Tiling::default(),
+        }));
+        assert!(secondary_window_uses_custom_titlebar(Decorations::Client {
+            tiling: Tiling::tiled(),
+        }));
+        assert!(!secondary_window_uses_custom_titlebar(Decorations::Server));
     }
 }
