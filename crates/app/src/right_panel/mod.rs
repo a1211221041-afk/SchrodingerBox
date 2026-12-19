@@ -1,31 +1,37 @@
-//! On-demand v4 inspector. The window titlebar owns mode switching.
+//! Right inspector panel (`WO-051` v7.2):
+//! - Clean 2-tab layout: `Library` (default dual-column 16:10 thumbnail gallery + list toggle)
+//!   and `上下文` (Token window distribution bar + mounted files/skills/references with one-click
+//!   removal + quick actions).
+//! - Preserves `RightPanelTab` enum compatibility and lightweight pending-approval handling without
+//!   redundant workspace file-tree / diff / child-compare / duplicate annotation or queue panels.
 
 pub mod files;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::{
-    AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Task, WeakEntity, Window, div,
+    AnyElement, Context, Entity, Hsla, InteractiveElement, IntoElement, ParentElement,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Task, WeakEntity, Window, div,
     prelude::FluentBuilder as _, px, svg,
 };
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_kit_assets::IconName;
 use workbench_core::layout::{LayoutMetrics, RightPanelTab};
 use workbench_core::model::{
-    AgyBackgroundStatus, ApprovalDetail, DelegationBadge, DiffLineKind, HarnessKind,
-    InteractionPayload, PendingInteractionKind, ThreadRunState, ThreadSummary, ToolStatus,
-    TranscriptItem, WorkbenchStore, infer_peer_transport_kind,
+    AgyBackgroundStatus, ApprovalDetail, DelegationBadge, HarnessKind, InteractionPayload,
+    PendingInteractionKind, ThreadSummary, ToolPayload, ToolStatus, TranscriptItem, WorkbenchStore,
+    infer_peer_transport_kind, sanitize_reference_short_label,
 };
 use workbench_core::theme::{SignalPriority, ThemeMode};
 
-use crate::cards::{render_diff_stat_pair, render_unified_diff_file};
+use crate::cards::render_unified_diff_file;
 use crate::layout::WorkbenchShell;
 use crate::right_panel::files::{
-    FilesTabRenderProps, GitGroup, GitRow, GitSnapshot, RightPanelFilesState, render_files_tab,
+    AssetKind, GitRow, GitSnapshot, LibraryTabRenderProps, RightPanelFilesState, RightPanelV7Tab,
+    extract_at_file_mentions, render_library_tab,
 };
 use crate::settings::SettingsSection;
-use crate::theme::GpuiTheme;
+use crate::theme::{GpuiTheme, ToastTone};
 use crate::thread::annotations::DiffAnchor;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -257,7 +263,7 @@ pub struct RightPanelRenderProps<'a> {
     pub shell: WeakEntity<WorkbenchShell>,
 }
 
-/// Pure, unified session-context snapshot for the right-panel "会话" tab (`V4-20` & `V4-21`).
+/// Pure, unified session-context snapshot (`V4-20` & `V4-21`).
 ///
 /// Strictly resolves against `store.active_display_thread()` and `store.active_remote_thread()`
 /// so remote threads never display leaked local workspace, agy background, or child-thread state.
@@ -394,7 +400,10 @@ pub fn build_session_context(store: &WorkbenchStore) -> RightPanelSessionContext
     };
 
     let native_session_id = if let Some(remote) = active_remote {
-        Some(format!("thread://{}/{}", remote.host_id, remote.summary.thread_id))
+        Some(format!(
+            "thread://{}/{}",
+            remote.host_id, remote.summary.thread_id
+        ))
     } else {
         active_thread
             .and_then(|t| t.native_session_id.as_deref())
@@ -525,6 +534,486 @@ pub fn build_session_context(store: &WorkbenchStore) -> RightPanelSessionContext
     }
 }
 
+// ============================================================================
+// WO-051: Context Tab Domain Models (Token Window Breakdown + Mounted Context)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenSegmentKind {
+    System,
+    History,
+    ToolOutput,
+    CodeReference,
+}
+
+impl TokenSegmentKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "系统指令",
+            Self::History => "历史对话",
+            Self::ToolOutput => "工具输出",
+            Self::CodeReference => "代码引用",
+        }
+    }
+
+    pub fn color(self, theme: &GpuiTheme) -> Hsla {
+        match self {
+            Self::System => theme.brand,
+            Self::History => theme.signal(SignalPriority::Running).dot,
+            Self::ToolOutput => theme.good,
+            Self::CodeReference => theme.text_muted,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextTokenSegment {
+    pub kind: TokenSegmentKind,
+    pub tokens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextTokenBreakdown {
+    pub total_tokens: u64,
+    pub window_tokens: u64,
+    pub utilization_pct: f32,
+    pub is_estimated: bool,
+    pub segments: [ContextTokenSegment; 4],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MountedContextKind {
+    File { path: String },
+    Skill { name: String },
+    ThreadRef { uri: String, is_draft: bool },
+    DraftImage { attachment_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountedContextItem {
+    pub key: String,
+    pub label: String,
+    pub badge: &'static str,
+    pub icon: IconName,
+    pub kind: MountedContextKind,
+}
+
+/// Formats integer token counts with thousands separators (`12,460`, `128,000`).
+pub fn format_tokens_with_commas(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+/// Extracts `/skill` or `$skill` identifiers mentioned in drafts or user messages.
+pub fn extract_skill_mentions(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if (ch == b'/' || ch == b'$')
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+        {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() {
+                let b = bytes[end];
+                if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            if end > start {
+                let next_is_sep = end == bytes.len()
+                    || bytes[end].is_ascii_whitespace()
+                    || matches!(bytes[end], b',' | b'.' | b':' | b';');
+                let token = &text[start..end];
+                // Exclude filesystem paths like `/usr/bin` and single-char noise.
+                if next_is_sep
+                    && token.len() >= 2
+                    && token.len() <= 48
+                    && !token.chars().all(|c| c.is_ascii_digit())
+                    && !out.iter().any(|existing| existing == token)
+                {
+                    out.push(token.to_string());
+                }
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Collects all mounted files, Skills, thread references, and draft images for the active session,
+/// filtering out any items the user explicitly dismissed via one-click remove.
+pub fn collect_mounted_context_items(
+    store: &WorkbenchStore,
+    dismissed: Option<&BTreeSet<String>>,
+) -> Vec<MountedContextItem> {
+    let is_dismissed = |k: &str| dismissed.is_some_and(|set| set.contains(k));
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut items: Vec<MountedContextItem> = Vec::new();
+
+    let draft_key = store.active_composer_draft_key();
+    let active_thread = store.active_display_thread();
+
+    // 1. Active composer draft thread references (real removable draft items).
+    for reference in store.draft_references_for(draft_key.as_deref()) {
+        let key = format!("ref:{}", reference.uri);
+        if is_dismissed(&key) || !seen.insert(key.clone()) {
+            continue;
+        }
+        items.push(MountedContextItem {
+            key,
+            label: sanitize_reference_short_label(&reference.title),
+            badge: "引用",
+            icon: IconName::MessageSquare,
+            kind: MountedContextKind::ThreadRef {
+                uri: reference.uri.clone(),
+                is_draft: true,
+            },
+        });
+    }
+
+    // 2. Active composer draft image attachments (real removable draft items).
+    for att in store.draft_images_for(draft_key.as_deref()) {
+        let key = format!("img:{}", att.id);
+        if is_dismissed(&key) || !seen.insert(key.clone()) {
+            continue;
+        }
+        items.push(MountedContextItem {
+            key,
+            label: att.display_name(),
+            badge: "图片",
+            icon: IconName::Palette,
+            kind: MountedContextKind::DraftImage {
+                attachment_id: att.id.clone(),
+            },
+        });
+    }
+
+    // 3. Mounted Skills (`/skill` or `$skill`) in active draft & user turns.
+    let mut skill_sources: Vec<&str> = vec![store.draft_for(draft_key.as_deref())];
+    if let Some(thread) = active_thread {
+        for item in &thread.transcript {
+            if let TranscriptItem::UserMessage { content, .. } = item {
+                skill_sources.push(content.as_str());
+            }
+        }
+    }
+    for src in skill_sources {
+        for skill in extract_skill_mentions(src) {
+            let key = format!("skill:{}", skill.to_ascii_lowercase());
+            if is_dismissed(&key) || !seen.insert(key.clone()) {
+                continue;
+            }
+            items.push(MountedContextItem {
+                key,
+                label: format!("Skill · /{skill}"),
+                badge: "Skill",
+                icon: IconName::Sparkles,
+                kind: MountedContextKind::Skill { name: skill },
+            });
+        }
+    }
+
+    // 4. Mounted `@file` references & read files in active draft and transcript.
+    let mut file_candidates: Vec<String> =
+        extract_at_file_mentions(store.draft_for(draft_key.as_deref()));
+    if let Some(thread) = active_thread {
+        for item in &thread.transcript {
+            match item {
+                TranscriptItem::UserMessage {
+                    content,
+                    references,
+                    ..
+                } => {
+                    file_candidates.extend(extract_at_file_mentions(content));
+                    for reference in references {
+                        let key = format!("ref:{}", reference.uri);
+                        if is_dismissed(&key) || !seen.insert(key.clone()) {
+                            continue;
+                        }
+                        items.push(MountedContextItem {
+                            key,
+                            label: sanitize_reference_short_label(&reference.title),
+                            badge: "引用",
+                            icon: IconName::MessageSquare,
+                            kind: MountedContextKind::ThreadRef {
+                                uri: reference.uri.clone(),
+                                is_draft: false,
+                            },
+                        });
+                    }
+                }
+                TranscriptItem::ToolCall(rec) => {
+                    if let ToolPayload::ReadResult { path, .. } = &rec.payload {
+                        file_candidates.push(path.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for path in file_candidates {
+        let norm = path.replace('\\', "/");
+        let key = format!("file:{}", norm.to_ascii_lowercase());
+        if is_dismissed(&key) || !seen.insert(key.clone()) {
+            continue;
+        }
+        let icon = AssetKind::from_path(&norm).icon_name();
+        items.push(MountedContextItem {
+            key,
+            label: norm.clone(),
+            badge: "文件",
+            icon,
+            kind: MountedContextKind::File { path: norm },
+        });
+    }
+
+    items
+}
+
+/// Computes the 4-bucket Token context window distribution for the active session.
+/// Uses real `turn_metrics.context_used_tokens` / `context_window_tokens` whenever reported by the
+/// harness, falling back cleanly to a transparent content-weighted estimate when unreported.
+pub fn compute_context_token_breakdown(
+    store: &WorkbenchStore,
+    dismissed: Option<&BTreeSet<String>>,
+) -> ContextTokenBreakdown {
+    let metrics = store.active_turn_metrics();
+    let window_tokens = metrics
+        .context_window_tokens
+        .filter(|&w| w > 0)
+        .or_else(|| {
+            store
+                .selected_model()
+                .and_then(|m| m.context_window_tokens)
+                .filter(|&w| w > 0)
+        })
+        .unwrap_or(128_000);
+
+    let mounted = collect_mounted_context_items(store, dismissed);
+    let mut history_chars: u64 = 0;
+    let mut tool_chars: u64 = 0;
+    let mut ref_chars: u64 = (mounted.len() as u64) * 3_200;
+
+    if let Some(thread) = store.active_display_thread() {
+        for item in &thread.transcript {
+            match item {
+                TranscriptItem::UserMessage {
+                    content,
+                    annotations,
+                    references,
+                    images,
+                    ..
+                } => {
+                    history_chars += content.len() as u64;
+                    for ann in annotations {
+                        ref_chars += (ann.quote.len() + ann.note.len()) as u64;
+                    }
+                    ref_chars += (references.len() as u64) * 2_000;
+                    ref_chars += (images.len() as u64) * 3_500;
+                }
+                TranscriptItem::AssistantMessage { content, .. } => {
+                    history_chars += content.len() as u64;
+                }
+                TranscriptItem::ToolCall(rec) => {
+                    tool_chars += rec.summary.len() as u64;
+                    match &rec.payload {
+                        ToolPayload::Command {
+                            command, output, ..
+                        } => {
+                            tool_chars += (command.len() + output.len()) as u64;
+                        }
+                        ToolPayload::Diff { files } => {
+                            for f in files {
+                                tool_chars += f.path.len() as u64;
+                                for h in &f.hunks {
+                                    for l in &h.lines {
+                                        tool_chars += l.content.len() as u64;
+                                    }
+                                }
+                            }
+                        }
+                        ToolPayload::ReadResult { path, preview, .. } => {
+                            ref_chars += (path.len() + preview.len()) as u64;
+                        }
+                        ToolPayload::Text { detail } => {
+                            tool_chars += detail.len() as u64;
+                        }
+                    }
+                }
+                TranscriptItem::Interaction { card, .. } => {
+                    history_chars += card.summary.len() as u64;
+                }
+                TranscriptItem::SystemNotice { content, .. } => {
+                    history_chars += content.len() as u64;
+                }
+            }
+        }
+    }
+
+    let chars_to_tokens = |c: u64| c.div_ceil(4);
+    let est_history = chars_to_tokens(history_chars);
+    let est_tool = chars_to_tokens(tool_chars);
+    let est_ref = chars_to_tokens(ref_chars);
+    let has_content = est_history > 0 || est_tool > 0 || est_ref > 0;
+    let est_system = if has_content { 2_400 } else { 0 };
+
+    let (total_tokens, is_estimated, segments) = if let Some(reported) = metrics.context_used_tokens
+    {
+        if reported == 0 {
+            (
+                0,
+                false,
+                [
+                    ContextTokenSegment {
+                        kind: TokenSegmentKind::System,
+                        tokens: 0,
+                    },
+                    ContextTokenSegment {
+                        kind: TokenSegmentKind::History,
+                        tokens: 0,
+                    },
+                    ContextTokenSegment {
+                        kind: TokenSegmentKind::ToolOutput,
+                        tokens: 0,
+                    },
+                    ContextTokenSegment {
+                        kind: TokenSegmentKind::CodeReference,
+                        tokens: 0,
+                    },
+                ],
+            )
+        } else {
+            let w_sys = est_system.max(1_600);
+            let w_hist = est_history.max(1);
+            let w_tool = est_tool;
+            let w_ref = est_ref;
+            let weight_sum = (w_sys + w_hist + w_tool + w_ref).max(1);
+
+            let sys_t = (reported.saturating_mul(w_sys)) / weight_sum;
+            let tool_t = (reported.saturating_mul(w_tool)) / weight_sum;
+            let ref_t = (reported.saturating_mul(w_ref)) / weight_sum;
+            let hist_t = reported.saturating_sub(sys_t + tool_t + ref_t);
+
+            (
+                reported,
+                false,
+                [
+                    ContextTokenSegment {
+                        kind: TokenSegmentKind::System,
+                        tokens: sys_t,
+                    },
+                    ContextTokenSegment {
+                        kind: TokenSegmentKind::History,
+                        tokens: hist_t,
+                    },
+                    ContextTokenSegment {
+                        kind: TokenSegmentKind::ToolOutput,
+                        tokens: tool_t,
+                    },
+                    ContextTokenSegment {
+                        kind: TokenSegmentKind::CodeReference,
+                        tokens: ref_t,
+                    },
+                ],
+            )
+        }
+    } else {
+        let total = est_system + est_history + est_tool + est_ref;
+        (
+            total,
+            true,
+            [
+                ContextTokenSegment {
+                    kind: TokenSegmentKind::System,
+                    tokens: est_system,
+                },
+                ContextTokenSegment {
+                    kind: TokenSegmentKind::History,
+                    tokens: est_history,
+                },
+                ContextTokenSegment {
+                    kind: TokenSegmentKind::ToolOutput,
+                    tokens: est_tool,
+                },
+                ContextTokenSegment {
+                    kind: TokenSegmentKind::CodeReference,
+                    tokens: est_ref,
+                },
+            ],
+        )
+    };
+
+    let utilization_pct = if window_tokens == 0 {
+        0.0
+    } else {
+        (((total_tokens as f64) * 100.0) / (window_tokens as f64)).clamp(0.0, 100.0) as f32
+    };
+
+    ContextTokenBreakdown {
+        total_tokens,
+        window_tokens,
+        utilization_pct,
+        is_estimated,
+        segments,
+    }
+}
+
+fn build_session_summary_markdown(store: &WorkbenchStore) -> String {
+    let ctx = build_session_context(store);
+    let mut out = String::new();
+    let title = store
+        .active_display_thread()
+        .map(|t| t.title.as_str())
+        .unwrap_or("新会话草稿");
+    out.push_str(&format!("# {title}\n\n"));
+    out.push_str(&format!("- 引擎：{}\n", ctx.harness.label()));
+    if let Some(ref model) = ctx.model_thinking_label {
+        out.push_str(&format!("- 模型：{model}\n"));
+    }
+    out.push_str(&format!("- 项目：{}\n", ctx.project_label));
+    if let Some(ref path) = ctx.project_subpath {
+        out.push_str(&format!("- 路径：{path}\n"));
+    }
+    out.push_str(&format!("- 分支：{}\n\n", ctx.branch_label));
+
+    if let Some(thread) = store.active_display_thread() {
+        for item in &thread.transcript {
+            match item {
+                TranscriptItem::UserMessage {
+                    content, timestamp, ..
+                } => {
+                    out.push_str(&format!("## 用户 ({timestamp})\n{content}\n\n"));
+                }
+                TranscriptItem::AssistantMessage {
+                    content, timestamp, ..
+                } => {
+                    out.push_str(&format!("## 助手 ({timestamp})\n{content}\n\n"));
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Shared Styling Helpers & Main Right Panel Entry Point
+// ============================================================================
+
 fn action(
     theme: &GpuiTheme,
     id: impl Into<SharedString>,
@@ -558,7 +1047,7 @@ fn header(
         .items_center()
         .gap(px(8.))
         .px(px(16.))
-        .h(px(68.))
+        .h(px(64.))
         .flex_shrink_0()
         .bg(theme.panel)
         .border_b_1()
@@ -569,7 +1058,7 @@ fn header(
                 .min_w(px(0.))
                 .flex()
                 .flex_col()
-                .gap(px(4.))
+                .gap(px(3.))
                 .child(
                     div()
                         .truncate()
@@ -584,6 +1073,11 @@ fn header(
                         .text_size(px(theme.typo.caption_size))
                         .child(subtitle),
                 ),
+        )
+        .child(
+            action(theme, "btn-back-to-library", "Library").on_click(cx.listener(
+                |this, _, window, cx| this.select_right_tab(RightPanelTab::Files, window, cx),
+            )),
         )
         .child(
             action(theme, "btn-close-right-panel", "✕")
@@ -636,6 +1130,9 @@ pub fn render_right_panel(
 ) -> impl IntoElement {
     let store = props.store;
     let remote = store.active_remote_thread();
+    let library_entity = props.files.library.clone();
+    let lightbox_entity = props.files.lightbox.clone();
+
     let mut panel = div()
         .when(props.metrics.right_panel_is_drawer, |drawer| {
             // Keep the host's occlusion and shadow, but let the filter see the transcript.
@@ -650,55 +1147,812 @@ pub fn render_right_panel(
         .overflow_hidden()
         .border_l_1()
         .border_color(theme.line)
+        .bg(theme.panel)
         .text_size(px(theme.typo.ui_sm_size))
         .line_height(px(20.))
-        // Docking exposes the L1 shell already painted by the window. Only the overlay needs a backing.
         .when(props.metrics.right_panel_is_drawer, |el| {
             drawer_glass(el, theme)
-        });
+        })
+        .child(lightbox_entity);
+
+    // Lightweight inline pending-approval handler when explicitly reviewing a pending request.
     if props.pending {
         if props.files.panel.selected.is_none() {
             return panel.child(crate::sidebar::render_pending_panel(theme, store, true, cx));
         }
         return panel.child(pending(theme, &props, cx));
     }
-    match props.active_tab {
-        RightPanelTab::Files => {
-            let ws = store.active_thread_workspace().filter(|_| remote.is_none());
-            panel = panel
-                .child(header(
-                    theme,
-                    "文件".into(),
-                    ws.map_or_else(|| "只读".into(), |w| w.name.clone()),
-                    cx,
-                ))
+
+    // Resolve the 2-tab v7 view (`Library` default, `上下文`) while staying zero-breaking with `RightPanelTab`.
+    let (active_v7_tab, needs_sync) = {
+        let lib = library_entity.read(cx);
+        let resolved = lib.resolve_v7_tab(props.active_tab);
+        let needs_sync =
+            lib.synced_core_tab != Some(props.active_tab) || lib.active_tab != resolved;
+        (resolved, needs_sync)
+    };
+    if needs_sync {
+        let lib_sync = library_entity.clone();
+        let next_core = props.active_tab;
+        cx.defer(move |cx| {
+            lib_sync.update(cx, |lib, _| {
+                lib.active_tab = active_v7_tab;
+                lib.synced_core_tab = Some(next_core);
+            });
+        });
+    }
+
+    let pending_list = requests(store);
+
+    // 1. Clean 2-tab v7.2 header bar (`Library` | `上下文` + collapse button)
+    panel = panel.child(render_v7_tab_bar(
+        theme,
+        active_v7_tab,
+        &library_entity,
+        cx,
+    ));
+
+    // 2. Non-intrusive 1-line approval strip ONLY when pending approvals exist (0px otherwise).
+    if let Some(first_req) = pending_list.first().cloned() {
+        let pending_count = pending_list.len();
+        let sig = theme.signal(SignalPriority::Pending);
+        panel = panel.child(
+            div()
+                .id("right-panel-pending-inline-strip")
+                .flex_shrink_0()
+                .px(px(14.))
+                .py(px(7.))
+                .bg(sig.bg)
+                .border_b_1()
+                .border_color(sig.border)
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.review_request(first_req.clone(), cx);
+                }))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
                 .child(
                     div()
-                        .flex_1()
-                        .min_h(px(0.))
-                        .p(px(12.))
-                        .overflow_hidden()
                         .flex()
-                        .flex_col()
-                        .child(render_files_tab(
-                            theme,
-                            FilesTabRenderProps {
-                                is_remote: remote.is_some(),
-                                remote_host_label: remote.map(|r| r.host_display_name.as_str()),
-                                workspace_name: ws.map(|w| w.name.as_str()),
-                                workspace_path: ws.map(|w| w.path.as_str()),
-                                files: props.files,
-                                shell: props.shell.clone(),
-                            },
-                            cx,
-                        )),
-                );
-        }
-        RightPanelTab::Session => panel = panel.child(compare(theme, &props, cx)),
-        RightPanelTab::Changes => panel = panel.child(changes(theme, &props, cx)),
+                        .items_center()
+                        .gap(px(6.))
+                        .min_w(px(0.))
+                        .child(
+                            svg()
+                                .path(IconName::ShieldCheck.path())
+                                .size(px(14.))
+                                .flex_shrink_0()
+                                .text_color(sig.ink),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme.fonts.meta())
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(sig.ink)
+                                .truncate()
+                                .child(format!("{pending_count} 项待审批交互")),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(theme.fonts.meta())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(sig.ink)
+                        .flex_shrink_0()
+                        .child("处理 ↗"),
+                ),
+        );
     }
+
+    // 3. Body: strictly `Library` (default) or `上下文`.
+    match active_v7_tab {
+        RightPanelV7Tab::Library => {
+            let ws = store.active_thread_workspace().filter(|_| remote.is_none());
+            panel = panel.child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(render_library_tab(
+                        theme,
+                        LibraryTabRenderProps {
+                            store,
+                            is_remote: remote.is_some(),
+                            remote_host_label: remote.map(|r| r.host_display_name.as_str()),
+                            workspace_path: ws.map(|w| w.path.as_str()),
+                            panel_width: props.metrics.right_panel_width,
+                            files: props.files,
+                            shell: props.shell.clone(),
+                        },
+                        cx,
+                    )),
+            );
+        }
+        RightPanelV7Tab::Context => {
+            panel = panel.child(render_context_tab(
+                theme,
+                store,
+                &library_entity,
+                props.copied_key,
+                props.focus_rings,
+                cx,
+            ));
+        }
+    }
+
     panel
 }
+
+fn render_v7_tab_bar(
+    theme: &GpuiTheme,
+    active_tab: RightPanelV7Tab,
+    library_entity: &Entity<files::LibraryPanelState>,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    div()
+        .id("right-panel-v7-tabs")
+        .h(px(53.))
+        .px(px(14.))
+        .flex_shrink_0()
+        .bg(theme.panel)
+        .border_b_1()
+        .border_color(theme.line)
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .children(RightPanelV7Tab::ALL.into_iter().enumerate().map(|(ix, tab)| {
+            let is_active = tab == active_tab;
+            let icon = match tab {
+                RightPanelV7Tab::Library => IconName::Folder,
+                RightPanelV7Tab::Context => IconName::Layers,
+            };
+            let lib_click = library_entity.clone();
+            div()
+                .id(("btn-right-v7-tab", ix))
+                .flex_1()
+                .min_w(px(0.))
+                .h(px(32.))
+                .px(px(10.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(if is_active {
+                    theme.line_strong
+                } else {
+                    theme.panel.opacity(0.0)
+                })
+                .bg(if is_active {
+                    theme.raised
+                } else {
+                    theme.panel.opacity(0.0)
+                })
+                .when(is_active, |el| el.shadow(theme.sh_xs.clone()))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                .active(|s| s.bg(theme.active))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(7.))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    lib_click.update(cx, |lib, cx| {
+                        lib.active_tab = tab;
+                        lib.synced_core_tab = Some(tab.to_core_tab());
+                        lib.html_detail_key = None;
+                        cx.notify();
+                    });
+                    this.select_right_tab(tab.to_core_tab(), window, cx);
+                }))
+                .child(
+                    svg()
+                        .path(icon.path())
+                        .size(px(15.))
+                        .flex_shrink_0()
+                        .text_color(if is_active {
+                            theme.brand
+                        } else {
+                            theme.text_muted
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(theme.fonts.caption())
+                        .font_weight(if is_active {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(if is_active {
+                            theme.text
+                        } else {
+                            theme.text_muted
+                        })
+                        .truncate()
+                        .child(tab.label()),
+                )
+        }))
+        .child(
+            div()
+                .id("btn-close-right-panel")
+                .w(px(29.))
+                .h(px(29.))
+                .flex_shrink_0()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover))
+                .active(|s| s.bg(theme.active))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, window, cx| this.close_right_panel(window, cx)))
+                .child(
+                    svg()
+                        .path(IconName::PanelRightClose.path())
+                        .size(px(16.))
+                        .text_color(theme.text_muted),
+                ),
+        )
+}
+
+// ============================================================================
+// AC-3: `上下文` Tab (Token Window Distribution + Mounted Context + Shortcuts)
+// ============================================================================
+
+fn render_context_tab(
+    theme: &GpuiTheme,
+    store: &WorkbenchStore,
+    library_entity: &Entity<files::LibraryPanelState>,
+    copied_key: Option<&str>,
+    focus_rings: &crate::theme::FocusRingRegistry,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let thread_scope = store
+        .active_display_thread()
+        .map(|t| t.id.clone())
+        .unwrap_or_else(|| "__draft__".to_string());
+    let dismissed_opt = library_entity
+        .read(cx)
+        .dismissed_context_keys
+        .get(&thread_scope)
+        .cloned();
+    let breakdown = compute_context_token_breakdown(store, dismissed_opt.as_ref());
+    let mounted = collect_mounted_context_items(store, dismissed_opt.as_ref());
+    let ctx = build_session_context(store);
+    let fh_open_monitor = focus_rings.handle("btn-session-open-monitor", cx);
+    let press_bg = theme.press_bg();
+
+    let copy_path_target = if !ctx.is_remote {
+        store
+            .active_display_thread()
+            .and_then(|t| store.thread_worktree_for(&t.id))
+            .map(|wt| wt.path.clone())
+            .or_else(|| ctx.project_subpath.clone())
+    } else {
+        None
+    };
+    let copy_path_label = if !ctx.is_remote
+        && store
+            .active_display_thread()
+            .and_then(|t| store.thread_worktree_for(&t.id))
+            .is_some()
+    {
+        "复制 Worktree 路径"
+    } else {
+        "复制工作区路径"
+    };
+    let path_copied = copied_key == Some("context-worktree-path");
+    let summary_markdown = build_session_summary_markdown(store);
+
+    scroll("right-panel-context-tab")
+        .gap(px(0.))
+        // Section 1: Token Context Window & Distribution Bar
+        .child(
+            div()
+                .id("context-section-tokens")
+                .py(px(18.))
+                .border_b_1()
+                .border_color(theme.line)
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .child(
+                                    div()
+                                        .text_size(theme.fonts.ui_sm())
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.text)
+                                        .child("上下文窗口"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme.fonts.meta())
+                                        .text_color(theme.text_faint)
+                                        .child("Tokens"),
+                                ),
+                        )
+                        .when(breakdown.is_estimated, |row| {
+                            row.child(
+                                div()
+                                    .px(px(6.))
+                                    .h(px(20.))
+                                    .rounded(theme.r_chip)
+                                    .bg(theme.inset)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .flex()
+                                    .items_center()
+                                    .text_size(theme.fonts.engine_badge())
+                                    .text_color(theme.text_faint)
+                                    .child("估算"),
+                            )
+                        }),
+                )
+                // Total / Window + Percentage readout
+                .child(
+                    div()
+                        .font(theme.fonts.mono_font.clone())
+                        .font_features(theme.tabular_nums())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .text_size(theme.fonts.caption())
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.text)
+                                        .child(format_tokens_with_commas(breakdown.total_tokens)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme.fonts.meta())
+                                        .text_color(theme.text_faint)
+                                        .child(format!(
+                                            "/ {}",
+                                            format_tokens_with_commas(breakdown.window_tokens)
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme.fonts.meta())
+                                .text_color(theme.text_muted)
+                                .child(format!("{:.1}%", breakdown.utilization_pct)),
+                        ),
+                )
+                // Stacked horizontal distribution bar (.ctxbar)
+                .child(
+                    div()
+                        .id("context-token-bar")
+                        .w_full()
+                        .h(px(10.))
+                        .rounded(px(4.))
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
+                        .overflow_hidden()
+                        .flex()
+                        .flex_row()
+                        .gap(px(2.))
+                        .children(breakdown.segments.into_iter().filter_map(|seg| {
+                            if seg.tokens == 0 || breakdown.window_tokens == 0 {
+                                return None;
+                            }
+                            let frac = ((seg.tokens as f64) / (breakdown.window_tokens as f64))
+                                .clamp(0.015, 1.0) as f32;
+                            Some(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(frac))
+                                    .bg(seg.kind.color(theme)),
+                            )
+                        })),
+                )
+                // 4 category legend rows (.legend)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(7.))
+                        .children(breakdown.segments.into_iter().map(|seg| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .size(px(7.))
+                                        .rounded_full()
+                                        .flex_shrink_0()
+                                        .bg(seg.kind.color(theme)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_size(theme.fonts.caption())
+                                        .text_color(theme.text_muted)
+                                        .child(seg.kind.label()),
+                                )
+                                .child(
+                                    div()
+                                        .font(theme.fonts.mono_font.clone())
+                                        .font_features(theme.tabular_nums())
+                                        .text_size(theme.fonts.meta())
+                                        .text_color(theme.text)
+                                        .child(format_tokens_with_commas(seg.tokens)),
+                                )
+                        })),
+                ),
+        )
+        // Section 2: Mounted Files / Skills / Thread References / Draft Images (one-click remove)
+        .child(
+            div()
+                .id("context-section-mounted")
+                .py(px(18.))
+                .border_b_1()
+                .border_color(theme.line)
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(theme.fonts.ui_sm())
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child("已挂载"),
+                        )
+                        .child(
+                            div()
+                                .px(px(6.))
+                                .h(px(20.))
+                                .rounded(px(5.))
+                                .bg(theme.hover)
+                                .flex()
+                                .items_center()
+                                .font(theme.fonts.mono_font.clone())
+                                .font_features(theme.tabular_nums())
+                                .text_size(theme.fonts.meta())
+                                .text_color(theme.text_muted)
+                                .child(mounted.len().to_string()),
+                        ),
+                )
+                .when(mounted.is_empty(), |sec| {
+                    sec.child(
+                        div()
+                            .py(px(6.))
+                            .text_size(theme.fonts.meta())
+                            .text_color(theme.text_faint)
+                            .child("暂无挂载项（在输入坞使用 @ 文件或 / Skill 挂载上下文）"),
+                    )
+                })
+                .children(mounted.into_iter().enumerate().map(|(ix, item)| {
+                    let lib_rm = library_entity.clone();
+                    let scope_rm = thread_scope.clone();
+                    let key_rm = item.key.clone();
+                    let label_rm = item.label.clone();
+                    let kind_rm = item.kind.clone();
+                    div()
+                        .id(("context-mounted-row", ix))
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(7.))
+                        .bg(theme.raised)
+                        .border_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            svg()
+                                .path(item.icon.path())
+                                .size(px(14.))
+                                .flex_shrink_0()
+                                .text_color(theme.text_muted),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(theme.fonts.meta())
+                                .text_color(theme.text)
+                                .truncate()
+                                .child(item.label),
+                        )
+                        .child(
+                            div()
+                                .px(px(5.))
+                                .h(px(18.))
+                                .rounded(px(4.))
+                                .bg(theme.inset)
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .text_size(theme.fonts.engine_badge())
+                                .text_color(theme.text_faint)
+                                .child(item.badge),
+                        )
+                        .child(
+                            div()
+                                .id(("btn-context-unmount", ix))
+                                .w(px(22.))
+                                .h(px(22.))
+                                .flex_shrink_0()
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    match &kind_rm {
+                                        MountedContextKind::ThreadRef {
+                                            uri,
+                                            is_draft: true,
+                                        } => {
+                                            this.remove_draft_reference(uri.clone(), cx);
+                                        }
+                                        MountedContextKind::DraftImage { attachment_id } => {
+                                            this.remove_draft_image(attachment_id.clone(), cx);
+                                        }
+                                        MountedContextKind::Skill { .. } => {
+                                            this.clear_active_confirmed_slash_command(window, cx);
+                                        }
+                                        MountedContextKind::File { .. }
+                                        | MountedContextKind::ThreadRef { is_draft: false, .. } => {
+                                        }
+                                    }
+                                    lib_rm.update(cx, |lib, cx| {
+                                        lib.dismiss_context_item(
+                                            scope_rm.clone(),
+                                            key_rm.clone(),
+                                        );
+                                        cx.notify();
+                                    });
+                                    this.show_toast(
+                                        ToastTone::Info,
+                                        format!("已移除上下文：{label_rm}"),
+                                        cx,
+                                    );
+                                    cx.notify();
+                                }))
+                                .child(
+                                    svg()
+                                        .path(IconName::X.path())
+                                        .size(px(12.))
+                                        .text_color(theme.text_faint),
+                                ),
+                        )
+                })),
+        )
+        // Section 3: Compact Session Environment + Quick Actions
+        .child(
+            div()
+                .id("context-section-shortcuts")
+                .py(px(18.))
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .text_size(theme.fonts.ui_sm())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .child("快捷操作"),
+                )
+                // Compact environment summary card
+                .child(
+                    div()
+                        .rounded(theme.r_shell)
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
+                        .p(px(10.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(info_kv_row(theme, "引擎", ctx.harness.label().to_string(), false))
+                        .when_some(ctx.model_thinking_label.clone(), |c, model| {
+                            c.child(info_kv_row(theme, "模型", model, true))
+                        })
+                        .child(info_kv_row(theme, "分支", ctx.branch_label.clone(), true))
+                        .child(info_kv_row(theme, "主机", ctx.host_label.clone(), true)),
+                )
+                // Shortcut 1: Copy Worktree / Workspace Path
+                .when_some(copy_path_target, |sec, target_path| {
+                    sec.child(
+                        div()
+                            .id("btn-context-copy-worktree-path")
+                            .w_full()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .rounded(px(7.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .active(move |s| s.bg(press_bg))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.copy_text_to_clipboard(
+                                    "context-worktree-path".to_string(),
+                                    target_path.clone(),
+                                    cx,
+                                );
+                                this.show_toast(ToastTone::Success, "已复制路径到剪贴板", cx);
+                            }))
+                            .child(
+                                svg()
+                                    .path(if path_copied {
+                                        IconName::Check.path()
+                                    } else {
+                                        IconName::Copy.path()
+                                    })
+                                    .size(px(15.))
+                                    .text_color(if path_copied {
+                                        theme.good_ink
+                                    } else {
+                                        theme.text_muted
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme.fonts.caption())
+                                    .text_color(theme.text)
+                                    .child(if path_copied {
+                                        "已复制路径"
+                                    } else {
+                                        copy_path_label
+                                    }),
+                            ),
+                    )
+                })
+                // Shortcut 2: Export Session Summary
+                .child(
+                    div()
+                        .id("btn-context-export-summary")
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .active(move |s| s.bg(press_bg))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.copy_text_to_clipboard(
+                                "context-export-summary".to_string(),
+                                summary_markdown.clone(),
+                                cx,
+                            );
+                            this.show_toast(ToastTone::Success, "已导出会话总结到剪贴板", cx);
+                        }))
+                        .child(
+                            svg()
+                                .path(IconName::FileText.path())
+                                .size(px(15.))
+                                .text_color(theme.text_muted),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme.fonts.caption())
+                                .text_color(theme.text)
+                                .child("导出会话总结"),
+                        ),
+                )
+                // Shortcut 3: Open System Monitor (SettingsSection::Monitor, preserves P0 Red Line 8)
+                .child(crate::theme::with_neutral_focus(
+                    div()
+                        .id("btn-session-open-monitor")
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .active(move |s| s.bg(press_bg))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_settings(Some(SettingsSection::Monitor), cx);
+                        }))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(
+                                    svg()
+                                        .path(IconName::Activity.path())
+                                        .size(px(15.))
+                                        .text_color(theme.text_muted),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme.fonts.caption())
+                                        .text_color(theme.text)
+                                        .child("查看系统监控 ↗"),
+                                ),
+                        )
+                        .child(
+                            svg()
+                                .path(IconName::ChevronRight.path())
+                                .size(px(13.))
+                                .text_color(theme.text_faint),
+                        ),
+                    &fh_open_monitor,
+                    theme,
+                )),
+        )
+}
+
+fn info_kv_row(
+    theme: &GpuiTheme,
+    label: &'static str,
+    value: String,
+    mono: bool,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.))
+        .child(
+            div()
+                .text_size(theme.fonts.meta())
+                .text_color(theme.text_faint)
+                .flex_shrink_0()
+                .child(label),
+        )
+        .child(
+            div()
+                .min_w(px(0.))
+                .when(mono, |el| {
+                    el.font(theme.fonts.mono_font.clone())
+                        .font_features(theme.tabular_nums())
+                })
+                .text_size(theme.fonts.meta())
+                .text_color(theme.text_muted)
+                .truncate()
+                .child(value),
+        )
+}
+
+// ============================================================================
+// Lightweight Pending Approval Handler (zero capability loss when approvals exist)
+// ============================================================================
 
 fn pending(
     theme: &GpuiTheme,
@@ -934,1753 +2188,12 @@ fn other_requests(
     body
 }
 
-fn compare(
-    theme: &GpuiTheme,
-    p: &RightPanelRenderProps<'_>,
-    cx: &mut Context<WorkbenchShell>,
-) -> AnyElement {
-    let state = &p.files.panel;
-    let candidates = children(p.store);
-    let mut root = div().size_full().flex().flex_col();
-    let Some(t) = candidates
-        .iter()
-        .copied()
-        .find(|t| Some(&t.id) == state.child.as_ref())
-    else {
-        return root
-            .child(header(
-                theme,
-                "会话详情".into(),
-                "暂无可对照的子会话".into(),
-                cx,
-            ))
-            .child(scroll("session-info").child(render_session_tab(
-                theme,
-                p.store,
-                p.store.active_display_thread(),
-                p.agy_background_expanded,
-                p.copied_key,
-                p.focus_rings,
-                cx,
-            )))
-            .into_any_element();
-    };
-    let main = p.store.active_display_thread().unwrap();
-    let primary = t.id.clone();
-    let swap = t.id.clone();
-    let origin = main.id.clone();
-    let swap_origin = origin.clone();
-    let title = if main.parent_thread_id.as_ref() == Some(&t.id) {
-        format!("父会话 · {}", t.title)
-    } else {
-        format!("{} · {}", numbered_title(p.store, t), t.title)
-    };
-    root = root
-        .child(header(
-            theme,
-            title,
-            format!("{} · 只读 · {}", t.harness.label(), t.state.label()),
-            cx,
-        ))
-        .child(
-            div()
-                .flex()
-                .px(px(12.))
-                .py(px(6.))
-                .gap(px(6.))
-                .flex_shrink_0()
-                .child(
-                    action(theme, "promote", "提升为主会话").on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            this.switch_comparison(&origin, &primary, false, window, cx)
-                        },
-                    )),
-                )
-                .child(
-                    action(theme, "swap", "与主会话互换 ⇄").on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            this.switch_comparison(&swap_origin, &swap, true, window, cx)
-                        },
-                    )),
-                ),
-        );
-    if candidates.len() > 1 {
-        let mut chips = div()
-            .id("comparison-choices")
-            .flex()
-            .flex_shrink_0()
-            .px(px(12.))
-            .overflow_x_scroll();
-        for (i, child) in candidates.iter().enumerate() {
-            let id = child.id.clone();
-            chips = chips.child(
-                action(
-                    theme,
-                    format!("compare-{i}"),
-                    if child.id == main.parent_thread_id.as_deref().unwrap_or("") {
-                        "父会话".into()
-                    } else {
-                        numbered_title(p.store, child)
-                    },
-                )
-                .flex_shrink_0()
-                .when(child.id == t.id, |s| {
-                    s.bg(theme.raised)
-                        .border_1()
-                        .border_color(theme.line_strong)
-                })
-                .on_click(cx.listener(move |this, _, _, cx| this.choose_child(id.clone(), cx))),
-            );
-        }
-        root = root.child(chips);
-    }
-    let mut body = scroll(format!("compare-{}", t.id));
-    if let Some(handle) = state.scrolls.get(&t.id) {
-        body = body.track_scroll(handle);
-    }
-    let items = state.transcript(t);
-    if let Some(result) = items.iter().rev().find_map(|item| match item {
-        TranscriptItem::AssistantMessage {
-            content,
-            is_streaming: false,
-            ..
-        } => Some(content),
-        _ => None,
-    }) {
-        let text = result.clone();
-        body = body.child(
-            card(theme)
-                .border_l_2()
-                .border_color(theme.good)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child("最新结论")
-                        .child(action(theme, "copy-result", "复制").on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                this.copy_text_to_clipboard("comparison".into(), text.clone(), cx)
-                            },
-                        ))),
-                )
-                .child(result.clone()),
-        );
-    }
-    body = body.child(
-        div()
-            .text_color(theme.text_muted)
-            .child("只读视图 · 指令请在主会话下达"),
-    );
-    if state.older.contains_key(&t.id) {
-        let id = t.id.clone();
-        body = body.child(
-            action(theme, "load-more-child", "查看更早的消息")
-                .flex_shrink_0()
-                .on_click(
-                    cx.listener(move |this, _, _, cx| this.load_inspector_page(&id, true, cx)),
-                ),
-        );
-    }
-    if items.is_empty() {
-        body = body.child(if state.fetching.contains(&t.id) {
-            "正在读取转录…"
-        } else {
-            "暂无可显示的消息"
-        });
-    }
-    for (i, item) in items.iter().enumerate() {
-        let (label, text) = match item {
-            TranscriptItem::AssistantMessage { content, .. } => ("回复", content),
-            TranscriptItem::UserMessage { content, .. } => ("提问", content),
-            TranscriptItem::SystemNotice { content, .. } => ("通知", content),
-            TranscriptItem::ToolCall(tool) => ("工具", &tool.summary),
-            TranscriptItem::Interaction { card, .. } => ("交互", &card.summary),
-        };
-        let copy = text.clone();
-        body = body.child(
-            div()
-                .flex_shrink_0()
-                .line_height(px(24.))
-                .child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .items_center()
-                        .text_color(theme.text_muted)
-                        .child(label)
-                        .child(action(theme, format!("copy-item-{i}"), "复制").on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.copy_text_to_clipboard(
-                                    format!("comparison-{i}"),
-                                    copy.clone(),
-                                    cx,
-                                )
-                            }),
-                        )),
-                )
-                .child(text.clone()),
-        );
-    }
-    root.child(body).into_any_element()
-}
-
-fn render_session_tab(
-    theme: &GpuiTheme,
-    store: &WorkbenchStore,
-    active_thread: Option<&ThreadSummary>,
-    agy_background_expanded: bool,
-    copied_key: Option<&str>,
-    focus_rings: &crate::theme::FocusRingRegistry,
-    cx: &mut Context<WorkbenchShell>,
-) -> impl IntoElement {
-    let ctx = build_session_context(store);
-    let session_id_copied = copied_key == Some("right-session-id");
-    let fh_copy_sid = focus_rings.handle("btn-copy-session-id", cx);
-    let fh_open_monitor = focus_rings.handle("btn-session-open-monitor", cx);
-    let press_bg = theme.press_bg();
-    let agy_listening = ctx
-        .agy_background
-        .as_ref()
-        .is_some_and(AgyBackgroundStatus::is_listening);
-
-    let (hero_color, hero_title, hero_subtitle) = match active_thread {
-        Some(thread) => {
-            if thread.has_pending_interactions() {
-                (
-                    theme.signal(SignalPriority::Pending).dot,
-                    "待审批".to_string(),
-                    format!("{} 项挂起交互等待处理", thread.pending_interactions.len()),
-                )
-            } else if agy_listening {
-                let summary = ctx
-                    .agy_background
-                    .as_ref()
-                    .map(|b| b.summary.clone())
-                    .unwrap_or_else(|| "后台监听中".to_string());
-                (
-                    theme.signal(SignalPriority::Pending).dot,
-                    "后台监听中".to_string(),
-                    summary,
-                )
-            } else {
-                match &thread.state {
-                    ThreadRunState::Running { action_summary } => (
-                        theme.signal(SignalPriority::Running).dot,
-                        "运行中".to_string(),
-                        action_summary.clone(),
-                    ),
-                    ThreadRunState::NeedsAttention => (
-                        theme.signal(SignalPriority::Pending).dot,
-                        "待审批".to_string(),
-                        "等待用户确认".to_string(),
-                    ),
-                    ThreadRunState::Completed => (
-                        theme.signal(SignalPriority::Success).dot,
-                        "已完成".to_string(),
-                        format!("最近更新 · {}", thread.updated_label),
-                    ),
-                    ThreadRunState::Idle => (
-                        theme.signal(SignalPriority::Idle).dot,
-                        "空闲".to_string(),
-                        format!("上次活动 · {}", thread.updated_label),
-                    ),
-                }
-            }
-        }
-        None => (
-            theme.signal(SignalPriority::Idle).dot,
-            "新会话草稿".to_string(),
-            "选择本地工作区并输入任务以建立会话".to_string(),
-        ),
-    };
-
-    let session_id_for_copy = ctx.session_id.clone();
-    let branch_display = match ctx.branch_base_ref.as_deref() {
-        Some(base) if !base.trim().is_empty() => format!("{} (base: {base})", ctx.branch_label),
-        _ => ctx.branch_label.clone(),
-    };
-
-    div()
-        .id("right-panel-session-tab")
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(12.))
-        // 1. Live session run-state hero block
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(12.))
-                .child(
-                    div()
-                        .w(px(38.))
-                        .h(px(38.))
-                        .rounded_full()
-                        .bg(hero_color.opacity(0.16))
-                        .border_1()
-                        .border_color(hero_color.opacity(0.45))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .flex_shrink_0()
-                        .child(div().w(px(14.)).h(px(14.)).rounded_full().bg(hero_color)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .text_size(px(16.))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.text)
-                                .child(hero_title),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(theme.typo.ui_sm_size))
-                                .text_color(theme.text_muted)
-                                .truncate()
-                                .child(hero_subtitle),
-                        ),
-                ),
-        )
-        // 2. Current session authentic context card (engine, mode, host, project, branch, ID + copy)
-        .child(
-            div()
-                .id("card-session-context")
-                .rounded(theme.r_shell)
-                .bg(theme.raised)
-                .border_1()
-                .border_color(theme.line)
-                .p(px(12.))
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .text_size(px(theme.typo.ui_sm_size))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.text)
-                                .child("会话上下文"),
-                        )
-                        .child(
-                            div()
-                                .px(px(7.))
-                                .h(px(24.))
-                                .rounded(theme.r_chip)
-                                .bg(theme.inset)
-                                .border_1()
-                                .border_color(theme.line)
-                                .flex()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_size(px(theme.typo.caption_size))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme.text_muted)
-                                        .child(ctx.harness.label()),
-                                ),
-                        ),
-                )
-                .when_some(ctx.model_thinking_label.clone(), |card, label| {
-                    card.child(info_kv_row(theme, "模型 / 思考", label, true))
-                })
-                .child(info_kv_row(theme, "执行模式", ctx.execution_mode_label.clone(), false))
-                .child(info_kv_row(theme, "主机", ctx.host_label.clone(), true))
-                .child(info_kv_row(
-                    theme,
-                    if ctx.is_remote { "共享项目" } else { "项目" },
-                    ctx.project_label.clone(),
-                    false,
-                ))
-                .when_some(ctx.project_subpath.clone(), |card, path| {
-                    card.child(info_kv_row(theme, "路径", path, true))
-                })
-                .child(info_kv_row(theme, "分支", branch_display, true))
-                // Session ID row with one-click copy button
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .text_size(px(theme.typo.caption_size))
-                                .text_color(theme.text_faint)
-                                .flex_shrink_0()
-                                .child("会话 ID"),
-                        )
-                        .child(
-                            div()
-                                .min_w(px(0.))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.))
-                                .child(
-                                    div()
-                                        .min_w(px(0.))
-                                        .font(theme.fonts.mono_font.clone())
-                                        .text_size(px(theme.typo.caption_size))
-                                        .text_color(theme.text_muted)
-                                        .font_features(theme.tabular_nums())
-                                        .truncate()
-                                        .child(
-                                            session_id_for_copy
-                                                .clone()
-                                                .unwrap_or_else(|| "未建立".to_string()),
-                                        ),
-                                )
-                                .when_some(session_id_for_copy, |row, sid| {
-                                    row.child(
-                                        crate::theme::with_neutral_focus(
-                                            div()
-                                                .id("btn-copy-session-id")
-                                                .h(px(26.))
-                                                .px(px(6.))
-                                                .rounded(theme.r_control)
-                                                .bg(if session_id_copied {
-                                                    theme.good.opacity(0.12)
-                                                } else {
-                                                    theme.panel
-                                                })
-                                                .border_1()
-                                                .border_color(if session_id_copied {
-                                                    theme.good.opacity(0.45)
-                                                } else {
-                                                    theme.line
-                                                })
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(theme.hover))
-                                                .active(move |s| s.bg(press_bg))
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(3.))
-                                                .flex_shrink_0()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.copy_text_to_clipboard(
-                                                        "right-session-id".to_string(),
-                                                        sid.clone(),
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child(
-                                                    svg()
-                                                        .path(if session_id_copied {
-                                                            IconName::Check.path()
-                                                        } else {
-                                                            IconName::Copy.path()
-                                                        })
-                                                        .size(px(10.))
-                                                        .text_color(if session_id_copied {
-                                                            theme.good_ink
-                                                        } else {
-                                                            theme.text_muted
-                                                        }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(theme.typo.caption_size))
-                                                        .text_color(if session_id_copied {
-                                                            theme.good_ink
-                                                        } else {
-                                                            theme.text_muted
-                                                        })
-                                                        .child(if session_id_copied {
-                                                            "已复制"
-                                                        } else {
-                                                            "复制"
-                                                        }),
-                                                ),
-                                            &fh_copy_sid,
-                                            theme,
-                                        ),
-                                    )
-                                }),
-                        ),
-                )
-                .when_some(ctx.native_session_id.clone(), |card, native_id| {
-                    card.child(info_kv_row(
-                        theme,
-                        if ctx.is_remote { "规范 URI" } else { "原生会话" },
-                        native_id,
-                        true,
-                    ))
-                })
-                .when_some(ctx.native_session_file.clone(), |card, file| {
-                    card.child(info_kv_row(theme, "会话文件", file, true))
-                })
-                .when_some(ctx.fork_summary.clone(), |card, fork| {
-                    card.child(info_kv_row(theme, "分叉来源", fork, false))
-                }),
-        )
-        // 3. Parent / Child session hierarchy (clickable navigation for local threads)
-        .child(render_session_hierarchy_card(theme, &ctx, cx))
-        // 4. Background tasks & subagents list with click-to-jump to transcript tool card
-        .child(render_session_background_section(
-            theme,
-            &ctx,
-            agy_background_expanded,
-            cx,
-        ))
-        // 5. P0 Red Line 8: zero fabricated per-session memory; link via cx.defer to SettingsSection::Monitor
-        .child(
-            crate::theme::with_neutral_focus(
-                div()
-                    .id("btn-session-open-monitor")
-                    .w_full()
-                    .px(px(12.))
-                    .py(px(10.))
-                    .rounded(theme.r_shell)
-                    .bg(theme.inset)
-                    .border_1()
-                    .border_color(theme.line)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.hover))
-                    .active(move |s| s.bg(press_bg))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_settings(Some(SettingsSection::Monitor), cx);
-                    }))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .min_w(px(0.))
-                            .child(
-                                svg()
-                                    .path(IconName::Activity.path())
-                                    .size(px(14.))
-                                    .flex_shrink_0()
-                                    .text_color(theme.text_muted),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(1.))
-                                    .min_w(px(0.))
-                                    .child(
-                                        div()
-                                            .text_size(px(theme.typo.ui_sm_size))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme.text)
-                                            .child("查看系统监控 ↗"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(theme.typo.caption_size))
-                                            .text_color(theme.text_faint)
-                                            .truncate()
-                                            .child("全局进程树与内存遥测已移至设置窗口"),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        svg()
-                            .path(IconName::ChevronRight.path())
-                            .size(px(13.))
-                            .flex_shrink_0()
-                            .text_color(theme.text_faint),
-                    ),
-                &fh_open_monitor,
-                theme,
-            ),
-        )
-}
-
-fn render_session_hierarchy_card(
-    theme: &GpuiTheme,
-    ctx: &RightPanelSessionContext,
-    cx: &mut Context<WorkbenchShell>,
-) -> impl IntoElement {
-    let has_links = ctx.parent_thread.is_some() || !ctx.child_threads.is_empty();
-    let mut child_rows = Vec::with_capacity(ctx.child_threads.len());
-    for (idx, child) in ctx.child_threads.iter().enumerate() {
-        child_rows.push(render_hierarchy_row(
-            theme,
-            SharedString::from(format!("session-child-link-{idx}")),
-            "子会话",
-            child.clone(),
-            cx,
-        ));
-    }
-
-    div()
-        .id("card-session-hierarchy")
-        .rounded(theme.r_shell)
-        .bg(theme.raised)
-        .border_1()
-        .border_color(theme.line)
-        .p(px(12.))
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_size(px(theme.typo.ui_sm_size))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.text)
-                        .child("父子会话层级"),
-                )
-                .when(!ctx.child_threads.is_empty(), |hdr| {
-                    hdr.child(
-                        div()
-                            .px(px(6.))
-                            .h(px(24.))
-                            .rounded(theme.r_chip)
-                            .bg(theme.inset)
-                            .border_1()
-                            .border_color(theme.line)
-                            .flex()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_size(px(theme.typo.caption_size))
-                                    .text_color(theme.text_muted)
-                                    .font_features(theme.tabular_nums())
-                                    .child(format!("{} 个子会话", ctx.child_threads.len())),
-                            ),
-                    )
-                }),
-        )
-        .when(!has_links, |card| {
-            card.child(
-                div()
-                    .text_size(px(theme.typo.caption_size))
-                    .text_color(theme.text_faint)
-                    .child(if ctx.is_remote {
-                        "远端单会话视图（无本地父子委派关系）"
-                    } else {
-                        "独立会话（无关联父/子委派会话）"
-                    }),
-            )
-        })
-        .when_some(ctx.parent_thread.clone(), |card, parent| {
-            card.child(render_hierarchy_row(
-                theme,
-                SharedString::from("session-parent-link"),
-                "父会话",
-                parent,
-                cx,
-            ))
-        })
-        .children(child_rows)
-}
-
-fn render_hierarchy_row(
-    theme: &GpuiTheme,
-    id: SharedString,
-    role_tag: &'static str,
-    item: SessionLinkItem,
-    cx: &mut Context<WorkbenchShell>,
-) -> impl IntoElement + use<> {
-    let tid = item.thread_id.clone();
-    let clickable = item.clickable;
-
-    div()
-        .id(id)
-        .w_full()
-        .px(px(8.))
-        .py(px(6.))
-        .rounded(theme.r_control)
-        .bg(theme.inset)
-        .border_1()
-        .border_color(theme.line)
-        .when(clickable, |row| {
-            row.cursor_pointer()
-                .hover(|s| s.bg(theme.hover))
-                .active(|s| s.bg(theme.active))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.select_thread(tid.clone(), None, window, cx);
-                }))
-        })
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(6.))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .px(px(6.))
-                        .h(px(24.))
-                        .rounded(theme.r_chip)
-                        .bg(theme.panel)
-                        .border_1()
-                        .border_color(theme.line)
-                        .flex()
-                        .items_center()
-                        .flex_shrink_0()
-                        .child(
-                            div()
-                                .text_size(px(theme.typo.caption_size))
-                                .text_color(theme.text_faint)
-                                .child(role_tag),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .text_size(px(theme.typo.caption_size))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme.text)
-                        .truncate()
-                        .child(item.title),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(4.))
-                .flex_shrink_0()
-                .child(
-                    div()
-                        .text_size(px(theme.typo.caption_size))
-                        .text_color(theme.text_muted)
-                        .child(format!("{} · {}", item.harness.label(), item.status_label)),
-                )
-                .when(clickable, |row| {
-                    row.child(
-                        svg()
-                            .path(IconName::ChevronRight.path())
-                            .size(px(11.))
-                            .text_color(theme.text_faint),
-                    )
-                }),
-        )
-}
-
-fn render_session_background_section(
-    theme: &GpuiTheme,
-    ctx: &RightPanelSessionContext,
-    agy_background_expanded: bool,
-    cx: &mut Context<WorkbenchShell>,
-) -> impl IntoElement {
-    if let Some(ref bg) = ctx.agy_background {
-        return render_agy_background_card(theme, Some(bg), agy_background_expanded, cx)
-            .into_any_element();
-    }
-
-    let run_sig = theme.signal(SignalPriority::Running);
-    let running_count = ctx.running_tools.len();
-
-    div()
-        .id("card-session-background-tasks")
-        .rounded(theme.r_shell)
-        .bg(theme.raised)
-        .border_1()
-        .border_color(theme.line)
-        .p(px(12.))
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_size(px(theme.typo.ui_sm_size))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.text)
-                        .child("后台任务"),
-                )
-                .child(
-                    div()
-                        .px(px(6.))
-                        .h(px(24.))
-                        .rounded(theme.r_chip)
-                        .bg(if running_count > 0 {
-                            run_sig.bg
-                        } else {
-                            theme.inset
-                        })
-                        .flex()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_size(px(theme.typo.caption_size))
-                                .text_color(if running_count > 0 {
-                                    run_sig.ink
-                                } else {
-                                    theme.text_faint
-                                })
-                                .font_features(theme.tabular_nums())
-                                .child(if running_count > 0 {
-                                    format!("{running_count} 项运行中")
-                                } else {
-                                    "空闲".to_string()
-                                }),
-                        ),
-                ),
-        )
-        .when(running_count == 0, |card| {
-            card.child(
-                div()
-                    .text_size(px(theme.typo.caption_size))
-                    .text_color(theme.text_faint)
-                    .child("当前会话无运行中的后台任务或子代理"),
-            )
-        })
-        .children(ctx.running_tools.iter().enumerate().map(|(idx, item)| {
-            let jump_id = item.tool_item_id.clone();
-            div()
-                .id(SharedString::from(format!("session-running-tool-{idx}")))
-                .cursor_pointer()
-                .rounded(theme.r_control)
-                .px(px(8.))
-                .py(px(6.))
-                .bg(theme.inset)
-                .border_1()
-                .border_color(theme.line)
-                .hover(|s| s.bg(theme.hover))
-                .active(|s| s.bg(theme.active))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.jump_to_transcript_tool_item(jump_id.clone(), cx);
-                }))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            svg()
-                                .path(IconName::Terminal.path())
-                                .size(px(11.))
-                                .flex_shrink_0()
-                                .text_color(run_sig.ink),
-                        )
-                        .child(
-                            div()
-                                .font(theme.fonts.mono_font.clone())
-                                .text_size(px(theme.typo.caption_size))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.text)
-                                .flex_shrink_0()
-                                .child(item.tool_name.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .text_size(px(theme.typo.caption_size))
-                                .text_color(theme.text_muted)
-                                .truncate()
-                                .child(item.summary.clone()),
-                        ),
-                )
-                .child(
-                    svg()
-                        .path(IconName::ChevronRight.path())
-                        .size(px(11.))
-                        .flex_shrink_0()
-                        .text_color(theme.text_faint),
-                )
-        }))
-        .into_any_element()
-}
-
-fn changes(
-    theme: &GpuiTheme,
-    p: &RightPanelRenderProps<'_>,
-    cx: &mut Context<WorkbenchShell>,
-) -> AnyElement {
-    let state = &p.files.panel;
-    let store = p.store;
-    let active = store.active_display_thread();
-    let remote = store.active_remote_thread.is_some();
-    let confirmed = state.confirmed || remote;
-    let count = active.map_or(0, |t| t.confirmed_diff_totals().0);
-    let git = state.snapshot.as_ref().and_then(|s| s.as_ref().ok());
-    let subtitle = if remote {
-        "远端会话 · 不读取本机工作树".into()
-    } else if let Some(g) = git {
-        format!(
-            "基准 {} · {}",
-            g.base.chars().take(10).collect::<String>(),
-            g.root
-        )
-    } else {
-        state
-            .dir
-            .clone()
-            .unwrap_or_else(|| "未选择本地工作区".into())
-    };
-    let mut root =
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(header(theme, "改动".into(), subtitle, cx));
-    let mut tabs = div()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .px(px(12.))
-        .py(px(8.))
-        .gap(px(4.))
-        .child(
-            action(theme, "confirmed", format!("本回合已确认 {count}"))
-                .when(confirmed, |b| b.bg(theme.raised))
-                .on_click(cx.listener(|this, _, _, cx| this.show_changes(true, cx))),
-        );
-    if !remote {
-        let selected = state.row.clone();
-        tabs = tabs
-            .child(
-                action(theme, "git-status", "Worktree")
-                    .when(!confirmed, |b| b.bg(theme.raised))
-                    .on_click(cx.listener(|this, _, _, cx| this.show_changes(false, cx))),
-            )
-            .child(div().flex_1())
-            .child(action(theme, "refresh-git", "刷新").on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.refresh_git(selected.clone(), cx);
-                    cx.notify();
-                },
-            )));
-    }
-    root = root.child(tabs);
-    if confirmed {
-        return root
-            .child(scroll("confirmed-files").child(render_changes_tab(
-                theme,
-                active,
-                p.collapsed_diff_files,
-                p.shell.clone(),
-            )))
-            .into_any_element();
-    }
-    let mut body = scroll(if state.row.is_some() {
-        "worktree-patch"
-    } else {
-        "worktree-files"
-    })
-    .gap(px(4.));
-    let draft = store.draft_annotations_for(store.active_thread_id.as_deref());
-    let editor = store
-        .active_thread_id
-        .as_ref()
-        .and_then(|id| state.editors.get(id));
-    for (i, ann) in draft.iter().enumerate() {
-        let Some(anchor) = DiffAnchor::decode(ann).filter(|a| a.stale) else {
-            continue;
-        };
-        let current = state.current_lines.get(&ann.id).and_then(Option::as_ref);
-        let remove = ann.id.clone();
-        let thread = anchor.thread.clone();
-        let mut warning = card(theme)
-            .child(div().text_color(theme.caution).child("已过期 · 对照原行"))
-            .child(anchor.label())
-            .child(format!("原行  {}", anchor.original))
-            .child(format!(
-                "当前  {}",
-                current.map_or("行已移除或无法读取", |v| v.original.as_str())
-            ))
-            .child(ann.note.clone());
-        if let Some(next) = current.cloned() {
-            let id = ann.id.clone();
-            warning = warning.child(
-                action(theme, format!("rebind-{i}"), "重新绑定到当前行")
-                    .on_click(cx.listener(move |this, _, _, cx| this.rebind_diff(&id, &next, cx))),
-            );
-        }
-        body = body.child(
-            warning.child(
-                action(theme, format!("remove-stale-{i}"), "移除")
-                    .text_color(theme.bad)
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.remove_diff(&thread, &remove, cx)),
-                    ),
-            ),
-        );
-    }
-    if state.row.is_some() {
-        body = body.child(
-            action(theme, "back-to-status", "← 返回文件列表")
-                .flex_shrink_0()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.refresh_git(None, cx);
-                    cx.notify();
-                })),
-        );
-    }
-    let Some(git) = git else {
-        let msg = match &state.snapshot {
-            Some(Err(e)) => format!("无法读取 Git 状态\n{e}"),
-            _ if state.dir.is_none() => "请先选择本地工作区".into(),
-            _ => "正在读取 Git 状态…".into(),
-        };
-        return root.child(body.child(msg)).into_any_element();
-    };
-    let mut editor_shown = false;
-    if let Some(patch) = &git.patch {
-        match patch {
-            Err(e) => body = body.child(e.clone()),
-            Ok(file) => {
-                body = body.child(
-                    div()
-                        .flex_shrink_0()
-                        .child(file.path.clone())
-                        .child(render_diff_stat_pair(theme, file.additions, file.deletions)),
-                );
-                let group = state.row.as_ref().unwrap().group;
-                let thread = store
-                    .active_thread_id
-                    .as_deref()
-                    .filter(|_| !store.is_viewing_archived_thread());
-                let mut index = 0;
-                'hunks: for hunk in &file.hunks {
-                    body = body.child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(theme.text_muted)
-                            .child(hunk.header.clone()),
-                    );
-                    for line in &hunk.lines {
-                        if index == 300 + state.extra_lines {
-                            body = body.child(
-                                action(theme, "more-diff", "继续显示 300 行")
-                                    .flex_shrink_0()
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.more_diff_lines(cx)),
-                                    ),
-                            );
-                            break 'hunks;
-                        }
-                        index += 1;
-                        let (sign, ink) = match line.kind {
-                            DiffLineKind::Added => ("+", theme.good),
-                            DiffLineKind::Removed => ("−", theme.bad),
-                            DiffLineKind::Context => (" ", theme.text_muted),
-                        };
-                        let mut row = div()
-                            .flex()
-                            .items_start()
-                            .flex_shrink_0()
-                            .min_h(px(22.))
-                            .line_height(px(22.))
-                            .font(theme.fonts.mono_font.clone())
-                            .when(line.kind != DiffLineKind::Context, |row| {
-                                row.bg(ink.opacity(if theme.mode == ThemeMode::Dark {
-                                    0.15
-                                } else {
-                                    0.09
-                                }))
-                            });
-                        let mut inline = None;
-                        for (old, n) in [(true, line.old_line), (false, line.new_line)] {
-                            let mut gutter = div()
-                                .w(px(46.))
-                                .h(px(22.))
-                                .flex_shrink_0()
-                                .text_color(theme.text_muted);
-                            if let (Some(thread), Some(number)) = (thread, n) {
-                                let anchor = DiffAnchor {
-                                    thread: thread.into(),
-                                    root: git.root.clone(),
-                                    path: file.path.clone(),
-                                    base: git.base.clone(),
-                                    group,
-                                    old,
-                                    number,
-                                    original: line.content.clone(),
-                                    stale: false,
-                                };
-                                let marked = draft
-                                    .iter()
-                                    .any(|a| DiffAnchor::decode(a).as_ref() == Some(&anchor));
-                                if let Some((editing, input)) = editor
-                                    && editing == &anchor
-                                {
-                                    inline = Some(diff_editor(theme, editing, input, cx));
-                                    editor_shown = true;
-                                }
-                                let click = anchor.clone();
-                                let ring = theme.focus_ring_shadow();
-                                gutter = gutter.child(
-                                    div()
-                                        .id(SharedString::from(format!("line-{index}-{old}")))
-                                        .focusable()
-                                        .tab_stop(true)
-                                        .focus_visible(move |s| s.shadow(vec![ring]))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(theme.active).text_color(theme.brand))
-                                        .child(format!(
-                                            "{}{number}",
-                                            if marked { "●" } else { "+" }
-                                        ))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.edit_diff(click.clone(), window, cx)
-                                        }))
-                                        .on_key_down(cx.listener(
-                                            move |this, e: &gpui::KeyDownEvent, window, cx| {
-                                                if e.keystroke.key == "enter" {
-                                                    cx.stop_propagation();
-                                                    this.edit_diff(anchor.clone(), window, cx);
-                                                }
-                                            },
-                                        )),
-                                );
-                            } else if let Some(number) = n {
-                                gutter = gutter.child(number.to_string());
-                            }
-                            row = row.child(gutter);
-                        }
-                        body = body.child(
-                            row.child(div().w(px(16.)).flex_shrink_0().text_color(ink).child(sign))
-                                .child(
-                                    div()
-                                        .min_w(px(0.))
-                                        .flex_1()
-                                        .text_color(theme.text)
-                                        .child(line.content.clone()),
-                                ),
-                        );
-                        if let Some(editor) = inline {
-                            body = body.child(editor);
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        if git.rows.is_empty() {
-            body = body.child("工作树干净");
-        }
-        for group in GitGroup::ALL {
-            let rows: Vec<_> = git.rows.iter().filter(|r| r.group == group).collect();
-            body = body.child(
-                div()
-                    .flex_shrink_0()
-                    .pt(px(10.))
-                    .text_color(theme.text_muted)
-                    .child(format!("{}  {}", group.label(), rows.len())),
-            );
-            for (i, r) in rows.into_iter().enumerate() {
-                let row = r.clone();
-                body = body.child(
-                    action(
-                        theme,
-                        format!("git-{}-{i}", group.label()),
-                        format!("{}    {}", row.status, row.path),
-                    )
-                    .flex_shrink_0()
-                    .h(px(32.))
-                    .when(group == GitGroup::Conflict, |el| el.text_color(theme.bad))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.refresh_git(Some(row.clone()), cx);
-                        cx.notify();
-                    })),
-                );
-            }
-        }
-    }
-    if !editor_shown
-        && let Some((line, input)) = editor
-        && store.active_thread_id.as_ref() == Some(&line.thread)
-    {
-        root = root.child(diff_editor(theme, line, input, cx));
-    }
-    root.child(body).into_any_element()
-}
-
-fn diff_editor(
-    theme: &GpuiTheme,
-    line: &DiffAnchor,
-    input: &Entity<TextareaState>,
-    cx: &mut Context<WorkbenchShell>,
-) -> gpui::Div {
-    card(theme)
-        .child(format!("{} → 父会话", line.label()))
-        .child(Textarea::new(input).text_size(px(theme.typo.ui_size)))
-        .child(
-            div()
-                .flex()
-                .justify_end()
-                .gap(px(8.))
-                .child(
-                    action(theme, "cancel-line", "取消")
-                        .on_click(cx.listener(|this, _, _, cx| this.finish_diff(false, cx))),
-                )
-                .child(
-                    action(theme, "save-line", "保存到父草稿")
-                        .bg(theme.text)
-                        .text_color(theme.panel)
-                        .hover(|s| s.bg(theme.text_muted))
-                        .active(|s| s.bg(theme.text_muted))
-                        .on_click(cx.listener(|this, _, _, cx| this.finish_diff(true, cx))),
-                ),
-        )
-}
-
-fn render_changes_tab(
-    theme: &GpuiTheme,
-    active_thread: Option<&ThreadSummary>,
-    collapsed_diff_files: &BTreeSet<String>,
-    shell: WeakEntity<WorkbenchShell>,
-) -> impl IntoElement {
-    let confirmed_files = active_thread
-        .map(ThreadSummary::confirmed_file_changes)
-        .unwrap_or_default();
-    let total_add: usize = confirmed_files.iter().map(|f| f.additions).sum();
-    let total_del: usize = confirmed_files.iter().map(|f| f.deletions).sum();
-
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(10.))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_size(px(theme.typo.ui_sm_size))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.text)
-                        .font_features(theme.tabular_nums())
-                        .child(if confirmed_files.is_empty() {
-                            "本回合已确认改动".to_string()
-                        } else {
-                            format!("本回合已确认改动（{} 个文件）", confirmed_files.len())
-                        }),
-                )
-                .when(!confirmed_files.is_empty(), |row| {
-                    row.child(render_diff_stat_pair(theme, total_add, total_del))
-                }),
-        )
-        .when(confirmed_files.is_empty(), |col| {
-            col.child(
-                div()
-                    .w_full()
-                    .px(px(14.))
-                    .py(px(26.))
-                    .rounded(theme.r_shell)
-                    .bg(theme.inset)
-                    .border_1()
-                    .border_color(theme.line)
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .w(px(34.))
-                            .h(px(34.))
-                            .rounded(theme.r_control)
-                            .bg(theme.raised)
-                            .border_1()
-                            .border_color(theme.line)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                svg()
-                                    .path(IconName::FileDiff.path())
-                                    .size(px(16.))
-                                    .text_color(theme.text_faint),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(theme.typo.ui_sm_size))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.text_muted)
-                            .child("当前会话暂无已确认改动"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(theme.typo.caption_size))
-                            .text_color(theme.text_faint)
-                            .child("仅展示已成功确认的文件路径、差异与增删统计"),
-                    ),
-            )
-        })
-        .children(confirmed_files.iter().enumerate().map(|(ix, file)| {
-            let collapsed = collapsed_diff_files.contains(&file.path);
-            let thread_scope = active_thread.map_or("active", |t| t.id.as_str());
-            let full_key = crate::layout::diff_full_expand_key(thread_scope, &file.path);
-            let show_all_lines = collapsed_diff_files.contains(&full_key);
-            render_unified_diff_file(
-                theme,
-                SharedString::from(format!("right-diff-file-{ix}")),
-                file,
-                collapsed,
-                Some((shell.clone(), file.path.clone())),
-                true,
-                show_all_lines,
-                Some((shell.clone(), full_key)),
-            )
-        }))
-}
-
-fn render_agy_background_card(
-    theme: &GpuiTheme,
-    status: Option<&AgyBackgroundStatus>,
-    expanded: bool,
-    cx: &mut Context<WorkbenchShell>,
-) -> impl IntoElement {
-    let detached = status.map_or(0, |s| s.detached_task_count);
-    let subagents = status.map_or(0, |s| s.running_subagent_count);
-    let tasks = status.map(|s| s.tasks.as_slice()).unwrap_or(&[]);
-    let subagent_items = status.map(|s| s.subagents.as_slice()).unwrap_or(&[]);
-    let detail_count = tasks.len() + subagent_items.len();
-    let wake_observing = status.is_some_and(|s| s.wake_observing);
-    let native_code = status
-        .map(|s| s.native_status.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("unknown");
-    let keepalive = status.is_some_and(|s| s.keepalive_active);
-    let (badge_sig, badge_text) = if status.is_some_and(AgyBackgroundStatus::is_listening) {
-        (theme.signal(SignalPriority::Pending), "后台监听中")
-    } else if keepalive {
-        (theme.signal(SignalPriority::Pending), "状态未知保活")
-    } else if status.is_some() {
-        (theme.signal(SignalPriority::Success), "已结清")
-    } else {
-        (theme.signal(SignalPriority::Idle), "未建立会话")
-    };
-    let run_sig = theme.signal(SignalPriority::Running);
-    let native_label = match native_code {
-        "idle" => "IDLE（可回收）",
-        "running" => "RUNNING（保活）",
-        _ => "UNKNOWN（强制保活）",
-    };
-    let show_items = detail_count > 0 || expanded;
-    let toggle_icon = if show_items {
-        IconName::ChevronDown
-    } else {
-        IconName::ChevronRight
-    };
-
-    div()
-        .id("right-panel-agy-background-card")
-        .rounded(theme.r_shell)
-        .bg(theme.raised)
-        .border_1()
-        .border_color(if keepalive {
-            badge_sig.border
-        } else {
-            theme.line
-        })
-        .p(px(12.))
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .child(
-            div()
-                .id("btn-toggle-agy-background-card")
-                .cursor_pointer()
-                .rounded(theme.r_control)
-                .px(px(2.))
-                .py(px(1.))
-                .hover(|s| s.bg(theme.hover))
-                .active(|s| s.bg(theme.active))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_agy_background_card_expanded(cx);
-                }))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.))
-                        .min_w(px(0.))
-                        .child(
-                            svg()
-                                .path(toggle_icon.path())
-                                .size(px(12.))
-                                .flex_shrink_0()
-                                .text_color(theme.text_muted),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(theme.typo.ui_sm_size))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.text)
-                                .truncate()
-                                .child("后台任务与子代理"),
-                        ),
-                )
-                .child(
-                    div()
-                        .px(px(6.))
-                        .h(px(24.))
-                        .rounded(theme.r_chip)
-                        .bg(badge_sig.bg)
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_size(px(theme.typo.caption_size))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(badge_sig.ink)
-                                .child(badge_text),
-                        ),
-                ),
-        )
-        .child(info_kv_row(
-            theme,
-            "脱离后台任务",
-            format!("{detached} 个"),
-            true,
-        ))
-        .child(info_kv_row(
-            theme,
-            "运行中子代理",
-            format!("{subagents} 个"),
-            true,
-        ))
-        .when(show_items, |card| {
-            card.child(
-                div()
-                    .id("right-panel-agy-background-list")
-                    .rounded(theme.r_control)
-                    .bg(theme.inset)
-                    .border_1()
-                    .border_color(theme.line)
-                    .p(px(8.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .when(detail_count == 0, |list| {
-                        list.child(
-                            div()
-                                .text_size(px(theme.typo.caption_size))
-                                .text_color(theme.text_faint)
-                                .child("当前无运行中的脱离后台任务或原生子代理"),
-                        )
-                    })
-                    .children(tasks.iter().enumerate().map(|(idx, task)| {
-                        let jump_id = task.tool_item_id.clone();
-                        div()
-                            .id(SharedString::from(format!("agy-bg-task-{idx}")))
-                            .cursor_pointer()
-                            .rounded(theme.r_control)
-                            .px(px(7.))
-                            .py(px(6.))
-                            .bg(theme.panel)
-                            .border_1()
-                            .border_color(theme.line)
-                            .hover(|s| s.bg(theme.hover))
-                            .active(|s| s.bg(theme.active))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.jump_to_transcript_tool_item(jump_id.clone(), cx);
-                            }))
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(5.))
-                                            .min_w(px(0.))
-                                            .flex_1()
-                                            .child(
-                                                svg()
-                                                    .path(IconName::Terminal.path())
-                                                    .size(px(11.))
-                                                    .flex_shrink_0()
-                                                    .text_color(run_sig.ink),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(theme.typo.caption_size))
-                                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(theme.text)
-                                                    .truncate()
-                                                    .child(task.summary.clone()),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(4.))
-                                            .flex_shrink_0()
-                                            .child(
-                                                div()
-                                                    .px(px(6.))
-                                                    .h(px(24.))
-                                                    .rounded(theme.r_chip)
-                                                    .bg(run_sig.bg)
-                                                    .flex()
-                                                    .items_center()
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(theme.typo.caption_size))
-                                                            .text_color(run_sig.ink)
-                                                            .child(task.status.clone()),
-                                                    ),
-                                            )
-                                            .child(
-                                                svg()
-                                                    .path(IconName::ChevronRight.path())
-                                                    .size(px(11.))
-                                                    .text_color(theme.text_faint),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .font(theme.fonts.mono_font.clone())
-                                    .text_size(px(theme.typo.caption_size))
-                                    .text_color(theme.text_faint)
-                                    .truncate()
-                                    .child(format!("后台任务 · {} · {}", task.tool_name, task.task_id)),
-                            )
-                    }))
-                    .children(subagent_items.iter().enumerate().map(|(idx, sub)| {
-                        let jump_id = sub.tool_item_id.clone();
-                        let role_label = sub
-                            .role
-                            .as_deref()
-                            .filter(|r| !r.trim().is_empty())
-                            .map(str::to_string);
-                        div()
-                            .id(SharedString::from(format!("agy-bg-subagent-{idx}")))
-                            .cursor_pointer()
-                            .rounded(theme.r_control)
-                            .px(px(7.))
-                            .py(px(6.))
-                            .bg(theme.panel)
-                            .border_1()
-                            .border_color(theme.line)
-                            .hover(|s| s.bg(theme.hover))
-                            .active(|s| s.bg(theme.active))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.jump_to_transcript_tool_item(jump_id.clone(), cx);
-                            }))
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(5.))
-                                            .min_w(px(0.))
-                                            .flex_1()
-                                            .child(
-                                                svg()
-                                                    .path(IconName::Bot.path())
-                                                    .size(px(11.))
-                                                    .flex_shrink_0()
-                                                    .text_color(run_sig.ink),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(theme.typo.caption_size))
-                                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(theme.text)
-                                                    .truncate()
-                                                    .child(sub.description.clone()),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(4.))
-                                            .flex_shrink_0()
-                                            .child(
-                                                div()
-                                                    .px(px(6.))
-                                                    .h(px(24.))
-                                                    .rounded(theme.r_chip)
-                                                    .bg(run_sig.bg)
-                                                    .flex()
-                                                    .items_center()
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(theme.typo.caption_size))
-                                                            .text_color(run_sig.ink)
-                                                            .child(sub.status.clone()),
-                                                    ),
-                                            )
-                                            .child(
-                                                svg()
-                                                    .path(IconName::ChevronRight.path())
-                                                    .size(px(11.))
-                                                    .text_color(theme.text_faint),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .when_some(role_label, |meta, role| {
-                                        meta.child(
-                                            div()
-                                                .px(px(5.))
-                                                .h(px(24.))
-                                                .rounded(theme.r_chip)
-                                                .bg(theme.inset)
-                                                .border_1()
-                                                .border_color(theme.line)
-                                                .flex()
-                                                .items_center()
-                                                .text_size(px(theme.typo.caption_size))
-                                                .text_color(theme.text_muted)
-                                                .child(role),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .font(theme.fonts.mono_font.clone())
-                                            .text_size(px(theme.typo.caption_size))
-                                            .text_color(theme.text_faint)
-                                            .truncate()
-                                            .child(format!("agy 子代理 · {}", sub.subagent_id)),
-                                    ),
-                            )
-                    })),
-            )
-        })
-        .child(info_kv_row(
-            theme,
-            "唤醒观察窗口",
-            if wake_observing {
-                "监听中（等待唤醒回复）".to_string()
-            } else {
-                "已结清".to_string()
-            },
-            false,
-        ))
-        .child(info_kv_row(
-            theme,
-            "原生会话状态",
-            native_label.to_string(),
-            true,
-        ))
-}
-
-fn info_kv_row(
-    theme: &GpuiTheme,
-    label: &'static str,
-    value: String,
-    mono: bool,
-) -> impl IntoElement {
-    div()
-        .w_full()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(10.))
-        .child(
-            div()
-                .text_size(px(theme.typo.caption_size))
-                .text_color(theme.text_faint)
-                .flex_shrink_0()
-                .child(label),
-        )
-        .child(
-            div()
-                .min_w(px(0.))
-                .when(mono, |el| {
-                    el.font(theme.fonts.mono_font.clone())
-                        .font_features(theme.tabular_nums())
-                })
-                .text_size(px(theme.typo.caption_size))
-                .text_color(theme.text_muted)
-                .truncate()
-                .child(value),
-        )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use workbench_core::model::{
-        AgyBackgroundSubagentItem, AgyBackgroundTaskItem, ActiveRemoteThreadState,
-        PendingInteractionRef, ThreadWorktreeInfo,
+        ActiveRemoteThreadState, AgyBackgroundSubagentItem, AgyBackgroundTaskItem,
+        PendingInteractionRef, ThreadRunState, ThreadWorktreeInfo,
     };
     use workbench_core::peer::RemoteThreadSummary;
 
@@ -2710,11 +2223,18 @@ mod tests {
         let mut store = WorkbenchStore::with_demo_data();
         let previous = store.active_thread_id.clone();
         let panel = PanelState::default();
-        let request = requests(&store).into_iter()
-            .find(|r| r.key.interaction == "req-approve-patch-window").unwrap();
+        let request = requests(&store)
+            .into_iter()
+            .find(|r| r.key.interaction == "req-approve-patch-window")
+            .unwrap();
         let k = request.key;
         assert!(!panel.detail(&store, &k).unwrap().diff_files.is_empty());
-        assert!(store.resolve_approval(&k.thread, &k.interaction, false, Some("先跑测试".into())));
+        assert!(store.resolve_approval(
+            &k.thread,
+            &k.interaction,
+            false,
+            Some("先跑测试".into())
+        ));
         assert!(!k.pending(&store));
         assert!(!store.resolve_approval(&k.thread, &k.interaction, true, None));
         let thread = store.threads.iter().find(|t| t.id == k.thread).unwrap();
@@ -2722,7 +2242,12 @@ mod tests {
             TranscriptItem::Interaction { card, .. } if card.id == k.interaction &&
             matches!(&card.resolution, Some(InteractionResolution::Rejected { note: Some(n) }) if n == "先跑测试")
         )));
-        assert!(thread.pending_interactions.iter().any(|r| r.id != k.interaction));
+        assert!(
+            thread
+                .pending_interactions
+                .iter()
+                .any(|r| r.id != k.interaction)
+        );
         assert_eq!(store.active_thread_id, previous);
     }
 
@@ -2751,7 +2276,8 @@ mod tests {
     }
 
     #[test]
-    fn v4_20_session_context_builds_local_hierarchy_worktree_and_background_without_memory_telemetry() {
+    fn v4_20_session_context_builds_local_hierarchy_worktree_and_background_without_memory_telemetry()
+    {
         let mut store = WorkbenchStore::with_demo_data();
         let parent_id = store.active_thread_id.clone().expect("active thread");
         store.set_thread_worktree(
@@ -2894,5 +2420,46 @@ mod tests {
         assert!(ctx.child_threads.is_empty());
         assert!(ctx.agy_background.is_none());
         assert_ne!(ctx.branch_label, "local-secret-branch");
+    }
+
+    #[test]
+    fn wo051_v7_tabs_default_to_library_and_context_tab_computes_tokens_and_unmount() {
+        let state = files::LibraryPanelState::default();
+        assert_eq!(state.active_tab, RightPanelV7Tab::Library);
+        assert_eq!(
+            state.resolve_v7_tab(RightPanelTab::Session),
+            RightPanelV7Tab::Library
+        );
+        assert_eq!(
+            RightPanelV7Tab::from_core_tab(RightPanelTab::Changes),
+            RightPanelV7Tab::Library
+        );
+        assert_eq!(
+            RightPanelV7Tab::from_core_tab(RightPanelTab::Files),
+            RightPanelV7Tab::Library
+        );
+        assert_eq!(
+            RightPanelV7Tab::from_core_tab(RightPanelTab::Session),
+            RightPanelV7Tab::Context
+        );
+
+        let mut store = WorkbenchStore::with_demo_data();
+        let active_key = store.active_composer_draft_key();
+        store.set_draft(active_key.as_deref(), "/review 检查 @src/main.rs".into());
+        let mounted = collect_mounted_context_items(&store, None);
+        assert!(mounted.iter().any(|m| m.badge == "Skill"));
+        assert!(mounted.iter().any(|m| m.label == "src/main.rs"));
+
+        let mut dismissed = BTreeSet::new();
+        dismissed.insert("file:src/main.rs".to_string());
+        let after = collect_mounted_context_items(&store, Some(&dismissed));
+        assert!(!after.iter().any(|m| m.label == "src/main.rs"));
+
+        let breakdown = compute_context_token_breakdown(&store, None);
+        let seg_sum: u64 = breakdown.segments.iter().map(|s| s.tokens).sum();
+        assert_eq!(seg_sum, breakdown.total_tokens);
+        assert!(breakdown.window_tokens > 0);
+        assert_eq!(format_tokens_with_commas(128_000), "128,000");
+        assert_eq!(format_tokens_with_commas(842), "842");
     }
 }
