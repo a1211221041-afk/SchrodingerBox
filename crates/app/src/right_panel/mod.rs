@@ -3874,7 +3874,7 @@ mod tests {
         store.set_draft(active_key.as_deref(), "/review 检查 @src/main.rs".into());
         let confirmed = crate::composer::slash::ConfirmedSlashCommand {
             name: "deploy".into(),
-            kind: crate::composer::slash::ConfirmedSlashKind::Template,
+            kind: crate::composer::slash::ConfirmedSlashKind::AgyCommand,
         };
         let mounted = collect_mounted_context_items(&store, Some(&confirmed), None);
         assert!(mounted.iter().any(|m| {

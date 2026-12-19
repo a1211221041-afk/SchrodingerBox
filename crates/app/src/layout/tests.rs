@@ -2865,7 +2865,9 @@ fn v4_17_empty_projects_visible_in_permanent_tree_and_legacy_sidebar_toggles_rem
     assert!(!sidebar_src.contains("btn-new-thread-harness-menu"));
     assert!(!sidebar_src.contains("btn-sidebar-inbox-filter"));
     assert!(!sidebar_src.contains("btn-host-group-local"));
-    assert!(!sidebar_src.contains("Input::new(props.search_input)"));
+    // 005 B1: inline tree filter input is strictly on-demand (hidden until `filter_open` or active query).
+    assert!(sidebar_src.contains("sidebar-inline-filter-bar"));
+    assert!(sidebar_src.contains("props.filter_open"));
     assert!(sidebar_src.contains("btn-sidebar-search"));
     assert!(sidebar_src.contains("btn-toggle-theme"));
     assert!(sidebar_src.contains("本机 · 已连接"));
@@ -5157,4 +5159,340 @@ fn wo_048_cross_platform_terminal_and_folder_launch_candidates() {
         );
         assert_eq!(folder_candidates[0].0, "xdg-open");
     }
+}
+
+#[test]
+fn wo_005_f1_shortcut_guards_cover_rename_archive_monitor_and_editors() {
+    use super::view::{
+        GlobalShortcutDecision, MainWindowEscAction, ShellShortcutGuard,
+        decide_global_shell_shortcut, decide_main_window_esc_action,
+    };
+    let ctrl = gpui::Modifiers {
+        control: true,
+        ..Default::default()
+    };
+    for guarded in [
+        ShellShortcutGuard {
+            rename_modal_open: true,
+            ..Default::default()
+        },
+        ShellShortcutGuard {
+            archive_confirm_open: true,
+            ..Default::default()
+        },
+        ShellShortcutGuard {
+            runtime_monitor_open: true,
+            ..Default::default()
+        },
+        ShellShortcutGuard {
+            editing_user_message: true,
+            ..Default::default()
+        },
+        ShellShortcutGuard {
+            diff_editor_open: true,
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(
+            decide_global_shell_shortcut("k", &ctrl, guarded),
+            GlobalShortcutDecision::Blocked
+        );
+        assert_eq!(
+            decide_global_shell_shortcut("n", &ctrl, guarded),
+            GlobalShortcutDecision::Blocked
+        );
+    }
+    // Esc when idle or running with nothing open returns None (never StopTurn).
+    assert_eq!(
+        decide_main_window_esc_action(
+            false, false, false, false, false, false, false, false, false, false, false, false,
+            false, false, false, false, false
+        ),
+        MainWindowEscAction::None
+    );
+    // Esc while IME composing passes through to IME.
+    assert_eq!(
+        decide_main_window_esc_action(
+            true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+            true, true, true
+        ),
+        MainWindowEscAction::PassThroughIme
+    );
+}
+
+#[test]
+fn wo_005_a2_header_plan_sheds_progressively_and_collapses_empty_context_strip() {
+    use super::view::compute_header_plan;
+    use workbench_core::layout::WindowChromeMode;
+
+    let wide = compute_header_plan(1440.0, WindowChromeMode::Custom, 0, 2, 3, false);
+    assert!(wide.show_memory);
+    assert!(wide.show_search_label);
+    assert!(wide.show_workspace_label);
+    assert!(!wide.hide_zero_signals);
+    assert_eq!(wide.context_height, 0.0);
+
+    let with_strip = compute_header_plan(1440.0, WindowChromeMode::Native, 1, 0, 0, true);
+    assert_eq!(with_strip.context_height, 34.0);
+
+    let narrow = compute_header_plan(640.0, WindowChromeMode::Custom, 2, 1, 4, false);
+    assert!(!narrow.show_memory);
+    assert!(!narrow.show_search_label);
+    assert!(narrow.hide_zero_signals);
+    assert!(!narrow.show_workspace_label);
+    assert!(narrow.collapse_non_pending_signals);
+    assert_eq!(narrow.context_height, 0.0);
+}
+
+#[test]
+fn wo_005_e1_e2_e5_inspector_routing_and_honest_context_tokens() {
+    use crate::right_panel::{
+        ChangeSource, InspectorPage, MountedContextAction, MountedContextOrigin,
+        TokenWindowSource, collect_mounted_context_items, compute_context_token_breakdown,
+    };
+    use workbench_core::layout::RightPanelTab;
+    use workbench_core::model::{ThreadSummary, TranscriptItem, WorkbenchStore};
+
+    assert_eq!(InspectorPage::from_core_tab(RightPanelTab::Changes), InspectorPage::Changes);
+    assert_eq!(InspectorPage::from_core_tab(RightPanelTab::Files), InspectorPage::Library);
+    assert_eq!(InspectorPage::from_core_tab(RightPanelTab::Session), InspectorPage::Context);
+    assert!(InspectorPage::Library.is_permanent());
+    assert!(InspectorPage::Context.is_permanent());
+    assert!(!InspectorPage::Changes.is_permanent());
+    assert!(!InspectorPage::Family.is_permanent());
+    assert!(!InspectorPage::Background.is_permanent());
+    assert!(!InspectorPage::Pending.is_permanent());
+    assert_eq!(ChangeSource::default(), ChangeSource::Confirmed);
+
+    // E5: Unknown context window reports Unknown (window_tokens == 0), never fake 128K.
+    let mut store = WorkbenchStore::with_demo_data();
+    store.available_models.clear();
+    let tid = store.active_thread_id.clone().expect("active thread");
+    if let Some(thread) = store.threads.iter_mut().find(|t| t.id == tid) {
+        thread.turn_metrics.context_window_tokens = None;
+        thread.transcript.push(TranscriptItem::UserMessage {
+            id: "u-e5-1".into(),
+            content: "/oldskill 查看 @src/old.rs".into(),
+            timestamp: "10:00".into(),
+            references: Vec::new(),
+            annotations: Vec::new(),
+            images: Vec::new(),
+        });
+    }
+    store.set_draft(Some(&tid), "请改 @src/new.rs".into());
+    let confirmed = crate::composer::slash::ConfirmedSlashCommand {
+        name: "active-cmd".into(),
+        kind: crate::composer::slash::ConfirmedSlashKind::AgyCommand,
+    };
+
+    let items = collect_mounted_context_items(&store, Some(&confirmed), None);
+    assert!(items.iter().any(|it| {
+        it.origin == MountedContextOrigin::ConfirmedSlash
+            && it.action == MountedContextAction::Remove
+    }));
+    assert!(items.iter().any(|it| {
+        it.origin == MountedContextOrigin::DraftText
+            && it.action == MountedContextAction::Locate
+            && it.label == "src/new.rs"
+    }));
+    let hist_old = items
+        .iter()
+        .find(|it| it.origin == MountedContextOrigin::History && it.label == "src/old.rs")
+        .expect("historical file present");
+    assert_eq!(hist_old.action, MountedContextAction::Hide);
+
+    let b_before = compute_context_token_breakdown(&store, None);
+    assert_eq!(b_before.window_source, TokenWindowSource::Unknown);
+    assert_eq!(b_before.window_tokens, 0);
+    let mut hidden = std::collections::BTreeSet::new();
+    hidden.insert(hist_old.key.clone());
+    let b_after = compute_context_token_breakdown(&store, Some(&hidden));
+    assert_eq!(b_before.total_tokens, b_after.total_tokens);
+}
+
+#[test]
+fn wo_005_d1_d2_composer_actions_and_geometry_matrix() {
+    use crate::composer::{
+        COMPOSER_STOP_TOOLTIP, ComposerPrimaryAction, compute_composer_geometry,
+        resolve_composer_actions,
+    };
+
+    // D1: Stop tooltip never misleads users with "(Esc)".
+    assert!(!COMPOSER_STOP_TOOLTIP.contains("Esc"));
+
+    // Remote running must NEVER expose local stop button.
+    let remote_run = resolve_composer_actions(
+        false, true, false, false, false, true, false, false, false, true, true, false, false, 0,
+    );
+    assert!(!remote_run.can_stop);
+    assert_eq!(remote_run.primary, ComposerPrimaryAction::Queue);
+    assert!(remote_run.can_send_or_queue);
+
+    // Local foreground running with valid draft exposes BOTH Stop and Queue.
+    let local_run = resolve_composer_actions(
+        false, false, false, false, false, true, false, false, false, true, false, false, false, 1,
+    );
+    assert!(local_run.can_stop);
+    assert!(local_run.can_send_or_queue);
+    assert_eq!(local_run.primary, ComposerPrimaryAction::Stop);
+
+    // Local running + stale annotation blocks sending while retaining Stop.
+    let stale_run = resolve_composer_actions(
+        false, false, false, false, true, true, false, false, false, true, false, false, false, 0,
+    );
+    assert!(stale_run.can_stop);
+    assert!(!stale_run.can_send_or_queue);
+    assert!(stale_run.blocked_reason.is_some());
+
+    // Optimistic local thread never allows Stop.
+    let opt_run = resolve_composer_actions(
+        false, false, false, false, false, false, false, false, false, true, false, true, false, 0,
+    );
+    assert!(!opt_run.can_stop);
+
+    // Remote + draft image blocks sending with explicit reason.
+    let remote_img = resolve_composer_actions(
+        false, true, false, true, false, true, false, false, false, false, false, false, false, 0,
+    );
+    assert_eq!(remote_img.primary, ComposerPrimaryAction::Blocked);
+    assert!(!remote_img.can_send_or_queue);
+
+    // D2: 1440x860 yields full 6 rows (144 DIP); 640x480 dense stays >= 2 rows (48 DIP).
+    let wide_g = compute_composer_geometry(764.0, 24.0, 64.0, 0.0, false);
+    assert_eq!(wide_g.max_rows, 6);
+    assert_eq!(wide_g.max_height(), 144.0);
+    assert!(!wide_g.dense);
+
+    let tiny_g = compute_composer_geometry(360.0, 24.0, 64.0, 44.0, false);
+    assert!(tiny_g.max_rows >= 2);
+    assert!(tiny_g.min_height() >= 48.0);
+    assert!(tiny_g.dense);
+}
+
+#[test]
+fn wo_005_c1_c3_c5_detached_updates_tool_failures_and_annotation_reachability() {
+    use crate::cards::summarize_tool_call_group;
+    use crate::thread::DetachedUpdates;
+    use crate::thread::annotations::{AnnotationReachability, classify_annotation_reachability};
+    use workbench_core::model::{
+        DraftAnnotation, ThreadSummary, ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem,
+    };
+    use workbench_core::theme::ToolCategory;
+
+    // C1: 100 streaming deltas never become "100 条新消息"; 2 appended messages show "2 条新消息".
+    let mut det = DetachedUpdates::default();
+    for _ in 0..100 {
+        det.record_tail_changed(false);
+    }
+    assert_eq!(det.new_message_count, 0);
+    assert_eq!(det.format_jump_label(true), "有新输出 · 运行中");
+    det.record_message_appended("m1");
+    det.record_message_appended("m1"); // deduplicated
+    det.record_message_appended("m2");
+    assert_eq!(det.new_message_count, 2);
+    assert_eq!(det.format_jump_label(false), "2 条新消息");
+    det.clear();
+    assert_eq!(det.format_jump_label(false), "回到底部");
+
+    // C3: ToolCallGroupSummary surfaces first_failed_id & first_failed_reason.
+    let records = vec![
+        ToolCallRecord {
+            id: "t1".into(),
+            tool_name: "read_file".into(),
+            category: ToolCategory::Read,
+            status: ToolStatus::Succeeded,
+            summary: "ok".into(),
+            duration_ms: Some(10),
+            line_count: None,
+            expanded: false,
+            payload: ToolPayload::Text { detail: "a".into() },
+        },
+        ToolCallRecord {
+            id: "t2".into(),
+            tool_name: "run_command".into(),
+            category: ToolCategory::Exec,
+            status: ToolStatus::Failed,
+            summary: "exit 1".into(),
+            duration_ms: Some(50),
+            line_count: None,
+            expanded: false,
+            payload: ToolPayload::Text {
+                detail: "err".into(),
+            },
+        },
+    ];
+    let summary = summarize_tool_call_group(&records);
+    assert_eq!(summary.failed_count, 1);
+    assert_eq!(summary.first_failed_id.as_deref(), Some("t2"));
+    assert!(summary.first_failed_reason.as_deref().unwrap().contains("run_command"));
+
+    // C5: Distinguish NeedPage (missing unloaded history) vs Stale vs Ready.
+    let demo = WorkbenchStore::with_demo_data();
+    let mut thread = demo.active_thread().expect("demo thread").clone();
+    thread.has_older_history = true;
+    thread.transcript.push(TranscriptItem::AssistantMessage {
+        id: "msg-loaded".into(),
+        content: "hello".into(),
+        blocks: Vec::new(),
+        timestamp: "10:00".into(),
+        is_streaming: false,
+    });
+    let ann_missing = DraftAnnotation {
+        id: "a1".into(),
+        target_item_id: "msg-older".into(),
+        source_start: 0,
+        source_end: 5,
+        extra_ranges: Vec::new(),
+        quote: "older".into(),
+        note: "check".into(),
+    };
+    assert_eq!(
+        classify_annotation_reachability(&ann_missing, Some(&thread), false, false),
+        AnnotationReachability::NeedPage
+    );
+    assert_eq!(
+        classify_annotation_reachability(&ann_missing, Some(&thread), true, false),
+        AnnotationReachability::Stale
+    );
+}
+
+#[test]
+fn wo_005_f2_d6_e6_palette_quickstart_and_settings_scope() {
+    use super::palette::{PALETTE_COMMANDS, PaletteCommandKind, is_palette_command_mode};
+    use crate::settings::{SettingsSection, state::FieldSaveStatus};
+    use crate::thread::{QuickStartMode, derive_quick_start_mode};
+
+    // F2: Ctrl+N belongs to NewThreadDefault, NOT hardcoded Codex.
+    let default_cmd = PALETTE_COMMANDS
+        .iter()
+        .find(|c| c.kind == PaletteCommandKind::NewThreadDefault)
+        .expect("NewThreadDefault exists");
+    assert_eq!(default_cmd.shortcut, Some("Ctrl+N"));
+    let codex_cmd = PALETTE_COMMANDS
+        .iter()
+        .find(|c| c.kind == PaletteCommandKind::NewThreadCodex)
+        .expect("NewThreadCodex exists");
+    assert_eq!(codex_cmd.shortcut, None);
+    assert!(is_palette_command_mode(">改动"));
+
+    // D6: Pure QuickStartMode derivation.
+    assert_eq!(derive_quick_start_mode(false, false, false), QuickStartMode::PickWorkspace);
+    assert_eq!(derive_quick_start_mode(true, false, false), QuickStartMode::Ready);
+    assert_eq!(derive_quick_start_mode(true, true, false), QuickStartMode::ResumeDraft);
+    assert_eq!(derive_quick_start_mode(true, false, true), QuickStartMode::Blocked);
+
+    // E6: Settings scope notes & field save statuses are truthful and non-empty.
+    for sec in [
+        SettingsSection::Appearance,
+        SettingsSection::Engines,
+        SettingsSection::Background,
+        SettingsSection::Workspaces,
+        SettingsSection::Archived,
+        SettingsSection::Peers,
+        SettingsSection::Monitor,
+    ] {
+        assert!(!sec.scope_note().is_empty());
+    }
+    assert_eq!(FieldSaveStatus::SessionOnly.label(), "仅本次生效");
+    assert_eq!(FieldSaveStatus::Unsaved.label(), "未保存");
 }

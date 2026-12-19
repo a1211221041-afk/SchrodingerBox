@@ -66,7 +66,7 @@ use workbench_core::theme::ThemeMode;
 
 use crate::AutomationConfig;
 use crate::composer::ComposerPopupMenu;
-use crate::right_panel::{ChangeSource, InspectorPage, RightPanelViewTab};
+use crate::right_panel::{InspectorPage, RightPanelViewTab};
 use crate::right_panel::files::RightPanelFilesState;
 use crate::sidebar::{
     ArchiveThreadConfirmState, PeerHostGroupState, PeerModalFeedback, RenameThreadModalState,

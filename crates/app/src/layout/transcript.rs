@@ -5,16 +5,14 @@ use gpui_base::TextSelection;
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use gpui_component::text::TextViewState;
 use workbench_core::command::UiCommand;
-use workbench_core::layout::RightPanelTab;
 use workbench_core::model::{
     DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, HarnessKind, InteractionPayload,
     InteractionResolution, PayloadSliceRange, QuestionPromptAnswer, StreamBatchFlush,
-    ThreadRunState, ToolPayload, ToolStatus, TranscriptItem, WorkbenchStore, find_highlight_spans,
+    ThreadRunState, TranscriptItem, WorkbenchStore, find_highlight_spans,
     is_watch_wake_user_message, parse_file_preview_annotation_target,
     resolve_assistant_annotation_context, split_search_terms,
 };
 use workbench_core::peer::RemoteInteractionAction;
-use workbench_core::theme::ToolCategory;
 
 pub(crate) fn resolve_transcript_tool_item_index(
     store: &WorkbenchStore,

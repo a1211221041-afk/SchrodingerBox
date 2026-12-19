@@ -19,7 +19,7 @@ use super::WorkbenchShell;
 
 use crate::right_panel::files::{GitRow, git_snapshot};
 use crate::right_panel::{
-    self, ChangeSource, InspectorPage, ReadingPosition, Request, RightPanelViewTab, Target,
+    self, ChangeSource, InspectorPage, ReadingPosition, Request, Target,
 };
 use crate::thread::annotations::DiffAnchor;
 use gpui_component::input::TextareaState;

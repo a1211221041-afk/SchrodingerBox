@@ -902,8 +902,8 @@ pub fn render_composer_card(
         .unwrap_or_default();
     let actions = &queue_state.actions;
     let show_stop = actions.can_stop && props.placement == ComposerPlacement::BottomDock;
-    let send_enabled =
-        props.can_send && !props.is_composing && !props.is_submitting && actions.can_send_or_queue;
+    let send_enabled = props.can_send && !props.is_composing && !props.is_submitting;
+    let send_enabled = send_enabled && actions.can_send_or_queue;
     let show_queue_btn = show_stop && send_enabled;
     let show_go_pending = actions.primary == ComposerPrimaryAction::GoPending;
     let send_btn_id = match props.placement {
