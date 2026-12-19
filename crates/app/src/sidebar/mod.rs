@@ -1149,6 +1149,13 @@ pub fn build_sidebar_remote_thread_tree<'a>(
             roots.push(thread);
         }
     }
+    for children in children_by_parent.values_mut() {
+        children.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| a.thread_id.cmp(&b.thread_id))
+        });
+    }
 
     let mut out = Vec::with_capacity(threads.len());
     let mut visited: BTreeSet<&str> = BTreeSet::new();
@@ -1414,12 +1421,19 @@ pub fn build_rail_remote_family<'a>(store: &'a WorkbenchStore) -> Vec<&'a Remote
         .unwrap_or(active_summary);
 
     let mut items: Vec<&RemoteThreadSummary> = vec![parent];
-    for child in host_threads.iter().filter(|t| {
-        t.thread_id != parent.thread_id
-            && t.parent_thread_id.as_deref().map(str::trim) == Some(parent.thread_id.as_str())
-    }) {
-        items.push(child);
-    }
+    let mut children: Vec<&RemoteThreadSummary> = host_threads
+        .iter()
+        .filter(|t| {
+            t.thread_id != parent.thread_id
+                && t.parent_thread_id.as_deref().map(str::trim) == Some(parent.thread_id.as_str())
+        })
+        .collect();
+    children.sort_by(|a, b| {
+        b.updated_at_ms
+            .cmp(&a.updated_at_ms)
+            .then_with(|| a.thread_id.cmp(&b.thread_id))
+    });
+    items.extend(children);
     if !items
         .iter()
         .any(|t| t.thread_id == active_summary.thread_id)
@@ -7829,12 +7843,14 @@ mod tests {
             None,
         );
 
+        // Pass siblings in scrambled/pagination order (`r_child_2` t=2000 before `r_child_1` t=3000)
+        // to verify deterministic `updated_at_ms DESC, thread_id ASC` sibling sorting.
         let all = vec![
             &r_grandchild,
             &r_other,
             &r_great_grandchild,
-            &r_child_1,
             &r_child_2,
+            &r_child_1,
             &r_root,
             &r_orphan,
         ];
@@ -7965,7 +7981,8 @@ mod tests {
             payload_blobs: Vec::new(),
         };
 
-        // Opening child1 -> rail resolves [r-root, r-child-1, r-child-2].
+        // Opening child1 -> rail resolves [r-root, r-child-2 (t=1200), r-child-1 (t=1100)]
+        // in deterministic `updated_at_ms DESC` sibling order matching the sidebar tree.
         store.apply_remote_thread_opened(
             "ubuntu-lab".into(),
             child1.clone(),
@@ -7976,9 +7993,9 @@ mod tests {
             .into_iter()
             .map(|t| t.thread_id.as_str())
             .collect();
-        assert_eq!(ids, vec!["r-root", "r-child-1", "r-child-2"]);
+        assert_eq!(ids, vec!["r-root", "r-child-2", "r-child-1"]);
 
-        // Opening root -> rail resolves the same family [r-root, r-child-1, r-child-2].
+        // Opening root -> rail resolves the same family [r-root, r-child-2, r-child-1].
         store.apply_remote_thread_opened(
             "ubuntu-lab".into(),
             root.clone(),
@@ -7989,7 +8006,7 @@ mod tests {
             .into_iter()
             .map(|t| t.thread_id.as_str())
             .collect();
-        assert_eq!(ids_root, vec!["r-root", "r-child-1", "r-child-2"]);
+        assert_eq!(ids_root, vec!["r-root", "r-child-2", "r-child-1"]);
 
         // If host threads aren't cached yet, rail still returns the active remote thread itself.
         store.remote_host_states.clear();

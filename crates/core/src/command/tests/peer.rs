@@ -1470,3 +1470,305 @@ fn wo_002_remote_list_threads_hydrates_ancestors_across_pagination_and_respects_
     let _ = std::fs::remove_dir_all(&dir_a);
     let _ = std::fs::remove_dir_all(&dir_b);
 }
+
+#[test]
+fn wo_002_remote_refresh_evicts_archived_hydrated_ancestor_and_rejects_view_open() {
+    let now = unix_epoch_ms();
+    let dir_a = std::env::temp_dir().join(format!(
+        "gpui-wb-wo002-arch-refresh-a-{}-{now}",
+        std::process::id()
+    ));
+    let dir_b = std::env::temp_dir().join(format!(
+        "gpui-wb-wo002-arch-refresh-b-{}-{now}",
+        std::process::id()
+    ));
+    let ws_b_dir = dir_b.join("ws-shared");
+    std::fs::create_dir_all(&ws_b_dir).unwrap();
+
+    let db_b_path = dir_b.join("b.db");
+    let cfg = CoreRuntimeConfig {
+        allow_loopback_peer_for_test: true,
+        ..CoreRuntimeConfig::default()
+    };
+    let host_a = CoreRuntime::spawn_file(dir_a.join("a.db"), cfg.clone());
+    let host_b = CoreRuntime::spawn_file(db_b_path.clone(), cfg);
+    let mut guard_a = EventSeqGuard::new();
+    let mut guard_b = EventSeqGuard::new();
+
+    let addr_loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    host_a
+        .try_send(UiCommand::StartPeerServer {
+            addr: addr_loopback,
+            allow_loopback_for_test: true,
+        })
+        .unwrap();
+    let (_host_a_id, listen_a) = loop {
+        if let CoreEvent::PeerServerStarted {
+            host_id,
+            listen_addr,
+        } = wait_event(&host_a, &mut guard_a).event
+        {
+            break (host_id, listen_addr);
+        }
+    };
+    host_b
+        .try_send(UiCommand::StartPeerServer {
+            addr: addr_loopback,
+            allow_loopback_for_test: true,
+        })
+        .unwrap();
+    let (host_b_id, listen_b) = loop {
+        if let CoreEvent::PeerServerStarted {
+            host_id,
+            listen_addr,
+        } = wait_event(&host_b, &mut guard_b).event
+        {
+            break (host_id, listen_addr);
+        }
+    };
+
+    host_a
+        .try_send(UiCommand::GeneratePairingCode {
+            display_name: "Host-A".into(),
+            endpoints: vec![listen_a],
+            relay_url: None,
+            ttl_ms: None,
+        })
+        .unwrap();
+    let code_a = loop {
+        if let CoreEvent::PairingCodeGenerated(issued) = wait_event(&host_a, &mut guard_a).event
+        {
+            break issued.code;
+        }
+    };
+    host_b
+        .try_send(UiCommand::GeneratePairingCode {
+            display_name: "Host-B".into(),
+            endpoints: vec![listen_b],
+            relay_url: None,
+            ttl_ms: None,
+        })
+        .unwrap();
+    let code_b = loop {
+        if let CoreEvent::PairingCodeGenerated(issued) = wait_event(&host_b, &mut guard_b).event
+        {
+            break issued.code;
+        }
+    };
+    host_a
+        .try_send(UiCommand::ConsumePairingCode { code: code_b })
+        .unwrap();
+    loop {
+        if matches!(
+            wait_event(&host_a, &mut guard_a).event,
+            CoreEvent::PeerPaired { .. }
+        ) {
+            break;
+        }
+    }
+    host_b
+        .try_send(UiCommand::ConsumePairingCode { code: code_a })
+        .unwrap();
+    loop {
+        if matches!(
+            wait_event(&host_b, &mut guard_b).event,
+            CoreEvent::PeerPaired { .. }
+        ) {
+            break;
+        }
+    }
+
+    host_b
+        .try_send(UiCommand::OpenWorkspace {
+            path: ws_b_dir.to_string_lossy().to_string(),
+        })
+        .unwrap();
+    let ws_shared = loop {
+        if let CoreEvent::WorkspaceOpened { project, .. } = wait_event(&host_b, &mut guard_b).event
+        {
+            break project;
+        }
+    };
+    host_b
+        .try_send(UiCommand::SetSharedWorkspaceEnabled {
+            project_id: ws_shared.id.clone(),
+            shared_workspace_id: Some("sws-arch-check".into()),
+            enabled: true,
+        })
+        .unwrap();
+    loop {
+        if matches!(
+            wait_event(&host_b, &mut guard_b).event,
+            CoreEvent::SharedWorkspaceUpdated { .. }
+        ) {
+            break;
+        }
+    }
+
+    // Seed old parent P, 2 fillers, and newest child C so page 1 (limit=2) has `has_more = true`
+    // and hydrates P into page 1.
+    let user_origin = SubmitOrigin::User {
+        draft_key: String::new(),
+        draft_version: 0,
+    };
+    let (parent_id, child_id) = {
+        let mut db = WorkbenchDb::open(&db_b_path).expect("open Host B DB");
+        let base_ts = now - 30_000;
+        let (parent, _, _) = db
+            .submit_prompt(
+                &ws_shared.id,
+                None,
+                "Old Parent P",
+                HarnessKind::Codex,
+                None,
+                None,
+                &user_origin,
+                base_ts + 1_000,
+            )
+            .unwrap();
+        let _ = db
+            .submit_prompt(
+                &ws_shared.id,
+                None,
+                "Filler 1",
+                HarnessKind::Codex,
+                None,
+                None,
+                &user_origin,
+                base_ts + 2_000,
+            )
+            .unwrap();
+        let _ = db
+            .submit_prompt(
+                &ws_shared.id,
+                None,
+                "Filler 2",
+                HarnessKind::Codex,
+                None,
+                None,
+                &user_origin,
+                base_ts + 3_000,
+            )
+            .unwrap();
+        let (child, _, _) = db
+            .submit_prompt(
+                &ws_shared.id,
+                None,
+                "Newest Child C",
+                HarnessKind::Codex,
+                None,
+                None,
+                &SubmitOrigin::Delegation {
+                    request_id: "dlg-c".into(),
+                    parent_thread_id: parent.id.clone(),
+                },
+                base_ts + 4_000,
+            )
+            .unwrap();
+        (parent.id, child.id)
+    };
+
+    // 1. Initial head page load (limit = 2, never loaded page 2) -> hydrates P alongside C.
+    host_a
+        .try_send(UiCommand::LoadRemoteHostThreads {
+            host_id: host_b_id.clone(),
+            shared_workspace_id: None,
+            search: None,
+            cursor: None,
+            limit: 2,
+        })
+        .unwrap();
+    let page1 = loop {
+        if let CoreEvent::RemoteHostThreadsLoaded(page) = wait_event(&host_a, &mut guard_a).event {
+            break page;
+        }
+    };
+    assert!(page1.has_more);
+    assert!(page1.threads.iter().any(|t| t.thread_id == parent_id));
+    assert!(page1.threads.iter().any(|t| t.thread_id == child_id));
+
+    let mut store = crate::model::WorkbenchStore::empty_state();
+    store.apply_remote_host_threads_loaded(page1);
+    assert!(
+        store.remote_host_states[&host_b_id]
+            .threads
+            .iter()
+            .any(|t| t.thread_id == parent_id)
+    );
+
+    // 2. Remote archives P + subtree, then restores only C.
+    {
+        let mut db = WorkbenchDb::open(&db_b_path).expect("open Host B DB");
+        db.archive_thread_cascade(&parent_id, now - 1_000).unwrap();
+        db.unarchive_thread(&child_id, false, now - 500).unwrap();
+    }
+
+    // 3. Head refresh (cursor = None, limit = 2, has_more = true) -> server excludes archived P
+    //    AND client WorkbenchStore MUST evict stale P instead of keeping it as `preserved_tail`.
+    host_a
+        .try_send(UiCommand::LoadRemoteHostThreads {
+            host_id: host_b_id.clone(),
+            shared_workspace_id: None,
+            search: None,
+            cursor: None,
+            limit: 2,
+        })
+        .unwrap();
+    let refreshed = loop {
+        if let CoreEvent::RemoteHostThreadsLoaded(page) = wait_event(&host_a, &mut guard_a).event {
+            break page;
+        }
+    };
+    assert!(refreshed.has_more);
+    assert!(
+        !refreshed.threads.iter().any(|t| t.thread_id == parent_id),
+        "server must not return archived parent P on refresh"
+    );
+    store.apply_remote_host_threads_loaded(refreshed);
+    assert!(
+        !store.remote_host_states[&host_b_id]
+            .threads
+            .iter()
+            .any(|t| t.thread_id == parent_id),
+        "client head refresh without pagination must evict archived hydrated ancestor P"
+    );
+    assert!(
+        store.remote_host_states[&host_b_id]
+            .threads
+            .iter()
+            .any(|t| t.thread_id == child_id)
+    );
+
+    // 4. Attempting to open archived remote parent P directly MUST be rejected by authorization.
+    host_a
+        .try_send(UiCommand::OpenRemoteThread {
+            host_id: host_b_id.clone(),
+            thread_id: parent_id.clone(),
+            shared_workspace_id: Some("sws-arch-check".into()),
+            tail_limit: 20,
+            stream_queue_capacity: None,
+        })
+        .unwrap();
+    loop {
+        match wait_event(&host_a, &mut guard_a).event {
+            CoreEvent::RemoteThreadOpened { thread, .. } if thread.thread_id == parent_id => {
+                panic!("archived remote thread must NEVER be authorized for view subscription");
+            }
+            CoreEvent::Error { operation, message }
+                if operation.contains(&parent_id) =>
+            {
+                assert!(
+                    message.contains("thread_archived") || message.contains("archived"),
+                    "expected archive rejection error, got: {message}"
+                );
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    host_a.shutdown_sync();
+    host_b.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}

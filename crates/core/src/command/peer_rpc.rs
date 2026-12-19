@@ -166,6 +166,23 @@ impl CoreWorker {
                 )));
             }
         };
+        match self.db.get_thread_archived_at_ms(&tid) {
+            Ok(Some(_)) => {
+                return Err(Box::new(PeerRpcControlReply::err(
+                    404,
+                    "thread_archived",
+                    format!("thread '{tid}' is archived"),
+                )));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return Err(Box::new(PeerRpcControlReply::err(
+                    500,
+                    "store_error",
+                    err.to_string(),
+                )));
+            }
+        }
         let auth_ws = match self
             .db
             .resolve_authorized_shared_workspace_for_project(&meta.workspace_id)
@@ -326,9 +343,6 @@ impl CoreWorker {
                             && let Some(pid) = pending_parent_ids.pop_front()
                         {
                             if !seen_ids.insert(pid.clone()) {
-                                continue;
-                            }
-                            if !matches!(self.db.get_thread_archived_at_ms(&pid), Ok(None)) {
                                 continue;
                             }
                             let Ok((meta, auth_ws)) = self.authorize_shared_thread(
