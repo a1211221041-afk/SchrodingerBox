@@ -879,7 +879,7 @@ pub fn render_composer_card(
             .is_some_and(|st| st.expanded_threads.contains(&ep.thread_id))
     });
     let show_queued_shelf = !is_empty_placement && !queue_state.items.is_empty();
-    let show_inline_annotations = !props.annotations.is_empty();
+    let show_inline_annotations = !is_empty_placement && !props.annotations.is_empty();
     let has_dock_shelf =
         execution_plan.is_some() || show_queued_shelf || show_inline_annotations;
     let motion_snap = cx
