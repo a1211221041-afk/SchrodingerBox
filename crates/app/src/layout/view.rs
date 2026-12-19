@@ -1,7 +1,8 @@
 use std::time::Instant;
 
 use crate::window::{
-    CAPTION_WIDTH, TOPBAR_HEIGHT, backdrop, drag_spacer, mica_enabled, render_window_controls,
+    CAPTION_WIDTH, TOPBAR_HEIGHT, backdrop, drag_spacer, mica_enabled,
+    render_client_resize_handles, render_window_controls,
 };
 use gpui::{
     AnyElement, BackdropBlur, Bounds, ClipboardItem, Context, Corners, CursorStyle, DragMoveEvent,
@@ -3229,5 +3230,7 @@ impl Render for WorkbenchShell {
                     }),
                 ))
             })
+            // Client-side edge/corner resize handles for CSD environments (e.g. GNOME Wayland).
+            .children(render_client_resize_handles(window))
     }
 }

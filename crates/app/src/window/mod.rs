@@ -4,7 +4,8 @@
 pub mod tray;
 
 use gpui::{
-    App, Bounds, InteractiveElement, IntoElement, ParentElement, Styled, TitlebarOptions, Window,
+    AnyElement, App, Bounds, CursorStyle, Decorations, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, ResizeEdge, Styled, Tiling, TitlebarOptions, Window,
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind, WindowOptions, div,
     prelude::FluentBuilder as _, px, size, svg,
 };
@@ -19,6 +20,8 @@ pub use tray::{TRAY_COMMAND_CHANNEL_CAPACITY, TrayCommand, TrayController};
 
 pub(crate) const TOPBAR_HEIGHT: f32 = 44.;
 pub(crate) const CAPTION_WIDTH: f32 = 46.;
+const RESIZE_EDGE_THICKNESS: f32 = 5.;
+const RESIZE_CORNER_SIZE: f32 = 10.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Backdrop {
@@ -331,6 +334,91 @@ pub fn drag_spacer(chrome_mode: WindowChromeMode) -> impl IntoElement {
         })
 }
 
+/// Renders invisible outer edge/corner resize handles when the window uses client-side
+/// decorations (e.g. Wayland compositors without server-side borders such as GNOME Mutter, or X11
+/// CSD). No-ops on server-decorated windows (Windows, macOS, X11 SSD, Wayland SSD) as well as when
+/// maximized or fullscreen.
+pub fn render_client_resize_handles(window: &Window) -> Vec<AnyElement> {
+    if window.is_maximized() || window.is_fullscreen() {
+        return Vec::new();
+    }
+    let Decorations::Client { tiling } = window.window_decorations() else {
+        return Vec::new();
+    };
+
+    client_resize_edges(tiling)
+        .into_iter()
+        .map(|edge| resize_handle(edge).into_any_element())
+        .collect()
+}
+
+fn client_resize_edges(tiling: Tiling) -> Vec<ResizeEdge> {
+    let mut edges = Vec::with_capacity(8);
+    if !tiling.top {
+        edges.push(ResizeEdge::Top);
+    }
+    if !tiling.bottom {
+        edges.push(ResizeEdge::Bottom);
+    }
+    if !tiling.left {
+        edges.push(ResizeEdge::Left);
+    }
+    if !tiling.right {
+        edges.push(ResizeEdge::Right);
+    }
+    if !tiling.top && !tiling.left {
+        edges.push(ResizeEdge::TopLeft);
+    }
+    if !tiling.top && !tiling.right {
+        edges.push(ResizeEdge::TopRight);
+    }
+    if !tiling.bottom && !tiling.left {
+        edges.push(ResizeEdge::BottomLeft);
+    }
+    if !tiling.bottom && !tiling.right {
+        edges.push(ResizeEdge::BottomRight);
+    }
+    edges
+}
+
+fn resize_handle(edge: ResizeEdge) -> impl IntoElement {
+    let e = px(RESIZE_EDGE_THICKNESS);
+    let c = px(RESIZE_CORNER_SIZE);
+    let (id, cursor) = match edge {
+        ResizeEdge::Top => ("win-resize-top", CursorStyle::ResizeUpDown),
+        ResizeEdge::Bottom => ("win-resize-bottom", CursorStyle::ResizeUpDown),
+        ResizeEdge::Left => ("win-resize-left", CursorStyle::ResizeLeftRight),
+        ResizeEdge::Right => ("win-resize-right", CursorStyle::ResizeLeftRight),
+        ResizeEdge::TopLeft => ("win-resize-top-left", CursorStyle::ResizeUpLeftDownRight),
+        ResizeEdge::TopRight => ("win-resize-top-right", CursorStyle::ResizeUpRightDownLeft),
+        ResizeEdge::BottomLeft => (
+            "win-resize-bottom-left",
+            CursorStyle::ResizeUpRightDownLeft,
+        ),
+        ResizeEdge::BottomRight => (
+            "win-resize-bottom-right",
+            CursorStyle::ResizeUpLeftDownRight,
+        ),
+    };
+
+    let base = div().id(id).absolute().cursor(cursor);
+    let positioned = match edge {
+        ResizeEdge::Top => base.top(px(0.)).left(c).right(c).h(e),
+        ResizeEdge::Bottom => base.bottom(px(0.)).left(c).right(c).h(e),
+        ResizeEdge::Left => base.left(px(0.)).top(c).bottom(c).w(e),
+        ResizeEdge::Right => base.right(px(0.)).top(c).bottom(c).w(e),
+        ResizeEdge::TopLeft => base.top(px(0.)).left(px(0.)).w(c).h(c),
+        ResizeEdge::TopRight => base.top(px(0.)).right(px(0.)).w(c).h(c),
+        ResizeEdge::BottomLeft => base.bottom(px(0.)).left(px(0.)).w(c).h(c),
+        ResizeEdge::BottomRight => base.bottom(px(0.)).right(px(0.)).w(c).h(c),
+    };
+
+    positioned.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+        cx.stop_propagation();
+        window.start_window_resize(edge);
+    })
+}
+
 /// Renders the three 46 × 44 DIP Windows caption controls (Minimize, Maximize/Restore, Close).
 ///
 /// Uses `WindowControlArea::Min / Max / Close` so `gpui-pre-windows` returns `HTMINBUTTON`,
@@ -525,5 +613,31 @@ mod tests {
             dims.push(w);
         }
         assert_eq!(dims, vec![16, 20, 24, 32, 48, 256]);
+    }
+
+    #[test]
+    fn client_resize_edges_cover_all_eight_and_respect_tiling() {
+        let untiled = client_resize_edges(Tiling::default());
+        assert_eq!(
+            untiled,
+            vec![
+                ResizeEdge::Top,
+                ResizeEdge::Bottom,
+                ResizeEdge::Left,
+                ResizeEdge::Right,
+                ResizeEdge::TopLeft,
+                ResizeEdge::TopRight,
+                ResizeEdge::BottomLeft,
+                ResizeEdge::BottomRight,
+            ]
+        );
+
+        let left_half = client_resize_edges(Tiling {
+            top: true,
+            bottom: true,
+            left: true,
+            right: false,
+        });
+        assert_eq!(left_half, vec![ResizeEdge::Right]);
     }
 }
