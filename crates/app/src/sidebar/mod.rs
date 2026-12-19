@@ -15,10 +15,11 @@ use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
 use workbench_core::delegation::DelegationPhase;
 use workbench_core::model::{
-    HarnessKind, PeerConnectionStatus, PendingInteractionKind, SearchHighlightSpan,
-    ThreadReference, ThreadRunState, ThreadSummary, WorkbenchStore, WorkspaceProject,
+    HarnessKind, PeerConnectionStatus, PeerTransportKind, PendingInteractionKind,
+    SearchHighlightSpan, ThreadReference, ThreadRunState, ThreadSummary, TurnMetrics,
+    WorkbenchStore, WorkspaceProject,
 };
-use workbench_core::peer::{RemotePendingInteraction, RemoteThreadSummary};
+use workbench_core::peer::RemoteThreadSummary;
 use workbench_core::theme::{SignalPriority, ThemeMode};
 
 pub use peer_panel::{
@@ -884,6 +885,875 @@ pub fn build_sidebar_thread_tree<'a>(
     out
 }
 
+/// Prefix used to namespace remote parent thread collapse keys inside `collapsed_parent_threads`
+/// so local and remote thread IDs never collide (`WO-049` AC-2).
+pub const REMOTE_COLLAPSE_KEY_PREFIX: &str = "remote:";
+
+/// Builds the deterministic collapse-state key for a remote parent thread (`WO-049` AC-2).
+pub fn remote_parent_collapse_key(host_id: &str, thread_id: &str) -> String {
+    format!("{REMOTE_COLLAPSE_KEY_PREFIX}{host_id}:{thread_id}")
+}
+
+const HARNESS_SVG_CODEX: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M11.217 19.384a3.501 3.501 0 0 0 6.783 -1.217v-5.167l-6 -3.35"/><path d="M5.214 15.014a3.501 3.501 0 0 0 4.446 5.266l4.34 -2.534v-6.946"/><path d="M6 7.63c-1.391 -.236 -2.787 .395 -3.534 1.689a3.474 3.474 0 0 0 1.271 4.745l4.263 2.514l6 -3.348"/><path d="M12.783 4.616a3.501 3.501 0 0 0 -6.783 1.217v5.067l6 3.45"/><path d="M18.786 8.986a3.501 3.501 0 0 0 -4.446 -5.266l-4.34 2.534v6.946"/><path d="M18 16.302c1.391 .236 2.787 -.395 3.534 -1.689a3.474 3.474 0 0 0 -1.271 -4.745l-4.308 -2.514l-5.955 3.42"/></svg>"#;
+
+const HARNESS_SVG_AGY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M12 0C13.2 7.6 16.4 10.8 24 12 16.4 13.2 13.2 16.4 12 24 10.8 16.4 7.6 13.2 0 12 7.6 10.8 10.8 7.6 12 0Z"/></svg>"#;
+
+const HARNESS_SVG_CLAUDE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9V1" transform="rotate(0 12 12)"/><path d="M12 9V2.3" transform="rotate(27.69 12 12)"/><path d="M12 9V2.3" transform="rotate(55.38 12 12)"/><path d="M12 9V1" transform="rotate(83.08 12 12)"/><path d="M12 9V2.3" transform="rotate(110.77 12 12)"/><path d="M12 9V2.3" transform="rotate(138.46 12 12)"/><path d="M12 9V1" transform="rotate(166.15 12 12)"/><path d="M12 9V2.3" transform="rotate(193.85 12 12)"/><path d="M12 9V2.3" transform="rotate(221.54 12 12)"/><path d="M12 9V1" transform="rotate(249.23 12 12)"/><path d="M12 9V2.3" transform="rotate(276.92 12 12)"/><path d="M12 9V2.3" transform="rotate(304.62 12 12)"/><path d="M12 9V1" transform="rotate(332.31 12 12)"/></svg>"#;
+
+const HARNESS_SVG_PI: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 8.6Q3.8 5.8 7 5.8H22M9 6C9 12 8.4 17.8 5.8 20M16.4 6L15.7 16Q15.5 21.4 21 18.5"/></svg>"#;
+
+/// Refined Harness vector identity rendered across active, child, remote, and recent sidebar rows
+/// matching `.workorders/047/v7-graphite-medium.html` (`WO-049` AC-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SidebarHarnessIcon {
+    Codex,
+    AgyGemini,
+    Claude,
+    Pi,
+}
+
+impl SidebarHarnessIcon {
+    /// Resolves the sidebar Harness icon from engine kind and optional model identifier.
+    ///
+    /// - `HarnessKind::Codex` -> `Codex` (OpenAI knot)
+    /// - `HarnessKind::Agy` -> `AgyGemini` (4-point Gemini sparkle)
+    /// - `HarnessKind::Pi` running a Claude model -> `Claude` (13-ray sunburst)
+    /// - `HarnessKind::Pi` otherwise -> `Pi` (calligraphic π)
+    pub fn from_harness_and_model(harness: HarnessKind, model_id: Option<&str>) -> Self {
+        match harness {
+            HarnessKind::Codex => Self::Codex,
+            HarnessKind::Agy => Self::AgyGemini,
+            HarnessKind::Pi => {
+                if model_id.is_some_and(|m| m.to_ascii_lowercase().contains("claude")) {
+                    Self::Claude
+                } else {
+                    Self::Pi
+                }
+            }
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::AgyGemini => "agy / Gemini",
+            Self::Claude => "Claude",
+            Self::Pi => "Pi",
+        }
+    }
+
+    /// Restrained engine accent color tuned for both v7.2 dark graphite and light stone themes.
+    pub fn color(self, mode: ThemeMode) -> gpui::Hsla {
+        let hex = match (self, mode) {
+            (Self::Codex, ThemeMode::Dark) => 0x90b5ff,
+            (Self::Codex, ThemeMode::Light) => 0x33598d,
+            (Self::AgyGemini, ThemeMode::Dark) => 0xaaa7f4,
+            (Self::AgyGemini, ThemeMode::Light) => 0x564993,
+            (Self::Claude, ThemeMode::Dark) => 0xe2a473,
+            (Self::Claude, ThemeMode::Light) => 0x89451c,
+            (Self::Pi, ThemeMode::Dark) => 0x77cbb9,
+            (Self::Pi, ThemeMode::Light) => 0x186153,
+        };
+        gpui::Hsla::from(gpui::rgb(hex))
+    }
+
+    /// Inline SVG vector markup matching v7.2 1:1.
+    pub const fn svg_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Codex => HARNESS_SVG_CODEX,
+            Self::AgyGemini => HARNESS_SVG_AGY,
+            Self::Claude => HARNESS_SVG_CLAUDE,
+            Self::Pi => HARNESS_SVG_PI,
+        }
+    }
+}
+
+/// Restrained remote-host & unread accent tint matching v7.2 `--blue` (`#91bce7` / `#2f5080`).
+fn v7_blue_tint(mode: ThemeMode) -> gpui::Hsla {
+    let hex = match mode {
+        ThemeMode::Dark => 0x91bce7,
+        ThemeMode::Light => 0x2f5080,
+    };
+    gpui::Hsla::from(gpui::rgb(hex))
+}
+
+/// Urgency tier for sessions pinned into the top「进行中 · N」section (`WO-049` AC-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ActiveSessionBadge {
+    /// Pending approval or user question on the root or any descendant.
+    PendingApproval = 0,
+    /// Actively running, streaming, delegated, or agy background listening.
+    Running = 1,
+    /// Completed with unread changes awaiting user review.
+    UnreadCompleted = 2,
+}
+
+/// Formats compact tabular elapsed duration (`42s` or `1m18s`) matching v7.2 `.timer`, returning
+/// `None` when no real elapsed duration has been measured.
+pub fn format_compact_elapsed(metrics: &TurnMetrics) -> Option<String> {
+    let secs = metrics.elapsed_secs?;
+    let mins = secs / 60;
+    let rem = secs % 60;
+    if mins > 0 {
+        Some(format!("{mins}m{rem:02}s"))
+    } else {
+        Some(format!("{rem:02}s"))
+    }
+}
+
+/// Formats a truthful compact peer micro-badge label (`Ubuntu-Lab · 在线`, `Ubuntu-Lab · 离线`,
+/// etc.) without fabricating unmeasured latency numbers (`WO-049` AC-2).
+pub fn format_remote_peer_micro_label(
+    display_name: &str,
+    status: PeerConnectionStatus,
+    transport: PeerTransportKind,
+) -> String {
+    let short = format_short_host_tag(display_name);
+    match status {
+        PeerConnectionStatus::Online => {
+            if transport == PeerTransportKind::Relay {
+                format!("{short} · Relay")
+            } else {
+                format!("{short} · 在线")
+            }
+        }
+        PeerConnectionStatus::Reconnecting => format!("{short} · 重连中"),
+        PeerConnectionStatus::Offline => format!("{short} · 离线"),
+        PeerConnectionStatus::Idle => format!("{short} · 待同步"),
+        PeerConnectionStatus::Revoked => format!("{short} · 已吊销"),
+    }
+}
+
+/// Formats the sidebar footer connection summary, keeping `"本机 · 已连接"` when no remote peer is
+/// currently online and surfacing online paired hosts compactly when connected (`WO-049` AC-2).
+pub fn format_sidebar_footer_status(store: &WorkbenchStore, local_connected: bool) -> String {
+    if !local_connected {
+        return "本机 · 离线".to_string();
+    }
+    let online_peers: Vec<&str> = store
+        .paired_peers
+        .iter()
+        .filter(|peer| {
+            !peer.revoked && store.peer_connection_status(peer) == PeerConnectionStatus::Online
+        })
+        .map(|peer| peer.display_name.as_str())
+        .collect();
+    match online_peers.as_slice() {
+        [] => "本机 · 已连接".to_string(),
+        [single] => format!("本机 · {} 在线", format_short_host_tag(single)),
+        many => format!("本机 · {} 台远端在线", many.len()),
+    }
+}
+
+/// Classifies direct activity of one local thread (`WO-049` AC-1).
+pub fn classify_local_thread_activity(
+    thread: &ThreadSummary,
+    store: &WorkbenchStore,
+) -> Option<ActiveSessionBadge> {
+    if thread.has_pending_interactions() || thread.state == ThreadRunState::NeedsAttention {
+        return Some(ActiveSessionBadge::PendingApproval);
+    }
+    let agy_listening = store
+        .agy_background_statuses
+        .get(&thread.id)
+        .is_some_and(|st| st.is_listening());
+    let active_delegation = matches!(
+        thread.delegation_phase,
+        Some(
+            DelegationPhase::Registered
+                | DelegationPhase::Dispatching
+                | DelegationPhase::Accepted
+        )
+    );
+    if thread.state.is_running() || agy_listening || active_delegation {
+        return Some(ActiveSessionBadge::Running);
+    }
+    if thread.has_unread_changes {
+        return Some(ActiveSessionBadge::UnreadCompleted);
+    }
+    None
+}
+
+/// Classifies direct activity of one remote thread summary (`WO-049` AC-2).
+pub fn classify_remote_thread_activity(remote: &RemoteThreadSummary) -> Option<ActiveSessionBadge> {
+    if remote.pending_interaction_count > 0 || remote.state == ThreadRunState::NeedsAttention {
+        return Some(ActiveSessionBadge::PendingApproval);
+    }
+    let active_delegation = matches!(
+        remote.delegation_phase,
+        Some(
+            DelegationPhase::Registered
+                | DelegationPhase::Dispatching
+                | DelegationPhase::Accepted
+        )
+    );
+    if remote.state.is_running() || active_delegation {
+        return Some(ActiveSessionBadge::Running);
+    }
+    None
+}
+
+fn classify_remote_descendant_progress(remote: &RemoteThreadSummary) -> DescendantProgressBucket {
+    if remote.pending_interaction_count > 0 || remote.state == ThreadRunState::NeedsAttention {
+        DescendantProgressBucket::Pending
+    } else if remote.state.is_running() {
+        DescendantProgressBucket::Running
+    } else if remote.state == ThreadRunState::Completed
+        || remote.delegation_phase == Some(DelegationPhase::Succeeded)
+    {
+        DescendantProgressBucket::Completed
+    } else {
+        DescendantProgressBucket::Idle
+    }
+}
+
+/// One visible node in a remote host's parent-child thread tree (`WO-049` AC-2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarRemoteTreeNode<'a> {
+    pub remote: &'a RemoteThreadSummary,
+    pub depth: usize,
+    /// 1-based ordinal among direct siblings beneath the same parent (`0` for roots).
+    pub sibling_ordinal: usize,
+    pub child_count: usize,
+    pub descendant_count: usize,
+    pub completed_descendant_count: usize,
+    pub running_descendant_count: usize,
+    pub pending_descendant_count: usize,
+    pub collapsed: bool,
+    pub is_last_sibling: bool,
+    pub ancestor_continuations: Vec<bool>,
+}
+
+/// Builds a deterministic, cycle-safe parent-child hierarchy for one remote host's threads using
+/// namespaced keys in `collapsed_parents` (`WO-049` AC-2).
+pub fn build_sidebar_remote_thread_tree<'a>(
+    threads: &[&'a RemoteThreadSummary],
+    host_id: &str,
+    collapsed_parents: &BTreeSet<String>,
+) -> Vec<SidebarRemoteTreeNode<'a>> {
+    let present_ids: BTreeSet<&str> = threads.iter().map(|t| t.thread_id.as_str()).collect();
+    let mut children_by_parent: BTreeMap<&str, Vec<&'a RemoteThreadSummary>> = BTreeMap::new();
+    let mut roots: Vec<&'a RemoteThreadSummary> = Vec::new();
+
+    for &thread in threads {
+        let parent_in_group = thread
+            .parent_thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|pid| {
+                !pid.is_empty() && *pid != thread.thread_id.as_str() && present_ids.contains(pid)
+            });
+        if let Some(pid) = parent_in_group {
+            children_by_parent.entry(pid).or_default().push(thread);
+        } else {
+            roots.push(thread);
+        }
+    }
+
+    let mut out = Vec::with_capacity(threads.len());
+    let mut visited: BTreeSet<&str> = BTreeSet::new();
+
+    fn collect_stats<'a>(
+        parent_id: &str,
+        children_by_parent: &BTreeMap<&str, Vec<&'a RemoteThreadSummary>>,
+        already_visited: &BTreeSet<&'a str>,
+        counted: &mut BTreeSet<&'a str>,
+    ) -> (usize, usize, usize, usize) {
+        let mut total = 0usize;
+        let mut completed = 0usize;
+        let mut running = 0usize;
+        let mut pending = 0usize;
+        if let Some(children) = children_by_parent.get(parent_id) {
+            for child in children {
+                let cid = child.thread_id.as_str();
+                if already_visited.contains(cid) || !counted.insert(cid) {
+                    continue;
+                }
+                total += 1;
+                match classify_remote_descendant_progress(child) {
+                    DescendantProgressBucket::Pending => pending += 1,
+                    DescendantProgressBucket::Running => running += 1,
+                    DescendantProgressBucket::Completed => completed += 1,
+                    DescendantProgressBucket::Idle => {}
+                }
+                let (st, sc, sr, sp) =
+                    collect_stats(cid, children_by_parent, already_visited, counted);
+                total += st;
+                completed += sc;
+                running += sr;
+                pending += sp;
+            }
+        }
+        (total, completed, running, pending)
+    }
+
+    fn mark_visited<'a>(
+        parent_id: &str,
+        children_by_parent: &BTreeMap<&str, Vec<&'a RemoteThreadSummary>>,
+        visited: &mut BTreeSet<&'a str>,
+    ) {
+        if let Some(children) = children_by_parent.get(parent_id) {
+            for child in children {
+                if visited.insert(child.thread_id.as_str()) {
+                    mark_visited(child.thread_id.as_str(), children_by_parent, visited);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_subtree<'a>(
+        thread: &'a RemoteThreadSummary,
+        host_id: &str,
+        depth: usize,
+        sibling_ordinal: usize,
+        is_last_sibling: bool,
+        ancestor_continuations: &mut Vec<bool>,
+        children_by_parent: &BTreeMap<&str, Vec<&'a RemoteThreadSummary>>,
+        collapsed_parents: &BTreeSet<String>,
+        visited: &mut BTreeSet<&'a str>,
+        out: &mut Vec<SidebarRemoteTreeNode<'a>>,
+    ) {
+        if !visited.insert(thread.thread_id.as_str()) {
+            return;
+        }
+        let effective_children: Vec<&'a RemoteThreadSummary> = children_by_parent
+            .get(thread.thread_id.as_str())
+            .map(|kids| {
+                kids.iter()
+                    .copied()
+                    .filter(|c| !visited.contains(c.thread_id.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut counted = BTreeSet::new();
+        let (
+            descendant_count,
+            completed_descendant_count,
+            running_descendant_count,
+            pending_descendant_count,
+        ) = collect_stats(
+            thread.thread_id.as_str(),
+            children_by_parent,
+            visited,
+            &mut counted,
+        );
+        let child_count = effective_children.len();
+        let collapse_key = remote_parent_collapse_key(host_id, &thread.thread_id);
+        let collapsed = child_count > 0 && collapsed_parents.contains(&collapse_key);
+
+        out.push(SidebarRemoteTreeNode {
+            remote: thread,
+            depth,
+            sibling_ordinal,
+            child_count,
+            descendant_count,
+            completed_descendant_count,
+            running_descendant_count,
+            pending_descendant_count,
+            collapsed,
+            is_last_sibling,
+            ancestor_continuations: ancestor_continuations.clone(),
+        });
+
+        if collapsed {
+            mark_visited(thread.thread_id.as_str(), children_by_parent, visited);
+            return;
+        }
+
+        if depth >= 1 {
+            ancestor_continuations.push(!is_last_sibling);
+        }
+        let len = effective_children.len();
+        for (idx, child) in effective_children.into_iter().enumerate() {
+            push_subtree(
+                child,
+                host_id,
+                depth + 1,
+                idx + 1,
+                idx + 1 == len,
+                ancestor_continuations,
+                children_by_parent,
+                collapsed_parents,
+                visited,
+                out,
+            );
+        }
+        if depth >= 1 {
+            ancestor_continuations.pop();
+        }
+    }
+
+    let mut ancestor_continuations = Vec::new();
+    let root_len = roots.len();
+    for (idx, root) in roots.into_iter().enumerate() {
+        push_subtree(
+            root,
+            host_id,
+            0,
+            0,
+            idx + 1 == root_len,
+            &mut ancestor_continuations,
+            &children_by_parent,
+            collapsed_parents,
+            &mut visited,
+            &mut out,
+        );
+    }
+
+    if visited.len() < threads.len() {
+        for &thread in threads {
+            if !visited.contains(thread.thread_id.as_str()) {
+                push_subtree(
+                    thread,
+                    host_id,
+                    0,
+                    0,
+                    true,
+                    &mut ancestor_continuations,
+                    &children_by_parent,
+                    collapsed_parents,
+                    &mut visited,
+                    &mut out,
+                );
+            }
+        }
+    }
+
+    out
+}
+
+/// One local root family classified into either「进行中」or「最近」(`WO-049` AC-1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarLocalFamilyEntry<'a> {
+    pub workspace_id: &'a str,
+    pub workspace_name: &'a str,
+    pub family: SidebarThreadFamily<'a>,
+    pub activity: Option<ActiveSessionBadge>,
+    pub latest_activity_ms: i64,
+}
+
+/// One active remote root family promoted into「进行中 · N」with peer micro-badge (`WO-049` AC-2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarRemoteFamilyEntry<'a> {
+    pub host_id: &'a str,
+    pub host_display_name: String,
+    pub peer_status: PeerConnectionStatus,
+    pub transport: PeerTransportKind,
+    pub root: SidebarRemoteTreeNode<'a>,
+    pub descendants: Vec<SidebarRemoteTreeNode<'a>>,
+    pub activity: ActiveSessionBadge,
+    pub latest_activity_ms: i64,
+}
+
+/// Lightweight active remote entry synthesized from synced `pending_interactions` when a paired
+/// host has not been expanded yet (preserving zero-prefetch on boot, `WO-049` AC-2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarRemotePendingEntry {
+    pub host_id: String,
+    pub host_display_name: String,
+    pub peer_status: PeerConnectionStatus,
+    pub transport: PeerTransportKind,
+    pub shared_workspace_id: String,
+    pub thread_id: String,
+    pub thread_title: String,
+    pub harness: HarnessKind,
+    pub first_interaction_id: String,
+    pub first_summary: String,
+    pub pending_count: usize,
+    pub updated_at_ms: i64,
+}
+
+/// Unified entry inside the pinned「进行中 · N」section (`WO-049` AC-1 & AC-2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebarActiveEntry<'a> {
+    Local(SidebarLocalFamilyEntry<'a>),
+    Remote(SidebarRemoteFamilyEntry<'a>),
+    RemotePending(SidebarRemotePendingEntry),
+}
+
+impl<'a> SidebarActiveEntry<'a> {
+    pub fn activity(&self) -> ActiveSessionBadge {
+        match self {
+            Self::Local(entry) => entry.activity.unwrap_or(ActiveSessionBadge::Running),
+            Self::Remote(entry) => entry.activity,
+            Self::RemotePending(_) => ActiveSessionBadge::PendingApproval,
+        }
+    }
+
+    pub fn sort_timestamp_ms(&self) -> i64 {
+        match self {
+            Self::Local(entry) => entry.latest_activity_ms,
+            Self::Remote(entry) => entry.latest_activity_ms,
+            Self::RemotePending(entry) => entry.updated_at_ms,
+        }
+    }
+
+    fn sort_tiebreak_key(&self) -> (&str, &str) {
+        match self {
+            Self::Local(entry) => ("", entry.family.root.thread.id.as_str()),
+            Self::Remote(entry) => (entry.host_id, entry.root.remote.thread_id.as_str()),
+            Self::RemotePending(entry) => (entry.host_id.as_str(), entry.thread_id.as_str()),
+        }
+    }
+}
+
+/// Complete v7.2 left-sidebar section projection splitting active parallel families (local + remote)
+/// into「进行中 · N」and idle/historical families into「最近」(`WO-049`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarSectionsProjection<'a> {
+    pub active_entries: Vec<SidebarActiveEntry<'a>>,
+    pub recent_entries: Vec<SidebarLocalFamilyEntry<'a>>,
+    pub empty_workspaces: Vec<&'a WorkspaceProject>,
+    /// `(host_id, thread_id)` keys already surfaced inside `active_entries` so remote host groups
+    /// below「最近」do not duplicate them.
+    pub promoted_remote_keys: BTreeSet<(String, String)>,
+}
+
+fn collect_local_subtree_activity(
+    root: &ThreadSummary,
+    children_by_parent: &BTreeMap<&str, Vec<&ThreadSummary>>,
+    store: &WorkbenchStore,
+) -> (Option<ActiveSessionBadge>, i64) {
+    let mut best = classify_local_thread_activity(root, store);
+    let mut latest_ms = root.updated_at_ms;
+    let mut stack = vec![root.id.as_str()];
+    let mut seen = BTreeSet::new();
+    seen.insert(root.id.as_str());
+
+    while let Some(pid) = stack.pop() {
+        if let Some(children) = children_by_parent.get(pid) {
+            for &child in children {
+                if !seen.insert(child.id.as_str()) {
+                    continue;
+                }
+                latest_ms = latest_ms.max(child.updated_at_ms);
+                if let Some(badge) = classify_local_thread_activity(child, store) {
+                    best = Some(match best {
+                        Some(cur) => cur.min(badge),
+                        None => badge,
+                    });
+                }
+                stack.push(child.id.as_str());
+            }
+        }
+    }
+    (best, latest_ms)
+}
+
+fn collect_remote_subtree_activity(
+    root: &RemoteThreadSummary,
+    children_by_parent: &BTreeMap<&str, Vec<&RemoteThreadSummary>>,
+) -> (Option<ActiveSessionBadge>, i64, Vec<String>) {
+    let mut best = classify_remote_thread_activity(root);
+    let mut latest_ms = root.updated_at_ms;
+    let mut ids = vec![root.thread_id.clone()];
+    let mut stack = vec![root.thread_id.as_str()];
+    let mut seen = BTreeSet::new();
+    seen.insert(root.thread_id.as_str());
+
+    while let Some(pid) = stack.pop() {
+        if let Some(children) = children_by_parent.get(pid) {
+            for &child in children {
+                if !seen.insert(child.thread_id.as_str()) {
+                    continue;
+                }
+                ids.push(child.thread_id.clone());
+                latest_ms = latest_ms.max(child.updated_at_ms);
+                if let Some(badge) = classify_remote_thread_activity(child) {
+                    best = Some(match best {
+                        Some(cur) => cur.min(badge),
+                        None => badge,
+                    });
+                }
+                stack.push(child.thread_id.as_str());
+            }
+        }
+    }
+    (best, latest_ms, ids)
+}
+
+/// Projects all visible local & remote sessions into「进行中 · N」and「最近」(`WO-049` AC-1 & AC-2).
+///
+/// Guarantees:
+/// - Multiple parallel active parent sessions (running, pending approval/question, unread completed,
+///   or owning any active descendant even when collapsed) are pinned in「进行中 · N」.
+/// - Active remote sessions on non-revoked paired peers merge naturally into「进行中 · N」with
+///   their host status & transport metadata, without violating zero-prefetch on unexpanded peers.
+/// - Idle/completed local sessions without unread changes appear cleanly in「最近」.
+pub fn build_sidebar_sections_projection<'a>(
+    store: &'a WorkbenchStore,
+    collapsed_parents: &BTreeSet<String>,
+) -> SidebarSectionsProjection<'a> {
+    let groups = sidebar_workspace_groups(store);
+    let mut active_entries: Vec<SidebarActiveEntry<'a>> = Vec::new();
+    let mut recent_entries: Vec<SidebarLocalFamilyEntry<'a>> = Vec::new();
+    let mut empty_workspaces: Vec<&'a WorkspaceProject> = Vec::new();
+    let mut promoted_remote_keys: BTreeSet<(String, String)> = BTreeSet::new();
+
+    for group in groups {
+        if group.threads.is_empty() {
+            empty_workspaces.push(group.workspace);
+            continue;
+        }
+        let present_ids: BTreeSet<&str> = group.threads.iter().map(|t| t.id.as_str()).collect();
+        let mut children_by_parent: BTreeMap<&str, Vec<&ThreadSummary>> = BTreeMap::new();
+        for &thread in &group.threads {
+            if let Some(pid) = thread
+                .parent_thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|pid| !pid.is_empty() && *pid != thread.id.as_str() && present_ids.contains(pid))
+            {
+                children_by_parent.entry(pid).or_default().push(thread);
+            }
+        }
+
+        let tree_nodes = build_sidebar_thread_tree(&group.threads, collapsed_parents);
+        let families = group_sidebar_thread_families(tree_nodes);
+        for family in families {
+            let (mut activity, latest_activity_ms) =
+                collect_local_subtree_activity(family.root.thread, &children_by_parent, store);
+            if family.root.pending_descendant_count > 0 {
+                activity = Some(ActiveSessionBadge::PendingApproval);
+            } else if family.root.running_descendant_count > 0 {
+                activity = Some(match activity {
+                    Some(cur) => cur.min(ActiveSessionBadge::Running),
+                    None => ActiveSessionBadge::Running,
+                });
+            }
+            let entry = SidebarLocalFamilyEntry {
+                workspace_id: group.workspace.id.as_str(),
+                workspace_name: group.workspace.name.as_str(),
+                family,
+                activity,
+                latest_activity_ms,
+            };
+            if entry.activity.is_some() {
+                active_entries.push(SidebarActiveEntry::Local(entry));
+            } else {
+                recent_entries.push(entry);
+            }
+        }
+    }
+
+    let search_needle = store.filter.search_query.trim().to_lowercase();
+    for peer in &store.paired_peers {
+        if peer.revoked {
+            continue;
+        }
+        let peer_status = store.peer_connection_status(peer);
+        let transport = store.peer_transport_kind(peer);
+        let host_display_name = store.peer_display_name(&peer.host_id);
+
+        if let Some(host_state) = store.remote_host_states.get(&peer.host_id) {
+            let filtered_threads: Vec<&RemoteThreadSummary> =
+                filter_remote_threads(&host_state.threads, &store.filter.search_query)
+                    .into_iter()
+                    .filter(|t| !store.filter.inbox_only || t.pending_interaction_count > 0)
+                    .collect();
+
+            if !filtered_threads.is_empty() {
+                let present_ids: BTreeSet<&str> = filtered_threads
+                    .iter()
+                    .map(|t| t.thread_id.as_str())
+                    .collect();
+                let mut children_by_parent: BTreeMap<&str, Vec<&RemoteThreadSummary>> =
+                    BTreeMap::new();
+                for &rt in &filtered_threads {
+                    if let Some(pid) = rt
+                        .parent_thread_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|pid| {
+                            !pid.is_empty()
+                                && *pid != rt.thread_id.as_str()
+                                && present_ids.contains(pid)
+                        })
+                    {
+                        children_by_parent.entry(pid).or_default().push(rt);
+                    }
+                }
+
+                let remote_nodes = build_sidebar_remote_thread_tree(
+                    &filtered_threads,
+                    &peer.host_id,
+                    collapsed_parents,
+                );
+                let mut remote_families: Vec<(
+                    SidebarRemoteTreeNode<'a>,
+                    Vec<SidebarRemoteTreeNode<'a>>,
+                )> = Vec::new();
+                for node in remote_nodes {
+                    if node.depth == 0 || remote_families.is_empty() {
+                        remote_families.push((node, Vec::new()));
+                    } else if let Some(current) = remote_families.last_mut() {
+                        current.1.push(node);
+                    }
+                }
+
+                for (root, descendants) in remote_families {
+                    let (mut activity, latest_activity_ms, subtree_ids) =
+                        collect_remote_subtree_activity(root.remote, &children_by_parent);
+                    if root.pending_descendant_count > 0 {
+                        activity = Some(ActiveSessionBadge::PendingApproval);
+                    } else if root.running_descendant_count > 0 {
+                        activity = Some(match activity {
+                            Some(cur) => cur.min(ActiveSessionBadge::Running),
+                            None => ActiveSessionBadge::Running,
+                        });
+                    }
+                    if let Some(badge) = activity {
+                        for tid in subtree_ids {
+                            promoted_remote_keys.insert((peer.host_id.clone(), tid));
+                        }
+                        active_entries.push(SidebarActiveEntry::Remote(SidebarRemoteFamilyEntry {
+                            host_id: peer.host_id.as_str(),
+                            host_display_name: host_display_name.clone(),
+                            peer_status,
+                            transport,
+                            root,
+                            descendants,
+                            activity: badge,
+                            latest_activity_ms,
+                        }));
+                    }
+                }
+            }
+
+            // Promote synced remote pending interactions whose thread wasn't loaded via expansion yet.
+            let mut pending_by_thread: BTreeMap<&str, SidebarRemotePendingEntry> = BTreeMap::new();
+            for item in &host_state.pending_interactions {
+                if promoted_remote_keys
+                    .iter()
+                    .any(|(h, t)| h == &peer.host_id && t == &item.thread_id)
+                {
+                    continue;
+                }
+                if !search_needle.is_empty()
+                    && !item.thread_title.to_lowercase().contains(&search_needle)
+                    && !item.summary.to_lowercase().contains(&search_needle)
+                    && !item
+                        .shared_workspace_id
+                        .to_lowercase()
+                        .contains(&search_needle)
+                    && !host_display_name.to_lowercase().contains(&search_needle)
+                {
+                    continue;
+                }
+                pending_by_thread
+                    .entry(item.thread_id.as_str())
+                    .and_modify(|entry| {
+                        entry.pending_count += 1;
+                        if item.updated_at_ms > entry.updated_at_ms {
+                            entry.updated_at_ms = item.updated_at_ms;
+                            entry.first_interaction_id = item.interaction_id.clone();
+                            entry.first_summary = item.summary.clone();
+                        }
+                    })
+                    .or_insert_with(|| SidebarRemotePendingEntry {
+                        host_id: peer.host_id.clone(),
+                        host_display_name: host_display_name.clone(),
+                        peer_status,
+                        transport,
+                        shared_workspace_id: item.shared_workspace_id.clone(),
+                        thread_id: item.thread_id.clone(),
+                        thread_title: item.thread_title.clone(),
+                        harness: item.harness,
+                        first_interaction_id: item.interaction_id.clone(),
+                        first_summary: item.summary.clone(),
+                        pending_count: 1,
+                        updated_at_ms: item.updated_at_ms,
+                    });
+            }
+            for entry in pending_by_thread.into_values() {
+                promoted_remote_keys.insert((entry.host_id.clone(), entry.thread_id.clone()));
+                active_entries.push(SidebarActiveEntry::RemotePending(entry));
+            }
+        }
+    }
+
+    // If the currently opened remote thread is active and not yet promoted from host_state.threads,
+    // surface it in「进行中」so the active remote session always stays visible at the top.
+    if let Some(active_remote) = store.active_remote_thread.as_ref()
+        && let Some(peer) = store
+            .paired_peers
+            .iter()
+            .find(|p| p.host_id == active_remote.host_id && !p.revoked)
+        && !promoted_remote_keys.iter().any(|(h, t)| {
+            h == &active_remote.host_id && t == &active_remote.summary.thread_id
+        })
+        && let Some(badge) = classify_remote_thread_activity(&active_remote.summary)
+    {
+        let matches_inbox =
+            !store.filter.inbox_only || active_remote.summary.pending_interaction_count > 0;
+        let matches_search = search_needle.is_empty()
+            || active_remote
+                .summary
+                .title
+                .to_lowercase()
+                .contains(&search_needle)
+            || active_remote
+                .summary
+                .shared_workspace_id
+                .to_lowercase()
+                .contains(&search_needle)
+            || active_remote
+                .host_display_name
+                .to_lowercase()
+                .contains(&search_needle);
+        if matches_inbox && matches_search {
+            promoted_remote_keys.insert((
+                active_remote.host_id.clone(),
+                active_remote.summary.thread_id.clone(),
+            ));
+            active_entries.push(SidebarActiveEntry::Remote(SidebarRemoteFamilyEntry {
+                host_id: active_remote.host_id.as_str(),
+                host_display_name: store.peer_display_name(&active_remote.host_id),
+                peer_status: store.peer_connection_status(peer),
+                transport: store.peer_transport_kind(peer),
+                root: SidebarRemoteTreeNode {
+                    remote: &active_remote.summary,
+                    depth: 0,
+                    sibling_ordinal: 0,
+                    child_count: 0,
+                    descendant_count: 0,
+                    completed_descendant_count: 0,
+                    running_descendant_count: 0,
+                    pending_descendant_count: 0,
+                    collapsed: false,
+                    is_last_sibling: true,
+                    ancestor_continuations: Vec::new(),
+                },
+                descendants: Vec::new(),
+                activity: badge,
+                latest_activity_ms: active_remote.summary.updated_at_ms,
+            }));
+        }
+    }
+
+    active_entries.sort_by(|a, b| {
+        a.activity()
+            .cmp(&b.activity())
+            .then_with(|| b.sort_timestamp_ms().cmp(&a.sort_timestamp_ms()))
+            .then_with(|| a.sort_tiebreak_key().cmp(&b.sort_tiebreak_key()))
+    });
+
+    recent_entries.sort_by(|a, b| {
+        b.latest_activity_ms
+            .cmp(&a.latest_activity_ms)
+            .then_with(|| a.family.root.thread.id.cmp(&b.family.root.thread.id))
+    });
+
+    SidebarSectionsProjection {
+        active_entries,
+        recent_entries,
+        empty_workspaces,
+        promoted_remote_keys,
+    }
+}
+
 pub struct SidebarRenderProps<'a> {
     pub width: f32,
     pub store: &'a WorkbenchStore,
@@ -954,11 +1824,20 @@ pub(crate) fn render_rail(
         {
             let id = thread.id.clone();
             let selected = active.is_some_and(|t| t.id == id);
-            let title = format!("{} · {}", thread.title, thread.state.label());
-            let label = if index == 0 {
-                "父".to_string()
+            let harness_icon = SidebarHarnessIcon::from_harness_and_model(
+                thread.harness,
+                thread.model_id.as_deref(),
+            );
+            let title = format!(
+                "{} · {} · {}",
+                thread.title,
+                harness_icon.label(),
+                thread.state.label()
+            );
+            let cell: AnyElement = if index == 0 {
+                render_harness_icon(theme, harness_icon, 16.0).into_any_element()
             } else {
-                format!("#{index}")
+                format!("#{index}").into_any_element()
             };
             let key = format!("rail-thread-{index}");
             let handle = focus.handle(&key, cx);
@@ -988,7 +1867,7 @@ pub(crate) fn render_rail(
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_thread(id.clone(), None, window, cx)
                     }))
-                    .child(label)
+                    .child(cell)
                     .when_some(
                         tree_status(
                             &thread.state,
@@ -1059,9 +1938,9 @@ fn selection_mark(theme: &GpuiTheme) -> impl IntoElement {
     div()
         .absolute()
         .left(px(0.))
-        .top(px(9.))
-        .w(px(2.))
-        .h(px(14.))
+        .top(px(8.))
+        .bottom(px(8.))
+        .w(px(3.))
         .rounded_full()
         .bg(theme.brand)
 }
@@ -1191,6 +2070,7 @@ pub fn render_sidebar(
     };
     let toggle_theme = footer_button("btn-toggle-theme", theme_icon, "切换明暗主题");
     let settings = footer_button("btn-sidebar-nav-settings", IconName::Settings, "设置");
+    let footer_status = format_sidebar_footer_status(props.store, props.local_connected);
     div()
         .id("workbench-sidebar")
         .w(px(props.width))
@@ -1207,15 +2087,15 @@ pub fn render_sidebar(
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .mb(px(12.))
+                .mb(px(10.))
                 .flex_shrink_0()
                 .child(crate::theme::with_neutral_focus(
                     div()
                         .id("btn-new-thread")
                         .flex_1()
                         .min_w(px(0.))
-                        .h(px(32.))
-                        .px(px(12.))
+                        .h(px(34.))
+                        .px(px(10.))
                         .rounded(px(8.))
                         .bg(theme.raised)
                         .border_1()
@@ -1223,7 +2103,7 @@ pub fn render_sidebar(
                         .shadow(theme.sh_xs.clone())
                         .flex()
                         .items_center()
-                        .gap(px(8.))
+                        .gap(px(7.))
                         .text_size(theme.fonts.caption())
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme.text)
@@ -1237,15 +2117,35 @@ pub fn render_sidebar(
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.start_new_thread(None, window, cx)
                         }))
-                        .child(svg().path(IconName::Plus.path()).size(px(14.)))
-                        .child("新建会话"),
+                        .child(
+                            svg()
+                                .path(IconName::Plus.path())
+                                .size(px(14.))
+                                .flex_shrink_0(),
+                        )
+                        .child(div().flex_1().min_w(px(0.)).truncate().child("新建会话"))
+                        .child(
+                            div()
+                                .px(px(5.))
+                                .h(px(18.))
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(theme.line)
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .font(theme.fonts.mono_font.clone())
+                                .text_size(theme.fonts.micro_label())
+                                .text_color(theme.text_faint)
+                                .child("Ctrl N"),
+                        ),
                     &focus.handle("btn-new-thread", cx),
                     theme,
                 ))
                 .child(crate::theme::with_neutral_focus(
                     div()
                         .id("btn-sidebar-search")
-                        .size(px(32.))
+                        .size(px(34.))
                         .flex_shrink_0()
                         .rounded(px(8.))
                         .border_1()
@@ -1303,6 +2203,7 @@ pub fn render_sidebar(
                         .child(
                             div()
                                 .size(px(6.))
+                                .flex_shrink_0()
                                 .rounded_full()
                                 .bg(if props.local_connected {
                                     theme.good
@@ -1310,11 +2211,7 @@ pub fn render_sidebar(
                                     theme.text_faint
                                 }),
                         )
-                        .child(if props.local_connected {
-                            "本机 · 已连接"
-                        } else {
-                            "本机 · 离线"
-                        }),
+                        .child(div().flex_1().min_w(px(0.)).truncate().child(footer_status)),
                 )
                 .child(
                     toggle_theme
@@ -1339,15 +2236,23 @@ fn render_threads_body(
     let peer_host_groups = props.peer_host_groups;
     let inline_workspace_path_open = props.inline_workspace_path_open;
     let workspace_path_input = props.workspace_path_input;
-    let remote_inbox = store.remote_inbox_items();
-    let groups = sidebar_workspace_groups(store);
-    let show_remote_inbox_section = store.filter.inbox_only && !remote_inbox.is_empty();
+    let SidebarSectionsProjection {
+        active_entries,
+        recent_entries,
+        empty_workspaces,
+        promoted_remote_keys,
+    } = build_sidebar_sections_projection(store, collapsed_parents);
+    let active_count = active_entries.len();
+    let has_active = !active_entries.is_empty();
+    let has_recent = !recent_entries.is_empty();
+    let has_empty_workspaces = !empty_workspaces.is_empty();
+    let show_empty_notice = !has_active && !has_recent && !has_empty_workspaces;
 
     div()
         .flex()
         .flex_col()
         .flex_shrink_0()
-        .gap(px(6.))
+        .gap(px(4.))
         // Manual path entry is only mounted when requested from the workspace picker.
         .when(inline_workspace_path_open, |inline_box| {
             let input = workspace_path_input.read(cx);
@@ -1452,156 +2357,94 @@ fn render_threads_body(
                     .child("仅待处理 · 显示全部会话"),
             )
         })
-        // Dedicated remote pending interactions section when Inbox filter is active (`@主机名`, V3-06)
-        .when(show_remote_inbox_section, |col| {
-            col.child(render_remote_inbox_section(theme, store, &remote_inbox, cx))
-        })
-        .when(groups.is_empty() && !show_remote_inbox_section, |inner| {
+        .when(show_empty_notice, |inner| {
             inner.child(render_empty_filter_notice(theme, store, cx))
         })
-        .children(groups.into_iter().map(|group| {
-            let ws = group.workspace;
-            let ws_id = ws.id.clone();
-            let ws_id_collapse = ws.id.clone();
-            let ws_id_select = ws.id.clone();
-            let ws_id_ctx = ws.id.clone();
-            let ws_name_ctx = ws.name.clone();
-            let ws_path_ctx = ws.path.clone();
-            let ws_path_tooltip = ws.path.clone();
-            let ws_name = ws.name.to_uppercase();
-            let thread_count = group.threads.len();
-            let is_ws_collapsed = collapsed_workspaces.contains(&ws.id);
-            let has_stashed_draft = stashed_empty_draft_workspaces.contains(&ws.id);
-
-            div()
-                .flex()
-                .flex_col()
-                // Permanent workspace directory group header (0-thread empty projects visible, V4-17)
-                .child(
-                    div()
-                        .id(SharedString::from(format!("ws-row-{}", ws.id)))
-                        .group("workspace-header")
-                        .px(px(8.))
-                        .h(px(26.))
-                        .flex_shrink_0()
-                        .cursor_pointer()
-                        .text_size(theme.fonts.micro_label())
-                        .line_height(px(16.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.text_faint)
-                        .hover(|s| s.text_color(theme.text_muted))
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(ws_path_tooltip.clone()).build(window, cx)
-                        })
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                this.open_workspace_context_menu(
-                                    ws_id_ctx.clone(),
-                                    ws_name_ctx.clone(),
-                                    ws_path_ctx.clone(),
-                                    event.position,
-                                    cx,
-                                );
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.select_workspace_with_window(ws_id_select.clone(), window, cx);
-                        }))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.))
-                        .child(div().flex_1().min_w(px(0.)).truncate().child(ws_name))
-                        .when(has_stashed_draft, |row| {
-                            row.child(div().size(px(4.)).rounded_full().bg(theme.brand))
-                        })
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("btn-ws-new-{ws_id}")))
-                                .w(px(20.))
-                                .h(px(20.))
-                                .flex_shrink_0()
-                                .opacity(0.)
-                                .group_hover("workspace-header", |s| s.opacity(1.))
-                                .rounded(theme.r_chip)
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .hover(|s| s.bg(theme.hover))
-                                .active(|s| s.bg(theme.active))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.start_new_thread(Some(ws_id.clone()), window, cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child(
-                                    svg()
-                                        .path(IconName::Plus.path())
-                                        .size(px(12.))
-                                        .text_color(theme.text_faint),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("btn-ws-collapse-{}", ws.id)))
-                                .min_w(px(16.))
-                                .h(px(20.))
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .font_features(theme.tabular_nums())
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(if is_ws_collapsed {
-                                        "展开工作区"
-                                    } else {
-                                        "折叠工作区"
-                                    })
-                                    .build(window, cx)
-                                })
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_workspace_collapsed(ws_id_collapse.clone(), cx);
-                                    cx.stop_propagation();
-                                }))
-                                .when(is_ws_collapsed, |el| {
-                                    el.child(
-                                        svg().path(IconName::ChevronRight.path()).size(px(10.)),
-                                    )
-                                })
-                                .child(thread_count.to_string()),
-                        ),
-                )
-                .when(!is_ws_collapsed, |ws_col| {
-                    ws_col
-                        .when(group.threads.is_empty(), |empty_col| {
-                            empty_col.child(
+        // AC-1 & AC-2: Pinned「进行中 · N」multi-active parallel sessions (local + remote)
+        .when(has_active, |col| {
+            col.child(
+                div()
+                    .id("sidebar-active-section")
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .id("sidebar-active-group-header")
+                            .px(px(6.))
+                            .pt(px(6.))
+                            .pb(px(4.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(
                                 div()
-                                    .pl(px(8.))
-                                    .py(px(3.))
-                                    .text_size(px(theme.typo.caption_size))
+                                    .text_size(theme.fonts.meta())
+                                    .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme.text_faint)
-                                    .child("暂无会话"),
+                                    .child("进行中"),
                             )
-                        })
-                        .when(!group.threads.is_empty(), |tree_col| {
-                            let tree_nodes =
-                                build_sidebar_thread_tree(&group.threads, collapsed_parents);
-                            let families = group_sidebar_thread_families(tree_nodes);
-                            tree_col.child(
-                                div().flex().flex_col().children(
-                                    families.into_iter().map(|family| {
-                                        render_thread_family(theme, store, family, cx)
-                                    }),
-                                ),
-                            )
-                        })
-                })
-        }))
+                            .child(
+                                div()
+                                    .min_w(px(20.))
+                                    .h(px(18.))
+                                    .px(px(5.))
+                                    .rounded(px(5.))
+                                    .bg(theme.subtle_fill())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .font(theme.fonts.mono_font.clone())
+                                    .font_features(theme.tabular_nums())
+                                    .text_size(theme.fonts.meta())
+                                    .text_color(theme.text_muted)
+                                    .child(active_count.to_string()),
+                            ),
+                    )
+                    .children(active_entries.into_iter().enumerate().map(|(idx, entry)| {
+                        match entry {
+                            SidebarActiveEntry::Local(local) => {
+                                render_active_local_family(theme, store, local, cx)
+                            }
+                            SidebarActiveEntry::Remote(remote) => {
+                                render_active_remote_family(theme, store, remote, idx, cx)
+                            }
+                            SidebarActiveEntry::RemotePending(pending) => {
+                                render_active_remote_pending_row(theme, store, pending, idx, cx)
+                            }
+                        }
+                    })),
+            )
+        })
+        // Hairline separator between「进行中」and「最近」
+        .when(has_active && has_recent, |col| {
+            col.child(div().h(px(1.)).mx(px(6.)).my(px(8.)).bg(theme.line))
+        })
+        // AC-1:「最近」historical sessions section
+        .when(has_recent, |col| {
+            col.child(
+                div()
+                    .id("sidebar-recent-section")
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .id("sidebar-recent-group-header")
+                            .px(px(6.))
+                            .pt(px(2.))
+                            .pb(px(4.))
+                            .text_size(theme.fonts.meta())
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.text_faint)
+                            .child("最近"),
+                    )
+                    .children(recent_entries.into_iter().map(|entry| {
+                        render_recent_local_family(theme, store, entry, cx)
+                    })),
+            )
+        })
         .when(store.search_has_more, |inner| {
             let loaded = store
                 .sqlite_search_result_ids
@@ -1611,6 +2454,7 @@ fn render_threads_body(
             inner.child(
                 div()
                     .id("btn-load-more-threads")
+                    .mt(px(4.))
                     .h(px(30.))
                     .px(px(10.))
                     .rounded(theme.r_control)
@@ -1636,10 +2480,158 @@ fn render_threads_body(
                     ),
             )
         })
-        // Paired remote Windows host groups (default collapsed; on-demand paginated load on expand, M6-06)
+        // Permanent 0-thread empty local workspaces remain visible & actionable (`V4-17`)
+        .when(has_empty_workspaces, |col| {
+            col.when(has_active || has_recent, |c| {
+                c.child(div().h(px(1.)).mx(px(6.)).my(px(8.)).bg(theme.line))
+            })
+            .children(empty_workspaces.into_iter().map(|ws| {
+                let ws_id = ws.id.clone();
+                let ws_id_collapse = ws.id.clone();
+                let ws_id_select = ws.id.clone();
+                let ws_id_ctx = ws.id.clone();
+                let ws_name_ctx = ws.name.clone();
+                let ws_path_ctx = ws.path.clone();
+                let ws_path_tooltip = ws.path.clone();
+                let ws_name = ws.name.to_uppercase();
+                let is_ws_collapsed = collapsed_workspaces.contains(&ws.id);
+                let has_stashed_draft = stashed_empty_draft_workspaces.contains(&ws.id);
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("ws-row-{}", ws.id)))
+                            .group("workspace-header")
+                            .px(px(8.))
+                            .h(px(26.))
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .text_size(theme.fonts.micro_label())
+                            .line_height(px(16.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.text_faint)
+                            .hover(|s| s.text_color(theme.text_muted))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(ws_path_tooltip.clone()).build(window, cx)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    this.open_workspace_context_menu(
+                                        ws_id_ctx.clone(),
+                                        ws_name_ctx.clone(),
+                                        ws_path_ctx.clone(),
+                                        event.position,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_workspace_with_window(
+                                    ws_id_select.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(div().flex_1().min_w(px(0.)).truncate().child(ws_name))
+                            .when(has_stashed_draft, |row| {
+                                row.child(div().size(px(4.)).rounded_full().bg(theme.brand))
+                            })
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("btn-ws-new-{ws_id}")))
+                                    .w(px(20.))
+                                    .h(px(20.))
+                                    .flex_shrink_0()
+                                    .opacity(0.)
+                                    .group_hover("workspace-header", |s| s.opacity(1.))
+                                    .rounded(theme.r_chip)
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(theme.hover))
+                                    .active(|s| s.bg(theme.active))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.start_new_thread(Some(ws_id.clone()), window, cx);
+                                        cx.stop_propagation();
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(IconName::Plus.path())
+                                            .size(px(12.))
+                                            .text_color(theme.text_faint),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("btn-ws-collapse-{}", ws.id)))
+                                    .min_w(px(16.))
+                                    .h(px(20.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .font_features(theme.tabular_nums())
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(if is_ws_collapsed {
+                                            "展开工作区"
+                                        } else {
+                                            "折叠工作区"
+                                        })
+                                        .build(window, cx)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_workspace_collapsed(ws_id_collapse.clone(), cx);
+                                        cx.stop_propagation();
+                                    }))
+                                    .when(is_ws_collapsed, |el| {
+                                        el.child(
+                                            svg().path(IconName::ChevronRight.path()).size(px(10.)),
+                                        )
+                                    })
+                                    .child("0"),
+                            ),
+                    )
+                    .when(!is_ws_collapsed, |ws_col| {
+                        ws_col.child(
+                            div()
+                                .pl(px(8.))
+                                .py(px(3.))
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(theme.text_faint)
+                                .child("暂无会话"),
+                        )
+                    })
+            }))
+        })
+        // Paired remote host groups (default collapsed; on-demand paginated load on expand, M6-06)
         .when(!store.paired_peers.is_empty(), |col| {
-            col.children(store.paired_peers.iter().enumerate().map(|(idx, peer)| {
-                render_remote_host_group(theme, store, peer, idx, peer_host_groups, cx)
+            col.when(has_active || has_recent || has_empty_workspaces, |c| {
+                c.child(div().h(px(1.)).mx(px(6.)).my(px(8.)).bg(theme.line))
+            })
+            .children(store.paired_peers.iter().enumerate().map(|(idx, peer)| {
+                render_remote_host_group(
+                    theme,
+                    store,
+                    peer,
+                    idx,
+                    peer_host_groups,
+                    &promoted_remote_keys,
+                    cx,
+                )
             }))
         })
 }
@@ -1650,6 +2642,7 @@ fn render_remote_host_group(
     peer: &workbench_core::peer::PairedPeerRecord,
     idx: usize,
     peer_host_groups: &PeerHostGroupState,
+    promoted_remote_keys: &BTreeSet<(String, String)>,
     cx: &mut Context<WorkbenchShell>,
 ) -> AnyElement {
     let host_id = peer.host_id.clone();
@@ -1664,7 +2657,7 @@ fn render_remote_host_group(
     let last_error = host_state.and_then(|s| s.last_error.clone());
     let has_more = host_state.is_some_and(|s| s.has_more);
     let next_cursor = host_state.and_then(|s| s.next_cursor.clone());
-    let filtered_threads: Vec<&RemoteThreadSummary> = host_state
+    let all_matched: Vec<&RemoteThreadSummary> = host_state
         .map(|s| {
             filter_remote_threads(&s.threads, &store.filter.search_query)
                 .into_iter()
@@ -1672,6 +2665,22 @@ fn render_remote_host_group(
                 .collect()
         })
         .unwrap_or_default();
+    let promoted_for_host_count = all_matched
+        .iter()
+        .filter(|rt| {
+            promoted_remote_keys
+                .iter()
+                .any(|(h, t)| h == &host_id && t == &rt.thread_id)
+        })
+        .count();
+    let filtered_threads: Vec<&RemoteThreadSummary> = all_matched
+        .into_iter()
+        .filter(|rt| {
+            !promoted_remote_keys
+                .iter()
+                .any(|(h, t)| h == &host_id && t == &rt.thread_id)
+        })
+        .collect();
     let truth_pending_label = remote_host_pending_truth_label(store, peer);
 
     div()
@@ -1846,7 +2855,11 @@ fn render_remote_host_group(
                                     .bg(theme.inset)
                                     .text_size(px(theme.typo.caption_size))
                                     .text_color(theme.text_faint)
-                                    .child("该主机共享工作区暂无匹配会话"),
+                                    .child(if promoted_for_host_count > 0 {
+                                        "活跃会话已置顶至「进行中」"
+                                    } else {
+                                        "该主机共享工作区暂无匹配会话"
+                                    }),
                             )
                         },
                     )
@@ -1993,13 +3006,86 @@ fn render_remote_thread_row(
                 );
             }
         }))
-        .child(render_tree_line(
-            theme,
-            render_engine_badge(theme, remote.harness).into_any_element(),
-            remote.title.clone().into_any_element(),
-            status,
-            is_selected,
-        ))
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .h(px(34.))
+                .flex_shrink_0()
+                .px(px(8.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(if is_selected {
+                    theme.line_strong
+                } else {
+                    theme.panel.opacity(0.0)
+                })
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .cursor_pointer()
+                .text_size(theme.fonts.caption())
+                .line_height(px(20.))
+                .text_color(theme.text_muted)
+                .when(is_selected, |row| {
+                    row.bg(theme.raised)
+                        .shadow(theme.sh_xs.clone())
+                        .text_color(theme.text)
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(selection_mark(theme))
+                })
+                .when(!is_selected, |row| {
+                    row.hover(|s| s.bg(theme.ghost_hover()).text_color(theme.text))
+                })
+                .child(render_engine_badge(theme, remote.harness))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .line_clamp(1)
+                        .child(remote.title.clone()),
+                )
+                .when_some(status, |row, st| match st {
+                    TreeStatus::Pending => row.child(
+                        svg()
+                            .path(IconName::ShieldCheck.path())
+                            .size(px(13.5))
+                            .flex_shrink_0()
+                            .text_color(theme.signal_pending_ink),
+                    ),
+                    TreeStatus::Running => row.child(
+                        div()
+                            .size(px(6.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(theme.good),
+                    ),
+                    TreeStatus::Error => row.child(
+                        svg()
+                            .path(IconName::CircleX.path())
+                            .size(px(13.))
+                            .flex_shrink_0()
+                            .text_color(theme.bad),
+                    ),
+                    TreeStatus::Done => row.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(theme.fonts.micro_label())
+                            .text_color(theme.text_faint)
+                            .child(remote.updated_label.clone()),
+                    ),
+                })
+                .when(status.is_none(), |row| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(theme.fonts.micro_label())
+                            .text_color(theme.text_faint)
+                            .child(remote.updated_label.clone()),
+                    )
+                }),
+        )
         .into_any_element()
 }
 
@@ -2284,180 +3370,6 @@ fn render_needs_you_section(
         })
 }
 
-fn render_remote_inbox_section(
-    theme: &GpuiTheme,
-    store: &WorkbenchStore,
-    remote_inbox: &[(RemotePendingInteraction, String)],
-    cx: &mut Context<WorkbenchShell>,
-) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(4.))
-        .child(
-            div()
-                .px(px(8.))
-                .h(px(24.))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.))
-                .child(
-                    svg()
-                        .path(IconName::Globe.path())
-                        .size(px(12.))
-                        .text_color(theme.signal_pending_ink),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .text_size(px(theme.typo.caption_size))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.text_muted)
-                        .child("远端主机待处理"),
-                )
-                .child(inbox_count_pill(theme, remote_inbox.len(), false)),
-        )
-        .children(remote_inbox.iter().enumerate().map(|(ix, (item, host_name))| {
-            render_remote_inbox_row(
-                theme,
-                store,
-                item,
-                host_name,
-                format!("inbox-remote-{ix}-{}", item.interaction_id),
-                cx,
-            )
-        }))
-}
-
-fn render_remote_inbox_row(
-    theme: &GpuiTheme,
-    store: &WorkbenchStore,
-    item: &RemotePendingInteraction,
-    host_display_name: &str,
-    element_id: String,
-    cx: &mut Context<WorkbenchShell>,
-) -> AnyElement {
-    let host_id = item.host_id.clone();
-    let thread_id = item.thread_id.clone();
-    let sw_id = item.shared_workspace_id.clone();
-    let interaction_id = item.interaction_id.clone();
-    let host_tag = format!("@{}", format_short_host_tag(host_display_name));
-    let is_selected = store.active_remote_thread.as_ref().is_some_and(|v| {
-        v.host_id == item.host_id && v.summary.thread_id == item.thread_id
-    }) && store.focused_interaction_id.as_deref() == Some(item.interaction_id.as_str());
-    let pending_sig = theme.signal(SignalPriority::Pending);
-
-    div()
-        .id(SharedString::from(element_id))
-        .px(px(10.))
-        .py(px(7.))
-        .rounded(theme.r_control)
-        .cursor_pointer()
-        .flex()
-        .flex_col()
-        .gap(px(4.))
-        .border_1()
-        .border_color(if is_selected {
-            theme.line_strong
-        } else {
-            theme.panel.opacity(0.0)
-        })
-        .when(is_selected, |el| el.bg(theme.active))
-        .when(!is_selected, |el| el.hover(|s| s.bg(theme.hover)))
-        .active(|s| s.bg(theme.active))
-        .on_click(cx.listener(move |this, _, window, cx| {
-            this.open_remote_thread_at_interaction(
-                host_id.clone(),
-                thread_id.clone(),
-                Some(sw_id.clone()),
-                Some(interaction_id.clone()),
-                window,
-                cx,
-            );
-        }))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .w(px(7.))
-                        .h(px(7.))
-                        .rounded_full()
-                        .bg(pending_sig.dot)
-                        .flex_shrink_0(),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .text_size(px(theme.typo.ui_sm_size))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme.text)
-                        .truncate()
-                        .child(item.thread_title.clone()),
-                )
-                .child(
-                    div()
-                        .px(px(6.))
-                        .h(px(24.))
-                        .rounded(theme.r_chip)
-                        .bg(pending_sig.bg)
-                        .border_1()
-                        .border_color(pending_sig.border)
-                        .flex()
-                        .items_center()
-                        .flex_shrink_0()
-                        .child(
-                            div()
-                                .text_size(px(theme.typo.caption_size))
-                                .text_color(pending_sig.ink)
-                                .child(item.kind.badge()),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .pl(px(13.))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(5.))
-                .child(
-                    div()
-                        .px(px(5.))
-                        .h(px(24.))
-                        .rounded(theme.r_chip)
-                        .bg(theme.inset)
-                        .border_1()
-                        .border_color(theme.line)
-                        .flex()
-                        .items_center()
-                        .flex_shrink_0()
-                        .child(
-                            div()
-                                .text_size(px(theme.typo.caption_size))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.text_muted)
-                                .child(host_tag),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .text_size(px(theme.typo.caption_size))
-                        .text_color(theme.text_faint)
-                        .truncate()
-                        .child(item.summary.clone()),
-                ),
-        )
-        .into_any_element()
-}
-
 fn render_highlighted_text(
     theme: &GpuiTheme,
     text: &str,
@@ -2610,260 +3522,87 @@ fn render_tree_status(theme: &GpuiTheme, status: TreeStatus) -> AnyElement {
     }
 }
 
-fn render_engine_badge(theme: &GpuiTheme, harness: HarnessKind) -> impl IntoElement {
-    div()
-        .size(px(16.))
+fn render_harness_icon(
+    theme: &GpuiTheme,
+    icon: SidebarHarnessIcon,
+    size_px: f32,
+) -> impl IntoElement {
+    svg()
+        .data(icon.svg_bytes())
+        .size(px(size_px))
         .flex_shrink_0()
-        .rounded(px(4.))
-        .border_1()
-        .border_color(theme.line)
-        .bg(theme.subtle_fill())
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(theme.fonts.engine_badge())
-        .line_height(px(10.))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(theme.text_muted)
-        .child(match harness {
-            HarnessKind::Agy => "A",
-            HarnessKind::Codex => "C",
-            HarnessKind::Pi => "P",
-        })
+        .text_color(icon.color(theme.mode))
 }
 
-fn render_tree_line(
+fn render_engine_badge(theme: &GpuiTheme, harness: HarnessKind) -> impl IntoElement {
+    render_harness_icon(
+        theme,
+        SidebarHarnessIcon::from_harness_and_model(harness, None),
+        15.0,
+    )
+}
+
+fn render_remote_peer_micro_badge(
     theme: &GpuiTheme,
-    badge: AnyElement,
-    title: AnyElement,
-    status: Option<TreeStatus>,
-    selected: bool,
+    host_display_name: &str,
+    peer_status: PeerConnectionStatus,
+    transport: PeerTransportKind,
 ) -> impl IntoElement {
+    let tint = v7_blue_tint(theme.mode);
+    let label = format_remote_peer_micro_label(host_display_name, peer_status, transport);
     div()
-        .relative()
-        .w_full()
-        .h(px(32.))
-        .flex_shrink_0()
-        .px(px(8.))
-        .rounded(px(6.))
         .flex()
+        .flex_row()
         .items_center()
-        .gap(px(8.))
-        .cursor_pointer()
-        .text_size(theme.fonts.caption())
-        .line_height(px(20.))
-        .text_color(theme.text_muted)
-        .when(selected, |row| {
-            row.bg(theme.active)
-                .text_color(theme.text)
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(selection_mark(theme))
-        })
-        .when(!selected, |row| {
-            row.hover(|s| s.bg(theme.ghost_hover()).text_color(theme.text))
-        })
-        .child(badge)
+        .gap(px(5.))
+        .min_w(px(0.))
+        .child(
+            svg()
+                .path(IconName::Server.path())
+                .size(px(11.5))
+                .flex_shrink_0()
+                .text_color(tint),
+        )
+        .child(render_peer_status_dot(theme, peer_status))
         .child(
             div()
                 .flex_1()
                 .min_w(px(0.))
+                .font(theme.fonts.mono_font.clone())
+                .text_size(theme.fonts.micro_label())
+                .line_height(px(14.))
+                .text_color(tint)
                 .truncate()
-                .line_clamp(1)
-                .child(title),
-        )
-        .child(
-            div()
-                .size(px(16.))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .when_some(status, |slot, status| {
-                    slot.child(render_tree_status(theme, status))
-                }),
+                .child(label),
         )
 }
 
-/// Render the root and its visible descendants on the same shell surface.
-fn render_thread_family(
-    theme: &GpuiTheme,
-    store: &WorkbenchStore,
-    family: SidebarThreadFamily<'_>,
-    cx: &mut Context<WorkbenchShell>,
-) -> AnyElement {
-    div()
-        .w_full()
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .children(
-            std::iter::once(&family.root)
-                .chain(&family.descendants)
-                .map(|node| render_thread_row(theme, store, node, cx)),
-        )
-        .into_any_element()
+fn compute_local_sibling_ordinals<'a>(descendants: &[SidebarTreeNode<'a>]) -> BTreeMap<&'a str, usize> {
+    let mut per_parent_counter: BTreeMap<&'a str, usize> = BTreeMap::new();
+    let mut ordinals: BTreeMap<&'a str, usize> = BTreeMap::new();
+    for node in descendants {
+        let parent_key = node.thread.parent_thread_id.as_deref().unwrap_or("");
+        let counter = per_parent_counter.entry(parent_key).or_insert(0);
+        *counter += 1;
+        ordinals.insert(node.thread.id.as_str(), *counter);
+    }
+    ordinals
 }
 
-fn render_thread_row(
+fn wrap_with_tree_guides(
     theme: &GpuiTheme,
-    store: &WorkbenchStore,
-    node: &SidebarTreeNode<'_>,
-    cx: &mut Context<WorkbenchShell>,
+    depth: usize,
+    ancestor_continuations: &[bool],
+    is_last_sibling: bool,
+    is_expanded_parent: bool,
+    row_card: AnyElement,
 ) -> AnyElement {
-    let thread = node.thread;
-    let thread_id = thread.id.clone();
-    let thread_id_down = thread.id.clone();
-    let is_selected = store.active_remote_thread.is_none()
-        && store.active_thread_id.as_deref() == Some(thread.id.as_str());
-    let search = store.effective_search_result_for(thread);
-    let search_result = search.as_ref();
-    let focus_id = if store.filter.inbox_only {
-        thread.first_pending_interaction().map(|p| p.id.clone())
-    } else {
-        None
-    };
-    let focus_id_down = focus_id.clone();
-    let click_body_hit = if focus_id.is_none() {
-        search_result.and_then(|res| res.body_hit.clone())
-    } else {
-        None
-    };
-    let highlights = search_result.map_or(&[][..], |res| res.title_highlights.as_slice());
-    let status = tree_status(
-        &thread.state,
-        thread.has_pending_interactions(),
-        thread.delegation_phase,
-    );
-    let mut tooltip = format!(
-        "{} · {}\n{}",
-        thread.title,
-        thread.harness.label(),
-        thread.sidebar_subtitle()
-    );
-    if let Some(hit) = &click_body_hit {
-        tooltip.push_str(&format!("\n{}", hit.snippet));
-    }
-    if let Some(wt) = store.thread_worktree_for(&thread.id) {
-        tooltip.push_str(&format!("\n{} · {}", wt.branch, wt.path));
-    }
-    let thread_ref = thread.to_reference();
-    let ctx_ref = thread_ref.clone();
-    let drag_theme = theme.clone();
-    let weak_shell = cx.weak_entity();
-    // Keep the engine in its 16px slot. On parents the same slot toggles the subtree.
-    let badge = render_engine_badge(theme, thread.harness);
-    let badge = if node.child_count > 0 {
-        let id = thread.id.clone();
-        let action = if node.collapsed { "展开" } else { "折叠" };
-        let tip = format!(
-            "{action}子会话 · {}/{} 已完成",
-            node.completed_descendant_count, node.descendant_count
-        );
-        let chevron = if node.collapsed {
-            IconName::ChevronRight
-        } else {
-            IconName::ChevronDown
-        };
-        div()
-            .id(SharedString::from(format!("btn-toggle-children-{id}")))
-            .group("tree-toggle")
-            .relative()
-            .size(px(16.))
-            .flex_shrink_0()
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_parent_thread_collapsed(id.clone(), cx);
-                cx.stop_propagation();
-            }))
-            .child(
-                div()
-                    .group_hover("tree-toggle", |s| s.opacity(0.))
-                    .child(badge),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .opacity(0.)
-                    .group_hover("tree-toggle", |s| s.opacity(1.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        svg()
-                            .size(px(12.))
-                            .path(chevron.path())
-                            .text_color(theme.text_muted),
-                    ),
-            )
-            .into_any_element()
-    } else {
-        badge.into_any_element()
-    };
-
-    let row_card = div()
-        .id(SharedString::from(format!("thread-row-{}", thread.id)))
-        .flex_1()
-        .min_w(px(0.))
-        .cursor_pointer()
-        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                this.begin_sidebar_row_press(
-                    thread_id_down.clone(),
-                    focus_id_down.clone(),
-                    event.position,
-                    cx,
-                );
-            }),
-        )
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                this.open_thread_context_menu(ctx_ref.clone(), event.position, cx);
-                cx.stop_propagation();
-            }),
-        )
-        .on_drag(
-            DraggedThreadRef(thread_ref),
-            move |dragged, _cursor_offset, _window, cx| {
-                let _ = weak_shell.update(cx, |this, _| {
-                    this.mark_sidebar_drag_started();
-                });
-                cx.new(|_| ThreadDragPreview::new(dragged.0.clone(), drag_theme.clone()))
-            },
-        )
-        .on_click(cx.listener(move |this, _, window, cx| {
-            if !this.should_suppress_sidebar_row_click(&thread_id) {
-                if let Some(hit) = click_body_hit.clone() {
-                    this.select_thread_at_search_hit(thread_id.clone(), hit, window, cx);
-                } else {
-                    this.select_thread(thread_id.clone(), focus_id.clone(), window, cx);
-                }
-            }
-        }))
-        .child(render_tree_line(
-            theme,
-            badge,
-            render_highlighted_text(theme, &thread.title, highlights),
-            status,
-            is_selected,
-        ));
-
-    let depth = node.depth;
-    if depth == 0 {
-        return row_card.w_full().flex_none().into_any_element();
-    }
-    let guide = compute_well_guide_layout(depth, &node.ancestor_continuations);
-    let is_expanded_parent = node.child_count > 0 && !node.collapsed;
-    // Draw continuous 1 DIP elbows from the first child through the capped deep lane.
+    let guide = compute_well_guide_layout(depth, ancestor_continuations);
     let branch_color = tree_guide_rail_color(theme, depth);
     let child_stem_x = child_branch_rail_x(depth);
     let child_stem_color = tree_guide_rail_color(theme, depth + 1);
     let continue_own_branch_to_bottom =
-        !node.is_last_sibling || (guide.compact_overflow && is_expanded_parent);
+        !is_last_sibling || (guide.compact_overflow && is_expanded_parent);
 
     let mut row = div()
         .relative()
@@ -2923,6 +3662,1388 @@ fn render_thread_row(
     }
 
     row.child(row_card).into_any_element()
+}
+
+fn render_active_local_family(
+    theme: &GpuiTheme,
+    store: &WorkbenchStore,
+    entry: SidebarLocalFamilyEntry<'_>,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let activity = entry.activity.unwrap_or(ActiveSessionBadge::Running);
+    let sibling_ordinals = compute_local_sibling_ordinals(&entry.family.descendants);
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .child(render_active_local_root_row(
+            theme,
+            store,
+            &entry.family.root,
+            entry.workspace_name,
+            activity,
+            cx,
+        ))
+        .children(entry.family.descendants.iter().map(|node| {
+            let ordinal = sibling_ordinals
+                .get(node.thread.id.as_str())
+                .copied()
+                .unwrap_or(1);
+            render_local_child_row(theme, store, node, ordinal, cx)
+        }))
+        .into_any_element()
+}
+
+fn render_active_local_root_row(
+    theme: &GpuiTheme,
+    store: &WorkbenchStore,
+    node: &SidebarTreeNode<'_>,
+    workspace_name: &str,
+    activity: ActiveSessionBadge,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let thread = node.thread;
+    let thread_id = thread.id.clone();
+    let thread_id_down = thread.id.clone();
+    let is_selected = store.active_remote_thread.is_none()
+        && store.active_thread_id.as_deref() == Some(thread.id.as_str());
+    let search = store.effective_search_result_for(thread);
+    let search_result = search.as_ref();
+    let focus_id = if store.filter.inbox_only {
+        thread.first_pending_interaction().map(|p| p.id.clone())
+    } else {
+        None
+    };
+    let focus_id_down = focus_id.clone();
+    let click_body_hit = if focus_id.is_none() {
+        search_result.and_then(|res| res.body_hit.clone())
+    } else {
+        None
+    };
+    let highlights = search_result.map_or(&[][..], |res| res.title_highlights.as_slice());
+    let harness_icon =
+        SidebarHarnessIcon::from_harness_and_model(thread.harness, thread.model_id.as_deref());
+    let elapsed_label = format_compact_elapsed(&thread.turn_metrics);
+    let total_pending = thread.pending_interactions.len() + node.pending_descendant_count;
+    let show_progress = activity == ActiveSessionBadge::Running && node.descendant_count > 0;
+    let progress_ratio = if node.descendant_count > 0 {
+        (node.completed_descendant_count as f32 / node.descendant_count as f32).clamp(0.08, 1.0)
+    } else {
+        0.0
+    };
+
+    let mut tooltip = format!(
+        "{} · {}\n{}",
+        thread.title,
+        harness_icon.label(),
+        thread.sidebar_subtitle()
+    );
+    if store.workspaces.len() > 1 {
+        tooltip.push_str(&format!("\n工作区：{workspace_name}"));
+    }
+    if node.descendant_count > 0 {
+        tooltip.push_str(&format!(
+            "\n子会话：{}/{} 已完成",
+            node.completed_descendant_count, node.descendant_count
+        ));
+    }
+    if let Some(hit) = &click_body_hit {
+        tooltip.push_str(&format!("\n{}", hit.snippet));
+    }
+    if let Some(wt) = store.thread_worktree_for(&thread.id) {
+        tooltip.push_str(&format!("\n{} · {}", wt.branch, wt.path));
+    }
+
+    let thread_ref = thread.to_reference();
+    let ctx_ref = thread_ref.clone();
+    let drag_theme = theme.clone();
+    let weak_shell = cx.weak_entity();
+
+    let fold_slot: AnyElement = if node.child_count > 0 {
+        let id = thread.id.clone();
+        let action = if node.collapsed { "展开" } else { "折叠" };
+        let tip = format!(
+            "{action}子会话 · {}/{} 已完成",
+            node.completed_descendant_count, node.descendant_count
+        );
+        let chevron = if node.collapsed {
+            IconName::ChevronRight
+        } else {
+            IconName::ChevronDown
+        };
+        div()
+            .id(SharedString::from(format!("btn-toggle-children-{id}")))
+            .w(px(22.))
+            .h(px(24.))
+            .flex_shrink_0()
+            .rounded(px(5.))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(|s| s.bg(theme.ghost_hover()))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_parent_thread_collapsed(id.clone(), cx);
+                cx.stop_propagation();
+            }))
+            .child(
+                svg()
+                    .path(chevron.path())
+                    .size(px(13.))
+                    .text_color(theme.text_muted),
+            )
+            .into_any_element()
+    } else {
+        div().w(px(22.)).flex_shrink_0().into_any_element()
+    };
+
+    let status_badge: AnyElement = match activity {
+        ActiveSessionBadge::PendingApproval => div()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(3.))
+            .child(
+                svg()
+                    .path(IconName::ShieldCheck.path())
+                    .size(px(14.))
+                    .text_color(theme.signal_pending_ink),
+            )
+            .when(total_pending > 1, |el| {
+                el.child(
+                    div()
+                        .font(theme.fonts.mono_font.clone())
+                        .font_features(theme.tabular_nums())
+                        .text_size(theme.fonts.micro_label())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.signal_pending_ink)
+                        .child(total_pending.to_string()),
+                )
+            })
+            .into_any_element(),
+        ActiveSessionBadge::Running => div()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .child(div().size(px(6.)).rounded_full().bg(theme.good))
+            .when_some(elapsed_label, |el, elapsed| {
+                el.child(
+                    div()
+                        .font(theme.fonts.mono_font.clone())
+                        .font_features(theme.tabular_nums())
+                        .text_size(theme.fonts.micro_label())
+                        .text_color(theme.good_ink)
+                        .child(elapsed),
+                )
+            })
+            .into_any_element(),
+        ActiveSessionBadge::UnreadCompleted => div()
+            .flex_shrink_0()
+            .pr(px(2.))
+            .child(
+                div()
+                    .size(px(7.))
+                    .rounded_full()
+                    .bg(v7_blue_tint(theme.mode)),
+            )
+            .into_any_element(),
+    };
+
+    div()
+        .id(SharedString::from(format!("thread-row-{}", thread.id)))
+        .relative()
+        .w_full()
+        .min_h(px(38.))
+        .flex_shrink_0()
+        .px(px(4.))
+        .pr(px(7.))
+        .py(px(5.))
+        .my(px(1.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(if is_selected {
+            theme.line_strong
+        } else {
+            theme.panel.opacity(0.0)
+        })
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(2.))
+        .cursor_pointer()
+        .text_size(theme.fonts.caption())
+        .line_height(px(20.))
+        .text_color(if is_selected {
+            theme.text
+        } else {
+            theme.text_muted
+        })
+        .when(is_selected, |row| {
+            row.bg(theme.raised)
+                .shadow(theme.sh_xs.clone())
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(selection_mark(theme))
+        })
+        .when(!is_selected, |row| {
+            row.hover(|s| s.bg(theme.ghost_hover()).text_color(theme.text))
+        })
+        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                this.begin_sidebar_row_press(
+                    thread_id_down.clone(),
+                    focus_id_down.clone(),
+                    event.position,
+                    cx,
+                );
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                this.open_thread_context_menu(ctx_ref.clone(), event.position, cx);
+                cx.stop_propagation();
+            }),
+        )
+        .on_drag(
+            DraggedThreadRef(thread_ref),
+            move |dragged, _cursor_offset, _window, cx| {
+                let _ = weak_shell.update(cx, |this, _| {
+                    this.mark_sidebar_drag_started();
+                });
+                cx.new(|_| ThreadDragPreview::new(dragged.0.clone(), drag_theme.clone()))
+            },
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if !this.should_suppress_sidebar_row_click(&thread_id) {
+                if let Some(hit) = click_body_hit.clone() {
+                    this.select_thread_at_search_hit(thread_id.clone(), hit, window, cx);
+                } else {
+                    this.select_thread(thread_id.clone(), focus_id.clone(), window, cx);
+                }
+            }
+        }))
+        .child(fold_slot)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(7.))
+                .child(render_harness_icon(theme, harness_icon, 16.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .line_clamp(1)
+                        .child(render_highlighted_text(theme, &thread.title, highlights)),
+                )
+                .child(status_badge),
+        )
+        .when(show_progress, |row| {
+            row.child(
+                div()
+                    .absolute()
+                    .left(px(44.))
+                    .right(px(8.))
+                    .bottom(px(1.))
+                    .h(px(2.))
+                    .rounded_full()
+                    .bg(theme.line)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(progress_ratio))
+                            .bg(theme.good),
+                    ),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_recent_local_family(
+    theme: &GpuiTheme,
+    store: &WorkbenchStore,
+    entry: SidebarLocalFamilyEntry<'_>,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let sibling_ordinals = compute_local_sibling_ordinals(&entry.family.descendants);
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .child(render_recent_local_root_row(
+            theme,
+            store,
+            &entry.family.root,
+            entry.workspace_name,
+            cx,
+        ))
+        .children(entry.family.descendants.iter().map(|node| {
+            let ordinal = sibling_ordinals
+                .get(node.thread.id.as_str())
+                .copied()
+                .unwrap_or(1);
+            render_local_child_row(theme, store, node, ordinal, cx)
+        }))
+        .into_any_element()
+}
+
+fn render_recent_local_root_row(
+    theme: &GpuiTheme,
+    store: &WorkbenchStore,
+    node: &SidebarTreeNode<'_>,
+    workspace_name: &str,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let thread = node.thread;
+    let thread_id = thread.id.clone();
+    let thread_id_down = thread.id.clone();
+    let is_selected = store.active_remote_thread.is_none()
+        && store.active_thread_id.as_deref() == Some(thread.id.as_str());
+    let search = store.effective_search_result_for(thread);
+    let search_result = search.as_ref();
+    let click_body_hit = search_result.and_then(|res| res.body_hit.clone());
+    let highlights = search_result.map_or(&[][..], |res| res.title_highlights.as_slice());
+    let harness_icon =
+        SidebarHarnessIcon::from_harness_and_model(thread.harness, thread.model_id.as_deref());
+
+    let mut tooltip = format!(
+        "{} · {}\n{}",
+        thread.title,
+        harness_icon.label(),
+        thread.sidebar_subtitle()
+    );
+    if store.workspaces.len() > 1 {
+        tooltip.push_str(&format!("\n工作区：{workspace_name}"));
+    }
+    if let Some(hit) = &click_body_hit {
+        tooltip.push_str(&format!("\n{}", hit.snippet));
+    }
+    if let Some(wt) = store.thread_worktree_for(&thread.id) {
+        tooltip.push_str(&format!("\n{} · {}", wt.branch, wt.path));
+    }
+
+    let thread_ref = thread.to_reference();
+    let ctx_ref = thread_ref.clone();
+    let drag_theme = theme.clone();
+    let weak_shell = cx.weak_entity();
+
+    let lead_icon: AnyElement = if node.child_count > 0 {
+        let id = thread.id.clone();
+        let action = if node.collapsed { "展开" } else { "折叠" };
+        let tip = format!(
+            "{action}子会话 · {}/{} 已完成",
+            node.completed_descendant_count, node.descendant_count
+        );
+        let chevron = if node.collapsed {
+            IconName::ChevronRight
+        } else {
+            IconName::ChevronDown
+        };
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .id(SharedString::from(format!("btn-toggle-children-{id}")))
+                    .size(px(16.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(theme.hover))
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_parent_thread_collapsed(id.clone(), cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        svg()
+                            .path(chevron.path())
+                            .size(px(12.))
+                            .text_color(theme.text_faint),
+                    ),
+            )
+            .child(render_harness_icon(theme, harness_icon, 15.0))
+            .into_any_element()
+    } else {
+        render_harness_icon(theme, harness_icon, 15.0).into_any_element()
+    };
+
+    div()
+        .id(SharedString::from(format!("thread-row-{}", thread.id)))
+        .relative()
+        .w_full()
+        .h(px(34.))
+        .flex_shrink_0()
+        .px(px(8.))
+        .rounded(px(7.))
+        .border_1()
+        .border_color(if is_selected {
+            theme.line_strong
+        } else {
+            theme.panel.opacity(0.0)
+        })
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .cursor_pointer()
+        .text_size(theme.fonts.caption())
+        .line_height(px(20.))
+        .text_color(if is_selected {
+            theme.text
+        } else {
+            theme.text_muted
+        })
+        .when(is_selected, |row| {
+            row.bg(theme.raised)
+                .shadow(theme.sh_xs.clone())
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(selection_mark(theme))
+        })
+        .when(!is_selected, |row| {
+            row.hover(|s| s.bg(theme.ghost_hover()).text_color(theme.text))
+        })
+        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                this.begin_sidebar_row_press(thread_id_down.clone(), None, event.position, cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                this.open_thread_context_menu(ctx_ref.clone(), event.position, cx);
+                cx.stop_propagation();
+            }),
+        )
+        .on_drag(
+            DraggedThreadRef(thread_ref),
+            move |dragged, _cursor_offset, _window, cx| {
+                let _ = weak_shell.update(cx, |this, _| {
+                    this.mark_sidebar_drag_started();
+                });
+                cx.new(|_| ThreadDragPreview::new(dragged.0.clone(), drag_theme.clone()))
+            },
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if !this.should_suppress_sidebar_row_click(&thread_id) {
+                if let Some(hit) = click_body_hit.clone() {
+                    this.select_thread_at_search_hit(thread_id.clone(), hit, window, cx);
+                } else {
+                    this.select_thread(thread_id.clone(), None, window, cx);
+                }
+            }
+        }))
+        .child(lead_icon)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .truncate()
+                .line_clamp(1)
+                .child(render_highlighted_text(theme, &thread.title, highlights)),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(theme.fonts.micro_label())
+                .text_color(theme.text_faint)
+                .child(thread.updated_label.clone()),
+        )
+        .into_any_element()
+}
+
+fn render_local_child_row(
+    theme: &GpuiTheme,
+    store: &WorkbenchStore,
+    node: &SidebarTreeNode<'_>,
+    sibling_ordinal: usize,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let thread = node.thread;
+    let thread_id = thread.id.clone();
+    let thread_id_down = thread.id.clone();
+    let is_selected = store.active_remote_thread.is_none()
+        && store.active_thread_id.as_deref() == Some(thread.id.as_str());
+    let search = store.effective_search_result_for(thread);
+    let search_result = search.as_ref();
+    let focus_id = if store.filter.inbox_only {
+        thread.first_pending_interaction().map(|p| p.id.clone())
+    } else {
+        None
+    };
+    let focus_id_down = focus_id.clone();
+    let click_body_hit = if focus_id.is_none() {
+        search_result.and_then(|res| res.body_hit.clone())
+    } else {
+        None
+    };
+    let highlights = search_result.map_or(&[][..], |res| res.title_highlights.as_slice());
+    let harness_icon =
+        SidebarHarnessIcon::from_harness_and_model(thread.harness, thread.model_id.as_deref());
+    let status = tree_status(
+        &thread.state,
+        thread.has_pending_interactions(),
+        thread.delegation_phase,
+    );
+    let pending_label = match thread.first_pending_interaction().map(|p| p.kind) {
+        Some(PendingInteractionKind::Question) => "待回答",
+        _ => "待审批",
+    };
+
+    let mut tooltip = format!(
+        "#{sibling_ordinal} {} · {}\n{}",
+        thread.title,
+        harness_icon.label(),
+        thread.sidebar_subtitle()
+    );
+    if let Some(hit) = &click_body_hit {
+        tooltip.push_str(&format!("\n{}", hit.snippet));
+    }
+    if let Some(wt) = store.thread_worktree_for(&thread.id) {
+        tooltip.push_str(&format!("\n{} · {}", wt.branch, wt.path));
+    }
+
+    let thread_ref = thread.to_reference();
+    let ctx_ref = thread_ref.clone();
+    let drag_theme = theme.clone();
+    let weak_shell = cx.weak_entity();
+    let elapsed_label = format_compact_elapsed(&thread.turn_metrics);
+
+    let row_card = div()
+        .id(SharedString::from(format!("thread-row-{}", thread.id)))
+        .relative()
+        .flex_1()
+        .min_w(px(0.))
+        .h(px(32.))
+        .px(px(7.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(if is_selected {
+            theme.line_strong
+        } else {
+            theme.panel.opacity(0.0)
+        })
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .cursor_pointer()
+        .text_size(theme.fonts.caption())
+        .line_height(px(20.))
+        .text_color(if is_selected {
+            theme.text
+        } else {
+            theme.text_muted
+        })
+        .when(is_selected, |row| {
+            row.bg(theme.raised)
+                .shadow(theme.sh_xs.clone())
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(selection_mark(theme))
+        })
+        .when(!is_selected, |row| {
+            row.hover(|s| s.bg(theme.ghost_hover()).text_color(theme.text))
+        })
+        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                this.begin_sidebar_row_press(
+                    thread_id_down.clone(),
+                    focus_id_down.clone(),
+                    event.position,
+                    cx,
+                );
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                this.open_thread_context_menu(ctx_ref.clone(), event.position, cx);
+                cx.stop_propagation();
+            }),
+        )
+        .on_drag(
+            DraggedThreadRef(thread_ref),
+            move |dragged, _cursor_offset, _window, cx| {
+                let _ = weak_shell.update(cx, |this, _| {
+                    this.mark_sidebar_drag_started();
+                });
+                cx.new(|_| ThreadDragPreview::new(dragged.0.clone(), drag_theme.clone()))
+            },
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if !this.should_suppress_sidebar_row_click(&thread_id) {
+                if let Some(hit) = click_body_hit.clone() {
+                    this.select_thread_at_search_hit(thread_id.clone(), hit, window, cx);
+                } else {
+                    this.select_thread(thread_id.clone(), focus_id.clone(), window, cx);
+                }
+            }
+        }))
+        .when(node.child_count > 0, |row| {
+            let id = thread.id.clone();
+            let chevron = if node.collapsed {
+                IconName::ChevronRight
+            } else {
+                IconName::ChevronDown
+            };
+            row.child(
+                div()
+                    .id(SharedString::from(format!("btn-toggle-children-{id}")))
+                    .size(px(14.))
+                    .flex_shrink_0()
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(theme.hover))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_parent_thread_collapsed(id.clone(), cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        svg()
+                            .path(chevron.path())
+                            .size(px(11.))
+                            .text_color(theme.text_faint),
+                    ),
+            )
+        })
+        .child(render_harness_icon(theme, harness_icon, 15.0))
+        .child(
+            div()
+                .flex_shrink_0()
+                .font(theme.fonts.mono_font.clone())
+                .font_features(theme.tabular_nums())
+                .text_size(theme.fonts.micro_label())
+                .text_color(theme.text_faint)
+                .child(format!("#{sibling_ordinal}")),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .truncate()
+                .line_clamp(1)
+                .child(render_highlighted_text(theme, &thread.title, highlights)),
+        )
+        .when_some(status, |row, st| match st {
+            TreeStatus::Pending => row.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(theme.fonts.micro_label())
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.signal_pending_ink)
+                    .child(pending_label),
+            ),
+            TreeStatus::Running => row.child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(div().size(px(6.)).rounded_full().bg(theme.good))
+                    .when_some(elapsed_label, |el, elapsed| {
+                        el.child(
+                            div()
+                                .font(theme.fonts.mono_font.clone())
+                                .font_features(theme.tabular_nums())
+                                .text_size(theme.fonts.micro_label())
+                                .text_color(theme.good_ink)
+                                .child(elapsed),
+                        )
+                    }),
+            ),
+            TreeStatus::Done => row.child(
+                svg()
+                    .path(IconName::CircleCheck.path())
+                    .size(px(13.5))
+                    .flex_shrink_0()
+                    .text_color(theme.good),
+            ),
+            TreeStatus::Error => row.child(
+                svg()
+                    .path(IconName::CircleX.path())
+                    .size(px(13.5))
+                    .flex_shrink_0()
+                    .text_color(theme.bad),
+            ),
+        })
+        .into_any_element();
+
+    wrap_with_tree_guides(
+        theme,
+        node.depth,
+        &node.ancestor_continuations,
+        node.is_last_sibling,
+        node.child_count > 0 && !node.collapsed,
+        row_card,
+    )
+}
+
+fn render_active_remote_family(
+    theme: &GpuiTheme,
+    store: &WorkbenchStore,
+    entry: SidebarRemoteFamilyEntry<'_>,
+    active_idx: usize,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .child(render_active_remote_root_row(
+            theme, store, &entry, active_idx, cx,
+        ))
+        .children(entry.descendants.iter().enumerate().map(|(cidx, child)| {
+            render_active_remote_child_row(
+                theme,
+                store,
+                &entry,
+                child,
+                active_idx,
+                cidx,
+                cx,
+            )
+        }))
+        .into_any_element()
+}
+
+fn render_active_remote_root_row(
+    theme: &GpuiTheme,
+    store: &WorkbenchStore,
+    entry: &SidebarRemoteFamilyEntry<'_>,
+    active_idx: usize,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let node = &entry.root;
+    let remote = node.remote;
+    let host_id = remote.host_id.clone();
+    let thread_id = remote.thread_id.clone();
+    let sw_id = remote.shared_workspace_id.clone();
+    let host_down = host_id.clone();
+    let tid_down = thread_id.clone();
+    let sw_down = sw_id.clone();
+    let host_click = host_id.clone();
+    let tid_click = thread_id.clone();
+    let sw_click = sw_id.clone();
+    let is_selected = store.active_remote_thread.as_ref().is_some_and(|v| {
+        v.host_id == remote.host_id && v.summary.thread_id == remote.thread_id
+    });
+    let harness_icon = SidebarHarnessIcon::from_harness_and_model(remote.harness, None);
+    let total_pending = remote.pending_interaction_count + node.pending_descendant_count;
+    let tooltip = format!(
+        "{} · {}\n远端主机：{} ({} · {})\n{} · {}",
+        remote.title,
+        harness_icon.label(),
+        entry.host_display_name,
+        entry.peer_status.label(),
+        entry.transport.label(),
+        remote.shared_workspace_id,
+        remote.updated_label
+    );
+
+    let thread_ref = remote.to_reference();
+    let ctx_ref = thread_ref.clone();
+    let drag_theme = theme.clone();
+    let drag_host_label = entry.host_display_name.clone();
+    let weak_shell = cx.weak_entity();
+
+    let fold_slot: AnyElement = if node.child_count > 0 {
+        let collapse_key = remote_parent_collapse_key(entry.host_id, &remote.thread_id);
+        let action = if node.collapsed { "展开" } else { "折叠" };
+        let tip = format!(
+            "{action}远端子会话 · {}/{} 已完成",
+            node.completed_descendant_count, node.descendant_count
+        );
+        let chevron = if node.collapsed {
+            IconName::ChevronRight
+        } else {
+            IconName::ChevronDown
+        };
+        div()
+            .id(SharedString::from(format!(
+                "btn-toggle-remote-children-{active_idx}-{}",
+                remote.thread_id
+            )))
+            .w(px(22.))
+            .h(px(24.))
+            .flex_shrink_0()
+            .rounded(px(5.))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(|s| s.bg(theme.ghost_hover()))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_parent_thread_collapsed(collapse_key.clone(), cx);
+                cx.stop_propagation();
+            }))
+            .child(
+                svg()
+                    .path(chevron.path())
+                    .size(px(13.))
+                    .text_color(theme.text_muted),
+            )
+            .into_any_element()
+    } else {
+        div().w(px(22.)).flex_shrink_0().into_any_element()
+    };
+
+    let status_badge: AnyElement = match entry.activity {
+        ActiveSessionBadge::PendingApproval => div()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(3.))
+            .child(
+                svg()
+                    .path(IconName::ShieldCheck.path())
+                    .size(px(14.))
+                    .text_color(theme.signal_pending_ink),
+            )
+            .when(total_pending > 1, |el| {
+                el.child(
+                    div()
+                        .font(theme.fonts.mono_font.clone())
+                        .font_features(theme.tabular_nums())
+                        .text_size(theme.fonts.micro_label())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.signal_pending_ink)
+                        .child(total_pending.to_string()),
+                )
+            })
+            .into_any_element(),
+        ActiveSessionBadge::Running => div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .child(
+                svg()
+                    .path(IconName::Activity.path())
+                    .size(px(13.))
+                    .text_color(theme.good),
+            )
+            .into_any_element(),
+        ActiveSessionBadge::UnreadCompleted => div()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .size(px(7.))
+                    .rounded_full()
+                    .bg(v7_blue_tint(theme.mode)),
+            )
+            .into_any_element(),
+    };
+
+    div()
+        .id(SharedString::from(format!(
+            "active-remote-thread-row-{active_idx}-{}",
+            remote.thread_id
+        )))
+        .relative()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(4.))
+        .pr(px(7.))
+        .py(px(6.))
+        .my(px(1.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(if is_selected {
+            theme.line_strong
+        } else {
+            theme.panel.opacity(0.0)
+        })
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(2.))
+        .cursor_pointer()
+        .text_size(theme.fonts.caption())
+        .line_height(px(20.))
+        .text_color(if is_selected {
+            theme.text
+        } else {
+            theme.text_muted
+        })
+        .when(is_selected, |row| {
+            row.bg(theme.raised)
+                .shadow(theme.sh_xs.clone())
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(selection_mark(theme))
+        })
+        .when(!is_selected, |row| {
+            row.hover(|s| s.bg(theme.ghost_hover()).text_color(theme.text))
+        })
+        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                this.begin_remote_sidebar_row_press(
+                    host_down.clone(),
+                    tid_down.clone(),
+                    sw_down.clone(),
+                    event.position,
+                    cx,
+                );
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                this.open_thread_context_menu(ctx_ref.clone(), event.position, cx);
+                cx.stop_propagation();
+            }),
+        )
+        .on_drag(
+            DraggedThreadRef(thread_ref),
+            move |dragged, _cursor_offset, _window, cx| {
+                let _ = weak_shell.update(cx, |this, _| {
+                    this.mark_sidebar_drag_started();
+                });
+                let host_label = drag_host_label.clone();
+                cx.new(|_| {
+                    ThreadDragPreview::with_host_label(
+                        dragged.0.clone(),
+                        Some(host_label),
+                        drag_theme.clone(),
+                    )
+                })
+            },
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if !this.should_suppress_remote_sidebar_row_click(&host_click, &tid_click) {
+                this.open_remote_thread(
+                    host_click.clone(),
+                    tid_click.clone(),
+                    Some(sw_click.clone()),
+                    window,
+                    cx,
+                );
+            }
+        }))
+        .child(fold_slot)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(render_harness_icon(theme, harness_icon, 16.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .line_clamp(1)
+                                .child(remote.title.clone()),
+                        )
+                        .child(status_badge),
+                )
+                .child(div().pl(px(23.)).child(render_remote_peer_micro_badge(
+                    theme,
+                    &entry.host_display_name,
+                    entry.peer_status,
+                    entry.transport,
+                ))),
+        )
+        .into_any_element()
+}
+
+fn render_active_remote_child_row(
+    theme: &GpuiTheme,
+    store: &WorkbenchStore,
+    entry: &SidebarRemoteFamilyEntry<'_>,
+    node: &SidebarRemoteTreeNode<'_>,
+    active_idx: usize,
+    child_idx: usize,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let remote = node.remote;
+    let host_id = remote.host_id.clone();
+    let thread_id = remote.thread_id.clone();
+    let sw_id = remote.shared_workspace_id.clone();
+    let host_down = host_id.clone();
+    let tid_down = thread_id.clone();
+    let sw_down = sw_id.clone();
+    let host_click = host_id.clone();
+    let tid_click = thread_id.clone();
+    let sw_click = sw_id.clone();
+    let is_selected = store.active_remote_thread.as_ref().is_some_and(|v| {
+        v.host_id == remote.host_id && v.summary.thread_id == remote.thread_id
+    });
+    let harness_icon = SidebarHarnessIcon::from_harness_and_model(remote.harness, None);
+    let status = tree_status(
+        &remote.state,
+        remote.pending_interaction_count > 0,
+        remote.delegation_phase,
+    );
+    let ordinal = node.sibling_ordinal.max(1);
+    let tooltip = format!(
+        "#{ordinal} {} · {}\n远端主机：{} ({})",
+        remote.title,
+        harness_icon.label(),
+        entry.host_display_name,
+        entry.peer_status.label()
+    );
+
+    let thread_ref = remote.to_reference();
+    let ctx_ref = thread_ref.clone();
+    let drag_theme = theme.clone();
+    let drag_host_label = entry.host_display_name.clone();
+    let weak_shell = cx.weak_entity();
+
+    let row_card = div()
+        .id(SharedString::from(format!(
+            "active-remote-child-row-{active_idx}-{child_idx}-{}",
+            remote.thread_id
+        )))
+        .relative()
+        .flex_1()
+        .min_w(px(0.))
+        .h(px(32.))
+        .px(px(7.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(if is_selected {
+            theme.line_strong
+        } else {
+            theme.panel.opacity(0.0)
+        })
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .cursor_pointer()
+        .text_size(theme.fonts.caption())
+        .line_height(px(20.))
+        .text_color(if is_selected {
+            theme.text
+        } else {
+            theme.text_muted
+        })
+        .when(is_selected, |row| {
+            row.bg(theme.raised)
+                .shadow(theme.sh_xs.clone())
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(selection_mark(theme))
+        })
+        .when(!is_selected, |row| {
+            row.hover(|s| s.bg(theme.ghost_hover()).text_color(theme.text))
+        })
+        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                this.begin_remote_sidebar_row_press(
+                    host_down.clone(),
+                    tid_down.clone(),
+                    sw_down.clone(),
+                    event.position,
+                    cx,
+                );
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                this.open_thread_context_menu(ctx_ref.clone(), event.position, cx);
+                cx.stop_propagation();
+            }),
+        )
+        .on_drag(
+            DraggedThreadRef(thread_ref),
+            move |dragged, _cursor_offset, _window, cx| {
+                let _ = weak_shell.update(cx, |this, _| {
+                    this.mark_sidebar_drag_started();
+                });
+                let host_label = drag_host_label.clone();
+                cx.new(|_| {
+                    ThreadDragPreview::with_host_label(
+                        dragged.0.clone(),
+                        Some(host_label),
+                        drag_theme.clone(),
+                    )
+                })
+            },
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if !this.should_suppress_remote_sidebar_row_click(&host_click, &tid_click) {
+                this.open_remote_thread(
+                    host_click.clone(),
+                    tid_click.clone(),
+                    Some(sw_click.clone()),
+                    window,
+                    cx,
+                );
+            }
+        }))
+        .when(node.child_count > 0, |row| {
+            let collapse_key = remote_parent_collapse_key(entry.host_id, &remote.thread_id);
+            let chevron = if node.collapsed {
+                IconName::ChevronRight
+            } else {
+                IconName::ChevronDown
+            };
+            row.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "btn-toggle-remote-child-{active_idx}-{child_idx}-{}",
+                        remote.thread_id
+                    )))
+                    .size(px(14.))
+                    .flex_shrink_0()
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(theme.hover))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_parent_thread_collapsed(collapse_key.clone(), cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        svg()
+                            .path(chevron.path())
+                            .size(px(11.))
+                            .text_color(theme.text_faint),
+                    ),
+            )
+        })
+        .child(render_engine_badge(theme, remote.harness))
+        .child(
+            div()
+                .flex_shrink_0()
+                .font(theme.fonts.mono_font.clone())
+                .font_features(theme.tabular_nums())
+                .text_size(theme.fonts.micro_label())
+                .text_color(theme.text_faint)
+                .child(format!("#{ordinal}")),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .truncate()
+                .line_clamp(1)
+                .child(remote.title.clone()),
+        )
+        .when_some(status, |row, st| match st {
+            TreeStatus::Pending => row.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(theme.fonts.micro_label())
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.signal_pending_ink)
+                    .child("待审批"),
+            ),
+            TreeStatus::Running => row.child(
+                div()
+                    .size(px(6.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(theme.good),
+            ),
+            TreeStatus::Done => row.child(
+                svg()
+                    .path(IconName::CircleCheck.path())
+                    .size(px(13.5))
+                    .flex_shrink_0()
+                    .text_color(theme.good),
+            ),
+            TreeStatus::Error => row.child(
+                svg()
+                    .path(IconName::CircleX.path())
+                    .size(px(13.5))
+                    .flex_shrink_0()
+                    .text_color(theme.bad),
+            ),
+        })
+        .into_any_element();
+
+    wrap_with_tree_guides(
+        theme,
+        node.depth,
+        &node.ancestor_continuations,
+        node.is_last_sibling,
+        node.child_count > 0 && !node.collapsed,
+        row_card,
+    )
+}
+
+fn render_active_remote_pending_row(
+    theme: &GpuiTheme,
+    store: &WorkbenchStore,
+    entry: SidebarRemotePendingEntry,
+    active_idx: usize,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let host_id = entry.host_id.clone();
+    let thread_id = entry.thread_id.clone();
+    let sw_id = entry.shared_workspace_id.clone();
+    let iid = entry.first_interaction_id.clone();
+    let is_selected = store.active_remote_thread.as_ref().is_some_and(|v| {
+        v.host_id == entry.host_id && v.summary.thread_id == entry.thread_id
+    });
+    let tooltip = format!(
+        "{}\n远端主机：{} ({} · {})\n{}",
+        entry.thread_title,
+        entry.host_display_name,
+        entry.peer_status.label(),
+        entry.transport.label(),
+        entry.first_summary
+    );
+
+    div()
+        .id(SharedString::from(format!(
+            "active-remote-pending-row-{active_idx}-{}",
+            entry.thread_id
+        )))
+        .relative()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(4.))
+        .pr(px(7.))
+        .py(px(6.))
+        .my(px(1.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(if is_selected {
+            theme.line_strong
+        } else {
+            theme.panel.opacity(0.0)
+        })
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(2.))
+        .cursor_pointer()
+        .text_size(theme.fonts.caption())
+        .line_height(px(20.))
+        .text_color(if is_selected {
+            theme.text
+        } else {
+            theme.text_muted
+        })
+        .when(is_selected, |row| {
+            row.bg(theme.raised)
+                .shadow(theme.sh_xs.clone())
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(selection_mark(theme))
+        })
+        .when(!is_selected, |row| {
+            row.hover(|s| s.bg(theme.ghost_hover()).text_color(theme.text))
+        })
+        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.open_remote_thread_at_interaction(
+                host_id.clone(),
+                thread_id.clone(),
+                Some(sw_id.clone()),
+                Some(iid.clone()),
+                window,
+                cx,
+            );
+        }))
+        .child(div().w(px(22.)).flex_shrink_0())
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(render_harness_icon(
+                            theme,
+                            SidebarHarnessIcon::from_harness_and_model(entry.harness, None),
+                            16.0,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .line_clamp(1)
+                                .child(entry.thread_title.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(3.))
+                                .child(
+                                    svg()
+                                        .path(IconName::ShieldCheck.path())
+                                        .size(px(14.))
+                                        .text_color(theme.signal_pending_ink),
+                                )
+                                .when(entry.pending_count > 1, |el| {
+                                    el.child(
+                                        div()
+                                            .font(theme.fonts.mono_font.clone())
+                                            .font_features(theme.tabular_nums())
+                                            .text_size(theme.fonts.micro_label())
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.signal_pending_ink)
+                                            .child(entry.pending_count.to_string()),
+                                    )
+                                }),
+                        ),
+                )
+                .child(div().pl(px(23.)).child(render_remote_peer_micro_badge(
+                    theme,
+                    &entry.host_display_name,
+                    entry.peer_status,
+                    entry.transport,
+                ))),
+        )
+        .into_any_element()
 }
 
 /// Renders the lightweight Oryn floating right-click context menu for a sidebar thread row (`M4-07`).
@@ -3775,12 +5896,7 @@ pub fn render_new_thread_harness_menu(
                                     .flex_row()
                                     .items_center()
                                     .gap(px(7.))
-                                    .child(
-                                        svg()
-                                            .path(IconName::Bot.path())
-                                            .size(px(12.5))
-                                            .text_color(theme.text_muted),
-                                    )
+                                    .child(render_engine_badge(theme, harness))
                                     .child(
                                         div()
                                             .text_size(px(theme.typo.ui_sm_size))
@@ -4873,5 +6989,449 @@ mod tests {
                 shared_workspace_id: "sws-1".into(),
             })
         );
+    }
+
+    #[test]
+    fn wo_049_active_section_pins_multiple_parallel_parents_and_isolates_independent_folding() {
+        let mut store = WorkbenchStore::empty_state();
+        store.workspaces = vec![WorkspaceProject::from_local_path(
+            "ws-1",
+            r"D:\WorkSpace\gpui-harness-workbench",
+        )];
+        store.active_workspace_id = "ws-1".into();
+
+        // Parent A: idle root whose child #1 awaits approval -> PendingApproval tier (0).
+        let mut p_a = make_thread("thr-a", None, None);
+        p_a.title = "字阶角色化与布局回归".into();
+        p_a.updated_at_ms = 5_000;
+        let mut a_c1 = make_thread("thr-a-1", Some("thr-a"), Some(DelegationPhase::Accepted));
+        a_c1.title = "字阶写入".into();
+        a_c1.state = ThreadRunState::NeedsAttention;
+        a_c1.updated_at_ms = 5_100;
+        a_c1.pending_interactions.push(PendingInteractionRef {
+            id: "int-a-1".into(),
+            kind: PendingInteractionKind::Approval,
+            summary: "允许写入 theme.rs".into(),
+        });
+        let mut a_c2 = make_thread("thr-a-2", Some("thr-a"), Some(DelegationPhase::Succeeded));
+        a_c2.harness = HarnessKind::Agy;
+        a_c2.state = ThreadRunState::Completed;
+        a_c2.updated_at_ms = 5_050;
+
+        // Parent B: running root + running child -> Running tier (1).
+        let mut p_b = make_thread("thr-b", None, None);
+        p_b.title = "Linux wgpu 毛玻璃适配".into();
+        p_b.harness = HarnessKind::Agy;
+        p_b.state = ThreadRunState::Running {
+            action_summary: "采集帧耗时".into(),
+        };
+        p_b.turn_metrics.elapsed_secs = Some(78);
+        p_b.updated_at_ms = 6_000;
+        let mut b_c1 = make_thread("thr-b-1", Some("thr-b"), Some(DelegationPhase::Accepted));
+        b_c1.harness = HarnessKind::Pi;
+        b_c1.state = ThreadRunState::Running {
+            action_summary: "验证渲染管线".into(),
+        };
+        b_c1.updated_at_ms = 6_100;
+
+        // Parent C: completed with unread changes -> UnreadCompleted tier (2).
+        let mut p_c = make_thread("thr-c", None, None);
+        p_c.title = "SQLite 索引压测".into();
+        p_c.harness = HarnessKind::Pi;
+        p_c.state = ThreadRunState::Completed;
+        p_c.has_unread_changes = true;
+        p_c.updated_at_ms = 7_000;
+
+        // Parent D: idle root with running child (tests staying pinned when collapsed).
+        let mut p_d = make_thread("thr-d", None, None);
+        p_d.updated_at_ms = 4_000;
+        let mut d_c1 = make_thread("thr-d-1", Some("thr-d"), Some(DelegationPhase::Accepted));
+        d_c1.state = ThreadRunState::Running {
+            action_summary: "后台扫描".into(),
+        };
+        d_c1.updated_at_ms = 4_500;
+
+        // Recent threads: idle / completed without unread changes.
+        let mut r1 = make_thread("thr-r1", None, None);
+        r1.state = ThreadRunState::Completed;
+        r1.updated_at_ms = 3_000;
+        let mut r2 = make_thread("thr-r2", None, None);
+        r2.state = ThreadRunState::Idle;
+        r2.updated_at_ms = 2_000;
+
+        store.threads = vec![p_a, a_c1, a_c2, p_b, b_c1, p_c, p_d, d_c1, r1, r2];
+
+        let proj = build_sidebar_sections_projection(&store, &BTreeSet::new());
+        assert_eq!(proj.active_entries.len(), 4);
+        assert_eq!(proj.recent_entries.len(), 2);
+
+        let active_order: Vec<(&str, ActiveSessionBadge, usize)> = proj
+            .active_entries
+            .iter()
+            .map(|entry| match entry {
+                SidebarActiveEntry::Local(l) => (
+                    l.family.root.thread.id.as_str(),
+                    entry.activity(),
+                    l.family.descendants.len(),
+                ),
+                _ => panic!("expected local active entry"),
+            })
+            .collect();
+        assert_eq!(
+            active_order,
+            vec![
+                ("thr-a", ActiveSessionBadge::PendingApproval, 2),
+                ("thr-b", ActiveSessionBadge::Running, 1),
+                ("thr-d", ActiveSessionBadge::Running, 1),
+                ("thr-c", ActiveSessionBadge::UnreadCompleted, 0),
+            ]
+        );
+        let recent_order: Vec<&str> = proj
+            .recent_entries
+            .iter()
+            .map(|r| r.family.root.thread.id.as_str())
+            .collect();
+        assert_eq!(recent_order, vec!["thr-r1", "thr-r2"]);
+
+        // Independently collapse Parent A and Parent D while keeping Parent B expanded:
+        // both collapsed parents MUST remain pinned in「进行中」with accurate urgency.
+        let mut collapsed = BTreeSet::new();
+        collapsed.insert("thr-a".to_string());
+        collapsed.insert("thr-d".to_string());
+        let proj_collapsed = build_sidebar_sections_projection(&store, &collapsed);
+        let collapsed_order: Vec<(&str, ActiveSessionBadge, usize, bool)> = proj_collapsed
+            .active_entries
+            .iter()
+            .map(|entry| match entry {
+                SidebarActiveEntry::Local(l) => (
+                    l.family.root.thread.id.as_str(),
+                    entry.activity(),
+                    l.family.descendants.len(),
+                    l.family.root.collapsed,
+                ),
+                _ => panic!("expected local active entry"),
+            })
+            .collect();
+        assert_eq!(
+            collapsed_order,
+            vec![
+                ("thr-a", ActiveSessionBadge::PendingApproval, 0, true),
+                ("thr-b", ActiveSessionBadge::Running, 1, false),
+                ("thr-d", ActiveSessionBadge::Running, 0, true),
+                ("thr-c", ActiveSessionBadge::UnreadCompleted, 0, false),
+            ]
+        );
+
+        // Compact tabular elapsed formatter matches v7.2 format and never fabricates values.
+        assert_eq!(format_compact_elapsed(&TurnMetrics::empty()), None);
+        assert_eq!(
+            format_compact_elapsed(&TurnMetrics {
+                elapsed_secs: Some(8),
+                ..TurnMetrics::empty()
+            }),
+            Some("08s".to_string())
+        );
+        assert_eq!(
+            format_compact_elapsed(&TurnMetrics {
+                elapsed_secs: Some(78),
+                ..TurnMetrics::empty()
+            }),
+            Some("1m18s".to_string())
+        );
+    }
+
+    #[test]
+    fn wo_049_remote_peer_active_sessions_merge_into_active_section_with_zero_duplication() {
+        use workbench_core::model::RemoteHostSidebarState;
+        use workbench_core::peer::{PairedPeerRecord, RemotePendingInteraction};
+
+        let mut store = WorkbenchStore::empty_state();
+        store.workspaces = vec![WorkspaceProject::from_local_path(
+            "ws-1",
+            r"D:\WorkSpace\gpui-harness-workbench",
+        )];
+        store.paired_peers = vec![
+            PairedPeerRecord {
+                host_id: "ubuntu-lab".into(),
+                display_name: "Ubuntu-Lab".into(),
+                cert_sha256: "a".repeat(64),
+                endpoints: vec!["100.64.0.12:7443".into()],
+                relay_url: None,
+                paired_at_ms: 1000,
+                revoked: false,
+                updated_at_ms: 1000,
+            },
+            PairedPeerRecord {
+                host_id: "revoked-box".into(),
+                display_name: "Revoked-Box".into(),
+                cert_sha256: "b".repeat(64),
+                endpoints: vec!["100.64.0.99:7443".into()],
+                relay_url: None,
+                paired_at_ms: 1000,
+                revoked: true,
+                updated_at_ms: 1000,
+            },
+        ];
+
+        let remote_root = RemoteThreadSummary {
+            host_id: "ubuntu-lab".into(),
+            shared_workspace_id: "sws-bench".into(),
+            thread_id: "r-lab-root".into(),
+            title: "打包与 Vulkan 实测".into(),
+            harness: HarnessKind::Pi,
+            state: ThreadRunState::Running {
+                action_summary: "采集 Vulkan 帧时间".into(),
+            },
+            updated_label: "刚刚".into(),
+            updated_at_ms: 8_000,
+            total_transcript_items: 12,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            pending_interaction_count: 0,
+        };
+        let remote_child = RemoteThreadSummary {
+            thread_id: "r-lab-child".into(),
+            title: "帧耗时采样分析".into(),
+            harness: HarnessKind::Agy,
+            parent_thread_id: Some("r-lab-root".into()),
+            delegation_phase: Some(DelegationPhase::Accepted),
+            updated_at_ms: 8_100,
+            ..remote_root.clone()
+        };
+        let remote_idle = RemoteThreadSummary {
+            thread_id: "r-lab-old".into(),
+            title: "历史构建归档".into(),
+            state: ThreadRunState::Completed,
+            updated_at_ms: 1_000,
+            ..remote_root.clone()
+        };
+        let remote_pending_unloaded = RemotePendingInteraction {
+            host_id: "ubuntu-lab".into(),
+            shared_workspace_id: "sws-bench".into(),
+            thread_id: "r-lab-pending".into(),
+            thread_title: "审批远端脚本执行".into(),
+            harness: HarnessKind::Codex,
+            interaction_id: "rint-1".into(),
+            kind: PendingInteractionKind::Approval,
+            summary: "运行 build-linux.sh".into(),
+            updated_at_ms: 9_000,
+        };
+
+        store.remote_host_states.insert(
+            "ubuntu-lab".into(),
+            RemoteHostSidebarState {
+                status: PeerConnectionStatus::Online,
+                active_transport: Some(PeerTransportKind::TailscaleDirect),
+                threads: vec![remote_root, remote_child, remote_idle],
+                pending_interactions: vec![remote_pending_unloaded],
+                ..Default::default()
+            },
+        );
+        // Revoked host threads must never leak into「进行中」.
+        store.remote_host_states.insert(
+            "revoked-box".into(),
+            RemoteHostSidebarState {
+                status: PeerConnectionStatus::Revoked,
+                threads: vec![RemoteThreadSummary {
+                    host_id: "revoked-box".into(),
+                    shared_workspace_id: "sws-x".into(),
+                    thread_id: "r-revoked".into(),
+                    title: "已吊销会话".into(),
+                    harness: HarnessKind::Codex,
+                    state: ThreadRunState::Running {
+                        action_summary: "x".into(),
+                    },
+                    updated_label: "刚刚".into(),
+                    updated_at_ms: 10_000,
+                    total_transcript_items: 1,
+                    parent_thread_id: None,
+                    delegation_request_id: None,
+                    delegation_phase: None,
+                    pending_interaction_count: 1,
+                }],
+                ..Default::default()
+            },
+        );
+
+        let proj = build_sidebar_sections_projection(&store, &BTreeSet::new());
+        assert_eq!(proj.active_entries.len(), 2);
+
+        // 1st entry: PendingApproval remote interaction (tier 0)
+        match &proj.active_entries[0] {
+            SidebarActiveEntry::RemotePending(p) => {
+                assert_eq!(p.host_id, "ubuntu-lab");
+                assert_eq!(p.thread_id, "r-lab-pending");
+                assert_eq!(p.harness, HarnessKind::Codex);
+                assert_eq!(p.peer_status, PeerConnectionStatus::Online);
+            }
+            other => panic!("expected RemotePending first, got {other:?}"),
+        }
+
+        // 2nd entry: Running remote parent family with nested child (tier 1)
+        match &proj.active_entries[1] {
+            SidebarActiveEntry::Remote(r) => {
+                assert_eq!(r.host_id, "ubuntu-lab");
+                assert_eq!(r.host_display_name, "Ubuntu-Lab");
+                assert_eq!(r.peer_status, PeerConnectionStatus::Online);
+                assert_eq!(r.root.remote.thread_id, "r-lab-root");
+                assert_eq!(r.descendants.len(), 1);
+                assert_eq!(r.descendants[0].remote.thread_id, "r-lab-child");
+                assert_eq!(r.descendants[0].sibling_ordinal, 1);
+            }
+            other => panic!("expected Remote family second, got {other:?}"),
+        }
+
+        // Promoted set prevents duplicate rendering inside expanded remote host group, while idle
+        // remote threads stay in the host group below.
+        assert!(proj
+            .promoted_remote_keys
+            .contains(&("ubuntu-lab".to_string(), "r-lab-root".to_string())));
+        assert!(proj
+            .promoted_remote_keys
+            .contains(&("ubuntu-lab".to_string(), "r-lab-child".to_string())));
+        assert!(proj
+            .promoted_remote_keys
+            .contains(&("ubuntu-lab".to_string(), "r-lab-pending".to_string())));
+        assert!(!proj
+            .promoted_remote_keys
+            .contains(&("ubuntu-lab".to_string(), "r-lab-old".to_string())));
+        assert!(!proj
+            .promoted_remote_keys
+            .contains(&("revoked-box".to_string(), "r-revoked".to_string())));
+
+        // Collapsing the remote parent keeps both root & hidden child in `promoted_remote_keys`.
+        let mut collapsed = BTreeSet::new();
+        collapsed.insert(remote_parent_collapse_key("ubuntu-lab", "r-lab-root"));
+        let proj_collapsed = build_sidebar_sections_projection(&store, &collapsed);
+        assert!(proj_collapsed
+            .promoted_remote_keys
+            .contains(&("ubuntu-lab".to_string(), "r-lab-child".to_string())));
+        match &proj_collapsed.active_entries[1] {
+            SidebarActiveEntry::Remote(r) => {
+                assert!(r.root.collapsed);
+                assert!(r.descendants.is_empty());
+                assert_eq!(r.root.descendant_count, 1);
+            }
+            other => panic!("expected collapsed Remote family, got {other:?}"),
+        }
+
+        // Micro-badge & footer formatting reflect real peer status cleanly.
+        assert_eq!(
+            format_remote_peer_micro_label(
+                "Ubuntu-Lab",
+                PeerConnectionStatus::Online,
+                PeerTransportKind::TailscaleDirect
+            ),
+            "Ubuntu-Lab · 在线"
+        );
+        assert_eq!(
+            format_remote_peer_micro_label(
+                "Ubuntu-Lab",
+                PeerConnectionStatus::Online,
+                PeerTransportKind::Relay
+            ),
+            "Ubuntu-Lab · Relay"
+        );
+        assert_eq!(
+            format_remote_peer_micro_label(
+                "Ubuntu-Lab",
+                PeerConnectionStatus::Offline,
+                PeerTransportKind::Direct
+            ),
+            "Ubuntu-Lab · 离线"
+        );
+        assert_eq!(
+            format_sidebar_footer_status(&store, true),
+            "本机 · Ubuntu-Lab 在线"
+        );
+        assert_eq!(format_sidebar_footer_status(&store, false), "本机 · 离线");
+        store.remote_host_states.clear();
+        assert_eq!(
+            format_sidebar_footer_status(&store, true),
+            "本机 · 已连接"
+        );
+    }
+
+    #[test]
+    fn wo_049_harness_icons_cover_all_four_engines_in_dark_and_light_and_satisfy_wo_003() {
+        assert_eq!(
+            SidebarHarnessIcon::from_harness_and_model(HarnessKind::Codex, None),
+            SidebarHarnessIcon::Codex
+        );
+        assert_eq!(
+            SidebarHarnessIcon::from_harness_and_model(HarnessKind::Agy, Some("gemini-3.1-pro")),
+            SidebarHarnessIcon::AgyGemini
+        );
+        assert_eq!(
+            SidebarHarnessIcon::from_harness_and_model(HarnessKind::Pi, Some("claude-sonnet-4")),
+            SidebarHarnessIcon::Claude
+        );
+        assert_eq!(
+            SidebarHarnessIcon::from_harness_and_model(
+                HarnessKind::Pi,
+                Some("anthropic/Claude-Opus")
+            ),
+            SidebarHarnessIcon::Claude
+        );
+        assert_eq!(
+            SidebarHarnessIcon::from_harness_and_model(HarnessKind::Pi, Some("gpt-5.3")),
+            SidebarHarnessIcon::Pi
+        );
+        assert_eq!(
+            SidebarHarnessIcon::from_harness_and_model(HarnessKind::Pi, None),
+            SidebarHarnessIcon::Pi
+        );
+
+        let all = [
+            SidebarHarnessIcon::Codex,
+            SidebarHarnessIcon::AgyGemini,
+            SidebarHarnessIcon::Claude,
+            SidebarHarnessIcon::Pi,
+        ];
+        for icon in all {
+            assert!(!icon.label().is_empty());
+            let markup = std::str::from_utf8(icon.svg_bytes()).expect("valid utf8 svg");
+            assert!(markup.starts_with("<svg "));
+            assert!(markup.contains("viewBox=\"0 0 24 24\""));
+            assert!(markup.ends_with("</svg>"));
+            // Dark and light polarity colors must differ for balanced contrast.
+            assert_ne!(icon.color(ThemeMode::Dark), icon.color(ThemeMode::Light));
+        }
+
+        // All four icons must have distinct accent hues within each polarity.
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            for i in 0..all.len() {
+                for j in (i + 1)..all.len() {
+                    assert_ne!(
+                        all[i].color(mode),
+                        all[j].color(mode),
+                        "{:?} and {:?} must have distinct colors in {:?}",
+                        all[i],
+                        all[j],
+                        mode
+                    );
+                }
+            }
+        }
+
+        // Verify WO-049 production code preserves wo_003 semantic font rules.
+        let src = include_str!("mod.rs");
+        let (prod_src, _) = src
+            .split_once("\nmod tests {")
+            .expect("sidebar/mod.rs must contain top-level `mod tests {`");
+        assert!(prod_src.contains("build_sidebar_sections_projection"));
+        assert!(prod_src.contains("进行中"));
+        assert!(prod_src.contains("最近"));
+        assert!(prod_src.contains("HARNESS_SVG_CODEX"));
+        assert!(prod_src.contains("HARNESS_SVG_AGY"));
+        assert!(prod_src.contains("HARNESS_SVG_CLAUDE"));
+        assert!(prod_src.contains("HARNESS_SVG_PI"));
+        for forbidden in [".text_xs(", ".text_sm(", ".text_2xs(", ".text_3xs(", ".small()", ".xsmall()"] {
+            assert!(
+                !prod_src.contains(forbidden),
+                "sidebar/mod.rs production code must not use {forbidden}"
+            );
+        }
     }
 }
