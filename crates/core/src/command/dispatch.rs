@@ -7,6 +7,27 @@ use crate::harness::agy::AgyModeEntry;
 /// `supports_image_prompt`) for new-session drafts before any live agy thread exists.
 const AGY_CATALOG_PROBE_KEY: &str = "__agy-catalog-probe__";
 
+/// Sends a background worker result without ever deadlocking on shutdown when the bounded
+/// `async_result_tx` channel is full (`WO-006`).
+fn send_async_result_cancellable(
+    tx: &Sender<WorkerAsyncResult>,
+    cancel: &AtomicBool,
+    mut msg: WorkerAsyncResult,
+) -> bool {
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        match tx.send_timeout(msg, Duration::from_millis(50)) {
+            Ok(()) => return true,
+            Err(flume::SendTimeoutError::Timeout(returned)) => {
+                msg = returned;
+            }
+            Err(flume::SendTimeoutError::Disconnected(_)) => return false,
+        }
+    }
+}
+
 impl CoreWorker {
     pub(super) fn enqueue_and_dispatch_prompt(
         &mut self,
@@ -2020,22 +2041,29 @@ impl CoreWorker {
             UiCommand::ScanLocalSessions { roots } => {
                 match self.db.list_imported_native_session_map() {
                     Ok(existing_map) => {
-                        self.prune_finished_dispatch_workers();
+                        self.local_session_workers.retain(|h| !h.is_finished());
                         let result_tx = self.async_result_tx.clone();
+                        let cancel = self.local_session_cancel.clone();
                         let spawn_res = thread::Builder::new()
                             .name("local-session-scan".to_string())
                             .spawn(move || {
+                                if cancel.load(Ordering::Acquire) {
+                                    return;
+                                }
                                 let summary = crate::harness::local_sessions::scan_local_sessions(
                                     roots.as_ref(),
                                     &existing_map,
                                     now,
                                 );
-                                let _ = result_tx
-                                    .send(WorkerAsyncResult::LocalSessionsScanned(summary));
+                                let _ = send_async_result_cancellable(
+                                    &result_tx,
+                                    &cancel,
+                                    WorkerAsyncResult::LocalSessionsScanned(summary),
+                                );
                             });
                         match spawn_res {
                             Ok(handle) => {
-                                self.codex_dispatch_workers.push(handle);
+                                self.local_session_workers.push(handle);
                                 Ok(None)
                             }
                             Err(err) => Err(format!("启动本地会话扫描线程失败：{err}")),
@@ -2059,15 +2087,19 @@ impl CoreWorker {
                         });
                     }
                 };
-                self.prune_finished_dispatch_workers();
+                self.local_session_workers.retain(|h| !h.is_finished());
                 self.next_local_import_batch_id = self.next_local_import_batch_id.saturating_add(1);
                 let batch_id = self.next_local_import_batch_id;
                 let total_items = items.len();
                 let result_tx = self.async_result_tx.clone();
+                let cancel = self.local_session_cancel.clone();
                 let spawn_res = thread::Builder::new()
                     .name("local-session-import-parse".to_string())
                     .spawn(move || {
                         for item in items {
+                            if cancel.load(Ordering::Acquire) {
+                                break;
+                            }
                             let key = (item.harness, item.external_session_id.trim().to_string());
                             let item_result =
                                 if !key.1.is_empty() && existing_map.contains_key(&key) {
@@ -2086,13 +2118,14 @@ impl CoreWorker {
                                         )),
                                     }
                                 };
-                            if result_tx
-                                .send(WorkerAsyncResult::LocalSessionImportItemReady {
+                            if !send_async_result_cancellable(
+                                &result_tx,
+                                &cancel,
+                                WorkerAsyncResult::LocalSessionImportItemReady {
                                     batch_id,
                                     item_result,
-                                })
-                                .is_err()
-                            {
+                                },
+                            ) {
                                 break;
                             }
                         }
@@ -2106,7 +2139,7 @@ impl CoreWorker {
                                 outcome: crate::model::LocalSessionImportOutcome::default(),
                             },
                         );
-                        self.codex_dispatch_workers.push(handle);
+                        self.local_session_workers.push(handle);
                         Ok(None)
                     }
                     Err(err) => Err(format!("启动本地会话导入解析线程失败：{err}")),

@@ -1381,6 +1381,10 @@ struct CoreWorker {
     next_local_import_batch_id: u64,
     /// In-flight per-item streaming local-session import batches (`WO-006`).
     active_local_imports: HashMap<u64, LocalImportBatchState>,
+    /// Cooperative cancellation flag set before joining local-session scan/import threads (`WO-006`).
+    local_session_cancel: Arc<AtomicBool>,
+    /// Dedicated background worker handles for local-session scan/import (decoupled from Codex).
+    local_session_workers: Vec<JoinHandle<()>>,
 }
 
 #[derive(Debug, Clone)]

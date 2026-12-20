@@ -3076,6 +3076,48 @@ not-json-line
     }
 
     #[test]
+    fn wo_006_r006_shutdown_during_large_batch_import_never_deadlocks() {
+        let tmp = TempTestDir::new("shutdown_no_deadlock");
+        let db_path = tmp.path.join("workbench.db");
+        let runtime = CoreRuntime::spawn_file(
+            db_path,
+            CoreRuntimeConfig {
+                enable_control_pipe: false,
+                ..CoreRuntimeConfig::default()
+            },
+        );
+
+        // Submit 200 items (> 128 bounded async_result_tx capacity) and immediately request shutdown
+        // so the background parser hits a full channel after CoreWorker stops draining it.
+        let items: Vec<LocalSessionImportItem> = (0..200)
+            .map(|i| LocalSessionImportItem {
+                harness: HarnessKind::Codex,
+                external_session_id: format!("batch-sid-{i}"),
+                title: format!("Batch {i}"),
+                workspace_path: "/work/batch".to_string(),
+                updated_at_ms: 1_790_000_000_000 + i as i64,
+                source_path: None,
+                model_id: None,
+                thinking_level: None,
+            })
+            .collect();
+
+        runtime
+            .try_send(UiCommand::ImportLocalSessions { items, roots: None })
+            .unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            runtime.shutdown();
+            let _ = done_tx.send(());
+        });
+
+        done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("CoreRuntime::shutdown must complete promptly without deadlocking when >128 import items are in flight");
+    }
+
+    #[test]
     fn wo_006_read_only_scan_real_local_directories_smoke() {
         let now_ms = crate::store::unix_epoch_ms();
         let summary = scan_local_sessions(None, &BTreeMap::new(), now_ms);

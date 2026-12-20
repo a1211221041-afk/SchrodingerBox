@@ -567,6 +567,7 @@ impl CoreWorker {
                 batch_id,
                 item_result,
             } => {
+                self.local_session_workers.retain(|h| !h.is_finished());
                 let Some(batch) = self.active_local_imports.get_mut(&batch_id) else {
                     return;
                 };
@@ -608,6 +609,14 @@ impl CoreWorker {
                     self.emit(CoreEvent::LocalSessionsImported(finished.outcome));
                 }
             }
+        }
+    }
+
+    pub(super) fn shutdown_local_session_workers(&mut self) {
+        self.local_session_cancel.store(true, Ordering::Release);
+        self.active_local_imports.clear();
+        for handle in std::mem::take(&mut self.local_session_workers) {
+            let _ = handle.join();
         }
     }
 }
@@ -795,6 +804,8 @@ pub(super) fn run_worker_loop(
         peer_disable_direct_for_test,
         next_local_import_batch_id: 0,
         active_local_imports: HashMap::new(),
+        local_session_cancel: Arc::new(AtomicBool::new(false)),
+        local_session_workers: Vec::new(),
     };
 
     if let Some(listen_addr) = peer_listen_addr {
@@ -964,6 +975,7 @@ pub(super) fn run_worker_loop(
                 worker.close_active_remote_thread_view();
                 worker.stop_relay_registration();
                 worker.stop_peer_server();
+                worker.shutdown_local_session_workers();
                 worker.shutdown_codex();
                 worker.shutdown_all_pi();
                 worker.shutdown_all_agy();

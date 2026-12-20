@@ -1601,6 +1601,8 @@ fn m4_03_stale_generation_cancelled_turn_and_r018_resend_race_guards() {
         peer_disable_direct_for_test: false,
         next_local_import_batch_id: 0,
         active_local_imports: HashMap::new(),
+        local_session_cancel: Arc::new(AtomicBool::new(false)),
+        local_session_workers: Vec::new(),
     };
 
     worker.handle_codex_event(CodexEvent::DynamicToolCallRequested(Box::new(
