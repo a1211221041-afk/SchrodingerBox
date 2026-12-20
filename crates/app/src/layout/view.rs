@@ -1608,6 +1608,7 @@ impl WorkbenchShell {
                                     svg()
                                         .path(IconName::Folder.path())
                                         .size(px(14.))
+                                        .text_color(theme.text_muted)
                                         .flex_shrink_0(),
                                 )
                             })
@@ -1855,6 +1856,7 @@ fn context_strip(
                     svg()
                         .path(IconName::Terminal.path())
                         .size(px(13.))
+                        .text_color(theme.text_muted)
                         .flex_shrink_0(),
                 )
                 .when(!compact, |el| {
@@ -1897,6 +1899,7 @@ fn context_strip(
                     svg()
                         .path(IconName::Folder.path())
                         .size(px(13.))
+                        .text_color(theme.text_muted)
                         .flex_shrink_0(),
                 )
                 .when(!compact, |el| {
@@ -1978,6 +1981,7 @@ fn context_strip(
                                     svg()
                                         .path(IconName::Server.path())
                                         .size(px(13.))
+                                        .text_color(theme.signal_running_ink)
                                         .flex_shrink_0(),
                                 )
                                 .child(div().min_w(px(0.)).truncate().child(format!(
@@ -2544,7 +2548,8 @@ impl WorkbenchShell {
                                     .child(
                                         svg()
                                             .path(IconName::RotateCcw.path())
-                                            .size(px(14.)),
+                                            .size(px(14.))
+                                            .text_color(theme.text_muted),
                                     ),
                             )
                             .child(
@@ -2566,7 +2571,12 @@ impl WorkbenchShell {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.close_runtime_monitor(cx);
                                     }))
-                                    .child(svg().path(IconName::X.path()).size(px(15.))),
+                                    .child(
+                                        svg()
+                                            .path(IconName::X.path())
+                                            .size(px(15.))
+                                            .text_color(theme.text_muted),
+                                    ),
                             ),
                     )
                     // Scrollable body

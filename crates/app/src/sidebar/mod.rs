@@ -2254,7 +2254,12 @@ pub fn render_sidebar(
                 .text_color(theme.text_muted)
                 .hover(|s| s.bg(theme.ghost_hover()).text_color(theme.text))
                 .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
-                .child(svg().path(icon.path()).size(px(15.))),
+                .child(
+                    svg()
+                        .path(icon.path())
+                        .size(px(15.))
+                        .text_color(theme.text_muted),
+                ),
             &focus.handle(id, cx),
             theme,
         )
@@ -2325,6 +2330,7 @@ pub fn render_sidebar(
                                     svg()
                                         .path(IconName::Plus.path())
                                         .size(px(14.))
+                                        .text_color(theme.text)
                                         .flex_shrink_0(),
                                 )
                                 .child(
@@ -2359,7 +2365,8 @@ pub fn render_sidebar(
                                 .child(
                                     svg()
                                         .path(IconName::ChevronDown.path())
-                                        .size(px(12.)),
+                                        .size(px(12.))
+                                        .text_color(theme.text_muted),
                                 ),
                             &focus.handle("btn-new-thread-picker", cx),
                             theme,
@@ -2399,7 +2406,16 @@ pub fn render_sidebar(
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.toggle_sidebar_filter(window, cx)
                         }))
-                        .child(svg().path(IconName::Search.path()).size(px(14.))),
+                        .child(
+                            svg()
+                                .path(IconName::Search.path())
+                                .size(px(14.))
+                                .text_color(if filter_active {
+                                    theme.brand
+                                } else {
+                                    theme.text_muted
+                                }),
+                        ),
                     &focus.handle("btn-sidebar-search", cx),
                     theme,
                 )),
@@ -2948,7 +2964,10 @@ fn render_threads_body(
                                     }))
                                     .when(is_ws_collapsed, |el| {
                                         el.child(
-                                            svg().path(IconName::ChevronRight.path()).size(px(10.)),
+                                            svg()
+                                                .path(IconName::ChevronRight.path())
+                                                .size(px(10.))
+                                                .text_color(theme.text_muted),
                                         )
                                     })
                                     .child("0"),
