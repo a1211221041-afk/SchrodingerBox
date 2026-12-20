@@ -9,6 +9,7 @@ mod events;
 mod files;
 pub mod import_sessions;
 mod navigation;
+pub(crate) use navigation::PendingLibraryAssetJump;
 #[cfg(test)]
 pub(crate) use navigation::{LibraryAssetJumpPlan, resolve_library_asset_jump_plan};
 mod palette;
@@ -890,7 +891,7 @@ pub struct WorkbenchShell {
     prompt_rail_scroll: ScrollHandle,
     hovered_prompt_anchor_index: Option<usize>,
     pending_prompt_anchor_jump: Option<(String, String, i64)>,
-    pending_library_asset_jump: Option<(String, String)>,
+    pending_library_asset_jump: Option<PendingLibraryAssetJump>,
     anchor_jump_highlight: Option<(String, String)>,
     anchor_jump_highlight_task: Option<Task<()>>,
     last_core_error: Option<String>,

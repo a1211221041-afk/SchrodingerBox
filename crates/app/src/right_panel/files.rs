@@ -478,24 +478,39 @@ pub struct AssetSourceLocation {
     pub source_host_id: Option<String>,
     pub source_shared_workspace_id: Option<String>,
     pub source_thread_title: Option<String>,
-    pub target_item_id: String,
+    /// Specific reply/item ID when resolved from transcript history; `None` when only
+    /// thread-level provenance is known (e.g. `turn_changes` snapshot with no resident
+    /// matching transcript item).
+    pub target_item_id: Option<String>,
     pub target_item_seq: Option<i64>,
 }
 
 impl AssetSourceLocation {
     pub fn is_valid(&self) -> bool {
-        !self.source_thread_id.trim().is_empty() && !self.target_item_id.trim().is_empty()
+        !self.source_thread_id.trim().is_empty()
+    }
+
+    pub fn has_item_anchor(&self) -> bool {
+        self.target_item_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
     }
 
     pub fn tooltip_text(&self) -> String {
+        let base = if self.has_item_anchor() {
+            "跳转到对应会话与最新回复"
+        } else {
+            "跳转到对应会话"
+        };
         match self
             .source_thread_title
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(title) => format!("跳转到对应会话与最新回复 · {title}"),
-            None => "跳转到对应会话与最新回复".to_string(),
+            Some(title) => format!("{base} · {title}"),
+            None => base.to_string(),
         }
     }
 }
@@ -1414,6 +1429,40 @@ pub fn resolve_turn_reply_anchor_index(transcript: &[TranscriptItem], item_idx: 
     latest_reply_idx.unwrap_or(item_idx)
 }
 
+/// Provenance tier used to pick the most authoritative latest source anchor (`WO-030`).
+/// Higher-tier provenance always supersedes lower-tier provenance; within the same tier,
+/// later chronological occurrences supersede earlier ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AssetSourcePriority {
+    /// Thread-only provenance (e.g. `turn_changes` snapshot with no matching transcript item).
+    ThreadOnly = 0,
+    /// Explicit read/reference mention (user `@mention`, `ReadResult`, read tool, assistant code mention).
+    ReferencedMention = 1,
+    /// Assistant message text or command output mentioning a media/HTML path (no direct write tool).
+    TextOrCommandMention = 2,
+    /// Confirmed file write/edit tool (`ToolPayload::Diff` or succeeded `ToolCategory::Edit` tool).
+    DirectWriteTool = 3,
+}
+
+/// Extracts file path candidates from a tool call's `summary` and `detail`, also recognizing
+/// plain path summaries without backticks (e.g. `"src/app.rs"` or `"reports/latest.html"`).
+fn extract_tool_file_paths(summary: &str, detail: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let trimmed_summary = summary.trim().trim_matches(['"', '\'', '`']);
+    if !trimmed_summary.contains(' ') && looks_like_file_path(trimmed_summary) {
+        out.push(trimmed_summary.to_string());
+    }
+    for cand in extract_explicit_file_paths(summary)
+        .into_iter()
+        .chain(extract_explicit_file_paths(detail))
+    {
+        if !out.iter().any(|existing| existing == &cand) {
+            out.push(cand);
+        }
+    }
+    out
+}
+
 /// Automatically aggregates all produced and referenced file assets in the current session.
 pub fn collect_session_assets(
     store: &workbench_core::model::WorkbenchStore,
@@ -1429,8 +1478,8 @@ pub fn collect_session_assets(
     });
     let mut order: Vec<String> = Vec::new();
     let mut map: BTreeMap<String, SessionAsset> = BTreeMap::new();
-    let mut latest_produced_sources: BTreeMap<String, AssetSourceLocation> = BTreeMap::new();
-    let mut latest_any_sources: BTreeMap<String, AssetSourceLocation> = BTreeMap::new();
+    let mut best_sources: BTreeMap<String, (AssetSourcePriority, AssetSourceLocation)> =
+        BTreeMap::new();
 
     let mut upsert = |raw_path: &str,
                       origin: AssetOrigin,
@@ -1438,18 +1487,21 @@ pub fn collect_session_assets(
                       excerpt: Option<String>,
                       diff_stats: Option<(usize, usize)>,
                       image_attachment: Option<ImageAttachment>,
-                      source: Option<AssetSourceLocation>| {
+                      source: Option<(AssetSourcePriority, AssetSourceLocation)>| {
         let Some((key, display_path, resolved_path)) =
             normalize_asset_path_and_resolve(raw_path, workspace_root, is_remote)
         else {
             return;
         };
-        let is_produced = origin != AssetOrigin::Referenced;
-        if let Some(src) = source.filter(AssetSourceLocation::is_valid) {
-            if is_produced {
-                latest_produced_sources.insert(key.clone(), src.clone());
+        if let Some((priority, src)) = source
+            && src.is_valid()
+        {
+            match best_sources.get(&key) {
+                Some((existing_prio, _)) if *existing_prio > priority => {}
+                _ => {
+                    best_sources.insert(key.clone(), (priority, src));
+                }
             }
-            latest_any_sources.insert(key.clone(), src);
         }
         let name = Path::new(&display_path)
             .file_name()
@@ -1511,35 +1563,18 @@ pub fn collect_session_assets(
                     .filter(|t| !t.trim().is_empty())
             });
 
-        let make_source_for_idx = |item_idx: usize| -> Option<AssetSourceLocation> {
-            let target_idx = resolve_turn_reply_anchor_index(&thread.transcript, item_idx);
-            let target_item = thread.transcript.get(target_idx)?;
-            let target_item_id = target_item.id().to_string();
-            let target_item_seq = if !is_remote {
-                store
-                    .active_thread_item_seqs
-                    .get(&target_item_id)
-                    .copied()
-                    .or_else(|| {
-                        thread
-                            .earliest_loaded_seq
-                            .map(|base| base.saturating_add(target_idx as i64))
-                    })
-                    .or_else(|| (!store.persistence_backed).then_some((target_idx as i64) + 1))
-            } else {
-                None
-            };
-            Some(AssetSourceLocation {
-                source_thread_id: source_thread_id.clone(),
-                source_host_id: source_host_id.clone(),
-                source_shared_workspace_id: source_shared_workspace_id.clone(),
-                source_thread_title: source_thread_title.clone(),
-                target_item_id,
-                target_item_seq,
-            })
+        let thread_only_source = AssetSourceLocation {
+            source_thread_id: source_thread_id.clone(),
+            source_host_id: source_host_id.clone(),
+            source_shared_workspace_id: source_shared_workspace_id.clone(),
+            source_thread_title: source_thread_title.clone(),
+            target_item_id: None,
+            target_item_seq: None,
         };
 
         // 1. Confirmed turn/diff file changes (highest-signal produced files).
+        //    Attach honest thread-level provenance first; step 2 upgrades to exact item/seq
+        //    whenever a matching transcript entry exists.
         for file in thread.confirmed_file_changes() {
             upsert(
                 &file.path,
@@ -1548,163 +1583,217 @@ pub fn collect_session_assets(
                 excerpt_from_diff_file(&file),
                 Some((file.additions, file.deletions)),
                 None,
-                None,
+                Some((AssetSourcePriority::ThreadOnly, thread_only_source.clone())),
             );
         }
 
-        // 2. Chronological transcript scan (tool calls, user @ mentions, images, assistant outputs).
-        for (item_idx, item) in thread.transcript.iter().enumerate() {
-            let item_source = make_source_for_idx(item_idx);
-            match item {
-                TranscriptItem::UserMessage {
-                    content, images, ..
-                } => {
-                    for mention in extract_at_file_mentions(content) {
-                        upsert(
-                            &mention,
-                            AssetOrigin::Referenced,
-                            true,
-                            None,
-                            None,
-                            None,
-                            item_source.clone(),
-                        );
-                    }
-                    for att in images {
-                        let rel = format!("attachments/{}", att.display_name());
-                        upsert(
-                            &rel,
-                            AssetOrigin::Referenced,
-                            true,
-                            None,
-                            None,
-                            Some(att.clone()),
-                            item_source.clone(),
-                        );
-                    }
-                }
-                TranscriptItem::ToolCall(rec) => match &rec.payload {
-                    ToolPayload::Diff { files } if rec.status.is_succeeded() => {
-                        for file in files {
-                            if file.confirmed {
-                                upsert(
-                                    &file.path,
-                                    diff_file_origin(file),
-                                    false,
-                                    excerpt_from_diff_file(file),
-                                    Some((file.additions, file.deletions)),
-                                    None,
-                                    item_source.clone(),
-                                );
-                            }
-                        }
-                    }
-                    ToolPayload::ReadResult { path, preview, .. } => {
-                        let excerpt = (!preview.trim().is_empty()).then(|| preview.clone());
-                        upsert(
-                            path,
-                            AssetOrigin::Referenced,
-                            true,
-                            excerpt,
-                            None,
-                            None,
-                            item_source.clone(),
-                        );
-                    }
-                    ToolPayload::Text { detail } => {
-                        let is_edit =
-                            rec.category == ToolCategory::Edit && rec.status.is_succeeded();
-                        let is_read = rec.category == ToolCategory::Read;
-                        if let Some(art_path) = extract_markdown_artifact_path(rec) {
-                            let orig = if is_edit {
-                                AssetOrigin::Generated
-                            } else {
-                                AssetOrigin::Referenced
-                            };
+        let make_source_for_slice =
+            |items: &[TranscriptItem],
+             item_idx: usize,
+             is_resident_page: bool|
+             -> Option<AssetSourceLocation> {
+                let target_idx = resolve_turn_reply_anchor_index(items, item_idx);
+                let target_item = items.get(target_idx)?;
+                let target_item_id = target_item.id().to_string();
+                let target_item_seq = if is_resident_page && !is_remote {
+                    store
+                        .active_thread_item_seqs
+                        .get(&target_item_id)
+                        .copied()
+                        .or_else(|| {
+                            thread
+                                .earliest_loaded_seq
+                                .map(|base| base.saturating_add(target_idx as i64))
+                        })
+                        .or_else(|| (!store.persistence_backed).then_some((target_idx as i64) + 1))
+                } else {
+                    None
+                };
+                Some(AssetSourceLocation {
+                    source_thread_id: source_thread_id.clone(),
+                    source_host_id: source_host_id.clone(),
+                    source_shared_workspace_id: source_shared_workspace_id.clone(),
+                    source_thread_title: source_thread_title.clone(),
+                    target_item_id: Some(target_item_id),
+                    target_item_seq,
+                })
+            };
+
+        // 2. Chronological transcript scan: archived in-memory pages (oldest -> newest)
+        //    followed by resident `thread.transcript`.
+        let slices = thread
+            .archived_history_pages
+            .iter()
+            .map(|page| (page.as_slice(), false))
+            .chain(std::iter::once((thread.transcript.as_slice(), true)));
+
+        for (items, is_resident_page) in slices {
+            for (item_idx, item) in items.iter().enumerate() {
+                let item_source = make_source_for_slice(items, item_idx, is_resident_page);
+                let with_prio = |prio: AssetSourcePriority| {
+                    item_source.clone().map(|src| (prio, src))
+                };
+                match item {
+                    TranscriptItem::UserMessage {
+                        content, images, ..
+                    } => {
+                        for mention in extract_at_file_mentions(content) {
                             upsert(
-                                &art_path,
-                                orig,
-                                !is_edit,
+                                &mention,
+                                AssetOrigin::Referenced,
+                                true,
                                 None,
                                 None,
                                 None,
-                                item_source.clone(),
+                                with_prio(AssetSourcePriority::ReferencedMention),
                             );
                         }
-                        if is_edit || is_read {
-                            for cand in extract_explicit_file_paths(&rec.summary)
-                                .into_iter()
-                                .chain(extract_explicit_file_paths(detail))
-                            {
-                                let orig = if is_edit {
-                                    let lower = rec.tool_name.to_ascii_lowercase();
-                                    if lower.contains("write")
-                                        || lower.contains("create")
-                                        || lower.contains("new")
-                                    {
-                                        AssetOrigin::Generated
-                                    } else {
-                                        AssetOrigin::Modified
-                                    }
+                        for att in images {
+                            let rel = format!("attachments/{}", att.display_name());
+                            upsert(
+                                &rel,
+                                AssetOrigin::Referenced,
+                                true,
+                                None,
+                                None,
+                                Some(att.clone()),
+                                with_prio(AssetSourcePriority::ReferencedMention),
+                            );
+                        }
+                    }
+                    TranscriptItem::ToolCall(rec) => match &rec.payload {
+                        ToolPayload::Diff { files } if rec.status.is_succeeded() => {
+                            for file in files {
+                                if file.confirmed {
+                                    upsert(
+                                        &file.path,
+                                        diff_file_origin(file),
+                                        false,
+                                        excerpt_from_diff_file(file),
+                                        Some((file.additions, file.deletions)),
+                                        None,
+                                        with_prio(AssetSourcePriority::DirectWriteTool),
+                                    );
+                                }
+                            }
+                        }
+                        ToolPayload::ReadResult { path, preview, .. } => {
+                            let excerpt = (!preview.trim().is_empty()).then(|| preview.clone());
+                            upsert(
+                                path,
+                                AssetOrigin::Referenced,
+                                true,
+                                excerpt,
+                                None,
+                                None,
+                                with_prio(AssetSourcePriority::ReferencedMention),
+                            );
+                        }
+                        ToolPayload::Text { detail } => {
+                            let is_edit =
+                                rec.category == ToolCategory::Edit && rec.status.is_succeeded();
+                            let is_read = rec.category == ToolCategory::Read;
+                            if let Some(art_path) = extract_markdown_artifact_path(rec) {
+                                let (orig, prio) = if is_edit {
+                                    (AssetOrigin::Generated, AssetSourcePriority::DirectWriteTool)
                                 } else {
-                                    AssetOrigin::Referenced
+                                    (
+                                        AssetOrigin::Referenced,
+                                        AssetSourcePriority::ReferencedMention,
+                                    )
+                                };
+                                upsert(
+                                    &art_path,
+                                    orig,
+                                    !is_edit,
+                                    None,
+                                    None,
+                                    None,
+                                    with_prio(prio),
+                                );
+                            }
+                            if is_edit || is_read {
+                                for cand in extract_tool_file_paths(&rec.summary, detail) {
+                                    let (orig, prio) = if is_edit {
+                                        let lower = rec.tool_name.to_ascii_lowercase();
+                                        let o = if lower.contains("write")
+                                            || lower.contains("create")
+                                            || lower.contains("new")
+                                        {
+                                            AssetOrigin::Generated
+                                        } else {
+                                            AssetOrigin::Modified
+                                        };
+                                        (o, AssetSourcePriority::DirectWriteTool)
+                                    } else {
+                                        (
+                                            AssetOrigin::Referenced,
+                                            AssetSourcePriority::ReferencedMention,
+                                        )
+                                    };
+                                    upsert(
+                                        &cand,
+                                        orig,
+                                        is_read,
+                                        None,
+                                        None,
+                                        None,
+                                        with_prio(prio),
+                                    );
+                                }
+                            }
+                        }
+                        ToolPayload::Command { output, .. } if rec.status.is_succeeded() => {
+                            for cand in extract_explicit_file_paths(output) {
+                                let kind = AssetKind::from_path(&cand);
+                                if kind == AssetKind::Html || kind.is_media() {
+                                    upsert(
+                                        &cand,
+                                        AssetOrigin::Generated,
+                                        false,
+                                        None,
+                                        None,
+                                        None,
+                                        with_prio(AssetSourcePriority::TextOrCommandMention),
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
+                    TranscriptItem::AssistantMessage { content, .. } => {
+                        for cand in extract_explicit_file_paths(content) {
+                            let kind = AssetKind::from_path(&cand);
+                            let exists_locally = !is_remote
+                                && normalize_asset_path_and_resolve(&cand, workspace_root, false)
+                                    .and_then(|(_, _, p)| p)
+                                    .is_some_and(|p| p.is_file());
+                            if exists_locally || kind == AssetKind::Html || kind.is_media() {
+                                let (origin, prio) = if kind == AssetKind::Html || kind.is_media() {
+                                    (
+                                        AssetOrigin::Generated,
+                                        AssetSourcePriority::TextOrCommandMention,
+                                    )
+                                } else {
+                                    (
+                                        AssetOrigin::Referenced,
+                                        AssetSourcePriority::ReferencedMention,
+                                    )
                                 };
                                 upsert(
                                     &cand,
-                                    orig,
-                                    is_read,
+                                    origin,
+                                    origin == AssetOrigin::Referenced,
                                     None,
                                     None,
                                     None,
-                                    item_source.clone(),
-                                );
-                            }
-                        }
-                    }
-                    ToolPayload::Command { output, .. } if rec.status.is_succeeded() => {
-                        for cand in extract_explicit_file_paths(output) {
-                            let kind = AssetKind::from_path(&cand);
-                            if kind == AssetKind::Html || kind.is_media() {
-                                upsert(
-                                    &cand,
-                                    AssetOrigin::Generated,
-                                    false,
-                                    None,
-                                    None,
-                                    None,
-                                    item_source.clone(),
+                                    with_prio(prio),
                                 );
                             }
                         }
                     }
                     _ => {}
-                },
-                TranscriptItem::AssistantMessage { content, .. } => {
-                    for cand in extract_explicit_file_paths(content) {
-                        let kind = AssetKind::from_path(&cand);
-                        let exists_locally = !is_remote
-                            && normalize_asset_path_and_resolve(&cand, workspace_root, false)
-                                .and_then(|(_, _, p)| p)
-                                .is_some_and(|p| p.is_file());
-                        if exists_locally || kind == AssetKind::Html || kind.is_media() {
-                            let origin = if kind == AssetKind::Html || kind.is_media() {
-                                AssetOrigin::Generated
-                            } else {
-                                AssetOrigin::Referenced
-                            };
-                            upsert(
-                                &cand,
-                                origin,
-                                origin == AssetOrigin::Referenced,
-                                None,
-                                None,
-                                None,
-                                item_source.clone(),
-                            );
-                        }
-                    }
                 }
-                _ => {}
             }
         }
     }
@@ -1731,9 +1820,7 @@ pub fn collect_session_assets(
         .into_iter()
         .filter_map(|key| {
             let mut asset = map.remove(&key)?;
-            asset.source = latest_produced_sources
-                .remove(&key)
-                .or_else(|| latest_any_sources.remove(&key));
+            asset.source = best_sources.remove(&key).map(|(_, src)| src);
             Some(asset)
         })
         .collect();
@@ -5221,6 +5308,7 @@ mod tests {
 
     #[test]
     fn wo_030_same_file_multiple_generations_picks_latest_turn_reply_and_falls_back_to_tool_call() {
+        use crate::layout::{LibraryAssetJumpPlan, resolve_library_asset_jump_plan};
         use workbench_core::model::UnifiedDiffFile;
 
         let mut store = WorkbenchStore::with_demo_data();
@@ -5260,7 +5348,7 @@ mod tests {
             thread.transcript.clear();
             thread.turn_changes.clear();
 
-            // Turn 1: attach media + first edit to `src/app.rs` + completed reply `a1`.
+            // Turn 1: attach media + first edit to `src/app.rs` + real write to `reports/latest.html` + reply `a1`.
             thread.transcript.push(TranscriptItem::UserMessage {
                 id: "u1".into(),
                 content: "请更新 @docs/guide.md 并修改 src/app.rs".into(),
@@ -5274,18 +5362,34 @@ mod tests {
                 "src/app.rs",
                 "@@ -1,1 +1,2 @@\n fn a() {}\n+fn b() {}\n",
             ));
+            thread.transcript.push(TranscriptItem::ToolCall(ToolCallRecord {
+                id: "t1-write-html".into(),
+                category: ToolCategory::Edit,
+                tool_name: "write_file".into(),
+                summary: "reports/latest.html".into(),
+                status: ToolStatus::Succeeded,
+                line_count: Some(10),
+                duration_ms: Some(8),
+                payload: ToolPayload::Text {
+                    detail: "wrote `reports/latest.html`".into(),
+                },
+                expanded: false,
+            }));
             thread.transcript.push(TranscriptItem::AssistantMessage {
                 id: "a1".into(),
-                content: "第一轮修改完成".into(),
+                content: "第一轮修改与报告生成完成".into(),
                 timestamp: "10:01".into(),
                 blocks: Vec::new(),
                 is_streaming: false,
             });
 
             // Turn 2: second edit to `src/app.rs` with two completed assistant replies -> latest `a2-final` wins.
+            // Also mentions `reports/latest.html` in plain assistant text & read-only command output —
+            // MUST NOT clobber Turn 1's real write anchor `a1`!
+            // Meanwhile `reports/mention_only.html` (never written by a write tool) falls back to `a2-final`.
             thread.transcript.push(TranscriptItem::UserMessage {
                 id: "u2".into(),
-                content: "再调整一次 src/app.rs".into(),
+                content: "再调整一次 src/app.rs 并复核报告".into(),
                 timestamp: "10:02".into(),
                 references: Vec::new(),
                 annotations: Vec::new(),
@@ -5296,6 +5400,22 @@ mod tests {
                 "src/app.rs",
                 "@@ -1,2 +1,3 @@\n fn a() {}\n fn b() {}\n+fn c() {}\n",
             ));
+            thread.transcript.push(TranscriptItem::ToolCall(ToolCallRecord {
+                id: "t2-cmd-ls".into(),
+                category: ToolCategory::Exec,
+                tool_name: "run_command".into(),
+                summary: "ls reports".into(),
+                status: ToolStatus::Succeeded,
+                line_count: Some(1),
+                duration_ms: Some(5),
+                payload: ToolPayload::Command {
+                    command: "ls reports".into(),
+                    cwd: Some("/repo".into()),
+                    output: "checked `reports/latest.html`".into(),
+                    exit_code: Some(0),
+                },
+                expanded: false,
+            }));
             thread.transcript.push(TranscriptItem::AssistantMessage {
                 id: "a2-mid".into(),
                 content: "正在补充测试".into(),
@@ -5305,7 +5425,7 @@ mod tests {
             });
             thread.transcript.push(TranscriptItem::AssistantMessage {
                 id: "a2-final".into(),
-                content: "第二轮修改与验证已全部完成".into(),
+                content: "第二轮修改完成，已检查 `reports/latest.html`，另附 `reports/mention_only.html`".into(),
                 timestamp: "10:04".into(),
                 blocks: Vec::new(),
                 is_streaming: false,
@@ -5384,7 +5504,7 @@ mod tests {
             // Turn 5: file generated with no assistant reply yet -> fall back to tool call `t5-no-reply`.
             thread.transcript.push(TranscriptItem::UserMessage {
                 id: "u5".into(),
-                content: "导出 HTML 报告".into(),
+                content: "导出另一份 HTML 报告".into(),
                 timestamp: "10:09".into(),
                 references: Vec::new(),
                 annotations: Vec::new(),
@@ -5394,12 +5514,12 @@ mod tests {
                 id: "t5-no-reply".into(),
                 category: ToolCategory::Edit,
                 tool_name: "write_file".into(),
-                summary: "`reports/latest.html`".into(),
+                summary: "reports/draft.html".into(),
                 status: ToolStatus::Succeeded,
                 line_count: Some(10),
                 duration_ms: Some(8),
                 payload: ToolPayload::Text {
-                    detail: "wrote `reports/latest.html`".into(),
+                    detail: "wrote `reports/draft.html`".into(),
                 },
                 expanded: false,
             }));
@@ -5426,45 +5546,192 @@ mod tests {
             .expect("src/app.rs must have source");
         assert_eq!(app_src.source_thread_id, active_tid);
         assert_eq!(app_src.source_host_id, None);
-        assert_eq!(app_src.target_item_id, "a2-final");
-        assert_eq!(app_src.target_item_seq, Some(7));
+        assert_eq!(app_src.target_item_id.as_deref(), Some("a2-final"));
+        assert_eq!(app_src.target_item_seq, Some(9));
         assert!(app_src.tooltip_text().contains(&active_title));
+        // End-to-end: aggregated asset source feeds directly into jump plan -> exact row index!
+        assert_eq!(
+            resolve_library_asset_jump_plan(&store, false, app_src),
+            LibraryAssetJumpPlan::RevealInActiveThread {
+                thread_id: active_tid.clone(),
+                item_id: "a2-final".into(),
+                item_seq: Some(9),
+                row_index: 8,
+            }
+        );
 
-        // 2. Referenced-only file -> latest reference turn reply (`a3`).
-        let guide_src = by_path("docs/guide.md")
-            .source
-            .as_ref()
-            .expect("docs/guide.md must have source");
-        assert_eq!(guide_src.target_item_id, "a3");
-
-        // 3. Streaming turn -> falls back to generating tool call (`t4-stream`).
-        let stream_src = by_path("src/in_progress.rs")
-            .source
-            .as_ref()
-            .expect("src/in_progress.rs must have source");
-        assert_eq!(stream_src.target_item_id, "t4-stream");
-
-        // 4. Turn without assistant reply yet -> falls back to generating tool call (`t5-no-reply`).
+        // 2. P1 #2: Turn 1 real write (`t1-write-html` -> `a1`) MUST NOT be clobbered by Turn 2
+        //    plain assistant text or read-only command mentioning `reports/latest.html`.
         let html_src = by_path("reports/latest.html")
             .source
             .as_ref()
             .expect("reports/latest.html must have source");
-        assert_eq!(html_src.target_item_id, "t5-no-reply");
+        assert_eq!(html_src.target_item_id.as_deref(), Some("a1"));
+        assert_eq!(
+            resolve_library_asset_jump_plan(&store, false, html_src),
+            LibraryAssetJumpPlan::RevealInActiveThread {
+                thread_id: active_tid.clone(),
+                item_id: "a1".into(),
+                item_seq: Some(4),
+                row_index: 3,
+            }
+        );
 
-        // 5. Attached media image in user message -> anchors to `u1`.
+        // 2b. Never-written HTML mentioned only in Turn 2 assistant text falls back to `a2-final`.
+        let mention_html_src = by_path("reports/mention_only.html")
+            .source
+            .as_ref()
+            .expect("reports/mention_only.html must have fallback mention source");
+        assert_eq!(mention_html_src.target_item_id.as_deref(), Some("a2-final"));
+
+        // 3. Referenced-only file -> latest reference turn reply (`a3`).
+        let guide_src = by_path("docs/guide.md")
+            .source
+            .as_ref()
+            .expect("docs/guide.md must have source");
+        assert_eq!(guide_src.target_item_id.as_deref(), Some("a3"));
+
+        // 4. Streaming turn -> falls back to generating tool call (`t4-stream`).
+        let stream_src = by_path("src/in_progress.rs")
+            .source
+            .as_ref()
+            .expect("src/in_progress.rs must have source");
+        assert_eq!(stream_src.target_item_id.as_deref(), Some("t4-stream"));
+
+        // 5. Turn without assistant reply yet -> falls back to generating tool call (`t5-no-reply`).
+        let draft_html_src = by_path("reports/draft.html")
+            .source
+            .as_ref()
+            .expect("reports/draft.html must have source");
+        assert_eq!(draft_html_src.target_item_id.as_deref(), Some("t5-no-reply"));
+
+        // 6. Attached media image in user message -> anchors to `u1`.
         let img_src = by_path("attachments/diagram.png")
             .source
             .as_ref()
             .expect("attachments/diagram.png must have source");
-        assert_eq!(img_src.target_item_id, "u1");
+        assert_eq!(img_src.target_item_id.as_deref(), Some("u1"));
 
-        // 6. Unsent draft-only mention -> `source` is `None`.
+        // 7. Unsent draft-only mention -> `source` is `None`.
         assert_eq!(by_path("src/only_in_draft.rs").source, None);
     }
 
     #[test]
-    fn wo_030_jump_plan_handles_same_thread_older_history_and_cross_session_targets() {
+    fn wo_030_confirmed_file_changes_and_archived_history_close_end_to_end_jump_loop() {
         use crate::layout::{LibraryAssetJumpPlan, resolve_library_asset_jump_plan};
+        use workbench_core::model::UnifiedDiffFile;
+
+        let mut store = WorkbenchStore::with_demo_data();
+        assert!(store.threads.len() >= 2);
+        let tid_a = store.threads[0].id.clone();
+        let tid_b = store.threads[1].id.clone();
+        store.select_thread(&tid_a, None);
+
+        let snap_diff = UnifiedDiffFile::from_unified_diff(
+            "src/snapshot_only.rs",
+            "@@ -0,0 +1,1 @@\n+pub fn snap() {}\n",
+            true,
+        );
+        let arch_diff = UnifiedDiffFile::from_unified_diff(
+            "src/archived_edit.rs",
+            "@@ -1,1 +1,2 @@\n fn old() {}\n+fn newer() {}\n",
+            true,
+        );
+
+        if let Some(thread) = store.active_thread_mut() {
+            thread.turn_changes = vec![snap_diff, arch_diff.clone()];
+            thread.transcript = vec![
+                TranscriptItem::user("u-cur", "继续检查", "10:10"),
+                TranscriptItem::assistant("a-cur", "当前页回复", "10:11", false),
+            ];
+            thread.archived_history_pages = vec![vec![
+                TranscriptItem::user("u-old", "修改 archived_edit.rs", "09:50"),
+                TranscriptItem::ToolCall(ToolCallRecord {
+                    id: "t-old-diff".into(),
+                    category: ToolCategory::Edit,
+                    tool_name: "apply_patch".into(),
+                    summary: "src/archived_edit.rs".into(),
+                    status: ToolStatus::Succeeded,
+                    line_count: Some(2),
+                    duration_ms: Some(9),
+                    payload: ToolPayload::Diff {
+                        files: vec![arch_diff],
+                    },
+                    expanded: false,
+                }),
+                TranscriptItem::assistant("a-old-reply", "已完成 archived_edit 修改", "09:51", false),
+            ]];
+        }
+
+        let assets = collect_session_assets(&store, Some("/repo"));
+
+        // 1. Snapshot-only confirmed_file_changes entry gets honest thread-only provenance (no fabricated item_id/seq).
+        let snap_src = assets
+            .iter()
+            .find(|a| a.display_path == "src/snapshot_only.rs")
+            .and_then(|a| a.source.clone())
+            .expect("confirmed_file_changes asset must bind honest thread provenance");
+        assert_eq!(snap_src.source_thread_id, tid_a);
+        assert_eq!(snap_src.target_item_id, None);
+        assert_eq!(snap_src.target_item_seq, None);
+        assert!(snap_src.is_valid());
+        assert!(!snap_src.has_item_anchor());
+        assert!(snap_src.tooltip_text().starts_with("跳转到对应会话"));
+
+        // Same active thread -> FocusActiveThread (no false Unavailable error).
+        assert_eq!(
+            resolve_library_asset_jump_plan(&store, false, &snap_src),
+            LibraryAssetJumpPlan::FocusActiveThread {
+                thread_id: tid_a.clone(),
+            }
+        );
+
+        // 2. Confirmed change whose write tool lives in archived_history_pages resolves its real archived reply `a-old-reply`.
+        let arch_src = assets
+            .iter()
+            .find(|a| a.display_path == "src/archived_edit.rs")
+            .and_then(|a| a.source.clone())
+            .expect("archived confirmed_file_changes asset must bind archived reply");
+        assert_eq!(arch_src.target_item_id.as_deref(), Some("a-old-reply"));
+        assert_eq!(
+            resolve_library_asset_jump_plan(&store, false, &arch_src),
+            LibraryAssetJumpPlan::LoadInMemoryHistoryInActiveThread {
+                thread_id: tid_a.clone(),
+                item_id: "a-old-reply".into(),
+                item_seq: None,
+            }
+        );
+        // After loading archived history, jump plan lands directly on `a-old-reply`.
+        let prepended = store.load_earlier_history_until_item(&tid_a, "a-old-reply");
+        assert_eq!(prepended, 3);
+        assert_eq!(
+            resolve_library_asset_jump_plan(&store, false, &arch_src),
+            LibraryAssetJumpPlan::RevealInActiveThread {
+                thread_id: tid_a.clone(),
+                item_id: "a-old-reply".into(),
+                item_seq: None,
+                row_index: 2,
+            }
+        );
+
+        // 3. After switching to another thread `tid_b`, jumping via the aggregated snapshot-only source
+        //    switches cleanly back to `tid_a`.
+        store.select_thread(&tid_b, None);
+        assert_eq!(
+            resolve_library_asset_jump_plan(&store, false, &snap_src),
+            LibraryAssetJumpPlan::SwitchLocalThread {
+                thread_id: tid_a,
+                item_id: None,
+                item_seq: None,
+            }
+        );
+    }
+
+    #[test]
+    fn wo_030_jump_plan_handles_same_thread_older_history_and_cross_session_targets() {
+        use crate::layout::{
+            LibraryAssetJumpPlan, PendingLibraryAssetJump, resolve_library_asset_jump_plan,
+        };
 
         let mut store = WorkbenchStore::with_demo_data();
         assert!(
@@ -5498,7 +5765,7 @@ mod tests {
             source_host_id: None,
             source_shared_workspace_id: None,
             source_thread_title: Some("Thread A".into()),
-            target_item_id: "a-11".into(),
+            target_item_id: Some("a-11".into()),
             target_item_seq: Some(11),
         };
         assert_eq!(
@@ -5517,7 +5784,7 @@ mod tests {
             source_host_id: None,
             source_shared_workspace_id: None,
             source_thread_title: Some("Thread A".into()),
-            target_item_id: "a-older".into(),
+            target_item_id: Some("a-older".into()),
             target_item_seq: Some(4),
         };
         assert_eq!(
@@ -5546,14 +5813,14 @@ mod tests {
             source_host_id: None,
             source_shared_workspace_id: None,
             source_thread_title: Some("Thread B".into()),
-            target_item_id: "b-reply-9".into(),
+            target_item_id: Some("b-reply-9".into()),
             target_item_seq: Some(9),
         };
         assert_eq!(
             resolve_library_asset_jump_plan(&store, true, &cross_local),
             LibraryAssetJumpPlan::SwitchLocalThread {
                 thread_id: tid_b,
-                item_id: "b-reply-9".into(),
+                item_id: Some("b-reply-9".into()),
                 item_seq: Some(9),
             }
         );
@@ -5564,7 +5831,7 @@ mod tests {
             source_host_id: Some("peer-mac".into()),
             source_shared_workspace_id: Some("ws-shared".into()),
             source_thread_title: Some("Remote Session".into()),
-            target_item_id: "rem-a-3".into(),
+            target_item_id: Some("rem-a-3".into()),
             target_item_seq: None,
         };
         assert_eq!(
@@ -5573,18 +5840,29 @@ mod tests {
                 host_id: "peer-mac".into(),
                 thread_id: "remote-tid-1".into(),
                 shared_workspace_id: Some("ws-shared".into()),
-                item_id: "rem-a-3".into(),
+                item_id: Some("rem-a-3".into()),
                 item_seq: None,
             }
         );
 
-        // 6. Missing thread in pure in-memory mode & empty source -> Unavailable.
+        // 6. PendingLibraryAssetJump scope matching prevents stale replay across remote/local switches.
+        let pending_remote = PendingLibraryAssetJump {
+            host_id: Some("peer-mac".into()),
+            thread_id: "remote-tid-1".into(),
+            item_id: Some("rem-a-3".into()),
+        };
+        assert!(pending_remote.matches_remote("peer-mac", "remote-tid-1"));
+        assert!(!pending_remote.matches_remote("peer-mac", "remote-tid-2"));
+        assert!(!pending_remote.matches_remote("peer-other", "remote-tid-1"));
+        assert!(!pending_remote.matches_local("remote-tid-1"));
+
+        // 7. Missing thread in pure in-memory mode & empty thread_id -> Unavailable.
         let missing_local = AssetSourceLocation {
             source_thread_id: "deleted-thread".into(),
             source_host_id: None,
             source_shared_workspace_id: None,
             source_thread_title: None,
-            target_item_id: "a-1".into(),
+            target_item_id: Some("a-1".into()),
             target_item_seq: Some(1),
         };
         assert!(matches!(
@@ -5596,7 +5874,7 @@ mod tests {
             source_host_id: None,
             source_shared_workspace_id: None,
             source_thread_title: None,
-            target_item_id: "a-1".into(),
+            target_item_id: Some("a-1".into()),
             target_item_seq: None,
         };
         assert!(matches!(

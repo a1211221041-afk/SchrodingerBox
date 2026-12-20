@@ -344,7 +344,7 @@ impl WorkbenchShell {
                     if self
                         .pending_library_asset_jump
                         .as_ref()
-                        .is_some_and(|(tid, _)| tid == &page.thread_id)
+                        .is_some_and(|p| p.matches_local(&page.thread_id))
                     {
                         self.pending_library_asset_jump = None;
                     }
@@ -389,8 +389,7 @@ impl WorkbenchShell {
                 let pending_asset = self
                     .pending_library_asset_jump
                     .as_ref()
-                    .filter(|(tid, _)| tid == &page_thread_id)
-                    .is_some();
+                    .is_some_and(|p| p.matches_local(&page_thread_id));
                 if pending_asset {
                     if self.reveal_active_search_jump_target(cx) {
                         self.pending_library_asset_jump = None;
@@ -1195,14 +1194,23 @@ impl WorkbenchShell {
                     .pending_remote_focus_interaction
                     .take()
                     .and_then(|(h, t, iid)| (h == host_id && t == opened_tid).then_some(iid));
+                let pending_jump_matches = self
+                    .pending_library_asset_jump
+                    .take()
+                    .is_some_and(|p| p.matches_remote(&host_id, &opened_tid));
                 self.store
                     .apply_remote_thread_opened(host_id, thread, snapshot, subscription_id);
                 self.composer_menu = None;
                 self.store.focused_interaction_id = focus_id.clone();
+                if !pending_jump_matches {
+                    self.store.set_active_search_jump(None);
+                }
                 self.question_inputs.clear();
                 self.question_textareas.clear();
                 self.reset_transcript_for_thread_switch(focus_id.as_deref(), window, cx);
-                let _ = self.reveal_active_search_jump_target(cx);
+                if pending_jump_matches {
+                    let _ = self.reveal_active_search_jump_target(cx);
+                }
                 self.ensure_question_inputs_for_active_thread(window, cx);
                 self.sync_composer_from_store_draft(window, cx);
                 true
@@ -1680,6 +1688,11 @@ impl WorkbenchShell {
                 if operation == "LoadTranscriptUntilSeq" {
                     self.pending_prompt_anchor_jump = None;
                     self.pending_library_asset_jump = None;
+                }
+                if operation == "OpenRemoteThread" || operation.starts_with("OpenRemoteThread(") {
+                    if self.pending_library_asset_jump.take().is_some() {
+                        self.store.set_active_search_jump(None);
+                    }
                 }
                 if operation == "ScanLocalSessions" {
                     self.import_sessions.scanning = false;

@@ -1282,6 +1282,7 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         self.cold_start_ignition.interrupt();
+        self.pending_library_asset_jump = None;
         self.store.set_active_search_jump(None);
         self.composer_menu = None;
         self.flush_pending_draft_save();
@@ -1853,6 +1854,7 @@ impl WorkbenchShell {
             return;
         }
         self.cold_start_ignition.interrupt();
+        self.pending_library_asset_jump = None;
         self.store.set_active_search_jump(None);
         self.composer_menu = None;
         self.flush_pending_draft_save();
@@ -2007,6 +2009,20 @@ impl WorkbenchShell {
                 let _ = self.reveal_active_search_jump_target(cx);
                 cx.notify();
             }
+            LibraryAssetJumpPlan::FocusActiveThread { .. } => {
+                self.pending_library_asset_jump = None;
+                let has_more = self
+                    .store
+                    .active_display_thread()
+                    .is_some_and(|t| t.has_more_history());
+                let msg = if has_more {
+                    "已位于该文件所属会话（对应变更记录位于更早历史中）"
+                } else {
+                    "已位于该文件所属会话"
+                };
+                self.show_toast(crate::theme::ToastTone::Info, msg, cx);
+                cx.notify();
+            }
             LibraryAssetJumpPlan::LoadEarlierInActiveLocalThread {
                 thread_id,
                 item_id,
@@ -2014,7 +2030,11 @@ impl WorkbenchShell {
                 before_seq,
             } => {
                 self.pending_history_anchor = None;
-                self.pending_library_asset_jump = Some((thread_id.clone(), item_id.clone()));
+                self.pending_library_asset_jump = Some(PendingLibraryAssetJump {
+                    host_id: None,
+                    thread_id: thread_id.clone(),
+                    item_id: Some(item_id.clone()),
+                });
                 self.store.set_active_search_jump(Some(SearchJumpTarget {
                     thread_id: thread_id.clone(),
                     item_seq: target_seq,
@@ -2087,12 +2107,14 @@ impl WorkbenchShell {
                 self.pending_history_anchor = None;
                 self.question_inputs.clear();
                 self.question_textareas.clear();
-                self.store.set_active_search_jump(Some(SearchJumpTarget {
-                    thread_id: thread_id.clone(),
-                    item_seq: item_seq.unwrap_or(0),
-                    item_id: item_id.clone(),
-                    query: String::new(),
-                    source_highlight: None,
+                self.store.set_active_search_jump(item_id.as_ref().map(|iid| {
+                    SearchJumpTarget {
+                        thread_id: thread_id.clone(),
+                        item_seq: item_seq.unwrap_or(0),
+                        item_id: iid.clone(),
+                        query: String::new(),
+                        source_highlight: None,
+                    }
                 }));
                 self.reset_transcript_for_thread_switch(None, window, cx);
                 if self.core_handle.is_some() {
@@ -2112,10 +2134,12 @@ impl WorkbenchShell {
                     }
                 } else {
                     self.ensure_question_inputs_for_active_thread(window, cx);
-                    if !self.reveal_active_search_jump_target(cx) {
+                    if let Some(ref iid) = item_id
+                        && !self.reveal_active_search_jump_target(cx)
+                    {
                         let prepended = self
                             .store
-                            .load_earlier_history_until_item(&thread_id, &item_id);
+                            .load_earlier_history_until_item(&thread_id, iid);
                         if prepended > 0
                             && let Some(thread) = self.store.active_display_thread()
                         {
@@ -2138,10 +2162,15 @@ impl WorkbenchShell {
                 item_id,
                 item_seq,
             } => {
-                self.store.set_active_search_jump(Some(SearchJumpTarget {
+                self.pending_library_asset_jump = Some(PendingLibraryAssetJump {
+                    host_id: Some(host_id.clone()),
+                    thread_id: thread_id.clone(),
+                    item_id: item_id.clone(),
+                });
+                self.store.set_active_search_jump(item_id.map(|iid| SearchJumpTarget {
                     thread_id: thread_id.clone(),
                     item_seq: item_seq.unwrap_or(0),
-                    item_id,
+                    item_id: iid,
                     query: String::new(),
                     source_highlight: None,
                 }));
@@ -2898,6 +2927,26 @@ pub(crate) fn launch_system_folder(raw_path: &str) -> Result<&'static str, Strin
     spawn_first_available_command(&dir, folder_command_candidates(&dir), false)
 }
 
+/// Pending async jump triggered from the Library panel (`WO-030`).
+/// Scoped by `(host_id, thread_id)` so unrelated thread/remote switches never replay a stale jump.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingLibraryAssetJump {
+    pub host_id: Option<String>,
+    pub thread_id: String,
+    #[allow(dead_code)]
+    pub item_id: Option<String>,
+}
+
+impl PendingLibraryAssetJump {
+    pub fn matches_local(&self, thread_id: &str) -> bool {
+        self.host_id.is_none() && self.thread_id == thread_id
+    }
+
+    pub fn matches_remote(&self, host_id: &str, thread_id: &str) -> bool {
+        self.host_id.as_deref() == Some(host_id) && self.thread_id == thread_id
+    }
+}
+
 /// Pure navigation plan resolved when clicking a Library asset's "jump to source" button (`WO-030`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LibraryAssetJumpPlan {
@@ -2908,6 +2957,12 @@ pub(crate) enum LibraryAssetJumpPlan {
         item_seq: Option<i64>,
         #[allow(dead_code)]
         row_index: usize,
+    },
+    /// Asset has honest thread-level provenance (no specific item anchor) and the user is
+    /// already viewing that thread.
+    FocusActiveThread {
+        #[allow(dead_code)]
+        thread_id: String,
     },
     /// Target item belongs to the active local thread, but lies before `earliest_loaded_seq`.
     LoadEarlierInActiveLocalThread {
@@ -2922,18 +2977,18 @@ pub(crate) enum LibraryAssetJumpPlan {
         item_id: String,
         item_seq: Option<i64>,
     },
-    /// Target item belongs to a different local thread -> switch & pend jump target.
+    /// Target item (or thread-only provenance) belongs to a different local thread -> switch.
     SwitchLocalThread {
         thread_id: String,
-        item_id: String,
+        item_id: Option<String>,
         item_seq: Option<i64>,
     },
-    /// Target item belongs to a different remote thread -> open remote thread & pend jump target.
+    /// Target item (or thread-only provenance) belongs to a different remote thread -> open.
     OpenRemoteThread {
         host_id: String,
         thread_id: String,
         shared_workspace_id: Option<String>,
-        item_id: String,
+        item_id: Option<String>,
         item_seq: Option<i64>,
     },
     /// Target thread or item cannot be located.
@@ -2950,7 +3005,12 @@ pub(crate) fn resolve_library_asset_jump_plan(
     }
 
     let thread_id = source.source_thread_id.clone();
-    let item_id = source.target_item_id.clone();
+    let item_id = source
+        .target_item_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let item_seq = source.target_item_seq;
 
     if let Some(ref host_id) = source.source_host_id {
@@ -2959,6 +3019,9 @@ pub(crate) fn resolve_library_asset_jump_plan(
             .as_ref()
             .filter(|r| &r.host_id == host_id && r.summary.thread_id == thread_id)
         {
+            let Some(item_id) = item_id else {
+                return LibraryAssetJumpPlan::FocusActiveThread { thread_id };
+            };
             if let Some(row_index) = remote.thread.find_transcript_item_index(&item_id) {
                 return LibraryAssetJumpPlan::RevealInActiveThread {
                     thread_id,
@@ -2983,6 +3046,9 @@ pub(crate) fn resolve_library_asset_jump_plan(
             .active_display_thread()
             .filter(|t| t.id == thread_id)
     {
+        let Some(item_id) = item_id else {
+            return LibraryAssetJumpPlan::FocusActiveThread { thread_id };
+        };
         let row_index = active
             .find_transcript_item_index(&item_id)
             .or_else(|| {
