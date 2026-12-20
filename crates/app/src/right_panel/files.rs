@@ -1,12 +1,14 @@
-//! Right-panel `Library` asset gallery (`WO-051`) & `V3-17` read-only file preview primitives:
+//! Right-panel `Library` asset gallery (`WO-051` / `WO-017`) & `V3-17` read-only file preview:
 //! - Automatic session asset aggregation (generated/modified files, `@` mentions, read tools,
-//!   attached images, and generated HTML/report artifacts) with 4 filter chips (`全部 / 已产生 /
-//!   已引用 / 媒体`) and `网格` (2-column 16:10 thumbnails) / `列表` toggle.
-//! - Zero-WebView async HTML static snapshot cache keyed by `(path, mtime, len)` under system
-//!   cache `thumbs/<hash>.png` via low-priority headless Edge/Chromium (`320×200`), with an
-//!   immediate structural HTML skeleton fallback that never blocks the UI thread.
-//! - Async raster/SVG thumbnail loading + full-window darkroom lightbox, mini code/Markdown
-//!   preview tiles, and cross-platform "直接打开文件" / "打开所在位置" actions.
+//!   attached images, and generated HTML/report artifacts) with filter chips (`全部 / 已产生 /
+//!   已引用 / 媒体 / 文件`).
+//! - Semantic dual layout: media assets (`PNG/JPG/WebP/GIF/SVG/音视频`) always render in a
+//!   2-column 16:10 thumbnail grid with async image decoding and full-window `LibraryLightbox`,
+//!   while non-media files (`代码 / 文档 / HTML / 其他`) always render in a compact, thumbnail-free
+//!   single-column list without background thumbnail or snippet preloading.
+//! - On-demand zero-WebView HTML static snapshot cache keyed by `(path, mtime, len)` under system
+//!   cache `thumbs/<hash>.png` when the user opens an HTML detail preview, plus cross-platform
+//!   "直接打开文件" / "打开所在位置" actions.
 //! - Preserves `GitGroup`, `GitRow`, `GitSnapshot`, `CachedFilePreview`, and `RightPanelFilesState`
 //!   fields/methods for zero-breaking compatibility with `layout/*` and `thread/annotations.rs`.
 
@@ -304,7 +306,7 @@ impl RightPanelV7Tab {
     }
 }
 
-/// Top filter chips in the `Library` tab (`全部 / 已产生 / 已引用 / 媒体`).
+/// Top filter chips in the `Library` tab (`全部 / 已产生 / 已引用 / 媒体 / 文件`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LibraryFilter {
     #[default]
@@ -312,10 +314,17 @@ pub enum LibraryFilter {
     Produced,
     Referenced,
     Media,
+    Files,
 }
 
 impl LibraryFilter {
-    pub const ALL: [Self; 4] = [Self::All, Self::Produced, Self::Referenced, Self::Media];
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Produced,
+        Self::Referenced,
+        Self::Media,
+        Self::Files,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -323,6 +332,7 @@ impl LibraryFilter {
             Self::Produced => "已产生",
             Self::Referenced => "已引用",
             Self::Media => "媒体",
+            Self::Files => "文件",
         }
     }
 
@@ -331,12 +341,13 @@ impl LibraryFilter {
             Self::All => true,
             Self::Produced => asset.origin != AssetOrigin::Referenced,
             Self::Referenced => asset.was_referenced,
-            Self::Media => asset.kind == AssetKind::Image,
+            Self::Media => asset.is_media(),
+            Self::Files => !asset.is_media(),
         }
     }
 }
 
-/// Display layout mode for the `Library` asset gallery (`网格` default, `列表` compact).
+/// Display layout mode for a `Library` asset (`Grid` for media thumbnails, `List` for files).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LibraryViewMode {
     #[default]
@@ -362,10 +373,12 @@ impl AssetOrigin {
     }
 }
 
-/// Coarse rendering category controlling how a Library thumbnail tile is drawn.
+/// Coarse rendering category controlling whether a Library asset uses thumbnail grid or compact list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssetKind {
     Image,
+    Video,
+    Audio,
     Html,
     Code,
     Document,
@@ -380,6 +393,8 @@ impl AssetKind {
             .map(|s| s.to_ascii_lowercase());
         match ext.as_deref() {
             Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg" | "ico") => Self::Image,
+            Some("mp4" | "webm" | "mov" | "mkv" | "avi" | "m4v") => Self::Video,
+            Some("mp3" | "wav" | "ogg" | "flac" | "m4a" | "aac") => Self::Audio,
             Some("html" | "htm") => Self::Html,
             Some(
                 "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go" | "c" | "cc"
@@ -389,6 +404,25 @@ impl AssetKind {
             ) => Self::Code,
             Some("md" | "markdown" | "txt" | "rst" | "log" | "csv") => Self::Document,
             _ => Self::Other,
+        }
+    }
+
+    /// Returns `true` for media assets (`Image` / `Video` / `Audio`) rendered in the thumbnail grid.
+    pub const fn is_media(self) -> bool {
+        matches!(self, Self::Image | Self::Video | Self::Audio)
+    }
+
+    /// Returns `true` when this asset kind supports async GPUI raster/SVG thumbnail decoding.
+    pub const fn supports_image_thumbnail(self) -> bool {
+        matches!(self, Self::Image)
+    }
+
+    /// Semantic display mode: media assets use `Grid` + thumbnails, non-media files use `List`.
+    pub const fn view_mode(self) -> LibraryViewMode {
+        if self.is_media() {
+            LibraryViewMode::Grid
+        } else {
+            LibraryViewMode::List
         }
     }
 
@@ -411,7 +445,7 @@ impl AssetKind {
 
     pub const fn icon_name(self) -> IconName {
         match self {
-            Self::Image => IconName::Palette,
+            Self::Image | Self::Video | Self::Audio => IconName::Palette,
             Self::Html => IconName::Globe,
             Self::Code => IconName::Code,
             Self::Document | Self::Other => IconName::FileText,
@@ -420,7 +454,9 @@ impl AssetKind {
 
     pub const fn short_type_tag(self) -> &'static str {
         match self {
-            Self::Image => "媒体",
+            Self::Image => "图片",
+            Self::Video => "视频",
+            Self::Audio => "音频",
             Self::Html => "HTML",
             Self::Code => "代码",
             Self::Document => "文档",
@@ -445,6 +481,18 @@ pub struct SessionAsset {
 }
 
 impl SessionAsset {
+    pub fn is_media(&self) -> bool {
+        self.kind.is_media() || self.image_attachment.is_some()
+    }
+
+    pub fn view_mode(&self) -> LibraryViewMode {
+        if self.image_attachment.is_some() {
+            LibraryViewMode::Grid
+        } else {
+            self.kind.view_mode()
+        }
+    }
+
     pub fn display_origin(&self, active_filter: LibraryFilter) -> AssetOrigin {
         if active_filter == LibraryFilter::Referenced && self.was_referenced {
             AssetOrigin::Referenced
@@ -457,6 +505,112 @@ impl SessionAsset {
         !self.display_path.is_empty()
             && !Path::new(&self.display_path).is_absolute()
             && !self.display_path.starts_with("attachments/")
+    }
+}
+
+/// Partitioned Library render model separating media thumbnail grid items from non-media list rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibrarySectionLayout<'a> {
+    pub media_grid: Vec<&'a SessionAsset>,
+    pub file_list: Vec<&'a SessionAsset>,
+    pub show_section_headers: bool,
+}
+
+impl LibrarySectionLayout<'_> {
+    pub fn total_len(&self) -> usize {
+        self.media_grid.len() + self.file_list.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.media_grid.is_empty() && self.file_list.is_empty()
+    }
+}
+
+/// Applies the active filter chip & search query, then partitions matching assets into
+/// `media_grid` (rendered with thumbnails) and `file_list` (rendered as compact rows).
+pub fn partition_library_assets<'a>(
+    assets: &'a [SessionAsset],
+    filter: LibraryFilter,
+    query: &str,
+) -> LibrarySectionLayout<'a> {
+    let q_lower = query.trim().to_ascii_lowercase();
+    let mut media_grid = Vec::new();
+    let mut file_list = Vec::new();
+    for asset in assets {
+        if !filter.matches(asset) {
+            continue;
+        }
+        if !q_lower.is_empty()
+            && !asset.name.to_ascii_lowercase().contains(&q_lower)
+            && !asset.display_path.to_ascii_lowercase().contains(&q_lower)
+        {
+            continue;
+        }
+        match asset.view_mode() {
+            LibraryViewMode::Grid => media_grid.push(asset),
+            LibraryViewMode::List => file_list.push(asset),
+        }
+    }
+    let show_section_headers = !media_grid.is_empty() && !file_list.is_empty();
+    LibrarySectionLayout {
+        media_grid,
+        file_list,
+        show_section_headers,
+    }
+}
+
+/// Prefetch plan computed for the visible media viewport of the Library tab.
+/// Strictly queues only media image assets (`AssetKind::Image` / image attachments) and never
+/// triggers background thumbnail or text snippet reads for non-media files.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct MediaThumbPrefetchPlan {
+    pub attachments: Vec<(String, ImageAttachment)>,
+    pub local_images: Vec<(String, PathBuf)>,
+}
+
+pub fn plan_media_thumb_prefetch(
+    media_grid: &[&SessionAsset],
+    visible_start: usize,
+    cached_keys: &BTreeSet<String>,
+    in_flight_keys: &BTreeSet<String>,
+    is_remote: bool,
+) -> MediaThumbPrefetchPlan {
+    let mut plan = MediaThumbPrefetchPlan::default();
+    if is_remote {
+        return plan;
+    }
+    let window_start = visible_start.saturating_sub(2).min(media_grid.len());
+    for asset in media_grid.iter().skip(window_start).take(24) {
+        if cached_keys.contains(&asset.key) || in_flight_keys.contains(&asset.key) {
+            continue;
+        }
+        if let Some(ref att) = asset.image_attachment {
+            plan.attachments.push((asset.key.clone(), att.clone()));
+            continue;
+        }
+        if asset.kind.supports_image_thumbnail()
+            && let Some(ref path) = asset.resolved_path
+        {
+            plan.local_images.push((asset.key.clone(), path.clone()));
+        }
+    }
+    plan
+}
+
+/// Concise secondary metadata text for non-media compact list rows (`类型 · 精简目录`).
+pub fn format_file_list_meta(asset: &SessionAsset) -> String {
+    let tag = asset.kind.short_type_tag();
+    let parent = Path::new(&asset.display_path)
+        .parent()
+        .and_then(|p| p.to_str())
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && *p != ".");
+    match parent {
+        Some(dir) => format!("{tag} · {dir}"),
+        None if asset.display_path != asset.name && !asset.display_path.is_empty() => {
+            format!("{tag} · {}", asset.display_path)
+        }
+        None => format!("{tag} · 根目录"),
     }
 }
 
@@ -1353,7 +1507,7 @@ pub fn collect_session_assets(
                     ToolPayload::Command { output, .. } if rec.status.is_succeeded() => {
                         for cand in extract_explicit_file_paths(output) {
                             let kind = AssetKind::from_path(&cand);
-                            if matches!(kind, AssetKind::Html | AssetKind::Image) {
+                            if kind == AssetKind::Html || kind.is_media() {
                                 upsert(&cand, AssetOrigin::Generated, false, None, None, None);
                             }
                         }
@@ -1367,8 +1521,8 @@ pub fn collect_session_assets(
                             && normalize_asset_path_and_resolve(&cand, workspace_root, false)
                                 .and_then(|(_, _, p)| p)
                                 .is_some_and(|p| p.is_file());
-                        if exists_locally || matches!(kind, AssetKind::Html | AssetKind::Image) {
-                            let origin = if matches!(kind, AssetKind::Html | AssetKind::Image) {
+                        if exists_locally || kind == AssetKind::Html || kind.is_media() {
+                            let origin = if kind == AssetKind::Html || kind.is_media() {
                                 AssetOrigin::Generated
                             } else {
                                 AssetOrigin::Referenced
@@ -1410,14 +1564,16 @@ pub fn collect_session_assets(
         .into_iter()
         .filter_map(|key| map.remove(&key))
         .collect();
-    // Surface visual / produced assets cleanly first (images & HTML first, then generated/modified, then referenced).
+    // Surface media assets first, then produced files, then referenced files.
     assets.sort_by_key(|a| {
         let visual_rank = match a.kind {
             AssetKind::Image => 0u8,
-            AssetKind::Html => 1,
-            AssetKind::Code => 2,
-            AssetKind::Document => 3,
-            AssetKind::Other => 4,
+            AssetKind::Video => 1,
+            AssetKind::Audio => 2,
+            AssetKind::Html => 3,
+            AssetKind::Code => 4,
+            AssetKind::Document => 5,
+            AssetKind::Other => 6,
         };
         let origin_rank = match a.origin {
             AssetOrigin::Generated => 0u8,
@@ -1443,13 +1599,6 @@ pub struct CachedThumbEntry {
     pub owns_gpu_asset: bool,
 }
 
-#[derive(Clone)]
-pub struct CachedSnippetEntry {
-    pub fingerprint: Option<(u64, u32, u64)>,
-    pub lines: Vec<String>,
-    pub heading: Option<String>,
-}
-
 /// Interactive state for the v7.2 right panel (`Library` + `上下文`), owned as a GPUI `Entity`
 /// inside [`RightPanelFilesState`] so interactions and async snapshot loads work cleanly within
 /// `right_panel/{mod.rs, files.rs}` without touching `layout/*`.
@@ -1458,8 +1607,6 @@ pub struct LibraryPanelState {
     pub active_tab: RightPanelV7Tab,
     pub synced_core_tab: Option<RightPanelTab>,
     pub filter: LibraryFilter,
-    pub view_mode: LibraryViewMode,
-    pub user_chose_view_mode: bool,
     pub query: String,
     pub selected_asset_key: Option<String>,
     pub visible_start: usize,
@@ -1468,9 +1615,7 @@ pub struct LibraryPanelState {
     pub last_thread_key: Option<String>,
     pub dismissed_context_keys: BTreeMap<String, BTreeSet<String>>,
     pub thumb_cache: BTreeMap<String, CachedThumbEntry>,
-    pub snippet_cache: BTreeMap<String, CachedSnippetEntry>,
     pub in_flight_thumbs: BTreeSet<String>,
-    pub in_flight_snippets: BTreeSet<String>,
     pub active_html_captures: usize,
     pub tasks: BTreeMap<String, Task<()>>,
 }
@@ -1493,12 +1638,11 @@ impl LibraryPanelState {
             }
         }
         self.thumb_cache.clear();
-        self.snippet_cache.clear();
         self.in_flight_thumbs.clear();
-        self.in_flight_snippets.clear();
         self.active_html_captures = 0;
         self.tasks.clear();
         self.html_detail_key = None;
+        self.selected_asset_key = None;
     }
 
     pub fn is_context_dismissed(&self, thread_scope: &str, item_key: &str) -> bool {
@@ -1653,93 +1797,6 @@ impl LibraryPanelState {
             let _ = shell.update(cx, |_, cx| cx.notify());
         });
         self.tasks.insert(task_key, task);
-    }
-
-    pub fn schedule_text_snippet_load(
-        &mut self,
-        asset_key: String,
-        path: PathBuf,
-        is_doc: bool,
-        shell: WeakEntity<WorkbenchShell>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.in_flight_snippets.contains(&asset_key) {
-            return;
-        }
-        let fp = file_cache_fingerprint(&path);
-        if let Some(existing) = self.snippet_cache.get(&asset_key)
-            && existing.fingerprint == fp
-        {
-            return;
-        }
-        self.in_flight_snippets.insert(asset_key.clone());
-        let task_key = format!("snip:{asset_key}");
-        let key_cb = asset_key.clone();
-        let task = cx.spawn(async move |weak, cx| {
-            let parsed = cx
-                .background_executor()
-                .spawn(async move {
-                    let fp = file_cache_fingerprint(&path);
-                    let raw = std::fs::read(&path).ok()?;
-                    let slice = &raw[..raw.len().min(MAX_SNIPPET_READ_BYTES)];
-                    if slice.contains(&0) {
-                        return Some((fp, None, Vec::new()));
-                    }
-                    let text = String::from_utf8_lossy(slice);
-                    let (heading, lines) = extract_preview_snippet(&text, is_doc);
-                    Some((fp, heading, lines))
-                })
-                .await;
-
-            let _ = weak.update(cx, |this, cx| {
-                this.in_flight_snippets.remove(&key_cb);
-                this.tasks.remove(&format!("snip:{key_cb}"));
-                let (fp, heading, lines) = parsed.unwrap_or((None, None, Vec::new()));
-                this.snippet_cache.insert(
-                    key_cb,
-                    CachedSnippetEntry {
-                        fingerprint: fp,
-                        lines,
-                        heading,
-                    },
-                );
-                cx.notify();
-            });
-            let _ = shell.update(cx, |_, cx| cx.notify());
-        });
-        self.tasks.insert(task_key, task);
-    }
-}
-
-fn extract_preview_snippet(text: &str, is_doc: bool) -> (Option<String>, Vec<String>) {
-    if is_doc {
-        let mut non_empty = text.lines().map(str::trim).filter(|l| !l.is_empty());
-        let heading = non_empty.next().map(|first| {
-            first
-                .trim_start_matches('#')
-                .trim()
-                .chars()
-                .take(48)
-                .collect::<String>()
-        });
-        let lines = non_empty
-            .take(4)
-            .map(|l| l.chars().take(68).collect::<String>())
-            .collect();
-        (heading, lines)
-    } else {
-        let lines = text
-            .lines()
-            .skip_while(|l| l.trim().is_empty())
-            .take(5)
-            .map(|l| {
-                l.replace('\t', "  ")
-                    .chars()
-                    .take(64)
-                    .collect::<String>()
-            })
-            .collect();
-        (None, lines)
     }
 }
 
@@ -2566,9 +2623,13 @@ pub fn render_files_tab(
     render_no_workspace_state(theme).into_any_element()
 }
 
-/// Renders the v7.2 `Library` tab: dual-column 16:10 thumbnail gallery, compact list toggle,
-/// 4 filter chips, async HTML snapshot cache & skeleton cards, image darkroom lightbox, and
-/// inline code/Markdown preview with V3-11 annotation support.
+/// Renders the `Library` tab (`WO-051` / `WO-017`):
+/// - Media assets (`PNG/JPG/WebP/GIF/SVG/音视频`) always render in a 2-column 16:10 thumbnail
+///   grid with async decoding and full-window `LibraryLightbox` preview;
+/// - Non-media files (`代码 / 文档 / HTML / 其他`) always render in a compact, thumbnail-free
+///   single-column list without background thumbnail or text snippet preloading;
+/// - Filter chips (`全部 / 已产生 / 已引用 / 媒体 / 文件`) and inline search keep both sections
+///   consistent and hide empty sections automatically.
 pub fn render_library_tab(
     theme: &GpuiTheme,
     props: LibraryTabRenderProps<'_>,
@@ -2582,9 +2643,9 @@ pub fn render_library_tab(
         .map(|t| t.id.clone())
         .unwrap_or_else(|| "__draft__".to_string());
 
-    // 1. If a read-only Markdown/code file preview is open (e.g. from clicking a Library tile or
-    //    clicking `[预览]` on a Markdown Artifact), render the full-height preview pane with
-    //    `← 返回文件库` navigation.
+    // 1. If a read-only Markdown/code file preview is open (e.g. from clicking a Library file row
+    //    or clicking `[预览]` on a Markdown Artifact), render the full-height preview pane with
+    //    `← 返回` navigation.
     let has_preview_area = props.files.preview.is_some()
         || props.files.preview_loading_path.is_some()
         || props.files.preview_error.is_some();
@@ -2609,9 +2670,8 @@ pub fn render_library_tab(
     // Snapshot state from LibraryPanelState without mutating during render.
     let (
         active_filter,
-        stored_view_mode,
-        user_chose_view_mode,
         query,
+        selected_asset_key,
         stored_visible_start,
         scroll_handle,
         html_detail_key,
@@ -2620,38 +2680,23 @@ pub fn render_library_tab(
         let lib = library_entity.read(cx);
         (
             lib.filter,
-            lib.view_mode,
-            lib.user_chose_view_mode,
             lib.query.clone(),
+            lib.selected_asset_key.clone(),
             lib.visible_start,
             lib.scroll.clone(),
             lib.html_detail_key.clone(),
             lib.last_thread_key.clone(),
         )
     };
-    // E4: Default to List view below 400 DIP unless the user explicitly toggled Grid/List.
-    let view_mode = if props.panel_width < 400.0 && !user_chose_view_mode {
-        LibraryViewMode::List
-    } else {
-        stored_view_mode
-    };
-    // Exact 16:10 thumbnail height derived from panel width.
+    // Exact 16:10 thumbnail height for the media grid derived from panel width.
     let inner_w = (props.panel_width - 32.0).max(240.0);
     let col_w = ((inner_w - 10.0) / 2.0).max(112.0);
     let thumb_h = (col_w * 10.0 / 16.0).round().clamp(72.0, 156.0);
-    // E4: Compute viewport-driven `visible_start` from actual scroll offset so scrolling past
-    // item 24 advances the lazy 24-item prefetch window.
+    // Compute viewport-driven `visible_start` for the media grid from actual scroll offset so
+    // scrolling past item 24 advances the lazy 24-item media thumbnail prefetch window.
     let scroll_y = (-f32::from(scroll_handle.offset().y)).max(0.0);
-    let est_row_h = if view_mode == LibraryViewMode::Grid {
-        thumb_h + 62.0
-    } else {
-        52.0
-    };
-    let visible_start = if view_mode == LibraryViewMode::Grid {
-        ((scroll_y / est_row_h).floor() as usize).saturating_mul(2)
-    } else {
-        (scroll_y / est_row_h).floor() as usize
-    };
+    let est_media_row_h = thumb_h + 62.0;
+    let visible_start = ((scroll_y / est_media_row_h).floor() as usize).saturating_mul(2);
     if visible_start != stored_visible_start {
         let lib_sync = library_entity.clone();
         cx.defer(move |cx| {
@@ -2661,7 +2706,7 @@ pub fn render_library_tab(
         });
     }
 
-    // Reset thread-scoped inline HTML detail when active thread changes (deferred cleanly).
+    // Reset thread-scoped inline HTML detail & selection when active thread changes.
     if last_thread_key.as_deref() != Some(thread_scope.as_str()) {
         let lib_for_defer = library_entity.clone();
         let next_scope = thread_scope.clone();
@@ -2669,12 +2714,13 @@ pub fn render_library_tab(
             lib_for_defer.update(cx, |lib, cx| {
                 lib.last_thread_key = Some(next_scope);
                 lib.html_detail_key = None;
+                lib.selected_asset_key = None;
                 cx.notify();
             });
         });
     }
 
-    // 2. Inline HTML static-snapshot detail view (matching v7 `inlineReport(a)`).
+    // 2. Inline HTML static-snapshot detail view (opened on-demand when clicking an HTML list row).
     if let Some(ref detail_key) = html_detail_key
         && let Some(asset) = all_assets.iter().find(|a| &a.key == detail_key)
     {
@@ -2689,81 +2735,32 @@ pub fn render_library_tab(
         .into_any_element();
     }
 
-    let q_lower = query.trim().to_ascii_lowercase();
-    let filtered: Vec<&SessionAsset> = all_assets
-        .iter()
-        .filter(|a| {
-            active_filter.matches(a)
-                && (q_lower.is_empty()
-                    || a.name.to_ascii_lowercase().contains(&q_lower)
-                    || a.display_path.to_ascii_lowercase().contains(&q_lower))
-        })
-        .collect();
+    let layout = partition_library_assets(&all_assets, active_filter, &query);
 
-    // Schedule lazy non-blocking background loads around the current viewport window (max 24/batch, E4).
+    // Schedule lazy non-blocking thumbnail loads ONLY for visible media assets (max 24/batch).
+    // Non-media files (code/docs/HTML/other) never trigger background thumbnail or snippet reads.
     // Remote sessions strictly skip ALL local disk reads including attachment thumbnails.
     if !props.is_remote {
         let lib_snap = library_entity.read(cx);
+        let cached_keys: BTreeSet<String> = lib_snap.thumb_cache.keys().cloned().collect();
+        let prefetch = plan_media_thumb_prefetch(
+            &layout.media_grid,
+            visible_start,
+            &cached_keys,
+            &lib_snap.in_flight_thumbs,
+            props.is_remote,
+        );
         let mut to_load_images: Vec<(String, PathBuf)> = Vec::new();
         let mut to_load_attachments: Vec<(String, ImageAttachment)> = Vec::new();
-        let mut to_load_html: Vec<(String, PathBuf)> = Vec::new();
-        let mut to_load_snippets: Vec<(String, PathBuf, bool)> = Vec::new();
-        let window_start = visible_start.saturating_sub(2).min(filtered.len());
-
-        for asset in filtered.iter().skip(window_start).take(24) {
-            if let Some(ref att) = asset.image_attachment {
-                if !lib_snap.thumb_cache.contains_key(&asset.key)
-                    && !lib_snap.in_flight_thumbs.contains(&asset.key)
-                {
-                    to_load_attachments.push((asset.key.clone(), att.clone()));
-                }
-                continue;
-            }
-            if view_mode != LibraryViewMode::Grid {
-                continue;
-            }
-            let Some(ref path) = asset.resolved_path else {
-                continue;
-            };
-            match asset.kind {
-                AssetKind::Image => {
-                    if !lib_snap.thumb_cache.contains_key(&asset.key)
-                        && !lib_snap.in_flight_thumbs.contains(&asset.key)
-                    {
-                        to_load_images.push((asset.key.clone(), path.clone()));
-                    }
-                }
-                AssetKind::Html => {
-                    if !lib_snap.thumb_cache.contains_key(&asset.key)
-                        && !lib_snap.in_flight_thumbs.contains(&asset.key)
-                        && lib_snap.active_html_captures + to_load_html.len()
-                            < MAX_CONCURRENT_HTML_CAPTURES
-                    {
-                        to_load_html.push((asset.key.clone(), path.clone()));
-                    }
-                }
-                AssetKind::Code | AssetKind::Document => {
-                    if asset.inline_excerpt.is_none()
-                        && !lib_snap.snippet_cache.contains_key(&asset.key)
-                        && !lib_snap.in_flight_snippets.contains(&asset.key)
-                    {
-                        to_load_snippets.push((
-                            asset.key.clone(),
-                            path.clone(),
-                            asset.kind == AssetKind::Document,
-                        ));
-                    }
-                }
-                AssetKind::Other => {}
-            }
+        for item in prefetch.attachments {
+            to_load_attachments.push(item);
+        }
+        for item in prefetch.local_images {
+            to_load_images.push(item);
         }
         let _ = lib_snap;
 
-        if !to_load_images.is_empty()
-            || !to_load_attachments.is_empty()
-            || !to_load_html.is_empty()
-            || !to_load_snippets.is_empty()
-        {
+        if !to_load_images.is_empty() || !to_load_attachments.is_empty() {
             let lib_for_defer = library_entity.clone();
             let shell_for_defer = props.shell.clone();
             cx.defer(move |cx| {
@@ -2794,31 +2791,10 @@ pub fn render_library_tab(
                         cx.notify();
                     });
                 }
-                if !to_load_images.is_empty()
-                    || !to_load_html.is_empty()
-                    || !to_load_snippets.is_empty()
-                {
+                if !to_load_images.is_empty() {
                     lib_for_defer.update(cx, |lib, cx| {
                         for (k, p) in to_load_images {
                             lib.schedule_image_thumb_load(k, p, shell_for_defer.clone(), cx);
-                        }
-                        for (k, p) in to_load_html {
-                            lib.schedule_html_snapshot_load(
-                                k,
-                                p,
-                                false,
-                                shell_for_defer.clone(),
-                                cx,
-                            );
-                        }
-                        for (k, p, is_doc) in to_load_snippets {
-                            lib.schedule_text_snippet_load(
-                                k,
-                                p,
-                                is_doc,
-                                shell_for_defer.clone(),
-                                cx,
-                            );
                         }
                     });
                 }
@@ -2826,7 +2802,7 @@ pub fn render_library_tab(
         }
     }
 
-    // Sticky top header: `会话文件` + `shown / total` + inline search + 4 filter chips + `网格 / 列表` switch.
+    // Sticky top header: `会话文件` + `shown / total` + inline search + 5 semantic filter chips.
     let has_library_query = !query.trim().is_empty();
     let header_bar = div()
         .id("library-head")
@@ -2859,7 +2835,7 @@ pub fn render_library_tab(
                         .font_features(theme.tabular_nums())
                         .text_size(theme.fonts.meta())
                         .text_color(theme.text_faint)
-                        .child(format!("{} / {}", filtered.len(), all_assets.len())),
+                        .child(format!("{} / {}", layout.total_len(), all_assets.len())),
                 ),
         )
         .child(
@@ -2928,6 +2904,7 @@ pub fn render_library_tab(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(4.))
                 .children(LibraryFilter::ALL.into_iter().enumerate().map(|(ix, f)| {
@@ -2936,7 +2913,7 @@ pub fn render_library_tab(
                     div()
                         .id(("btn-library-filter", ix))
                         .h(px(26.))
-                        .px(px(7.))
+                        .px(px(8.))
                         .rounded(px(7.))
                         .border_1()
                         .border_color(if active {
@@ -2969,119 +2946,182 @@ pub fn render_library_tab(
                         .on_click(cx.listener(move |_, _, _, cx| {
                             lib_click.update(cx, |lib, cx| {
                                 lib.filter = f;
+                                lib.visible_start = 0;
                                 cx.notify();
                             });
                             cx.notify();
                         }))
                         .child(f.label())
-                }))
-                .child(div().flex_1())
-                .child(render_view_mode_switch(theme, view_mode, &library_entity, cx)),
+                })),
         );
 
-    // Snapshot cached thumbs/snippets into owned values so `cx` is not borrowed across child listeners.
-    let asset_cache_snapshots: Vec<(Option<CachedThumbEntry>, Option<CachedSnippetEntry>, bool)> = {
+    // Snapshot cached media thumbnails into owned values so `cx` is not borrowed across listeners.
+    let media_thumb_snapshots: Vec<(Option<CachedThumbEntry>, bool)> = {
         let lib_read = library_entity.read(cx);
-        filtered
+        layout
+            .media_grid
             .iter()
             .map(|asset| {
                 (
                     lib_read.thumb_cache.get(&asset.key).cloned(),
-                    lib_read.snippet_cache.get(&asset.key).cloned(),
                     lib_read.in_flight_thumbs.contains(&asset.key),
                 )
             })
             .collect()
     };
 
-    let body_content: gpui::AnyElement = if filtered.is_empty() {
-        render_library_empty_state(theme, all_assets.is_empty(), active_filter, props.is_remote)
-            .into_any_element()
-    } else if view_mode == LibraryViewMode::Grid {
-        let mut grid_rows = Vec::new();
-        for (row_ix, chunk) in filtered.chunks(2).enumerate() {
-            let left_idx = row_ix * 2;
-            let (ref left_thumb, ref left_snip, left_loading) = asset_cache_snapshots[left_idx];
-            let left_tile = render_grid_asset_card(
-                theme,
-                chunk[0],
-                left_idx,
-                active_filter,
-                thumb_h,
-                left_thumb.as_ref(),
-                left_snip.as_ref(),
-                left_loading,
-                &library_entity,
-                &lightbox_entity,
-                props.is_remote,
-                props.shell.clone(),
-                cx,
-            );
-            let right_tile = if let Some(right_asset) = chunk.get(1) {
-                let right_idx = left_idx + 1;
-                let (ref right_thumb, ref right_snip, right_loading) =
-                    asset_cache_snapshots[right_idx];
-                render_grid_asset_card(
+    let body_content: gpui::AnyElement = if layout.is_empty() {
+        render_library_empty_state(
+            theme,
+            all_assets.is_empty(),
+            has_library_query,
+            active_filter,
+            props.is_remote,
+        )
+        .into_any_element()
+    } else {
+        let mut sections: Vec<gpui::AnyElement> = Vec::new();
+
+        // Section 1: Media assets -> 2-column thumbnail grid.
+        if !layout.media_grid.is_empty() {
+            let mut grid_rows = Vec::new();
+            for (row_ix, chunk) in layout.media_grid.chunks(2).enumerate() {
+                let left_idx = row_ix * 2;
+                let (ref left_thumb, left_loading) = media_thumb_snapshots[left_idx];
+                let left_selected = selected_asset_key.as_deref() == Some(chunk[0].key.as_str());
+                let left_tile = render_media_grid_card(
                     theme,
-                    right_asset,
-                    right_idx,
+                    chunk[0],
+                    left_idx,
                     active_filter,
                     thumb_h,
-                    right_thumb.as_ref(),
-                    right_snip.as_ref(),
-                    right_loading,
+                    left_thumb.as_ref(),
+                    left_loading,
+                    left_selected,
                     &library_entity,
                     &lightbox_entity,
                     props.is_remote,
                     props.shell.clone(),
                     cx,
-                )
-                .into_any_element()
-            } else {
-                div().flex_1().min_w(px(0.)).into_any_element()
-            };
-            grid_rows.push(
+                );
+                let right_tile = if let Some(right_asset) = chunk.get(1) {
+                    let right_idx = left_idx + 1;
+                    let (ref right_thumb, right_loading) = media_thumb_snapshots[right_idx];
+                    let right_selected =
+                        selected_asset_key.as_deref() == Some(right_asset.key.as_str());
+                    render_media_grid_card(
+                        theme,
+                        right_asset,
+                        right_idx,
+                        active_filter,
+                        thumb_h,
+                        right_thumb.as_ref(),
+                        right_loading,
+                        right_selected,
+                        &library_entity,
+                        &lightbox_entity,
+                        props.is_remote,
+                        props.shell.clone(),
+                        cx,
+                    )
+                    .into_any_element()
+                } else {
+                    div().flex_1().min_w(px(0.)).into_any_element()
+                };
+                grid_rows.push(
+                    div()
+                        .id(("library-grid-row", row_ix))
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .gap(px(10.))
+                        .child(left_tile)
+                        .child(right_tile),
+                );
+            }
+            sections.push(
                 div()
-                    .id(("library-grid-row", row_ix))
+                    .id("library-media-section")
                     .w_full()
                     .flex()
-                    .flex_row()
-                    .gap(px(10.))
-                    .child(left_tile)
-                    .child(right_tile),
+                    .flex_col()
+                    .gap(px(8.))
+                    .when(layout.show_section_headers, |sec| {
+                        sec.child(render_library_section_header(
+                            theme,
+                            "library-section-header-media",
+                            IconName::Palette,
+                            theme.brand,
+                            "媒体",
+                            layout.media_grid.len(),
+                        ))
+                    })
+                    .child(
+                        div()
+                            .id("library-asset-grid")
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.))
+                            .children(grid_rows),
+                    )
+                    .into_any_element(),
             );
         }
+
+        // Section 2: Non-media files -> compact single-column list (no thumbnails).
+        if !layout.file_list.is_empty() {
+            sections.push(
+                div()
+                    .id("library-files-section")
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .when(layout.show_section_headers, |sec| {
+                        sec.child(render_library_section_header(
+                            theme,
+                            "library-section-header-files",
+                            IconName::FileText,
+                            theme.text_muted,
+                            "文件",
+                            layout.file_list.len(),
+                        ))
+                    })
+                    .child(
+                        div()
+                            .id("library-asset-list")
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .children(layout.file_list.iter().enumerate().map(|(ix, asset)| {
+                                let is_selected =
+                                    selected_asset_key.as_deref() == Some(asset.key.as_str());
+                                render_file_list_row(
+                                    theme,
+                                    asset,
+                                    ix,
+                                    active_filter,
+                                    is_selected,
+                                    &library_entity,
+                                    &lightbox_entity,
+                                    props.is_remote,
+                                    cx,
+                                )
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+
         div()
-            .id("library-asset-grid")
+            .id("library-sections-container")
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(10.))
-            .children(grid_rows)
-            .into_any_element()
-    } else {
-        div()
-            .id("library-asset-list")
-            .w_full()
-            .flex()
-            .flex_col()
-            .children(filtered.iter().enumerate().map(|(ix, asset)| {
-                let thumb_img = asset_cache_snapshots[ix]
-                    .0
-                    .as_ref()
-                    .and_then(|e| e.image.clone());
-                render_list_asset_row(
-                    theme,
-                    asset,
-                    ix,
-                    active_filter,
-                    thumb_img,
-                    &library_entity,
-                    &lightbox_entity,
-                    props.is_remote,
-                    cx,
-                )
-            }))
+            .gap(px(14.))
+            .children(sections)
             .into_any_element()
     };
 
@@ -3123,136 +3163,63 @@ pub fn render_library_tab(
         .into_any_element()
 }
 
-fn render_view_mode_switch(
+fn render_library_section_header(
     theme: &GpuiTheme,
-    view_mode: LibraryViewMode,
-    library_entity: &Entity<LibraryPanelState>,
-    cx: &mut Context<WorkbenchShell>,
+    id: &'static str,
+    icon: IconName,
+    icon_color: Hsla,
+    title: &'static str,
+    count: usize,
 ) -> impl IntoElement {
-    let lib_grid = library_entity.clone();
-    let lib_list = library_entity.clone();
-    let is_grid = view_mode == LibraryViewMode::Grid;
-
-    let grid_glyph = |color: Hsla| {
-        div()
-            .w(px(12.))
-            .h(px(12.))
-            .flex()
-            .flex_col()
-            .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .child(div().size(px(5.)).rounded(px(1.5)).border_1().border_color(color))
-                    .child(div().size(px(5.)).rounded(px(1.5)).border_1().border_color(color)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .child(div().size(px(5.)).rounded(px(1.5)).border_1().border_color(color))
-                    .child(div().size(px(5.)).rounded(px(1.5)).border_1().border_color(color)),
-            )
-    };
-
-    let list_glyph = |color: Hsla| {
-        div()
-            .w(px(12.))
-            .h(px(11.))
-            .flex()
-            .flex_col()
-            .justify_between()
-            .child(div().w_full().h(px(1.5)).rounded(px(1.)).bg(color))
-            .child(div().w_full().h(px(1.5)).rounded(px(1.)).bg(color))
-            .child(div().w(px(9.)).h(px(1.5)).rounded(px(1.)).bg(color))
-    };
-
     div()
-        .id("library-view-switch")
-        .p(px(2.))
-        .rounded(px(8.))
-        .bg(theme.inset)
-        .border_1()
+        .id(id)
+        .w_full()
+        .pb(px(4.))
+        .border_b_1()
         .border_color(theme.line)
         .flex()
         .items_center()
-        .gap(px(2.))
-        .flex_shrink_0()
+        .justify_between()
+        .gap(px(6.))
         .child(
             div()
-                .id("btn-library-view-grid")
-                .w(px(26.))
-                .h(px(22.))
-                .rounded(px(5.))
-                .cursor_pointer()
-                .when(is_grid, |b| {
-                    b.bg(theme.raised)
-                        .border_1()
-                        .border_color(theme.line)
-                        .shadow(theme.sh_xs.clone())
-                })
-                .hover(|s| s.bg(theme.hover))
                 .flex()
                 .items_center()
-                .justify_center()
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    lib_grid.update(cx, |lib, cx| {
-                        lib.view_mode = LibraryViewMode::Grid;
-                        lib.user_chose_view_mode = true;
-                        cx.notify();
-                    });
-                    cx.notify();
-                }))
-                .child(grid_glyph(if is_grid {
-                    theme.text
-                } else {
-                    theme.text_muted
-                })),
+                .gap(px(5.))
+                .child(
+                    svg()
+                        .path(icon.path())
+                        .size(px(13.))
+                        .text_color(icon_color),
+                )
+                .child(
+                    div()
+                        .text_size(theme.fonts.meta())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text_muted)
+                        .child(title),
+                ),
         )
         .child(
             div()
-                .id("btn-library-view-list")
-                .w(px(26.))
-                .h(px(22.))
-                .rounded(px(5.))
-                .cursor_pointer()
-                .when(!is_grid, |b| {
-                    b.bg(theme.raised)
-                        .border_1()
-                        .border_color(theme.line)
-                        .shadow(theme.sh_xs.clone())
-                })
-                .hover(|s| s.bg(theme.hover))
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    lib_list.update(cx, |lib, cx| {
-                        lib.view_mode = LibraryViewMode::List;
-                        lib.user_chose_view_mode = true;
-                        cx.notify();
-                    });
-                    cx.notify();
-                }))
-                .child(list_glyph(if !is_grid {
-                    theme.text
-                } else {
-                    theme.text_muted
-                })),
+                .font(theme.fonts.mono_font.clone())
+                .font_features(theme.tabular_nums())
+                .text_size(theme.fonts.micro_label())
+                .text_color(theme.text_faint)
+                .child(format!("{count} 项")),
         )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_grid_asset_card(
+fn render_media_grid_card(
     theme: &GpuiTheme,
     asset: &SessionAsset,
     ix: usize,
     active_filter: LibraryFilter,
     thumb_h: f32,
     thumb_entry: Option<&CachedThumbEntry>,
-    snippet_entry: Option<&CachedSnippetEntry>,
     is_loading: bool,
+    is_selected: bool,
     library_entity: &Entity<LibraryPanelState>,
     lightbox_entity: &Entity<LibraryLightbox>,
     is_remote: bool,
@@ -3261,12 +3228,11 @@ fn render_grid_asset_card(
 ) -> impl IntoElement + use<> {
     let origin = asset.display_origin(active_filter);
 
-    let preview_surface = render_tile_preview_surface(
+    let preview_surface = render_media_thumbnail_surface(
         theme,
         asset,
         thumb_h,
         thumb_entry,
-        snippet_entry,
         is_loading,
     );
 
@@ -3283,13 +3249,17 @@ fn render_grid_asset_card(
         .rounded(px(10.))
         .bg(theme.panel)
         .border_1()
-        .border_color(theme.line)
+        .border_color(if is_selected {
+            theme.brand.opacity(0.6)
+        } else {
+            theme.line
+        })
         .shadow(theme.sh_xs.clone())
         .overflow_hidden()
         .hover(|s| s.border_color(theme.line_strong))
         .flex()
         .flex_col()
-        // 16:10 thumbnail preview button
+        // 16:10 media thumbnail preview button
         .child(
             div()
                 .id(("library-tile-preview", ix))
@@ -3302,6 +3272,11 @@ fn render_grid_asset_card(
                 .overflow_hidden()
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
+                    let sel_key = click_asset.key.clone();
+                    click_lib.update(cx, |lib, cx| {
+                        lib.selected_asset_key = Some(sel_key);
+                        cx.notify();
+                    });
                     open_library_asset_preview(
                         this,
                         &click_asset,
@@ -3354,12 +3329,12 @@ fn render_grid_asset_card(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_list_asset_row(
+fn render_file_list_row(
     theme: &GpuiTheme,
     asset: &SessionAsset,
     ix: usize,
     active_filter: LibraryFilter,
-    click_thumb_img: Option<Arc<Image>>,
+    is_selected: bool,
     library_entity: &Entity<LibraryPanelState>,
     lightbox_entity: &Entity<LibraryLightbox>,
     is_remote: bool,
@@ -3367,11 +3342,13 @@ fn render_list_asset_row(
 ) -> impl IntoElement + use<> {
     let origin = asset.display_origin(active_filter);
     let icon_color = match asset.kind {
-        AssetKind::Image => theme.brand,
+        AssetKind::Image | AssetKind::Video | AssetKind::Audio => theme.brand,
         AssetKind::Html => theme.caution,
         AssetKind::Code => theme.signal(SignalPriority::Running).ink,
         AssetKind::Document | AssetKind::Other => theme.text_muted,
     };
+    let meta_line = format_file_list_meta(asset);
+    let diff_stats = asset.diff_stats;
     let click_asset = asset.clone();
     let click_lib = library_entity.clone();
     let click_lb = lightbox_entity.clone();
@@ -3380,29 +3357,43 @@ fn render_list_asset_row(
     div()
         .id(("library-list-row", ix))
         .w_full()
-        .py(px(9.))
-        .border_b_1()
-        .border_color(theme.line)
+        .px(px(6.))
+        .py(px(5.))
+        .rounded(theme.r_control)
+        .border_1()
+        .border_color(if is_selected {
+            theme.brand.opacity(0.35)
+        } else {
+            theme.panel.opacity(0.0)
+        })
+        .bg(if is_selected {
+            theme.active
+        } else {
+            theme.panel.opacity(0.0)
+        })
+        .hover(|s| s.bg(theme.hover))
         .flex()
         .items_center()
-        .gap(px(10.))
+        .gap(px(8.))
         .child(
             div()
                 .id(("library-list-open", ix))
                 .flex_1()
                 .min_w(px(0.))
                 .cursor_pointer()
-                .rounded(theme.r_control)
-                .hover(|s| s.bg(theme.hover))
-                .p(px(2.))
                 .flex()
                 .items_center()
-                .gap(px(10.))
+                .gap(px(8.))
                 .on_click(cx.listener(move |this, _, window, cx| {
+                    let sel_key = click_asset.key.clone();
+                    click_lib.update(cx, |lib, cx| {
+                        lib.selected_asset_key = Some(sel_key);
+                        cx.notify();
+                    });
                     open_library_asset_preview(
                         this,
                         &click_asset,
-                        click_thumb_img.clone(),
+                        None,
                         &click_lib,
                         &click_lb,
                         is_remote,
@@ -3413,21 +3404,20 @@ fn render_list_asset_row(
                 }))
                 .child(
                     div()
-                        .w(px(32.))
-                        .h(px(36.))
+                        .w(px(26.))
+                        .h(px(26.))
                         .flex_shrink_0()
-                        .rounded(px(7.))
-                        .bg(theme.panel)
+                        .rounded(px(6.))
+                        .bg(theme.inset)
                         .border_1()
                         .border_color(theme.line)
-                        .shadow(theme.sh_xs.clone())
                         .flex()
                         .items_center()
                         .justify_center()
                         .child(
                             svg()
                                 .path(asset.kind.icon_name().path())
-                                .size(px(16.))
+                                .size(px(14.))
                                 .text_color(icon_color),
                         ),
                 )
@@ -3437,12 +3427,12 @@ fn render_list_asset_row(
                         .min_w(px(0.))
                         .flex()
                         .flex_col()
-                        .gap(px(2.))
+                        .gap(px(1.))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.))
+                                .gap(px(5.))
                                 .child(
                                     div()
                                         .min_w(px(0.))
@@ -3452,7 +3442,18 @@ fn render_list_asset_row(
                                         .truncate()
                                         .child(asset.name.clone()),
                                 )
-                                .child(render_origin_badge(theme, origin)),
+                                .child(render_origin_badge(theme, origin))
+                                .when_some(diff_stats, |row, (add, del)| {
+                                    row.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font(theme.fonts.mono_font.clone())
+                                            .font_features(theme.tabular_nums())
+                                            .text_size(theme.fonts.micro_label())
+                                            .text_color(theme.text_faint)
+                                            .child(format!("+{add} -{del}")),
+                                    )
+                                }),
                         )
                         .child(
                             div()
@@ -3460,7 +3461,7 @@ fn render_list_asset_row(
                                 .text_size(theme.fonts.micro_label())
                                 .text_color(theme.text_faint)
                                 .truncate()
-                                .child(asset.display_path.clone()),
+                                .child(meta_line),
                         ),
                 ),
         )
@@ -3469,326 +3470,81 @@ fn render_list_asset_row(
         ))
 }
 
-fn render_tile_preview_surface(
+fn render_media_thumbnail_surface(
     theme: &GpuiTheme,
     asset: &SessionAsset,
     thumb_h: f32,
     thumb_entry: Option<&CachedThumbEntry>,
-    snippet_entry: Option<&CachedSnippetEntry>,
     is_loading: bool,
 ) -> gpui::AnyElement {
-    match asset.kind {
-        AssetKind::Image => {
-            if let Some(image) = thumb_entry.and_then(|e| e.image.clone()) {
-                return div()
-                    .relative()
-                    .size_full()
-                    .child(
-                        img(image)
-                            .w_full()
-                            .h(px(thumb_h))
-                            .object_fit(ObjectFit::Cover),
-                    )
-                    .child(render_corner_badge(
-                        theme,
-                        asset
-                            .resolved_path
-                            .as_ref()
-                            .and_then(|p| p.extension())
-                            .and_then(|e| e.to_str())
-                            .map(|s| s.to_ascii_uppercase())
-                            .unwrap_or_else(|| "IMG".to_string()),
-                    ))
-                    .into_any_element();
-            }
-            div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(5.))
-                .child(
-                    svg()
-                        .path(IconName::Palette.path())
-                        .size(px(18.))
-                        .text_color(theme.brand.opacity(0.8)),
-                )
-                .child(
-                    div()
-                        .text_size(theme.fonts.engine_badge())
-                        .text_color(theme.text_faint)
-                        .child(if is_loading { "异步解码中…" } else { "媒体预览" }),
-                )
-                .into_any_element()
-        }
-        AssetKind::Html => {
-            if let Some(image) = thumb_entry.and_then(|e| e.image.clone()) {
-                return div()
-                    .relative()
-                    .size_full()
-                    .child(
-                        img(image)
-                            .w_full()
-                            .h(px(thumb_h))
-                            .object_fit(ObjectFit::Cover),
-                    )
-                    .child(render_corner_badge(theme, "静态快照缓存".to_string()))
-                    .into_any_element();
-            }
-            // Immediate refined HTML structural skeleton card (zero WebView, never blocks UI).
-            let skeleton = thumb_entry.and_then(|e| e.html_skeleton.as_ref());
-            let title = skeleton
-                .map(|s| s.title.clone())
-                .unwrap_or_else(|| asset.name.clone());
-            let sub_lines: Vec<String> = skeleton
-                .map(|s| {
-                    s.headings
-                        .iter()
-                        .chain(s.lines.iter())
-                        .take(3)
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
-            let badge_label = if is_loading {
-                "快照生成中"
-            } else {
-                "HTML 骨架"
-            };
-            div()
-                .relative()
-                .size_full()
-                .p(px(7.))
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                // Mini browser bar chrome
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(3.))
-                        .pb(px(3.))
-                        .border_b_1()
-                        .border_color(theme.line)
-                        .child(div().size(px(5.)).rounded_full().bg(theme.bad.opacity(0.65)))
-                        .child(
-                            div()
-                                .size(px(5.))
-                                .rounded_full()
-                                .bg(theme.caution.opacity(0.65)),
-                        )
-                        .child(div().size(px(5.)).rounded_full().bg(theme.good.opacity(0.65)))
-                        .child(
-                            div()
-                                .ml(px(4.))
-                                .flex_1()
-                                .min_w(px(0.))
-                                .text_size(theme.fonts.engine_badge())
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.brand)
-                                .truncate()
-                                .child(title),
-                        ),
-                )
-                .when(sub_lines.is_empty(), |card| {
-                    card.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.))
-                            .pt(px(3.))
-                            .child(
-                                div()
-                                    .w(gpui::relative(0.82))
-                                    .h(px(6.))
-                                    .rounded(px(3.))
-                                    .bg(theme.raised),
-                            )
-                            .child(
-                                div()
-                                    .w(gpui::relative(0.64))
-                                    .h(px(6.))
-                                    .rounded(px(3.))
-                                    .bg(theme.raised),
-                            )
-                            .child(
-                                div()
-                                    .w(gpui::relative(0.48))
-                                    .h(px(6.))
-                                    .rounded(px(3.))
-                                    .bg(theme.raised),
-                            ),
-                    )
-                })
-                .children(sub_lines.into_iter().map(|line| {
-                    div()
-                        .text_size(theme.fonts.engine_badge())
-                        .text_color(theme.text_muted)
-                        .truncate()
-                        .child(line)
-                }))
-                .child(render_corner_badge(theme, badge_label.to_string()))
-                .into_any_element()
-        }
-        AssetKind::Code => {
-            let lines: Vec<String> = snippet_entry
-                .map(|s| s.lines.clone())
-                .filter(|l| !l.is_empty())
-                .or_else(|| {
-                    asset
-                        .inline_excerpt
-                        .as_deref()
-                        .map(|t| extract_preview_snippet(t, false).1)
-                })
-                .unwrap_or_default();
+    let ext_badge = asset
+        .resolved_path
+        .as_ref()
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .or_else(|| {
+            Path::new(&asset.display_path)
+                .extension()
+                .and_then(|e| e.to_str())
+        })
+        .map(|s| s.to_ascii_uppercase())
+        .unwrap_or_else(|| match asset.kind {
+            AssetKind::Video => "VIDEO".to_string(),
+            AssetKind::Audio => "AUDIO".to_string(),
+            _ => "IMG".to_string(),
+        });
 
-            if lines.is_empty() {
-                return render_minimal_path_placeholder(theme, asset.kind, "仅记录路径")
-                    .into_any_element();
-            }
-
-            div()
-                .relative()
-                .size_full()
-                .px(px(6.))
-                .py(px(6.))
-                .font(theme.fonts.mono_font.clone())
-                .text_size(theme.fonts.engine_badge())
-                .line_height(px(14.))
-                .flex()
-                .flex_col()
-                .gap(px(1.))
-                .overflow_hidden()
-                .children(lines.into_iter().take(5).enumerate().map(|(ln, line)| {
-                    let line_color = classify_mini_code_line_color(theme, &line);
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .w(px(12.))
-                                .flex_shrink_0()
-                                .text_color(theme.text_ghost)
-                                .child(format!("{}", ln + 1)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .text_color(line_color)
-                                .truncate()
-                                .child(line),
-                        )
-                }))
-                .when_some(asset.diff_stats, |tile, (add, del)| {
-                    tile.child(render_corner_badge(theme, format!("+{add} -{del}")))
-                })
-                .into_any_element()
-        }
-        AssetKind::Document => {
-            let (heading, lines) = if let Some(snip) = snippet_entry
-                && (snip.heading.is_some() || !snip.lines.is_empty())
-            {
-                (snip.heading.clone(), snip.lines.clone())
-            } else if let Some(ref excerpt) = asset.inline_excerpt {
-                extract_preview_snippet(excerpt, true)
-            } else {
-                (None, Vec::new())
-            };
-
-            if heading.is_none() && lines.is_empty() {
-                return render_minimal_path_placeholder(theme, asset.kind, "仅记录路径")
-                    .into_any_element();
-            }
-
-            div()
-                .size_full()
-                .px(px(8.))
-                .py(px(6.))
-                .flex()
-                .flex_col()
-                .gap(px(3.))
-                .overflow_hidden()
-                .child(
-                    div()
-                        .pb(px(3.))
-                        .border_b_1()
-                        .border_color(theme.line_strong)
-                        .text_size(theme.fonts.micro_label())
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.brand)
-                        .truncate()
-                        .child(heading.unwrap_or_else(|| asset.name.clone())),
-                )
-                .children(lines.into_iter().take(3).map(|line| {
-                    div()
-                        .text_size(theme.fonts.engine_badge())
-                        .text_color(theme.text_muted)
-                        .truncate()
-                        .child(line)
-                }))
-                .into_any_element()
-        }
-        AssetKind::Other => {
-            render_minimal_path_placeholder(theme, asset.kind, asset.kind.short_type_tag())
-                .into_any_element()
-        }
-    }
-}
-
-fn classify_mini_code_line_color(theme: &GpuiTheme, line: &str) -> Hsla {
-    let t = line.trim_start();
-    if t.starts_with("//") || t.starts_with('#') || t.starts_with("--") {
-        theme.text_faint
-    } else if t.starts_with("pub ")
-        || t.starts_with("fn ")
-        || t.starts_with("struct ")
-        || t.starts_with("enum ")
-        || t.starts_with("impl ")
-        || t.starts_with("use ")
-        || t.starts_with("let ")
-        || t.starts_with("const ")
-        || t.starts_with("export ")
-        || t.starts_with("import ")
-        || t.starts_with("CREATE ")
+    if asset.kind == AssetKind::Image
+        && let Some(image) = thumb_entry.and_then(|e| e.image.clone())
     {
-        theme.signal(SignalPriority::Running).ink
-    } else if t.contains('"') || t.contains('\'') {
-        theme.good_ink
-    } else {
-        theme.text_muted
+        return div()
+            .relative()
+            .size_full()
+            .child(
+                img(image)
+                    .w_full()
+                    .h(px(thumb_h))
+                    .object_fit(ObjectFit::Cover),
+            )
+            .child(render_corner_badge(theme, ext_badge))
+            .into_any_element();
     }
-}
 
-fn render_minimal_path_placeholder(
-    theme: &GpuiTheme,
-    kind: AssetKind,
-    label: &'static str,
-) -> impl IntoElement {
+    let placeholder_label = match asset.kind {
+        AssetKind::Image => {
+            if is_loading {
+                "异步解码中…"
+            } else {
+                "媒体预览"
+            }
+        }
+        AssetKind::Video => "视频资产",
+        AssetKind::Audio => "音频资产",
+        _ => "媒体预览",
+    };
+
     div()
+        .relative()
         .size_full()
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(4.))
+        .gap(px(5.))
         .child(
             svg()
-                .path(kind.icon_name().path())
-                .size(px(16.))
-                .text_color(theme.text_faint),
+                .path(IconName::Palette.path())
+                .size(px(18.))
+                .text_color(theme.brand.opacity(0.8)),
         )
         .child(
             div()
                 .text_size(theme.fonts.engine_badge())
                 .text_color(theme.text_faint)
-                .child(label),
+                .child(placeholder_label),
         )
+        .child(render_corner_badge(theme, ext_badge))
+        .into_any_element()
 }
 
 fn render_corner_badge(theme: &GpuiTheme, label: String) -> impl IntoElement {
@@ -3980,6 +3736,32 @@ fn open_library_asset_preview(
                 lb.open_path(title, display_path, resolved_path, cached_image, window, cx);
             });
             cx.notify();
+        }
+        AssetKind::Video | AssetKind::Audio => {
+            if is_remote {
+                shell_this.show_toast(
+                    ToastTone::Info,
+                    format!("远端媒体 {} 无法在本机直接打开", asset.name),
+                    cx,
+                );
+                return;
+            }
+            if let Some(ref p) = asset.resolved_path {
+                match open_file_in_os(p) {
+                    Ok(()) => shell_this.show_toast(
+                        ToastTone::Success,
+                        format!("已调用系统应用打开 {}", asset.name),
+                        cx,
+                    ),
+                    Err(err) => shell_this.show_toast(ToastTone::Error, err, cx),
+                }
+            } else {
+                shell_this.show_toast(
+                    ToastTone::Info,
+                    format!("暂无本机路径可打开 {}", asset.name),
+                    cx,
+                );
+            }
         }
         AssetKind::Html => {
             let key = asset.key.clone();
@@ -4302,23 +4084,29 @@ fn render_html_detail_view(
 fn render_library_empty_state(
     theme: &GpuiTheme,
     no_assets_at_all: bool,
+    has_query: bool,
     filter: LibraryFilter,
     is_remote: bool,
 ) -> impl IntoElement {
     let title = if no_assets_at_all {
         "当前会话暂无文件资产"
+    } else if has_query {
+        "未找到匹配的文件资产"
     } else {
         match filter {
             LibraryFilter::All => "当前会话暂无文件资产",
             LibraryFilter::Produced => "暂无已产生的文件",
             LibraryFilter::Referenced => "暂无已引用的文件",
             LibraryFilter::Media => "暂无图片或媒体文件",
+            LibraryFilter::Files => "暂无文本或代码文件",
         }
     };
     let subtitle = if is_remote {
         "远端会话仅汇总消息与工具记录中的文件引用。"
     } else if no_assets_at_all {
-        "会话中新建/修改的代码、生成的 HTML 报告、图片以及 @ 引用的文件都会自动汇集于此。"
+        "会话中新建/修改的代码、文档、HTML 报告、媒体以及 @ 引用的文件都会自动汇集于此。"
+    } else if has_query {
+        "请调整搜索关键词或切换上方筛选芯片。"
     } else {
         "切换上方筛选芯片可查看其他类别的会话文件。"
     };
@@ -5047,5 +4835,183 @@ mod tests {
         assert_eq!(sk.title, "回归报告");
         assert!(sk.headings.iter().any(|h| h == "布局通过"));
         assert!(sk.lines.iter().any(|l| l.contains("1600x900")));
+    }
+
+    fn make_test_asset(
+        display_path: &str,
+        origin: AssetOrigin,
+        was_referenced: bool,
+    ) -> SessionAsset {
+        let name = Path::new(display_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(display_path)
+            .to_string();
+        let kind = AssetKind::from_path(display_path);
+        SessionAsset {
+            key: display_path.to_ascii_lowercase(),
+            name,
+            display_path: display_path.to_string(),
+            resolved_path: Some(PathBuf::from("/repo").join(display_path)),
+            origin,
+            was_referenced,
+            kind,
+            inline_excerpt: None,
+            image_attachment: None,
+            diff_stats: None,
+        }
+    }
+
+    #[test]
+    fn wo017_media_vs_non_media_classification_and_view_mode_routing() {
+        for media_path in [
+            "assets/hero.png",
+            "photos/shot.JPG",
+            "ui/preview.webp",
+            "anim/demo.gif",
+            "icons/logo.svg",
+            "clips/capture.mp4",
+            "clips/walkthrough.webm",
+            "audio/voice.mp3",
+            "audio/beep.wav",
+        ] {
+            let kind = AssetKind::from_path(media_path);
+            assert!(kind.is_media(), "{media_path} must be classified as media");
+            assert_eq!(kind.view_mode(), LibraryViewMode::Grid);
+        }
+
+        assert!(AssetKind::Image.supports_image_thumbnail());
+        assert!(!AssetKind::Video.supports_image_thumbnail());
+        assert!(!AssetKind::Audio.supports_image_thumbnail());
+
+        for non_media_path in [
+            "src/main.rs",
+            "web/index.html",
+            "docs/README.md",
+            "notes.txt",
+            "config/app.toml",
+            "data/report.csv",
+            "archive/blob.bin",
+        ] {
+            let kind = AssetKind::from_path(non_media_path);
+            assert!(
+                !kind.is_media(),
+                "{non_media_path} must be classified as non-media file"
+            );
+            assert!(!kind.supports_image_thumbnail());
+            assert_eq!(kind.view_mode(), LibraryViewMode::List);
+        }
+    }
+
+    #[test]
+    fn wo017_partition_and_filter_combinations_split_media_grid_and_file_list() {
+        let assets = vec![
+            make_test_asset("assets/banner.png", AssetOrigin::Generated, false),
+            make_test_asset("media/demo.mp4", AssetOrigin::Referenced, true),
+            make_test_asset("src/right_panel/files.rs", AssetOrigin::Modified, false),
+            make_test_asset("docs/plan.md", AssetOrigin::Referenced, true),
+            make_test_asset("reports/check.html", AssetOrigin::Generated, false),
+        ];
+
+        // 1. All filter: both media and non-media present -> split cleanly with section headers.
+        let all = partition_library_assets(&assets, LibraryFilter::All, "");
+        assert_eq!(all.media_grid.len(), 2);
+        assert_eq!(all.file_list.len(), 3);
+        assert!(all.show_section_headers);
+        assert!(all.media_grid.iter().all(|a| a.view_mode() == LibraryViewMode::Grid));
+        assert!(all.file_list.iter().all(|a| a.view_mode() == LibraryViewMode::List));
+
+        // 2. Media filter: strictly media grid, empty file list, no redundant section header.
+        let media = partition_library_assets(&assets, LibraryFilter::Media, "");
+        assert_eq!(media.media_grid.len(), 2);
+        assert!(media.file_list.is_empty());
+        assert!(!media.show_section_headers);
+
+        // 3. Files filter: strictly non-media list (including HTML/code/doc), empty media grid.
+        let files = partition_library_assets(&assets, LibraryFilter::Files, "");
+        assert!(files.media_grid.is_empty());
+        assert_eq!(files.file_list.len(), 3);
+        assert!(!files.show_section_headers);
+
+        // 4. Produced filter: keeps produced media in grid and produced files in list.
+        let produced = partition_library_assets(&assets, LibraryFilter::Produced, "");
+        assert_eq!(produced.media_grid.len(), 1);
+        assert_eq!(produced.media_grid[0].display_path, "assets/banner.png");
+        assert_eq!(produced.file_list.len(), 2);
+        assert!(produced.show_section_headers);
+
+        // 5. Search query narrowing to only non-media hides media section & section headers.
+        let query_code = partition_library_assets(&assets, LibraryFilter::All, "files.rs");
+        assert!(query_code.media_grid.is_empty());
+        assert_eq!(query_code.file_list.len(), 1);
+        assert!(!query_code.show_section_headers);
+
+        // 6. Single-category asset list hides empty section cleanly even under `All`.
+        let files_only_assets = vec![
+            make_test_asset("README.md", AssetOrigin::Generated, false),
+            make_test_asset("src/lib.rs", AssetOrigin::Modified, false),
+        ];
+        let files_only = partition_library_assets(&files_only_assets, LibraryFilter::All, "");
+        assert!(files_only.media_grid.is_empty());
+        assert_eq!(files_only.file_list.len(), 2);
+        assert!(!files_only.show_section_headers);
+    }
+
+    #[test]
+    fn wo017_prefetch_only_loads_visible_media_images_and_skips_non_media_and_remote() {
+        let mut img_att = make_test_asset("attachments/paste.png", AssetOrigin::Referenced, true);
+        img_att.image_attachment = Some(ImageAttachment {
+            id: "att-1".into(),
+            rel_path: "img-abc123.png".into(),
+            file_name: Some("paste.png".into()),
+            mime_type: "image/png".into(),
+            byte_len: 128,
+            sha256: "abc123".into(),
+            width: 16,
+            height: 16,
+        });
+        let assets = vec![
+            img_att,
+            make_test_asset("assets/a.png", AssetOrigin::Generated, false),
+            make_test_asset("assets/b.svg", AssetOrigin::Referenced, true),
+            make_test_asset("clips/movie.mp4", AssetOrigin::Generated, false),
+            make_test_asset("src/app.rs", AssetOrigin::Modified, false),
+            make_test_asset("reports/index.html", AssetOrigin::Generated, false),
+        ];
+
+        let layout = partition_library_assets(&assets, LibraryFilter::All, "");
+        let cached: BTreeSet<String> = ["assets/b.svg".to_string()].into_iter().collect();
+        let in_flight: BTreeSet<String> = BTreeSet::new();
+
+        // Local session: queues only uncached Image & attachment; Video and all non-media excluded.
+        let plan = plan_media_thumb_prefetch(&layout.media_grid, 0, &cached, &in_flight, false);
+        assert_eq!(plan.attachments.len(), 1);
+        assert_eq!(plan.attachments[0].0, "attachments/paste.png");
+        assert_eq!(plan.local_images.len(), 1);
+        assert_eq!(plan.local_images[0].0, "assets/a.png");
+
+        // Remote session: strictly zero local disk/thumbnail prefetches.
+        let remote_plan =
+            plan_media_thumb_prefetch(&layout.media_grid, 0, &BTreeSet::new(), &in_flight, true);
+        assert!(remote_plan.attachments.is_empty());
+        assert!(remote_plan.local_images.is_empty());
+
+        // Compact list metadata formatting.
+        assert_eq!(
+            format_file_list_meta(&make_test_asset(
+                "crates/app/src/right_panel/files.rs",
+                AssetOrigin::Modified,
+                false,
+            )),
+            "代码 · crates/app/src/right_panel"
+        );
+        assert_eq!(
+            format_file_list_meta(&make_test_asset(
+                "README.md",
+                AssetOrigin::Referenced,
+                true,
+            )),
+            "文档 · 根目录"
+        );
     }
 }
