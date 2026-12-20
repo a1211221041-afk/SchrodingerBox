@@ -247,7 +247,6 @@ impl WorkbenchShell {
                 let _ = self.reveal_active_search_jump_target(cx);
                 self.ensure_question_inputs_for_active_thread(window, cx);
                 self.sync_composer_from_store_draft(window, cx);
-                self.restore_reading_position(&selected_tid, cx);
                 self.request_thread_prompt_anchors(&selected_tid);
                 true
             }

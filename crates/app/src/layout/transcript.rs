@@ -812,27 +812,41 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let request = if handle {
-            target.interaction.as_deref()
-        } else {
-            None
-        };
-        if !self.focus_inspector_target(
-            target.host.as_deref(),
-            target.workspace.as_deref(),
-            &target.thread,
-            request,
-            window,
-            cx,
-        ) {
-            let message = if handle {
-                "该请求已失效或正在处理，请核对待处理列表"
-            } else if target.host.is_some() {
-                "右侧暂不支持远端子会话对照"
-            } else {
-                "该子会话已不在当前对照范围内"
-            };
-            self.show_toast(crate::theme::ToastTone::Warning, message, cx);
+        match resolve_watch_target_action(&self.store, self.core_handle.is_some(), target, handle) {
+            WatchTargetAction::InspectApproval {
+                host,
+                workspace,
+                thread,
+                interaction,
+            } => {
+                if !self.focus_inspector_target(
+                    host.as_deref(),
+                    workspace.as_deref(),
+                    &thread,
+                    &interaction,
+                    window,
+                    cx,
+                ) {
+                    self.show_toast(
+                        crate::theme::ToastTone::Warning,
+                        "该请求已失效或正在处理，请核对待处理列表",
+                        cx,
+                    );
+                }
+            }
+            WatchTargetAction::OpenLocalThread { thread_id } => {
+                self.select_thread(thread_id, None, window, cx);
+            }
+            WatchTargetAction::OpenRemoteThread {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+            } => {
+                self.open_remote_thread(host_id, thread_id, shared_workspace_id, window, cx);
+            }
+            WatchTargetAction::Warn(message) => {
+                self.show_toast(crate::theme::ToastTone::Warning, message, cx);
+            }
         }
     }
 
@@ -1926,9 +1940,107 @@ impl WorkbenchShell {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WatchTargetAction {
+    InspectApproval {
+        host: Option<String>,
+        workspace: Option<String>,
+        thread: String,
+        interaction: String,
+    },
+    OpenLocalThread {
+        thread_id: String,
+    },
+    OpenRemoteThread {
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: Option<String>,
+    },
+    Warn(&'static str),
+}
+
+pub(crate) fn resolve_watch_target_action(
+    store: &workbench_core::model::WorkbenchStore,
+    has_core_handle: bool,
+    target: &crate::thread::watch_notice::WatchTarget,
+    handle: bool,
+) -> WatchTargetAction {
+    if handle {
+        return match target
+            .interaction
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+        {
+            Some(interaction) => WatchTargetAction::InspectApproval {
+                host: target.host.clone(),
+                workspace: target.workspace.clone(),
+                thread: target.thread.clone(),
+                interaction: interaction.to_string(),
+            },
+            None => WatchTargetAction::Warn("该请求已失效或正在处理，请核对待处理列表"),
+        };
+    }
+
+    if let Some(host_id) = target.host.as_deref().filter(|h| !h.trim().is_empty()) {
+        if target.thread.trim().is_empty()
+            || store
+                .paired_peers
+                .iter()
+                .any(|p| p.host_id == host_id && p.revoked)
+        {
+            return WatchTargetAction::Warn("未找到该远端子会话，可能已被移除或离线");
+        }
+        if let Some(remote) = store.remote_host_states.get(host_id).and_then(|st| {
+            st.threads.iter().find(|t| {
+                t.thread_id == target.thread
+                    && target
+                        .workspace
+                        .as_deref()
+                        .is_none_or(|w| w == t.shared_workspace_id)
+            })
+        }) {
+            return WatchTargetAction::OpenRemoteThread {
+                host_id: host_id.to_string(),
+                thread_id: remote.thread_id.clone(),
+                shared_workspace_id: target
+                    .workspace
+                    .clone()
+                    .or_else(|| Some(remote.shared_workspace_id.clone())),
+            };
+        }
+        if has_core_handle
+            && store
+                .paired_peers
+                .iter()
+                .any(|p| p.host_id == host_id && !p.revoked)
+        {
+            return WatchTargetAction::OpenRemoteThread {
+                host_id: host_id.to_string(),
+                thread_id: target.thread.clone(),
+                shared_workspace_id: target.workspace.clone(),
+            };
+        }
+        return WatchTargetAction::Warn("未找到该远端子会话，可能已被移除或离线");
+    }
+
+    if let Some(thread) = store.threads.iter().find(|t| {
+        t.id == target.thread
+            && target
+                .workspace
+                .as_deref()
+                .is_none_or(|w| w == t.workspace_id)
+    }) {
+        WatchTargetAction::OpenLocalThread {
+            thread_id: thread.id.clone(),
+        }
+    } else {
+        WatchTargetAction::Warn("未找到该子会话，可能已被归档或移除")
+    }
+}
+
 #[cfg(all(test, target_os = "windows"))]
 #[test]
-fn wo040_watch_click_focuses_exact_approval_and_child_without_leaving_parent() {
+fn wo040_watch_click_focuses_exact_approval_and_opens_child_in_main() {
     use crate::thread::watch_notice::WatchTarget;
     use workbench_core::model::{PendingInteractionKind, PendingInteractionRef};
 
@@ -1980,10 +2092,9 @@ fn wo040_watch_click_focuses_exact_approval_and_child_without_leaving_parent() {
                 let key = &shell.right_files.panel.selected.as_ref().unwrap().key;
                 assert_eq!(key.thread, "child-b");
                 assert_eq!(key.interaction, "req-2");
+                assert_eq!(shell.store.active_thread_id.as_ref(), Some(&parent_id));
 
-                shell.open_watch_target(&target, false, window, cx);
-                assert!(!shell.pending_panel);
-                assert_eq!(shell.right_files.panel.child.as_deref(), Some("child-b"));
+                shell.open_inspector(crate::right_panel::InspectorPage::Library, true, Some(window), cx);
                 target.interaction = Some("expired".into());
                 shell.open_watch_target(&target, true, window, cx);
                 assert!(
@@ -1991,6 +2102,9 @@ fn wo040_watch_click_focuses_exact_approval_and_child_without_leaving_parent() {
                     "stale requests must not fall back to the first approval"
                 );
                 assert_eq!(shell.store.active_thread_id.as_ref(), Some(&parent_id));
+
+                shell.open_watch_target(&target, false, window, cx);
+                assert_eq!(shell.store.active_thread_id.as_deref(), Some("child-b"));
             });
             cx.new(|_| gpui::Empty)
         });

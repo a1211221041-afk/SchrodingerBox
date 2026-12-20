@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::{
     AnyElement, Context, Entity, Hsla, InteractiveElement, IntoElement, ParentElement,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Task, WeakEntity, Window, div,
+    SharedString, StatefulInteractiveElement, Styled, Task, WeakEntity, Window, div,
     prelude::FluentBuilder as _, px, svg,
 };
 use gpui_component::input::{Textarea, TextareaState};
@@ -158,39 +158,15 @@ pub(crate) fn requests(store: &WorkbenchStore) -> Vec<Request> {
     result
 }
 
-pub(crate) fn children(store: &WorkbenchStore) -> Vec<&ThreadSummary> {
-    let Some(main) = store
-        .active_display_thread()
-        .filter(|_| store.active_remote_thread.is_none() && !store.is_viewing_archived_thread())
-    else {
-        return vec![];
-    };
-    store
-        .threads
-        .iter()
-        .filter(|t| {
-            t.parent_thread_id.as_deref() == Some(&main.id)
-                || main.parent_thread_id.as_deref() == Some(&t.id)
-        })
-        .collect()
-}
-
-pub(crate) struct ReadingPosition {
-    pub top: Option<(String, f32)>,
-    pub selections: Vec<(std::ops::Range<usize>, bool)>,
-    pub tail_limit: usize,
-}
-
 /// Unified right inspector page (`005` / E1):
 /// - Permanent 2 tabs: `Library` ("文件库") and `Context` ("上下文").
-/// - Temporary subpages with `‹ 返回` header: `Changes`, `Family`, `Background`, `Pending`.
+/// - Temporary subpages with `‹ 返回` header: `Changes`, `Background`, `Pending`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InspectorPage {
     #[default]
     Library,
     Context,
     Changes,
-    Family,
     Background,
     Pending,
 }
@@ -207,7 +183,6 @@ impl InspectorPage {
             Self::Library => "文件库",
             Self::Context => "上下文",
             Self::Changes => "改动",
-            Self::Family => "关联会话",
             Self::Background => "后台任务",
             Self::Pending => "待处理",
         }
@@ -217,9 +192,7 @@ impl InspectorPage {
         match self {
             Self::Library => RightPanelTab::Files,
             Self::Changes => RightPanelTab::Changes,
-            Self::Context | Self::Family | Self::Background | Self::Pending => {
-                RightPanelTab::Session
-            }
+            Self::Context | Self::Background | Self::Pending => RightPanelTab::Session,
         }
     }
 
@@ -248,12 +221,9 @@ pub(crate) struct PanelState {
     pub submitting: Option<Target>,
     pub reasons: BTreeMap<Target, Entity<TextareaState>>,
     pub expanded_reason: Option<Target>,
-    pub child: Option<String>,
-    pub positions: BTreeMap<String, ReadingPosition>,
     pub pages: BTreeMap<String, Vec<TranscriptItem>>,
     pub fetching: BTreeSet<String>,
     pub older: BTreeMap<String, i64>,
-    pub scrolls: BTreeMap<String, ScrollHandle>,
     pub change_source: ChangeSource,
     pub focus_change_path: Option<String>,
     pub git_request_gen: u64,
@@ -1445,18 +1415,6 @@ pub fn render_right_panel(
                     cx,
                 ))
                 .child(render_changes_page(theme, &props, window, cx));
-        }
-        InspectorPage::Family => {
-            return panel
-                .child(render_subpage_header(
-                    theme,
-                    InspectorPage::Family,
-                    props.return_page,
-                    None,
-                    &back_fh,
-                    cx,
-                ))
-                .child(render_family_page(theme, &props, cx));
         }
         InspectorPage::Background => {
             return panel
@@ -2659,353 +2617,8 @@ fn render_git_diff_with_annotations(
 }
 
 // ============================================================================
-// E3: Family (Parent / Child Comparison) & Background Tasks Subpages
+// E3: Background Tasks Subpage
 // ============================================================================
-
-fn render_family_page(
-    theme: &GpuiTheme,
-    props: &RightPanelRenderProps<'_>,
-    cx: &mut Context<WorkbenchShell>,
-) -> AnyElement {
-    let store = props.store;
-    // Remote host family view (002 alignment: read-only jump, zero local swap/SQLite fetch).
-    if let Some(remote) = store.active_remote_thread() {
-        let ctx = build_session_context(store);
-        let host_id = remote.host_id.clone();
-        let ws_id = remote.shared_workspace_id.clone();
-        let mut body = scroll("family-remote-scroll");
-        if ctx.parent_thread.is_none() && ctx.child_threads.is_empty() {
-            body = body.child(
-                div()
-                    .py(px(20.))
-                    .text_size(theme.fonts.caption())
-                    .text_color(theme.text_muted)
-                    .child("当前未载入关联会话"),
-            );
-            return body.into_any_element();
-        }
-        if let Some(parent) = ctx.parent_thread {
-            let h = host_id.clone();
-            let w = ws_id.clone();
-            let tid = parent.thread_id.clone();
-            body = body.child(
-                card(theme)
-                    .child(
-                        div()
-                            .text_size(theme.fonts.meta())
-                            .text_color(theme.text_faint)
-                            .child("父会话（远端）"),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme.fonts.caption())
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.text)
-                            .child(parent.title),
-                    )
-                    .when(parent.clickable, |c| {
-                        c.child(
-                            action(theme, "btn-open-remote-parent", "在主区打开")
-                                .bg(theme.inset)
-                                .border_1()
-                                .border_color(theme.line)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_remote_thread(
-                                        h.clone(),
-                                        tid.clone(),
-                                        Some(w.clone()),
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        )
-                    }),
-            );
-        }
-        for (ix, child) in ctx.child_threads.into_iter().enumerate() {
-            let h = host_id.clone();
-            let w = ws_id.clone();
-            let tid = child.thread_id.clone();
-            body = body.child(
-                card(theme)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_size(theme.fonts.meta())
-                                    .text_color(theme.text_faint)
-                                    .child(format!("子会话 #{}", ix + 1)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(theme.fonts.meta())
-                                    .text_color(theme.text_muted)
-                                    .child(child.status_label),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme.fonts.caption())
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.text)
-                            .child(child.title),
-                    )
-                    .child(
-                        action(theme, format!("btn-open-remote-child-{ix}"), "在主区打开")
-                            .bg(theme.inset)
-                            .border_1()
-                            .border_color(theme.line)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_remote_thread(
-                                    h.clone(),
-                                    tid.clone(),
-                                    Some(w.clone()),
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    ),
-            );
-        }
-        return body.into_any_element();
-    }
-
-    let options = children(store);
-    let Some(main_thread) = store.active_thread() else {
-        return scroll("family-empty-scroll")
-            .child(
-                div()
-                    .py(px(20.))
-                    .text_size(theme.fonts.caption())
-                    .text_color(theme.text_muted)
-                    .child("当前未载入关联会话"),
-            )
-            .into_any_element();
-    };
-    if options.is_empty() {
-        return scroll("family-empty-scroll")
-            .child(
-                div()
-                    .py(px(20.))
-                    .text_size(theme.fonts.caption())
-                    .text_color(theme.text_muted)
-                    .child("当前未载入关联会话"),
-            )
-            .into_any_element();
-    }
-
-    let state = &props.files.panel;
-    let selected = state
-        .child
-        .as_deref()
-        .and_then(|id| options.iter().copied().find(|t| t.id == id))
-        .or_else(|| options.first().copied());
-
-    let selector_bar = div()
-        .id("family-selector-bar")
-        .min_h(px(36.))
-        .px(px(12.))
-        .py(px(6.))
-        .flex_shrink_0()
-        .border_b_1()
-        .border_color(theme.line)
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(6.))
-        .children(options.iter().enumerate().map(|(ix, rel)| {
-            let is_parent = main_thread.parent_thread_id.as_deref() == Some(rel.id.as_str());
-            let role = if is_parent { "父会话" } else { "子会话" };
-            let is_sel = selected.is_some_and(|s| s.id == rel.id);
-            let rel_id = rel.id.clone();
-            let pending_cnt = rel.pending_interactions.len();
-            let label = if pending_cnt > 0 {
-                format!("{role} · {} ({pending_cnt})", rel.title)
-            } else {
-                format!("{role} · {}", rel.title)
-            };
-            div()
-                .id(("btn-family-select", ix))
-                .h(px(28.))
-                .max_w(px(220.))
-                .px(px(8.))
-                .rounded(theme.r_control)
-                .bg(if is_sel { theme.raised } else { theme.inset })
-                .border_1()
-                .border_color(if is_sel { theme.brand } else { theme.line })
-                .cursor_pointer()
-                .hover(|s| s.bg(theme.hover))
-                .flex()
-                .items_center()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.choose_child(rel_id.clone(), cx);
-                }))
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(theme.fonts.meta())
-                        .font_weight(if is_sel {
-                            gpui::FontWeight::SEMIBOLD
-                        } else {
-                            gpui::FontWeight::NORMAL
-                        })
-                        .text_color(if is_sel {
-                            theme.text
-                        } else {
-                            theme.text_muted
-                        })
-                        .child(label),
-                )
-        }));
-
-    let mut body = scroll("family-preview-scroll");
-    let mut footer: Option<gpui::Div> = None;
-
-    if let Some(target) = selected {
-        let items = state.transcript(target);
-        let fetching = state.fetching.contains(&target.id);
-        let has_older = state.older.contains_key(&target.id);
-        let target_id_for_older = target.id.clone();
-
-        body = body.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_size(theme.fonts.meta())
-                        .text_color(theme.text_muted)
-                        .child(format!(
-                            "{} · {}",
-                            target.harness.label(),
-                            target.state.label()
-                        )),
-                )
-                .when(has_older, |row| {
-                    row.child(
-                        action(theme, "btn-family-load-older", "加载更早")
-                            .bg(theme.raised)
-                            .border_1()
-                            .border_color(theme.line)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.load_inspector_page(&target_id_for_older, true, cx);
-                            })),
-                    )
-                }),
-        );
-
-        if fetching && items.is_empty() {
-            body = body.child(
-                div()
-                    .py(px(16.))
-                    .text_size(theme.fonts.caption())
-                    .text_color(theme.text_muted)
-                    .child("正在载入对照消息…"),
-            );
-        } else if items.is_empty() {
-            body = body.child(
-                div()
-                    .py(px(16.))
-                    .text_size(theme.fonts.caption())
-                    .text_color(theme.text_muted)
-                    .child("暂无可预览消息"),
-            );
-        } else {
-            for (ix, item) in items.iter().enumerate() {
-                let (role_label, text) = match item {
-                    TranscriptItem::UserMessage { content, .. } => ("用户", content.as_str()),
-                    TranscriptItem::AssistantMessage { content, .. } => ("助手", content.as_str()),
-                    TranscriptItem::ToolCall(rec) => ("工具", rec.summary.as_str()),
-                    TranscriptItem::Interaction { card, .. } => ("交互", card.summary.as_str()),
-                    TranscriptItem::SystemNotice { content, .. } => ("系统", content.as_str()),
-                };
-                body = body.child(
-                    div()
-                        .id(("family-msg-row", ix))
-                        .p(px(10.))
-                        .rounded(theme.r_md)
-                        .bg(theme.inset)
-                        .border_1()
-                        .border_color(theme.line)
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(
-                            div()
-                                .text_size(theme.fonts.meta())
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.text_muted)
-                                .child(role_label),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme.fonts.caption())
-                                .text_color(theme.text)
-                                .whitespace_normal()
-                                .child(text.chars().take(600).collect::<String>()),
-                        ),
-                );
-            }
-        }
-
-        let origin_open = main_thread.id.clone();
-        let target_open = target.id.clone();
-        let origin_swap = main_thread.id.clone();
-        let target_swap = target.id.clone();
-        footer = Some(
-            div()
-                .h(px(48.))
-                .px(px(12.))
-                .flex_shrink_0()
-                .border_t_1()
-                .border_color(theme.line)
-                .bg(theme.panel)
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(8.))
-                .child(
-                    action(theme, "btn-family-open-main", "在主区打开")
-                        .bg(theme.raised)
-                        .border_1()
-                        .border_color(theme.line)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.switch_comparison(
-                                &origin_open,
-                                &target_open,
-                                false,
-                                window,
-                                cx,
-                            );
-                        })),
-                )
-                .child(
-                    action(theme, "btn-family-swap-main", "与主区交换")
-                        .bg(theme.brand)
-                        .text_color(theme.brand_fg)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.switch_comparison(&origin_swap, &target_swap, true, window, cx);
-                        })),
-                ),
-        );
-    }
-
-    div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .overflow_hidden()
-        .child(selector_bar)
-        .child(body)
-        .children(footer)
-        .into_any_element()
-}
 
 fn render_background_page(
     theme: &GpuiTheme,
@@ -4153,7 +3766,7 @@ mod tests {
     use workbench_core::peer::RemoteThreadSummary;
 
     #[test]
-    fn wo039_child_preview_and_swap_keep_parent_and_child_drafts_separate() {
+    fn wo039_parent_and_child_thread_switch_keeps_drafts_separate() {
         let mut store = WorkbenchStore::with_demo_data();
         let parent = store.active_thread_id.clone().unwrap();
         let mut child = store.active_thread().unwrap().clone();
@@ -4163,10 +3776,8 @@ mod tests {
         store.threads.push(child);
         store.set_draft(Some(&parent), "父草稿".into());
         store.set_draft(Some(&id), "子草稿".into());
-        assert!(children(&store).iter().any(|t| t.id == id));
         assert_eq!(store.active_thread_id.as_ref(), Some(&parent));
         assert!(store.select_thread(&id, None));
-        assert!(children(&store).iter().any(|t| t.id == parent));
         assert!(store.select_thread(&parent, None));
         assert_eq!(store.draft_for(Some(&parent)), "父草稿");
         assert_eq!(store.draft_for(Some(&id)), "子草稿");

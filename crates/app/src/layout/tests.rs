@@ -5242,17 +5242,17 @@ fn wo_005_a2_header_plan_sheds_progressively_and_collapses_empty_context_strip()
     use super::view::compute_header_plan;
     use workbench_core::layout::WindowChromeMode;
 
-    let wide = compute_header_plan(1440.0, WindowChromeMode::Custom, 0, 2, 3, false);
+    let wide = compute_header_plan(1440.0, WindowChromeMode::Custom, 0, 3, false);
     assert!(wide.show_memory);
     assert!(wide.show_search_label);
     assert!(wide.show_workspace_label);
     assert!(!wide.hide_zero_signals);
     assert_eq!(wide.context_height, 0.0);
 
-    let with_strip = compute_header_plan(1440.0, WindowChromeMode::Native, 1, 0, 0, true);
+    let with_strip = compute_header_plan(1440.0, WindowChromeMode::Native, 1, 0, true);
     assert_eq!(with_strip.context_height, 34.0);
 
-    let narrow = compute_header_plan(640.0, WindowChromeMode::Custom, 2, 1, 4, false);
+    let narrow = compute_header_plan(540.0, WindowChromeMode::Custom, 2, 4, false);
     assert!(!narrow.show_memory);
     assert!(!narrow.show_search_label);
     assert!(narrow.hide_zero_signals);
@@ -5276,7 +5276,6 @@ fn wo_005_e1_e2_e5_inspector_routing_and_honest_context_tokens() {
     assert!(InspectorPage::Library.is_permanent());
     assert!(InspectorPage::Context.is_permanent());
     assert!(!InspectorPage::Changes.is_permanent());
-    assert!(!InspectorPage::Family.is_permanent());
     assert!(!InspectorPage::Background.is_permanent());
     assert!(!InspectorPage::Pending.is_permanent());
     assert_eq!(ChangeSource::default(), ChangeSource::Confirmed);
@@ -6562,4 +6561,172 @@ fn wo_013_table_lightbox_defaults_closed_and_guards_modal_keys() {
         !lightbox_sb_block.contains("viewport_from_layout"),
         "TableLightbox scrollbar must use scroll_handle.viewport_bounds() directly"
     );
+}
+
+#[test]
+fn wo_025_removes_topbar_children_signal_and_family_inspector_and_opens_watch_target_in_main() {
+    use super::transcript::{WatchTargetAction, resolve_watch_target_action};
+    use crate::thread::watch_notice::WatchTarget;
+    use workbench_core::model::{
+        HarnessKind, RemoteHostSidebarState, ThreadRunState, WorkbenchStore,
+    };
+    use workbench_core::peer::{PairedPeerRecord, RemoteThreadSummary};
+
+    // 1. Topbar no longer renders the "子会话" button and right inspector has no Family page.
+    let view_src = include_str!("view.rs");
+    let view_prod = view_src.split("#[cfg(test)]").next().unwrap_or(view_src);
+    assert!(!view_prod.contains("SignalTab::Children"));
+    assert!(!view_prod.contains("shell-children"));
+    assert!(!view_prod.contains("InspectorPage::Family"));
+
+    let rp_src = include_str!("../right_panel/mod.rs");
+    let rp_prod = rp_src.split("#[cfg(test)]").next().unwrap_or(rp_src);
+    assert!(!rp_prod.contains("InspectorPage::Family"));
+    assert!(!rp_prod.contains("render_family_page"));
+    assert!(!rp_prod.contains("关联会话"));
+
+    let thread_src = include_str!("../thread/mod.rs");
+    let thread_prod = thread_src.split("#[cfg(test)]").next().unwrap_or(thread_src);
+    assert!(!thread_prod.contains("btn-header-more-open-family"));
+    assert!(!thread_prod.contains("查看关联会话"));
+
+    let nav_src = include_str!("navigation.rs");
+    let nav_prod = nav_src.split("#[cfg(test)]").next().unwrap_or(nav_src);
+    assert!(!nav_prod.contains("InspectorPage::Family"));
+    assert!(!nav_prod.contains("switch_comparison"));
+    assert!(!nav_prod.contains("choose_child"));
+
+    // 2. open_watch_target decision logic:
+    //    - handle == true with interaction routes to Pending approval inspector.
+    //    - handle == false with local child opens it directly in main area.
+    //    - handle == false with remote child opens remote thread in main area.
+    //    - unresolvable / revoked targets emit Warning Toast without silent fallback.
+    let mut store = WorkbenchStore::with_demo_data();
+    let parent = store.active_thread().unwrap().clone();
+    let mut child = parent.clone();
+    child.id = "wo025-child-local".into();
+    child.parent_thread_id = Some(parent.id.clone());
+    let child_ws = child.workspace_id.clone();
+    store.threads.push(child);
+
+    let local_target = WatchTarget {
+        host: None,
+        workspace: Some(child_ws.clone()),
+        thread: "wo025-child-local".into(),
+        interaction: Some("req-approve-1".into()),
+    };
+    assert_eq!(
+        resolve_watch_target_action(&store, false, &local_target, true),
+        WatchTargetAction::InspectApproval {
+            host: None,
+            workspace: Some(child_ws.clone()),
+            thread: "wo025-child-local".into(),
+            interaction: "req-approve-1".into(),
+        }
+    );
+    assert_eq!(
+        resolve_watch_target_action(&store, false, &local_target, false),
+        WatchTargetAction::OpenLocalThread {
+            thread_id: "wo025-child-local".into(),
+        }
+    );
+
+    let missing_local = WatchTarget {
+        host: None,
+        workspace: Some(child_ws.clone()),
+        thread: "wo025-missing".into(),
+        interaction: None,
+    };
+    assert!(matches!(
+        resolve_watch_target_action(&store, false, &missing_local, false),
+        WatchTargetAction::Warn(_)
+    ));
+    assert!(matches!(
+        resolve_watch_target_action(&store, false, &missing_local, true),
+        WatchTargetAction::Warn(_)
+    ));
+
+    let wrong_ws_local = WatchTarget {
+        host: None,
+        workspace: Some("ws-other".into()),
+        thread: "wo025-child-local".into(),
+        interaction: None,
+    };
+    assert!(matches!(
+        resolve_watch_target_action(&store, false, &wrong_ws_local, false),
+        WatchTargetAction::Warn(_)
+    ));
+
+    // Remote child resolution (with workspace auto-filled from remote_host_states).
+    store.paired_peers.push(PairedPeerRecord {
+        host_id: "peer-1".into(),
+        display_name: "BuildBox".into(),
+        cert_sha256: "fp".into(),
+        endpoints: vec!["ws://127.0.0.1:9999".into()],
+        relay_url: None,
+        paired_at_ms: 1,
+        revoked: false,
+        updated_at_ms: 2,
+    });
+    let mut remote_state = RemoteHostSidebarState::default();
+    remote_state.threads.push(RemoteThreadSummary {
+        host_id: "peer-1".into(),
+        shared_workspace_id: "sws-demo".into(),
+        thread_id: "rthr-child-1".into(),
+        title: "远端子会话".into(),
+        harness: HarnessKind::Codex,
+        state: ThreadRunState::Idle,
+        updated_label: "刚刚".into(),
+        updated_at_ms: 100,
+        total_transcript_items: 2,
+        parent_thread_id: Some("rthr-parent".into()),
+        delegation_request_id: None,
+        delegation_phase: None,
+        pending_interaction_count: 0,
+    });
+    store
+        .remote_host_states
+        .insert("peer-1".into(), remote_state);
+
+    let remote_target = WatchTarget {
+        host: Some("peer-1".into()),
+        workspace: None,
+        thread: "rthr-child-1".into(),
+        interaction: None,
+    };
+    assert_eq!(
+        resolve_watch_target_action(&store, false, &remote_target, false),
+        WatchTargetAction::OpenRemoteThread {
+            host_id: "peer-1".into(),
+            thread_id: "rthr-child-1".into(),
+            shared_workspace_id: Some("sws-demo".into()),
+        }
+    );
+
+    // Unknown remote thread when offline -> Warn; when core is online & peer active -> OpenRemoteThread.
+    let remote_unloaded = WatchTarget {
+        host: Some("peer-1".into()),
+        workspace: Some("sws-demo".into()),
+        thread: "rthr-unloaded".into(),
+        interaction: None,
+    };
+    assert!(matches!(
+        resolve_watch_target_action(&store, false, &remote_unloaded, false),
+        WatchTargetAction::Warn(_)
+    ));
+    assert_eq!(
+        resolve_watch_target_action(&store, true, &remote_unloaded, false),
+        WatchTargetAction::OpenRemoteThread {
+            host_id: "peer-1".into(),
+            thread_id: "rthr-unloaded".into(),
+            shared_workspace_id: Some("sws-demo".into()),
+        }
+    );
+
+    // Revoked peer must always warn even when core is attached.
+    store.paired_peers[0].revoked = true;
+    assert!(matches!(
+        resolve_watch_target_action(&store, true, &remote_target, false),
+        WatchTargetAction::Warn(_)
+    ));
 }

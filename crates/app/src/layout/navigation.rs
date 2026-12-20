@@ -18,9 +18,7 @@ use crate::sidebar::{
 use super::WorkbenchShell;
 
 use crate::right_panel::files::{GitRow, git_snapshot};
-use crate::right_panel::{
-    self, ChangeSource, InspectorPage, ReadingPosition, Request, Target,
-};
+use crate::right_panel::{self, ChangeSource, InspectorPage, Request, Target};
 use crate::thread::annotations::DiffAnchor;
 use gpui_component::input::TextareaState;
 use workbench_core::model::{InteractionResolution, PendingInteractionKind};
@@ -215,15 +213,8 @@ impl WorkbenchShell {
                     .map(|r| &r.key.thread)
             })
             .flatten();
-        let child = (self.inspector_page == InspectorPage::Family)
-            .then_some(state.child.as_ref())
-            .flatten();
-        state
-            .pages
-            .retain(|id, _| Some(id) == review || Some(id) == child);
-        state
-            .older
-            .retain(|id, _| Some(id) == review || Some(id) == child);
+        state.pages.retain(|id, _| Some(id) == review);
+        state.older.retain(|id, _| Some(id) == review);
         match self.inspector_page {
             InspectorPage::Pending => {
                 if let Some(r) = &self.right_files.panel.selected
@@ -238,19 +229,6 @@ impl WorkbenchShell {
                     self.load_inspector_page(&id, older, cx);
                 }
             }
-            InspectorPage::Family => {
-                if self.store.active_remote_thread.is_none() {
-                    let options = right_panel::children(&self.store);
-                    let state = &mut self.right_files.panel;
-                    if !options.iter().any(|t| Some(&t.id) == state.child.as_ref()) {
-                        state.child = options.first().map(|t| t.id.clone());
-                    }
-                    if let Some(id) = state.child.clone() {
-                        state.scrolls.entry(id.clone()).or_default();
-                        self.load_inspector_page(&id, false, cx);
-                    }
-                }
-            }
             InspectorPage::Changes => {
                 if self.right_files.panel.change_source == ChangeSource::Git
                     && self.store.active_remote_thread.is_none()
@@ -263,44 +241,32 @@ impl WorkbenchShell {
         }
     }
 
-    /// Entry point for a Watch row or a search hit. A stale explicit target must not
-    /// silently fall back to the first pending approval.
+    /// Entry point for a Watch approval row or an explicit approval focus request.
+    /// A stale explicit target must not silently fall back to the first pending approval.
     pub(crate) fn focus_inspector_target(
         &mut self,
         host: Option<&str>,
         workspace: Option<&str>,
         thread: &str,
-        interaction: Option<&str>,
+        interaction: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if let Some(iid) = interaction {
-            let Some(r) = right_panel::requests(&self.store).into_iter().find(|r| {
-                r.key.remote == host.is_some()
-                    && host.is_none_or(|h| h == r.key.host)
-                    && workspace.is_none_or(|w| w == r.key.workspace)
-                    && r.key.thread == thread
-                    && r.key.interaction == iid
-                    && r.kind == PendingInteractionKind::Approval
-            }) else {
-                return false;
-            };
-            if self.right_files.panel.submitting.is_some() {
-                return false;
-            }
-            self.right_files.panel.selected = Some(r);
-            self.open_inspector(InspectorPage::Pending, true, Some(window), cx);
-        } else {
-            if host.is_some()
-                || !right_panel::children(&self.store)
-                    .iter()
-                    .any(|t| t.id == thread && workspace.is_none_or(|w| w == t.workspace_id))
-            {
-                return false;
-            }
-            self.right_files.panel.child = Some(thread.into());
-            self.open_inspector(InspectorPage::Family, true, Some(window), cx);
+        let Some(r) = right_panel::requests(&self.store).into_iter().find(|r| {
+            r.key.remote == host.is_some()
+                && host.is_none_or(|h| h == r.key.host)
+                && workspace.is_none_or(|w| w == r.key.workspace)
+                && r.key.thread == thread
+                && r.key.interaction == interaction
+                && r.kind == PendingInteractionKind::Approval
+        }) else {
+            return false;
+        };
+        if self.right_files.panel.submitting.is_some() {
+            return false;
         }
+        self.right_files.panel.selected = Some(r);
+        self.open_inspector(InspectorPage::Pending, true, Some(window), cx);
         true
     }
 
@@ -498,86 +464,6 @@ impl WorkbenchShell {
             self.right_files.panel.pages.insert(id.into(), vec![]);
             self.right_files.panel.older.remove(id);
         }
-    }
-
-    pub(crate) fn choose_child(&mut self, id: String, cx: &mut Context<Self>) {
-        if right_panel::children(&self.store)
-            .iter()
-            .any(|t| t.id == id)
-        {
-            self.right_files.panel.child = Some(id);
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn switch_comparison(
-        &mut self,
-        origin: &str,
-        target: &str,
-        swap: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.is_any_input_composing(cx)
-            || self.inspector_page != InspectorPage::Family
-            || !self.last_right_panel_visible
-            || self.right_files.panel.child.as_deref() != Some(target)
-            || !right_panel::children(&self.store)
-                .iter()
-                .any(|t| t.id == target)
-        {
-            return;
-        }
-        let Some(main) = self.store.active_thread().filter(|t| t.id == origin) else {
-            return;
-        };
-        let pos = ReadingPosition {
-            top: if self.transcript.scroll_anchor.is_at_bottom() {
-                None
-            } else {
-                self.transcript.top_anchor_snapshot(main)
-            },
-            selections: self.composer_textarea.read(cx).selections(),
-            tail_limit: main.transcript.len().max(DEFAULT_TRANSCRIPT_PAGE_SIZE),
-        };
-        self.right_files.panel.positions.insert(origin.into(), pos);
-        let text = self.composer_textarea.read(cx).value().to_string();
-        self.on_composer_draft_changed(text, cx);
-        self.select_thread(target.into(), None, window, cx);
-        if self.store.active_thread_id.as_deref() != Some(target) {
-            return;
-        }
-        if swap {
-            self.right_files.panel.child = Some(origin.into());
-            self.open_inspector(InspectorPage::Family, true, Some(window), cx);
-        } else {
-            self.close_right_panel(window, cx);
-        }
-    }
-
-    pub(super) fn restore_reading_position(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(t) = self.store.active_thread().filter(|t| t.id == id) else {
-            return;
-        };
-        let Some(pos) = self.right_files.panel.positions.remove(id) else {
-            return;
-        };
-        if let Some((item, offset)) = pos.top
-            && let Some(ix) = t.transcript.iter().position(|s| s.id() == item)
-            && let Some(item_ix) = self
-                .transcript
-                .scroll_to_transcript_item_in_thread(t, ix, false)
-        {
-            self.transcript.list_state.scroll_to(gpui::ListOffset {
-                item_ix,
-                offset_in_item: gpui::px(offset),
-            });
-            self.transcript
-                .scroll_anchor
-                .on_user_scroll(false, Some(&item), offset);
-        }
-        self.composer_textarea
-            .update(cx, |input, cx| input.set_selections(pos.selections, cx));
     }
 }
 
@@ -1962,7 +1848,7 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         if let Some(iid) = focus_interaction_id.as_deref()
-            && self.focus_inspector_target(None, None, &thread_id, Some(iid), window, cx)
+            && self.focus_inspector_target(None, None, &thread_id, iid, window, cx)
         {
             return;
         }
@@ -1996,15 +1882,9 @@ impl WorkbenchShell {
                 self.reset_transcript_for_thread_switch(focused_id.as_deref(), window, cx);
                 if self.core_handle.is_some() {
                     if !WorkbenchStore::is_optimistic_thread_id(&thread_id) {
-                        let tail_limit = self
-                            .right_files
-                            .panel
-                            .positions
-                            .get(&thread_id)
-                            .map_or(DEFAULT_TRANSCRIPT_PAGE_SIZE, |pos| pos.tail_limit);
                         self.dispatch_core_command(UiCommand::SelectThread {
                             thread_id: thread_id.clone(),
-                            tail_limit,
+                            tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
                         });
                     }
                 } else {
@@ -2012,9 +1892,6 @@ impl WorkbenchShell {
                 }
             }
             self.sync_composer_from_store_draft(window, cx);
-            if self.core_handle.is_none() {
-                self.restore_reading_position(&thread_id, cx);
-            }
             self.layout
                 .close_drawer_if_narrow(f32::from(window.viewport_size().width));
             crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
