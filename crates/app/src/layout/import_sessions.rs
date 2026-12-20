@@ -565,7 +565,12 @@ pub fn render_import_sessions_modal(
                                         .child(
                                             svg()
                                                 .path(IconName::RotateCcw.path())
-                                                .size(px(12.)),
+                                                .size(px(12.))
+                                                .text_color(if state.scanning || state.importing {
+                                                    theme.text_faint
+                                                } else {
+                                                    theme.text_muted
+                                                }),
                                         )
                                         .child("重新扫描"),
                                 )
@@ -591,7 +596,16 @@ pub fn render_import_sessions_modal(
                                                     );
                                                 }))
                                         })
-                                        .child(svg().path(IconName::X.path()).size(px(14.))),
+                                        .child(
+                                            svg()
+                                                .path(IconName::X.path())
+                                                .size(px(14.))
+                                                .text_color(if state.importing {
+                                                    theme.text_faint
+                                                } else {
+                                                    theme.text_muted
+                                                }),
+                                        ),
                                 ),
                         ),
                 )
@@ -730,7 +744,14 @@ pub fn render_import_sessions_modal(
                                                 } else {
                                                     IconName::Square.path()
                                                 })
-                                                .size(px(12.)),
+                                                .size(px(12.))
+                                                .text_color(if !has_current_ws {
+                                                    theme.text_faint
+                                                } else if state.only_current_workspace {
+                                                    theme.brand
+                                                } else {
+                                                    theme.text_muted
+                                                }),
                                         )
                                         .child("仅当前工作区"),
                                 ),
@@ -809,7 +830,18 @@ pub fn render_import_sessions_modal(
                                                 } else {
                                                     IconName::Square.path()
                                                 })
-                                                .size(px(13.)),
+                                                .size(px(13.))
+                                                .text_color(
+                                                    if filtered_importable_count == 0
+                                                        || state.importing
+                                                    {
+                                                        theme.text_faint
+                                                    } else if all_unimported_selected {
+                                                        theme.brand
+                                                    } else {
+                                                        theme.text_muted
+                                                    },
+                                                ),
                                         )
                                         .child(if all_unimported_selected {
                                             format!("取消全选 ({filtered_importable_count})")
@@ -846,6 +878,7 @@ pub fn render_import_sessions_modal(
                                 svg()
                                     .path(IconName::CircleAlert.path())
                                     .size(px(12.))
+                                    .text_color(theme.caution)
                                     .flex_shrink_0(),
                             )
                             .child(format!(
@@ -1016,7 +1049,16 @@ pub fn render_import_sessions_modal(
                                                         } else {
                                                             IconName::Square.path()
                                                         })
-                                                        .size(px(15.)),
+                                                        .size(px(15.))
+                                                        .text_color(if already_imported {
+                                                            theme.good
+                                                        } else if !importable {
+                                                            theme.text_faint
+                                                        } else if selected {
+                                                            theme.brand
+                                                        } else {
+                                                            theme.text_muted
+                                                        }),
                                                 ),
                                         )
                                         // Engine badge

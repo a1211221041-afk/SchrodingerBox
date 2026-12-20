@@ -715,7 +715,7 @@ pub(super) fn run_worker_loop(
         subscriptions,
         shared,
         async_result_tx,
-        async_result_rx,
+        async_result_rx: Some(async_result_rx),
         pending_turn_launches: PendingTurnLaunchGuard::new(),
         codex_dispatch_workers: Vec::new(),
         codex_factory,
@@ -853,13 +853,13 @@ pub(super) fn run_worker_loop(
             && !has_watches
         {
             // Zero-polling idle wait when no Harness process has been lazily started.
-            Some(
-                Selector::new()
-                    .recv(&cmd_rx, WorkerInput::Command)
-                    .recv(&control_rx, WorkerInput::Control)
-                    .recv(&worker.async_result_rx, |res| WorkerInput::Async(Box::new(res)))
-                    .wait(),
-            )
+            let mut selector = Selector::new()
+                .recv(&cmd_rx, WorkerInput::Command)
+                .recv(&control_rx, WorkerInput::Control);
+            if let Some(ref async_rx) = worker.async_result_rx {
+                selector = selector.recv(async_rx, |res| WorkerInput::Async(Box::new(res)));
+            }
+            Some(selector.wait())
         } else {
             let codex_rx = worker
                 .codex_client
@@ -929,8 +929,10 @@ pub(super) fn run_worker_loop(
 
             let mut selector = Selector::new()
                 .recv(&cmd_rx, WorkerInput::Command)
-                .recv(&control_rx, WorkerInput::Control)
-                .recv(&worker.async_result_rx, |res| WorkerInput::Async(Box::new(res)));
+                .recv(&control_rx, WorkerInput::Control);
+            if let Some(ref async_rx) = worker.async_result_rx {
+                selector = selector.recv(async_rx, |res| WorkerInput::Async(Box::new(res)));
+            }
             if let Some(ref reclaim_rx) = worker.reclaim_done_rx {
                 selector = selector.recv(reclaim_rx, WorkerInput::ReclaimDone);
             }
@@ -975,6 +977,7 @@ pub(super) fn run_worker_loop(
                 worker.close_active_remote_thread_view();
                 worker.stop_relay_registration();
                 worker.stop_peer_server();
+                drop(worker.async_result_rx.take());
                 worker.shutdown_local_session_workers();
                 worker.shutdown_codex();
                 worker.shutdown_all_pi();
@@ -1104,6 +1107,11 @@ pub(super) fn run_worker_loop(
 
         if worker.shared.shutdown_requested.load(Ordering::Acquire) && cmd_rx.is_empty() {
             worker.flush_drafts();
+            worker.close_active_remote_thread_view();
+            worker.stop_relay_registration();
+            worker.stop_peer_server();
+            drop(worker.async_result_rx.take());
+            worker.shutdown_local_session_workers();
             worker.shutdown_codex();
             worker.shutdown_all_pi();
             worker.shutdown_all_agy();

@@ -1269,7 +1269,7 @@ struct CoreWorker {
     subscriptions: EventSubscriptionRegistry<SequencedEvent>,
     shared: Arc<SharedChannelState>,
     async_result_tx: Sender<WorkerAsyncResult>,
-    async_result_rx: Receiver<WorkerAsyncResult>,
+    async_result_rx: Option<Receiver<WorkerAsyncResult>>,
     pending_turn_launches: PendingTurnLaunchGuard,
     codex_dispatch_workers: Vec<JoinHandle<()>>,
     codex_factory: Option<CodexClientFactory>,

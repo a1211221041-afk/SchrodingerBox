@@ -1490,7 +1490,7 @@ fn m4_03_stale_generation_cancelled_turn_and_r018_resend_race_guards() {
         subscriptions: EventSubscriptionRegistry::new(),
         shared: Arc::new(SharedChannelState::default()),
         async_result_tx: async_tx,
-        async_result_rx: async_rx,
+        async_result_rx: Some(async_rx),
         pending_turn_launches: PendingTurnLaunchGuard::new(),
         codex_dispatch_workers: Vec::new(),
         codex_factory: None,
