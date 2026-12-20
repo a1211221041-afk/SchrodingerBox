@@ -159,7 +159,14 @@ fn query_tailscale_cli_ips() -> Vec<IpAddr> {
         r"C:\Program Files\Tailscale\tailscale.exe",
     ];
     for bin in candidates {
-        let Ok(output) = Command::new(bin).args(["status", "--json"]).output() else {
+        let mut cmd = Command::new(bin);
+        cmd.args(["status", "--json"]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let Ok(output) = cmd.output() else {
             continue;
         };
         if !output.status.success() {

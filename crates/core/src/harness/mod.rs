@@ -130,16 +130,22 @@ pub fn strip_foreign_host_env(cmd: &mut Command) {
 /// Applies explicit per-session environment variables onto `cmd` after stripping inherited
 /// `CODEXHOST_*` keys, also refusing to re-introduce any `CODEXHOST_*` entries from `extra_env`.
 ///
-/// On Linux desktop sessions where GUI-launched processes do not inherit shell `HTTP_PROXY`/
-/// `HTTPS_PROXY`/`ALL_PROXY` variables, falls back to GNOME's `org.gnome.system.proxy` manual
-/// proxy settings so Go/Node/Rust harness subprocesses (such as `agy acp`) can reach upstream APIs.
+/// On Linux and Windows desktop sessions where GUI-launched processes do not inherit shell
+/// `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` variables, falls back to GNOME's
+/// `org.gnome.system.proxy` manual proxy settings (Linux) or the Windows `Internet Settings`
+/// registry key (Windows) so Go/Node/Rust harness subprocesses (such as `agy acp`) can reach
+/// upstream APIs.
 pub fn apply_sanitized_harness_env(cmd: &mut Command, extra_env: &[(String, String)]) {
     strip_foreign_host_env(cmd);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
         if !has_explicit_proxy_env(extra_env) {
             let skip_no_proxy = has_explicit_no_proxy_env(extra_env);
-            for (key, value) in detect_linux_desktop_proxy_env() {
+            #[cfg(target_os = "linux")]
+            let detected = detect_linux_desktop_proxy_env();
+            #[cfg(windows)]
+            let detected = detect_windows_desktop_proxy_env();
+            for (key, value) in detected {
                 if skip_no_proxy && key.eq_ignore_ascii_case("NO_PROXY") {
                     continue;
                 }
@@ -154,7 +160,7 @@ pub fn apply_sanitized_harness_env(cmd: &mut Command, extra_env: &[(String, Stri
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 fn has_explicit_proxy_env(extra_env: &[(String, String)]) -> bool {
     const PROXY_KEYS: &[&str] = &[
         "HTTP_PROXY",
@@ -177,7 +183,7 @@ fn has_explicit_proxy_env(extra_env: &[(String, String)]) -> bool {
     })
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 fn has_explicit_no_proxy_env(extra_env: &[(String, String)]) -> bool {
     const NO_PROXY_KEYS: &[&str] = &["NO_PROXY", "no_proxy"];
     let in_process_env = NO_PROXY_KEYS.iter().any(|key| {
@@ -191,6 +197,224 @@ fn has_explicit_no_proxy_env(extra_env: &[(String, String)]) -> bool {
     extra_env.iter().any(|(k, v)| {
         !v.trim().is_empty() && NO_PROXY_KEYS.iter().any(|pk| k.eq_ignore_ascii_case(pk))
     })
+}
+
+#[cfg(any(windows, test))]
+fn normalize_windows_proxy_url(raw: &str, default_scheme: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("{default_scheme}://{trimmed}"))
+    }
+}
+
+/// Parses Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings` proxy
+/// values (`ProxyEnable`, `ProxyServer`, `ProxyOverride`) into standard proxy environment
+/// variables.
+#[cfg(any(windows, test))]
+pub(crate) fn parse_windows_internet_settings(
+    proxy_enable: u32,
+    proxy_server: Option<&str>,
+    proxy_override: Option<&str>,
+) -> Vec<(String, String)> {
+    if proxy_enable == 0 {
+        return Vec::new();
+    }
+    let Some(raw_server) = proxy_server.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+
+    let mut http_url: Option<String> = None;
+    let mut https_url: Option<String> = None;
+    let mut socks_url: Option<String> = None;
+
+    if raw_server.contains('=') {
+        for entry in raw_server.split(';') {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some((proto, addr)) = trimmed.split_once('=') else {
+                continue;
+            };
+            match proto.trim().to_ascii_lowercase().as_str() {
+                "http" => http_url = normalize_windows_proxy_url(addr, "http"),
+                "https" => https_url = normalize_windows_proxy_url(addr, "http"),
+                "socks" | "socks5" => socks_url = normalize_windows_proxy_url(addr, "socks5"),
+                "socks4" => socks_url = normalize_windows_proxy_url(addr, "socks4"),
+                _ => {}
+            }
+        }
+    } else if let Some(url) = normalize_windows_proxy_url(raw_server, "http") {
+        http_url = Some(url.clone());
+        https_url = Some(url);
+    }
+
+    let mut vars = Vec::new();
+    if let Some(url) = http_url {
+        vars.push(("HTTP_PROXY".to_string(), url.clone()));
+        vars.push(("http_proxy".to_string(), url));
+    }
+    if let Some(url) = https_url {
+        vars.push(("HTTPS_PROXY".to_string(), url.clone()));
+        vars.push(("https_proxy".to_string(), url));
+    }
+    if let Some(url) = socks_url {
+        vars.push(("ALL_PROXY".to_string(), url.clone()));
+        vars.push(("all_proxy".to_string(), url));
+    }
+    if !vars.is_empty()
+        && let Some(raw_override) = proxy_override
+    {
+        let bypass: Vec<&str> = raw_override
+            .split(';')
+            .map(str::trim)
+            .filter(|item| !item.is_empty() && !item.eq_ignore_ascii_case("<local>"))
+            .collect();
+        if !bypass.is_empty() {
+            let joined = bypass.join(",");
+            vars.push(("NO_PROXY".to_string(), joined.clone()));
+            vars.push(("no_proxy".to_string(), joined));
+        }
+    }
+    vars
+}
+
+#[cfg(windows)]
+fn detect_windows_desktop_proxy_env() -> Vec<(String, String)> {
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+
+    type HKey = *mut c_void;
+    const HKEY_CURRENT_USER: HKey = -2_147_483_647_i32 as isize as HKey;
+    const KEY_READ: u32 = 0x0002_0019;
+    const ERROR_SUCCESS: u32 = 0;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    const REG_DWORD: u32 = 4;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(
+            hkey: HKey,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut HKey,
+        ) -> u32;
+        fn RegQueryValueExW(
+            hkey: HKey,
+            lp_value_name: *const u16,
+            lp_reserved: *const u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> u32;
+        fn RegCloseKey(hkey: HKey) -> u32;
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn query_reg_dword(hkey: HKey, name: &str) -> Option<u32> {
+        let wide_name = to_wide_null(name);
+        let mut reg_type: u32 = 0;
+        let mut buf = [0u8; 4];
+        let mut size: u32 = buf.len() as u32;
+        // SAFETY: `hkey` is a valid open registry key; `buf` holds 4 writable bytes.
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wide_name.as_ptr(),
+                null(),
+                &mut reg_type,
+                buf.as_mut_ptr(),
+                &mut size,
+            )
+        };
+        if rc == ERROR_SUCCESS && reg_type == REG_DWORD && size == 4 {
+            Some(u32::from_ne_bytes(buf))
+        } else {
+            None
+        }
+    }
+
+    fn query_reg_string(hkey: HKey, name: &str) -> Option<String> {
+        let wide_name = to_wide_null(name);
+        let mut reg_type: u32 = 0;
+        let mut byte_len: u32 = 0;
+        // SAFETY: querying value size with `lp_data = null_mut()` is documented by Win32.
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wide_name.as_ptr(),
+                null(),
+                &mut reg_type,
+                null_mut(),
+                &mut byte_len,
+            )
+        };
+        if rc != ERROR_SUCCESS
+            || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ)
+            || byte_len == 0
+            || byte_len > 65_536
+        {
+            return None;
+        }
+        let mut wide_buf = vec![0u16; (byte_len as usize).div_ceil(2) + 1];
+        let mut actual_bytes: u32 = (wide_buf.len() * 2) as u32;
+        // SAFETY: `wide_buf` is valid writable memory of `actual_bytes` bytes.
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wide_name.as_ptr(),
+                null(),
+                &mut reg_type,
+                wide_buf.as_mut_ptr().cast::<u8>(),
+                &mut actual_bytes,
+            )
+        };
+        if rc != ERROR_SUCCESS || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) {
+            return None;
+        }
+        let u16_len = (actual_bytes as usize / 2).min(wide_buf.len());
+        let slice = &wide_buf[..u16_len];
+        let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        let text = String::from_utf16_lossy(&slice[..end]);
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    let subkey = to_wide_null(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    let mut hkey: HKey = null_mut();
+    // SAFETY: `subkey` is NUL-terminated UTF-16 and `hkey` receives the opened handle.
+    let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if rc != ERROR_SUCCESS || hkey.is_null() {
+        return Vec::new();
+    }
+
+    let proxy_enable = query_reg_dword(hkey, "ProxyEnable").unwrap_or(0);
+    let result = if proxy_enable == 0 {
+        Vec::new()
+    } else {
+        let proxy_server = query_reg_string(hkey, "ProxyServer");
+        let proxy_override = query_reg_string(hkey, "ProxyOverride");
+        parse_windows_internet_settings(
+            proxy_enable,
+            proxy_server.as_deref(),
+            proxy_override.as_deref(),
+        )
+    };
+    // SAFETY: `hkey` was successfully opened by `RegOpenKeyExW` and is closed once here.
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    result
 }
 
 #[cfg(target_os = "linux")]
@@ -1276,6 +1500,155 @@ org.gnome.system.proxy.https port 8443
                 }
             }
         }
+    }
+
+    #[test]
+    fn wo052_parse_windows_internet_settings_handles_disabled_single_per_protocol_and_override() {
+        // ProxyEnable = 0 MUST return empty even when stale ProxyServer / ProxyOverride exist.
+        assert!(
+            parse_windows_internet_settings(
+                0,
+                Some("127.0.0.1:7897"),
+                Some("localhost;127.*;<local>"),
+            )
+            .is_empty()
+        );
+
+        // ProxyEnable = 1 with empty/missing ProxyServer MUST return empty (no stray NO_PROXY).
+        assert!(parse_windows_internet_settings(1, None, Some("localhost")).is_empty());
+        assert!(parse_windows_internet_settings(1, Some("   "), Some("localhost")).is_empty());
+
+        // Single host:port populates HTTP_PROXY/http_proxy/HTTPS_PROXY/https_proxy with http://.
+        let single: std::collections::HashMap<String, String> = parse_windows_internet_settings(
+            1,
+            Some("127.0.0.1:7897"),
+            Some("localhost;127.*;10.*;<local>;*.corp.internal;"),
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(
+            single.get("HTTP_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:7897")
+        );
+        assert_eq!(
+            single.get("http_proxy").map(String::as_str),
+            Some("http://127.0.0.1:7897")
+        );
+        assert_eq!(
+            single.get("HTTPS_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:7897")
+        );
+        assert_eq!(
+            single.get("https_proxy").map(String::as_str),
+            Some("http://127.0.0.1:7897")
+        );
+        assert!(!single.contains_key("ALL_PROXY"));
+        assert_eq!(
+            single.get("NO_PROXY").map(String::as_str),
+            Some("localhost,127.*,10.*,*.corp.internal")
+        );
+        assert_eq!(
+            single.get("no_proxy").map(String::as_str),
+            Some("localhost,127.*,10.*,*.corp.internal")
+        );
+
+        // Single proxy with explicit scheme must not double-prefix.
+        let with_scheme: std::collections::HashMap<String, String> =
+            parse_windows_internet_settings(1, Some("http://10.0.0.1:8080"), Some("<LOCAL>"))
+                .into_iter()
+                .collect();
+        assert_eq!(
+            with_scheme.get("HTTP_PROXY").map(String::as_str),
+            Some("http://10.0.0.1:8080")
+        );
+        assert_eq!(
+            with_scheme.get("HTTPS_PROXY").map(String::as_str),
+            Some("http://10.0.0.1:8080")
+        );
+        assert!(
+            !with_scheme.contains_key("NO_PROXY"),
+            "override containing only <local> must not emit NO_PROXY"
+        );
+
+        // Per-protocol format maps http -> HTTP_PROXY, https -> HTTPS_PROXY, socks -> ALL_PROXY.
+        let per_proto: std::collections::HashMap<String, String> = parse_windows_internet_settings(
+            1,
+            Some("http=127.0.0.1:7897;https=127.0.0.1:7898;socks=127.0.0.1:7899;ftp=127.0.0.1:2121"),
+            Some("127.0.0.1;localhost;<local>"),
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(
+            per_proto.get("HTTP_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:7897")
+        );
+        assert_eq!(
+            per_proto.get("http_proxy").map(String::as_str),
+            Some("http://127.0.0.1:7897")
+        );
+        assert_eq!(
+            per_proto.get("HTTPS_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:7898")
+        );
+        assert_eq!(
+            per_proto.get("https_proxy").map(String::as_str),
+            Some("http://127.0.0.1:7898")
+        );
+        assert_eq!(
+            per_proto.get("ALL_PROXY").map(String::as_str),
+            Some("socks5://127.0.0.1:7899")
+        );
+        assert_eq!(
+            per_proto.get("all_proxy").map(String::as_str),
+            Some("socks5://127.0.0.1:7899")
+        );
+        assert_eq!(
+            per_proto.get("NO_PROXY").map(String::as_str),
+            Some("127.0.0.1,localhost")
+        );
+
+        // Per-protocol with explicit schemes preserves them verbatim.
+        let per_proto_schemes: std::collections::HashMap<String, String> =
+            parse_windows_internet_settings(
+                1,
+                Some("http=http://10.0.0.1:8080;https=https://10.0.0.1:8443;socks=socks5h://10.0.0.1:1080"),
+                None,
+            )
+            .into_iter()
+            .collect();
+        assert_eq!(
+            per_proto_schemes.get("HTTP_PROXY").map(String::as_str),
+            Some("http://10.0.0.1:8080")
+        );
+        assert_eq!(
+            per_proto_schemes.get("HTTPS_PROXY").map(String::as_str),
+            Some("https://10.0.0.1:8443")
+        );
+        assert_eq!(
+            per_proto_schemes.get("ALL_PROXY").map(String::as_str),
+            Some("socks5h://10.0.0.1:1080")
+        );
+
+        // Explicit NO_PROXY in extra_env is recognized so fallback never overwrites it.
+        let _lock = ENV_TEST_LOCK.lock().unwrap();
+        let extra = vec![("no_proxy".to_string(), "internal.corp".to_string())];
+        assert!(has_explicit_no_proxy_env(&extra));
+        let mut cmd = Command::new("true");
+        apply_sanitized_harness_env(&mut cmd, &extra);
+        let no_proxy_entries: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .filter(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("NO_PROXY"))
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            no_proxy_entries,
+            vec![("no_proxy".to_string(), Some("internal.corp".to_string()))]
+        );
     }
 
     #[cfg(target_os = "linux")]

@@ -1006,6 +1006,7 @@ impl SnapshotTempDir {
     /// Exclusively creates a cryptographically unpredictable, owner-only (`0o700` on Unix)
     /// temporary directory for zero-write SQLite snapshots (R-007 round-2).
     fn create() -> Option<Self> {
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = DirBuilder::new();
         #[cfg(unix)]
         {
@@ -1366,9 +1367,24 @@ fn resolve_agy_home(override_home: Option<&Path>) -> Option<PathBuf> {
     if let Some(h) = override_home {
         return Some(h.to_path_buf());
     }
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+            })
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+    }
 }
 
 /// Collects and computes a complete, truthful [`SessionUsageSnapshot`] for an agy session by

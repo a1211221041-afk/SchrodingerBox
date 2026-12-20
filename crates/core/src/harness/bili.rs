@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -1863,28 +1863,57 @@ impl Drop for BiliManager {
     }
 }
 
-/// Formats the current wall-clock time as `HH:MM:SS` (local time on Unix, UTC fallback elsewhere).
+/// Formats the current wall-clock time as `HH:MM:SS` (local time on Unix and Windows, UTC fallback elsewhere).
 pub fn format_hms_now() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        let t = secs as libc::time_t;
-        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-        let ptr = unsafe { libc::localtime_r(&t, &mut tm) };
-        if !ptr.is_null() {
-            return format!(
-                "{:02}:{:02}:{:02}",
-                tm.tm_hour as u32, tm.tm_min as u32, tm.tm_sec as u32
-            );
+        #[repr(C)]
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct WinSystemTime {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
         }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetLocalTime(lp_system_time: *mut WinSystemTime);
+        }
+        let mut st = WinSystemTime::default();
+        // SAFETY: `GetLocalTime` writes a valid `SYSTEMTIME` struct in-place.
+        unsafe {
+            GetLocalTime(&mut st);
+        }
+        return format!("{:02}:{:02}:{:02}", st.hour, st.minute, st.second);
     }
-    let day_secs = secs % 86_400;
-    let hh = day_secs / 3600;
-    let mm = (day_secs % 3600) / 60;
-    let ss = day_secs % 60;
-    format!("{hh:02}:{mm:02}:{ss:02}")
+    #[cfg(not(windows))]
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        #[cfg(unix)]
+        {
+            let t = secs as libc::time_t;
+            let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+            let ptr = unsafe { libc::localtime_r(&t, &mut tm) };
+            if !ptr.is_null() {
+                return format!(
+                    "{:02}:{:02}:{:02}",
+                    tm.tm_hour as u32, tm.tm_min as u32, tm.tm_sec as u32
+                );
+            }
+        }
+        let day_secs = secs % 86_400;
+        let hh = day_secs / 3600;
+        let mm = (day_secs % 3600) / 60;
+        let ss = day_secs % 60;
+        format!("{hh:02}:{mm:02}:{ss:02}")
+    }
 }
 
 #[cfg(test)]

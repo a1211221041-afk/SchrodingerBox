@@ -71,6 +71,7 @@ fn generate_random_uuid_v4() -> Result<String, String> {
 fn create_private_temp_dir(prefix: &str) -> Result<PathBuf, String> {
     let id = generate_random_uuid_v4()?;
     let dir = std::env::temp_dir().join(format!("{prefix}_{id}"));
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = DirBuilder::new();
     #[cfg(unix)]
     {
@@ -117,6 +118,19 @@ impl ResolvedLocalScanRoots {
     }
 }
 
+#[cfg(windows)]
+fn resolve_user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+        })
+}
+
+#[cfg(not(windows))]
 fn resolve_user_home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -275,9 +289,11 @@ fn validate_regular_bounded_file(path: &Path) -> Result<fs::Metadata, String> {
 /// rejecting any symlink, path traversal component, non-directory intermediate, non-regular leaf,
 /// or oversized file.
 fn validate_no_symlink_file_under(root: &Path, rel_components: &[&str]) -> Result<PathBuf, String> {
-    let root_meta = fs::symlink_metadata(root).map_err(|e| format!("无法访问根目录: {e}"))?;
-    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
-        return Err("根目录为符号链接或非目录".to_string());
+    // Allow top-level scan root itself to be a Windows junction / redirected directory,
+    // while strictly validating every path component beneath `root` via `symlink_metadata`.
+    let root_meta = fs::metadata(root).map_err(|e| format!("无法访问根目录: {e}"))?;
+    if !root_meta.is_dir() {
+        return Err("根目录非目录".to_string());
     }
     let mut cur = root.to_path_buf();
     for (idx, &comp) in rel_components.iter().enumerate() {
@@ -591,10 +607,13 @@ fn collect_jsonl_files_recursive(
         );
         return;
     }
-    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
-        return;
+    let is_valid_dir = if depth == 0 {
+        fs::metadata(dir).is_ok_and(|m| m.is_dir())
+    } else {
+        fs::symlink_metadata(dir)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
     };
-    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+    if !is_valid_dir {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
@@ -756,10 +775,10 @@ fn scan_codex_sessions(
     skipped_count: &mut usize,
     skipped_samples: &mut Vec<String>,
 ) {
-    let Ok(root_meta) = fs::symlink_metadata(codex_home) else {
+    let Ok(root_meta) = fs::metadata(codex_home) else {
         return;
     };
-    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+    if !root_meta.is_dir() {
         return;
     }
     let index = read_codex_session_index(codex_home);
@@ -1602,10 +1621,10 @@ fn scan_agy_sessions(
     skipped_count: &mut usize,
     skipped_samples: &mut Vec<String>,
 ) {
-    let Ok(root_meta) = fs::symlink_metadata(agy_cli_root) else {
+    let Ok(root_meta) = fs::metadata(agy_cli_root) else {
         return;
     };
-    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+    if !root_meta.is_dir() {
         return;
     }
 
@@ -2336,7 +2355,10 @@ not-json-line
             .expect("codex session");
         assert_eq!(codex.external_session_id, "codex-sid-001");
         assert_eq!(codex.title, "Codex 索引标题：修复网络重试");
-        assert_eq!(codex.workspace_path, "/work/repo-alpha");
+        assert_eq!(
+            codex.workspace_path,
+            normalize_local_workspace_path("/work/repo-alpha")
+        );
         assert_eq!(codex.message_count, 2);
         assert_eq!(codex.model_id.as_deref(), Some("gpt-6.2-sol"));
         assert_eq!(codex.thinking_level, Some(ThinkingLevel::Max));
@@ -2359,7 +2381,10 @@ not-json-line
             .find(|s| s.harness == HarnessKind::Agy && s.external_session_id == "agy-conv-001")
             .expect("agy transcript session");
         assert_eq!(agy.title, "Agy 标题：性能剖析");
-        assert_eq!(agy.workspace_path, "/work/repo beta");
+        assert_eq!(
+            agy.workspace_path,
+            normalize_local_workspace_path("/work/repo beta")
+        );
         assert_eq!(agy.message_count, 2);
         assert_eq!(agy.model_id.as_deref(), Some("gemini-4-neon-high"));
 
@@ -2392,7 +2417,10 @@ not-json-line
             .expect("pi session");
         assert_eq!(pi.external_session_id, "pi-sid-001");
         assert_eq!(pi.title, "帮我重构配置加载器");
-        assert_eq!(pi.workspace_path, "/work/repo-gamma");
+        assert_eq!(
+            pi.workspace_path,
+            normalize_local_workspace_path("/work/repo-gamma")
+        );
         assert_eq!(pi.message_count, 2);
         assert_eq!(
             pi.model_id.as_deref(),
