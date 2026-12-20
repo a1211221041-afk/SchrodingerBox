@@ -79,6 +79,7 @@ impl CoreWorker {
             queue.finish_reclaim();
             queue.mark_stopped();
         }
+        let active_pi_tids: Vec<String> = self.active_pi_turns.keys().cloned().collect();
         self.pi_lifecycles.clear();
         self.pi_last_activity_at.clear();
         self.pi_auto_reclaim_blocked_kinds.clear();
@@ -87,6 +88,9 @@ impl CoreWorker {
         self.active_pi_turns.clear();
         self.pending_pi_interactions.clear();
         self.pi_bili_fingerprints.clear();
+        for tid in active_pi_tids {
+            self.clear_child_turn_activity(&tid);
+        }
     }
 
     pub(super) fn refresh_pi_catalog_from(&mut self, client: &PiClient) {
@@ -617,6 +621,7 @@ impl CoreWorker {
             match client.steer_with_images(&effective_content, &pi_images) {
                 Ok(res) => {
                     self.touch_pi_activity(&thread.id);
+                    self.record_child_turn_activity(&thread.id);
                     let _ = self.db.append_journal_event(
                         Some(&thread.id),
                         "pi.turn.steered",
@@ -726,6 +731,7 @@ impl CoreWorker {
         match setup_res {
             Ok(()) => {
                 self.touch_pi_activity(&thread.id);
+                self.record_child_turn_activity(&thread.id);
                 let turn_token = self.next_pi_turn_token();
                 let metrics = TurnMetrics {
                     elapsed_secs: Some(0),
@@ -793,6 +799,7 @@ impl CoreWorker {
                 });
             }
             Err((err, attempted)) => {
+                self.clear_child_turn_activity(&thread.id);
                 let idle = ThreadRunState::Idle;
                 let _ = self.db.update_thread_state_and_metrics(
                     &thread.id,
@@ -900,6 +907,7 @@ impl CoreWorker {
         self.pi_compacting_threads.remove(&local_tid);
         self.pi_aborted_turn_tokens.remove(&local_tid);
         let turn_opt = self.active_pi_turns.remove(&local_tid);
+        self.clear_child_turn_activity(&local_tid);
         let had_active_pi_turn = turn_opt.is_some();
         self.handle_in_flight_watch_wake_on_disconnect(&local_tid, "Pi", &reason, now);
         self.pending_pi_interactions
@@ -1043,6 +1051,7 @@ impl CoreWorker {
                         },
                     );
                 }
+                self.record_child_turn_activity(&local_tid);
                 self.update_pi_running_action_summary(
                     &local_tid,
                     "Pi 正在执行回合…".to_string(),
@@ -1054,6 +1063,7 @@ impl CoreWorker {
                     return;
                 }
                 self.touch_pi_activity(&local_tid);
+                self.record_child_turn_activity(&local_tid);
                 if let Some(turn) = self.active_pi_turns.get_mut(&local_tid) {
                     turn.active_message_id = Some(message_id);
                 }
@@ -1063,6 +1073,7 @@ impl CoreWorker {
                     return;
                 }
                 self.touch_pi_activity(&local_tid);
+                self.record_child_turn_activity(&local_tid);
                 if let Some(turn) = self.active_pi_turns.get_mut(&local_tid) {
                     if turn.first_output_at.is_none() && !delta.is_empty() {
                         turn.first_output_at = Some(Instant::now());
@@ -1086,6 +1097,7 @@ impl CoreWorker {
                 if self.is_stale_pi_stream_event(&local_tid) {
                     return;
                 }
+                self.record_child_turn_activity(&local_tid);
                 if let Some(text) = content.filter(|s| !s.is_empty())
                     && let Some(turn) = self.active_pi_turns.get_mut(&local_tid)
                 {
@@ -1097,6 +1109,7 @@ impl CoreWorker {
                     return;
                 }
                 self.touch_pi_activity(&local_tid);
+                self.record_child_turn_activity(&local_tid);
                 let reasoning_id = format!("{message_id}-thinking");
                 if let Some(turn) = self.active_pi_turns.get_mut(&local_tid) {
                     if turn.first_output_at.is_none() && !delta.is_empty() {
@@ -1121,6 +1134,7 @@ impl CoreWorker {
                 if self.is_stale_pi_stream_event(&local_tid) {
                     return;
                 }
+                self.record_child_turn_activity(&local_tid);
                 let reasoning_id = format!("{message_id}-thinking");
                 let text = content
                     .filter(|s| !s.trim().is_empty())
@@ -1167,6 +1181,7 @@ impl CoreWorker {
                     return;
                 }
                 self.touch_pi_activity(&local_tid);
+                self.record_child_turn_activity(&local_tid);
                 let reasoning_id = format!("{message_id}-thinking");
                 let final_thinking = thinking
                     .filter(|s| !s.trim().is_empty())
@@ -1240,6 +1255,8 @@ impl CoreWorker {
                 tool_name,
                 args,
             } => {
+                self.touch_pi_activity(&local_tid);
+                self.record_child_turn_activity(&local_tid);
                 if let Some(turn) = self.active_pi_turns.get_mut(&local_tid) {
                     turn.in_flight_tools.insert(
                         tool_call_id.clone(),
@@ -1278,6 +1295,8 @@ impl CoreWorker {
                 if output.is_empty() {
                     return;
                 }
+                self.touch_pi_activity(&local_tid);
+                self.record_child_turn_activity(&local_tid);
                 let delta = if let Some(turn) = self.active_pi_turns.get_mut(&local_tid)
                     && let Some(tool) = turn.in_flight_tools.get_mut(&tool_call_id)
                 {
@@ -1307,6 +1326,8 @@ impl CoreWorker {
                 diff_files,
                 is_error,
             } => {
+                self.touch_pi_activity(&local_tid);
+                self.record_child_turn_activity(&local_tid);
                 let prev_state = self
                     .active_pi_turns
                     .get_mut(&local_tid)
@@ -1392,6 +1413,9 @@ impl CoreWorker {
             PiEvent::CompactionStarted { reason } => {
                 self.pi_compacting_threads.insert(local_tid.clone());
                 self.touch_pi_activity(&local_tid);
+                if self.active_pi_turns.contains_key(&local_tid) {
+                    self.record_child_turn_activity(&local_tid);
+                }
                 let _ = self.db.append_journal_event(
                     Some(&local_tid),
                     "pi.compaction.started",
@@ -1411,6 +1435,9 @@ impl CoreWorker {
             } => {
                 self.pi_compacting_threads.remove(&local_tid);
                 self.touch_pi_activity(&local_tid);
+                if self.active_pi_turns.contains_key(&local_tid) {
+                    self.record_child_turn_activity(&local_tid);
+                }
                 let text = match outcome {
                     PiCompactionOutcome::Completed => summary
                         .filter(|s| !s.trim().is_empty())
@@ -1432,6 +1459,9 @@ impl CoreWorker {
             }
             PiEvent::ExtensionUiRequest(req) => {
                 self.touch_pi_activity(&local_tid);
+                if self.active_pi_turns.contains_key(&local_tid) {
+                    self.record_child_turn_activity(&local_tid);
+                }
                 let interaction_id = self.next_notice_id("pi-ui");
                 let (card, pending_ref) =
                     req.to_interaction_card_with_id(interaction_id.clone());
@@ -1502,6 +1532,7 @@ impl CoreWorker {
                 self.pi_compacting_threads.remove(&local_tid);
                 self.touch_pi_activity(&local_tid);
                 let turn_opt = self.active_pi_turns.remove(&local_tid);
+                self.clear_child_turn_activity(&local_tid);
                 let mut had_error = false;
                 let mut turn_duration_ms: Option<u64> = None;
                 let mut turn_ttft_ms: Option<u64> = None;
@@ -1719,6 +1750,7 @@ impl CoreWorker {
     /// `PiClient` process tree when archiving `local_tid` (`WO-007`).
     pub(super) fn best_effort_pi_archive_thread(&mut self, local_tid: &str, now: i64) -> bool {
         let active_turn = self.active_pi_turns.remove(local_tid);
+        self.clear_child_turn_activity(local_tid);
         if let Some(ref stopped) = active_turn {
             self.pi_aborted_turn_tokens
                 .entry(local_tid.to_string())

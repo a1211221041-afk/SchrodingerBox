@@ -133,7 +133,8 @@ pub use transcript::{
     DEFAULT_STREAM_FLUSH_INTERVAL_MS, DEFAULT_STREAM_MAX_BUFFERED_BYTES, HighlightSpan,
     InlineStyleKind, MarkdownBlock, MarkdownListItem, ScrollAnchorState, ScrollCommand,
     SelectionBlockKey, StreamBatchFlush, StreamDeltaBatcher, StyledRange, TranscriptItem,
-    TranscriptSelection, WORKBENCH_WATCH_WAKE_PREFIX, find_interaction_item_index,
+    TranscriptSelection, WORKBENCH_CHILD_STALL_CHECK_PREFIX, WORKBENCH_WATCH_WAKE_PREFIX,
+    find_interaction_item_index, is_child_stall_check_user_message, is_system_watch_wake_message,
     is_watch_wake_user_message, merge_highlight_spans, parse_inline_spans, parse_markdown_blocks,
     snap_to_char_boundary, word_range_at,
 };
@@ -420,8 +421,8 @@ pub struct ThreadPromptAnchor {
     pub timestamp: String,
 }
 
-/// Returns `true` when `content` is a system-injected `thread watch` wake message rather than
-/// a real user prompt (`WO-028`).
+/// Returns `true` when `content` is a system-injected `thread watch` wake or child stall check
+/// message rather than a real user prompt (`WO-028`).
 pub fn is_watch_wake_prompt_text(content: &str) -> bool {
     let trimmed = content.trim_start();
     const WORKBENCH_PREFIX: &str = "[workbench thread watch]";
@@ -432,6 +433,7 @@ pub fn is_watch_wake_prompt_text(content: &str) -> bool {
         || trimmed
             .get(..CODEXHOST_PREFIX.len())
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(CODEXHOST_PREFIX))
+        || is_child_stall_check_user_message(trimmed)
 }
 
 /// Returns `true` when `item` is a real user / parent-session prompt message (covering ordinary

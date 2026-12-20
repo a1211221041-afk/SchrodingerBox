@@ -429,6 +429,7 @@ impl CoreWorker {
             return;
         };
         if claimed.is_empty() {
+            self.drain_pending_child_stall_checks_for_parent(notify_thread_id, now);
             return;
         }
 
@@ -628,5 +629,322 @@ impl CoreWorker {
             return;
         };
         let _ = mark_watches_undeliverable(&mut self.db, &in_flight.watch_ids, reason, now);
+    }
+
+    /// Records genuine activity for a locally running thread, resetting its stall timer and
+    /// clearing any prior stall notification latch or stale queued stall check (`WO-028`).
+    pub(super) fn record_child_turn_activity(&mut self, thread_id: &str) {
+        self.child_turn_last_activity_at
+            .insert(thread_id.to_string(), Instant::now());
+        self.child_stall_notified_at.remove(thread_id);
+        self.remove_pending_child_stall_checks_for_child(thread_id);
+    }
+
+    /// Clears stall-tracking state when a local thread's turn ends, fails, cancels, or disconnects.
+    pub(super) fn clear_child_turn_activity(&mut self, thread_id: &str) {
+        self.child_turn_last_activity_at.remove(thread_id);
+        self.child_stall_notified_at.remove(thread_id);
+        self.remove_pending_child_stall_checks_for_child(thread_id);
+    }
+
+    pub(super) fn remove_pending_child_stall_checks_for_child(&mut self, child_thread_id: &str) {
+        self.pending_child_stall_checks.retain(|_, entries| {
+            entries.retain(|entry| entry.child_thread_id != child_thread_id);
+            !entries.is_empty()
+        });
+    }
+
+    pub(super) fn has_active_foreground_turn(&self, thread_id: &str) -> bool {
+        self.active_turns.contains_key(thread_id)
+            || self.pending_turn_launches.has_pending(thread_id)
+            || self.active_pi_turns.contains_key(thread_id)
+            || self.active_agy_turns.contains_key(thread_id)
+    }
+
+    fn has_pending_interactions_for_stall_check(
+        &self,
+        thread_id: &str,
+        meta: &ThreadSummary,
+    ) -> bool {
+        meta.has_pending_interactions()
+            || meta.state == ThreadRunState::NeedsAttention
+            || self
+                .pending_server_requests
+                .values()
+                .any(|p| p.local_thread_id == thread_id)
+            || self
+                .pending_pi_interactions
+                .values()
+                .any(|p| p.local_thread_id == thread_id)
+            || self
+                .pending_agy_interactions
+                .values()
+                .any(|p| p.local_thread_id == thread_id)
+    }
+
+    /// Returns `true` when `thread_id` is currently waiting/listening for its own sub-sessions
+    /// (holds an undelivered `armed` / `pending_delivery` / `delivering` watch as `notify_thread_id`,
+    /// has an in-flight watch wake, or owns a running child delegation).
+    fn is_thread_in_listening_state(&self, thread_id: &str) -> bool {
+        count_undelivered_watches_for_notify_thread(&self.db, thread_id) > 0
+            || self.in_flight_watch_wakes.contains_key(thread_id)
+            || crate::delegation::count_active_delegations_for_parent(&self.db, thread_id) > 0
+    }
+
+    /// Resolves distinct local parent thread IDs that should receive a stall inspection prompt for
+    /// `child_meta` (combining `parent_thread_id` and any local `armed` watch subscribers).
+    fn resolve_stall_check_parent_thread_ids(&self, child_meta: &ThreadSummary) -> Vec<String> {
+        let mut parents = Vec::new();
+        if let Some(pid) = child_meta
+            .parent_thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != child_meta.id)
+        {
+            parents.push(pid.to_string());
+        }
+        for notify_tid in list_armed_watch_notify_thread_ids_for_target(&self.db, &child_meta.id) {
+            let trimmed = notify_tid.trim();
+            if !trimmed.is_empty()
+                && trimmed != child_meta.id
+                && !parents.iter().any(|existing| existing == trimmed)
+            {
+                parents.push(trimmed.to_string());
+            }
+        }
+        parents
+    }
+
+    /// Scans active running local child threads for prolonged inactivity (excluding listening and
+    /// waiting-for-input states) and queues/delivers non-preemptive inspection prompts to their
+    /// parent sessions without ever consuming or mutating `armed` watches (`WO-028`).
+    pub(super) fn check_stalled_child_threads(&mut self, now: i64) {
+        let Some(threshold) = self.child_stall_check_timeout else {
+            return;
+        };
+        let candidates: Vec<(String, Instant)> = self
+            .child_turn_last_activity_at
+            .iter()
+            .map(|(tid, ts)| (tid.clone(), *ts))
+            .collect();
+        let mut stale_tids = Vec::new();
+        let mut refresh_tids = Vec::new();
+
+        for (child_tid, last_activity) in candidates {
+            if !self.has_active_foreground_turn(&child_tid) {
+                stale_tids.push(child_tid);
+                continue;
+            }
+            if self
+                .db
+                .get_thread_archived_at_ms(&child_tid)
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                stale_tids.push(child_tid);
+                continue;
+            }
+            let Some(meta) = self.db.get_thread_metadata(&child_tid, now).ok().flatten() else {
+                stale_tids.push(child_tid);
+                continue;
+            };
+            if self.has_pending_interactions_for_stall_check(&child_tid, &meta)
+                || self.is_thread_in_listening_state(&child_tid)
+            {
+                // Legitimately blocked on human approval/input or listening on sub-sessions:
+                // slide the inactivity baseline so leaving that wait starts a fresh full window.
+                refresh_tids.push(child_tid);
+                continue;
+            }
+            if !meta.state.is_running() {
+                continue;
+            }
+            if self.child_stall_notified_at.contains_key(&child_tid) {
+                continue;
+            }
+            let elapsed = last_activity.elapsed();
+            if elapsed < threshold {
+                continue;
+            }
+
+            let parents = self.resolve_stall_check_parent_thread_ids(&meta);
+            if parents.is_empty() {
+                continue;
+            }
+            let stalled_secs = elapsed.as_secs();
+            for parent_tid in parents {
+                let queue = self
+                    .pending_child_stall_checks
+                    .entry(parent_tid)
+                    .or_default();
+                if let Some(existing) = queue
+                    .iter_mut()
+                    .find(|item| item.child_thread_id == child_tid)
+                {
+                    existing.child_title = Some(meta.title.clone());
+                    existing.stalled_secs = stalled_secs;
+                } else {
+                    queue.push(PendingChildStallCheck {
+                        child_thread_id: child_tid.clone(),
+                        child_title: Some(meta.title.clone()),
+                        stalled_secs,
+                    });
+                }
+            }
+            self.child_stall_notified_at
+                .insert(child_tid, Instant::now());
+        }
+
+        for tid in stale_tids {
+            self.clear_child_turn_activity(&tid);
+        }
+        let slide_now = Instant::now();
+        for tid in refresh_tids {
+            self.child_turn_last_activity_at.insert(tid, slide_now);
+        }
+
+        self.drain_all_pending_child_stall_checks(now);
+    }
+
+    pub(super) fn drain_all_pending_child_stall_checks(&mut self, now: i64) {
+        if self.pending_child_stall_checks.is_empty() {
+            return;
+        }
+        let mut parent_ids: Vec<String> = self.pending_child_stall_checks.keys().cloned().collect();
+        parent_ids.sort();
+        for parent_tid in parent_ids {
+            self.drain_pending_child_stall_checks_for_parent(&parent_tid, now);
+        }
+    }
+
+    pub(super) fn drain_pending_child_stall_checks_for_parent(
+        &mut self,
+        parent_thread_id: &str,
+        now: i64,
+    ) {
+        if !self.pending_child_stall_checks.contains_key(parent_thread_id) {
+            return;
+        }
+        if self
+            .db
+            .get_thread_archived_at_ms(parent_thread_id)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            self.pending_child_stall_checks.remove(parent_thread_id);
+            return;
+        }
+        let parent_meta = match self.db.get_thread_metadata(parent_thread_id, now) {
+            Ok(Some(meta)) => meta,
+            Ok(None) => {
+                self.pending_child_stall_checks.remove(parent_thread_id);
+                return;
+            }
+            Err(_) => return,
+        };
+
+        if parent_meta.has_pending_interactions()
+            || self.is_thread_busy_for_watch_wake(parent_thread_id, parent_meta.harness)
+        {
+            return;
+        }
+        if !self.has_harness_factory(parent_meta.harness) {
+            return;
+        }
+
+        let Some(queued) = self.pending_child_stall_checks.remove(parent_thread_id) else {
+            return;
+        };
+
+        // Re-validate each queued child right before delivery so recovered, finished, or newly
+        // listening/waiting children do not trigger stale false alarms after parent becomes idle.
+        let mut active_items: Vec<(String, Option<String>, u64)> = Vec::new();
+        for entry in queued {
+            if !self.has_active_foreground_turn(&entry.child_thread_id)
+                || !self
+                    .child_stall_notified_at
+                    .contains_key(&entry.child_thread_id)
+            {
+                continue;
+            }
+            let Some(child_meta) = self
+                .db
+                .get_thread_metadata(&entry.child_thread_id, now)
+                .ok()
+                .flatten()
+            else {
+                continue;
+            };
+            if !child_meta.state.is_running()
+                || self.has_pending_interactions_for_stall_check(&entry.child_thread_id, &child_meta)
+                || self.is_thread_in_listening_state(&entry.child_thread_id)
+            {
+                continue;
+            }
+            let stalled_secs = self
+                .child_turn_last_activity_at
+                .get(&entry.child_thread_id)
+                .map(|ts| ts.elapsed().as_secs())
+                .unwrap_or(entry.stalled_secs);
+            active_items.push((
+                entry.child_thread_id,
+                Some(child_meta.title).or(entry.child_title),
+                stalled_secs,
+            ));
+        }
+
+        if active_items.is_empty() {
+            return;
+        }
+
+        let child_ids: Vec<String> = active_items.iter().map(|(id, _, _)| id.clone()).collect();
+        let stall_message = format_child_stall_check_batch_message(&active_items);
+        let origin = SubmitOrigin::WatchWake {
+            watch_ids: Vec::new(),
+        };
+
+        let (submitted_thread, user_item, created_new_thread) = match self.db.submit_prompt(
+            &parent_meta.workspace_id,
+            Some(&parent_meta.id),
+            &stall_message,
+            parent_meta.harness,
+            parent_meta.model_id.as_deref(),
+            parent_meta.thinking_level,
+            &origin,
+            now,
+        ) {
+            Ok(res) => res,
+            Err(_) => return,
+        };
+
+        let _ = self.db.append_journal_event(
+            Some(&submitted_thread.id),
+            "child_stall_check.dispatched",
+            &serde_json::json!({
+                "parent_thread_id": submitted_thread.id,
+                "child_thread_ids": child_ids,
+            })
+            .to_string(),
+            now,
+        );
+
+        self.emit(CoreEvent::PromptSubmitted {
+            thread: submitted_thread.clone(),
+            user_item,
+            created_new_thread,
+            origin,
+        });
+
+        let model_id = submitted_thread.model_id.clone();
+        let thinking_level = submitted_thread.thinking_level;
+        self.enqueue_and_dispatch_prompt(
+            submitted_thread,
+            stall_message,
+            model_id,
+            thinking_level,
+            now,
+        );
     }
 }

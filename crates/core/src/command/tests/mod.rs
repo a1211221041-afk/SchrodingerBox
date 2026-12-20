@@ -7,6 +7,7 @@ mod delegation;
 mod peer;
 mod pi;
 mod runtime;
+mod stall_check;
 mod v3_19_fork;
 
 fn wait_event(handle: &CoreHandle, guard: &mut EventSeqGuard) -> SequencedEvent {

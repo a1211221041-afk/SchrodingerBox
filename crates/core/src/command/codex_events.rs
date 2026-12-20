@@ -141,6 +141,7 @@ impl CoreWorker {
             binding.native_thread_id.clone(),
             caller_meta.workspace_id,
         );
+        self.record_child_turn_activity(&caller_local_tid);
         if self.try_dispatch_remote_codex_tool(
             &caller,
             req.tool.trim(),
@@ -220,6 +221,7 @@ impl CoreWorker {
                 }
                 self.codex_hosted_threads.insert(local_tid.clone());
                 self.interrupting_turns.remove(&local_tid);
+                self.record_child_turn_activity(&local_tid);
                 let summary = "Codex 正在执行回合…".to_string();
                 let (metrics, conn_gen) = if let Some(turn) = self.active_turns.get_mut(&local_tid) {
                     turn.turn_id = turn_id.clone();
@@ -274,6 +276,7 @@ impl CoreWorker {
                     return;
                 };
                 self.codex_hosted_threads.insert(local_tid.clone());
+                self.record_child_turn_activity(&local_tid);
                 match &item {
                     CodexThreadItem::Other { item_type, .. }
                         if item_type == "contextCompaction" =>
@@ -328,6 +331,9 @@ impl CoreWorker {
                 let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
                     return;
                 };
+                if !delta.is_empty() {
+                    self.record_child_turn_activity(&local_tid);
+                }
                 if let Some(turn) = self.active_turns.get_mut(&local_tid) {
                     if turn.first_output_at.is_none() && !delta.is_empty() {
                         turn.first_output_at = Some(Instant::now());
@@ -352,6 +358,9 @@ impl CoreWorker {
                 let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
                     return;
                 };
+                if !delta.is_empty() {
+                    self.record_child_turn_activity(&local_tid);
+                }
                 let latest_summary = if let Some(turn) = self.active_turns.get_mut(&local_tid) {
                     let buf = turn.in_flight_reasoning.entry(item_id.clone()).or_default();
                     buf.push_str(&delta);
@@ -381,6 +390,9 @@ impl CoreWorker {
                 let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
                     return;
                 };
+                if !delta.is_empty() {
+                    self.record_child_turn_activity(&local_tid);
+                }
                 if let Some(turn) = self.active_turns.get_mut(&local_tid) {
                     if turn.first_output_at.is_none() && !delta.is_empty() {
                         turn.first_output_at = Some(Instant::now());
@@ -412,6 +424,9 @@ impl CoreWorker {
                 let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
                     return;
                 };
+                if !delta.is_empty() {
+                    self.record_child_turn_activity(&local_tid);
+                }
                 if let Some(turn) = self.active_turns.get_mut(&local_tid) {
                     turn.in_flight_tool_output
                         .entry(item_id.clone())
@@ -433,6 +448,7 @@ impl CoreWorker {
                 let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
                     return;
                 };
+                self.record_child_turn_activity(&local_tid);
                 // Patch updates before item completion are unconfirmed previews only: update the
                 // in-progress tool card & approval preview cache, never the right-panel "改动" tab.
                 let previews: Vec<UnifiedDiffFile> = changes
@@ -492,6 +508,7 @@ impl CoreWorker {
                 let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
                     return;
                 };
+                self.record_child_turn_activity(&local_tid);
                 match &item {
                     CodexThreadItem::Other { item_type, .. }
                         if item_type == "contextCompaction" =>
@@ -797,6 +814,9 @@ impl CoreWorker {
                 let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
                     return;
                 };
+                if self.active_turns.contains_key(&local_tid) {
+                    self.record_child_turn_activity(&local_tid);
+                }
                 let next_state = match status {
                     CodexThreadStatus::Active {
                         waiting_on_approval: true,
@@ -880,6 +900,7 @@ impl CoreWorker {
                 if finished_turn.is_some() {
                     let _ = self.pending_turn_launches.cancel(&local_tid);
                 }
+                self.clear_child_turn_activity(&local_tid);
                 let finished_conn_gen = finished_turn.as_ref().map(|t| t.connection_generation);
                 if !turn_id.trim().is_empty() {
                     let acceptance = NativeAcceptanceEvidence::Codex {
@@ -1177,6 +1198,7 @@ impl CoreWorker {
                     }
                     return;
                 };
+                self.record_child_turn_activity(&local_tid);
                 if let CodexServerRequestKind::CommandExecutionApproval {
                     command: Some(cmd),
                     cwd,
@@ -1305,6 +1327,9 @@ impl CoreWorker {
                 if let Some(interaction_id) = matched_id
                     && let Some(pending) = self.pending_server_requests.remove(&interaction_id)
                 {
+                    if self.active_turns.contains_key(&pending.local_thread_id) {
+                        self.record_child_turn_activity(&pending.local_thread_id);
+                    }
                     if let Ok(Some((updated_thread, resolution))) = self.db.resolve_interaction(
                         &pending.local_thread_id,
                         &interaction_id,
@@ -1363,6 +1388,9 @@ impl CoreWorker {
                 let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
                     return;
                 };
+                if self.active_turns.contains_key(&local_tid) {
+                    self.record_child_turn_activity(&local_tid);
+                }
                 let parsed = UnifiedDiffFile::parse_multi_file_unified_diff(&diff, true);
                 let is_explicit_clear = diff.trim().is_empty();
                 if parsed.is_empty() && !is_explicit_clear {

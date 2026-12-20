@@ -305,6 +305,9 @@ impl CoreWorker {
                     }
                     self.touch_agy_activity(&pending.local_thread_id);
                 }
+                if self.has_active_foreground_turn(&thread_id) {
+                    self.record_child_turn_activity(&thread_id);
+                }
                 self.emit(CoreEvent::InteractionResolved {
                     updated_thread,
                     interaction_id,
@@ -658,6 +661,7 @@ impl CoreWorker {
                 self.flush_agy_thought_block(&thread_id, now);
                 self.flush_agy_text_block(&thread_id, now);
                 let active_agy_turn = self.active_agy_turns.remove(&thread_id);
+                self.clear_child_turn_activity(&thread_id);
                 // R-010: drop any mid-reclaim buffered prompts belonging to the stopped thread.
                 let removed_codex_queued = self
                     .codex_lifecycle

@@ -148,6 +148,7 @@ impl CoreWorker {
         self.tick_agy_background_and_wake_observers(now);
         let _ = expire_timed_out_watches(&mut self.db, now);
         self.drain_all_pending_watches(now);
+        self.check_stalled_child_threads(now);
         self.check_pi_auto_idle_reclaim(now);
         self.check_agy_auto_idle_reclaim(now);
 
@@ -365,6 +366,7 @@ impl CoreWorker {
                             None
                         };
                         if !accepted_turn_id.trim().is_empty() {
+                            self.record_child_turn_activity(&thread.id);
                             let acceptance = NativeAcceptanceEvidence::Codex {
                                 native_thread_id: native_tid.clone(),
                                 turn_id: accepted_turn_id,
@@ -401,6 +403,7 @@ impl CoreWorker {
                                 && active.connection_generation == launch.connection_generation
                         }) {
                             self.active_turns.remove(&thread.id);
+                            self.clear_child_turn_activity(&thread.id);
                         }
                         self.handle_codex_dispatch_error(
                             &thread,
@@ -776,6 +779,7 @@ pub(super) fn run_worker_loop(
     agy_factory: Option<AgyClientFactory>,
     pi_idle_reclaim_timeout: Option<Duration>,
     agy_idle_reclaim_timeout: Option<Duration>,
+    child_stall_check_timeout: Option<Duration>,
     agy_native_home: Option<PathBuf>,
     agy_quota_mode: CoreAgyMode,
     agy_native_reader: Arc<dyn AgyNativeStateReader>,
@@ -954,6 +958,10 @@ pub(super) fn run_worker_loop(
         session_credentials,
         active_delegations_by_child: HashMap::new(),
         in_flight_watch_wakes: HashMap::new(),
+        child_stall_check_timeout,
+        child_turn_last_activity_at: HashMap::new(),
+        child_stall_notified_at: HashMap::new(),
+        pending_child_stall_checks: HashMap::new(),
         host_identity,
         pairing_nonces: PairingNonceRegistry::new(),
         peer_trust_store,
@@ -1030,6 +1038,9 @@ pub(super) fn run_worker_loop(
 
     loop {
         let has_watches = has_active_or_pending_watches(&worker.db);
+        let has_stall_monitoring = worker.child_stall_check_timeout.is_some()
+            && (!worker.child_turn_last_activity_at.is_empty()
+                || !worker.pending_child_stall_checks.is_empty());
         let input = if worker.reclaim_done_rx.is_none()
             && worker.codex_client.is_none()
             && worker.pi_clients.is_empty()
@@ -1038,6 +1049,7 @@ pub(super) fn run_worker_loop(
             && worker.agy_reclaim_done_rxs.is_empty()
             && worker.pending_turn_launches.is_empty()
             && !has_watches
+            && !has_stall_monitoring
         {
             // Zero-polling idle wait when no Harness process has been lazily started.
             let mut selector = Selector::new()
@@ -1112,6 +1124,13 @@ pub(super) fn run_worker_loop(
             }
             if has_watches {
                 timeout = timeout.min(Duration::from_millis(100));
+            }
+            if has_stall_monitoring
+                && let Some(stall_limit) = worker.child_stall_check_timeout
+            {
+                let half = stall_limit / 2;
+                let adaptive = half.clamp(Duration::from_millis(20), Duration::from_millis(200));
+                timeout = timeout.min(adaptive);
             }
 
             let mut selector = Selector::new()

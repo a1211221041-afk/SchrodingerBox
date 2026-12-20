@@ -2549,7 +2549,7 @@ impl WorkbenchDb {
         let TranscriptItem::UserMessage { content, .. } = target_item else {
             return Ok(None);
         };
-        let target_is_watch_wake = crate::model::is_watch_wake_user_message(&content);
+        let target_is_watch_wake = crate::model::is_system_watch_wake_message(&content);
 
         let mut stmt = self.conn.prepare(
             "SELECT payload_json
