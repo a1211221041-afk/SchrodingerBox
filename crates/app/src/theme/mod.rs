@@ -21,6 +21,7 @@ use gpui_base::{
 use gpui_component::highlighter::HighlightTheme;
 use gpui_component::text::{TextViewMotion, TextViewStyle};
 use gpui_kit_assets::IconName;
+use workbench_core::layout::normalize_main_content_desired_width;
 use workbench_core::model::{
     AGY_MODE_ACCEPT_EDITS, AGY_MODE_DEFAULT, AGY_MODE_PLAN, AgyModeOption, HarnessDefaultConfig,
     HarnessKind, ThinkingLevel,
@@ -461,6 +462,8 @@ pub struct UiPreferences {
     pub last_used_models: BTreeMap<HarnessKind, String>,
     pub default_thinking_levels: BTreeMap<HarnessKind, ThinkingLevel>,
     pub last_new_session_modes: BTreeMap<HarnessKind, String>,
+    /// Optional user-preferred centered main conversation width in DIP (`None` = default `720`).
+    pub main_content_width: Option<u32>,
 }
 
 impl Default for UiPreferences {
@@ -479,6 +482,7 @@ impl Default for UiPreferences {
             last_used_models: BTreeMap::new(),
             default_thinking_levels: BTreeMap::new(),
             last_new_session_modes: BTreeMap::new(),
+            main_content_width: None,
         }
     }
 }
@@ -635,6 +639,23 @@ impl UiPreferences {
         self.last_new_session_mode(harness)
     }
 
+    /// Returns the normalized user-preferred centered conversation width in DIP (`None` = default).
+    pub fn main_content_width_dip(&self) -> Option<f32> {
+        self.main_content_width
+            .and_then(|w| normalize_main_content_desired_width(Some(w as f32)))
+    }
+
+    /// Sets or clears (`None`) the user-preferred centered conversation width in DIP.
+    pub fn set_main_content_width_dip(&mut self, width: Option<f32>) -> bool {
+        let normalized = normalize_main_content_desired_width(width).map(|w| w.round() as u32);
+        if self.main_content_width == normalized {
+            false
+        } else {
+            self.main_content_width = normalized;
+            true
+        }
+    }
+
     /// Projects per-harness effective default model & thinking level for SQLite `app_preferences` sync (`WO-012`).
     pub fn to_core_harness_defaults(&self) -> BTreeMap<HarnessKind, HarnessDefaultConfig> {
         let mut out = BTreeMap::new();
@@ -674,7 +695,8 @@ impl UiPreferences {
                 "default_thinking_agy={}\n",
                 "last_new_session_mode_codex={}\n",
                 "last_new_session_mode_pi={}\n",
-                "last_new_session_mode_agy={}\n"
+                "last_new_session_mode_agy={}\n",
+                "main_content_width={}\n"
             ),
             self.prose_size.key(),
             self.code_size.key(),
@@ -703,6 +725,9 @@ impl UiPreferences {
             sanitize_single_line(self.last_new_session_mode(HarnessKind::Codex).unwrap_or("")),
             sanitize_single_line(self.last_new_session_mode(HarnessKind::Pi).unwrap_or("")),
             sanitize_single_line(self.last_new_session_mode(HarnessKind::Agy).unwrap_or("")),
+            self.main_content_width
+                .map(|w| w.to_string())
+                .unwrap_or_default(),
         )
     }
 
@@ -803,6 +828,13 @@ impl UiPreferences {
                 "last_new_session_mode_agy" => {
                     prefs.set_last_new_session_mode(HarnessKind::Agy, Some(val.to_string()));
                 }
+                "main_content_width" => {
+                    if val.is_empty() {
+                        prefs.main_content_width = None;
+                    } else if let Ok(parsed) = val.parse::<f32>() {
+                        prefs.set_main_content_width_dip(Some(parsed));
+                    }
+                }
                 _ => {}
             }
         }
@@ -882,6 +914,7 @@ pub struct ThemeTokens {
     pub glass_edge: Hsla,
     pub scrim: Hsla,
     pub r_canvas: Pixels,
+    #[allow(dead_code)]
     pub reading_width: Pixels,
     pub brand_hover: Hsla,
     pub brand_press: Hsla,
@@ -1046,7 +1079,7 @@ impl GpuiTheme {
             scrim: Hsla::from(rgb(if dark { 0x090a0c } else { 0x292722 }))
                 .opacity(choose(0.45, 0.25)),
             r_canvas: px(10.),
-            reading_width: px(720.),
+            reading_width: px(workbench_core::layout::MAIN_CONTENT_DEFAULT_WIDTH),
             brand_hover: Hsla::from(rgb(p.brand_hover)),
             brand_press: Hsla::from(rgb(p.brand_press)),
             accent: Hsla::from(rgb(p.accent)),
@@ -1936,6 +1969,11 @@ pub fn record_last_new_session_mode_preference(
     })
 }
 
+/// Persists the user's preferred centered conversation width (`None` resets to default `720` DIP).
+pub fn set_main_content_width_preference(width: Option<f32>, cx: &mut App) -> bool {
+    update_ui_preferences_if_changed(cx, |prefs| prefs.set_main_content_width_dip(width))
+}
+
 /// Hydrates per-harness defaults from Core SQLite `app_preferences` only when local UI
 /// preferences have no model/thinking defaults configured yet (`WO-012`).
 pub fn hydrate_harness_defaults_if_unset(
@@ -2746,6 +2784,7 @@ mod tests {
                 (HarnessKind::Pi, "default".to_string()),
                 (HarnessKind::Agy, "dangerously-skip-permissions".to_string()),
             ]),
+            main_content_width: Some(920),
         };
         persist_ui_preferences_to_path(&pref_path, &custom).expect("persist ui prefs");
         let reloaded = load_persisted_ui_preferences(Some(&pref_path)).expect("reload ui prefs");
@@ -3761,5 +3800,98 @@ mod tests {
             "Found sub-15px font size usages in crates/app/src:\n{}",
             all_violations.join("\n")
         );
+    }
+
+    #[test]
+    fn wo_009_main_content_width_preference_roundtrips_clamps_and_persists() {
+        // Legacy config without `main_content_width` defaults cleanly to None (720 DIP).
+        let legacy = UiPreferences::from_conf_str("prose_size=standard\ndensity=standard\n");
+        assert_eq!(legacy.main_content_width, None);
+        assert_eq!(legacy.main_content_width_dip(), None);
+
+        // Valid width round-trips; out-of-range values clamp to [480, 3840]; invalid input ignored.
+        let mut prefs = UiPreferences::default();
+        assert!(prefs.set_main_content_width_dip(Some(960.4)));
+        assert_eq!(prefs.main_content_width, Some(960));
+        assert!(!prefs.set_main_content_width_dip(Some(960.0)));
+        let reparsed = UiPreferences::from_conf_str(&prefs.to_conf_string());
+        assert_eq!(reparsed.main_content_width, Some(960));
+        assert_eq!(reparsed.main_content_width_dip(), Some(960.0));
+
+        assert_eq!(
+            UiPreferences::from_conf_str("main_content_width=240\n").main_content_width,
+            Some(480)
+        );
+        assert_eq!(
+            UiPreferences::from_conf_str("main_content_width=9999\n").main_content_width,
+            Some(3840)
+        );
+        assert_eq!(
+            UiPreferences::from_conf_str("main_content_width=not-a-number\n").main_content_width,
+            None
+        );
+
+        // Headless GPUI setter persists immediately to `ui-preferences.conf` and reloads cleanly.
+        let unique = format!(
+            "wishing-machine-wo009-width-pref-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+        let theme_path = temp_dir.join(THEME_PREFERENCE_FILE);
+        let ui_pref_path = ui_preferences_path_for_theme_path(&theme_path);
+        let theme_path_for_app = theme_path.clone();
+        let verified = Arc::new(std::sync::Mutex::new(false));
+        let verified_flag = Arc::clone(&verified);
+
+        gpui_platform::headless().run(move |cx| {
+            gpui_component::init(cx);
+            let fonts = FontConfig::detect(cx);
+            cx.set_global(GpuiTheme::new(ThemeMode::Dark, fonts));
+            init_theme_preference(ThemeMode::Dark, Some(theme_path_for_app), cx);
+
+            assert!(set_main_content_width_preference(Some(1040.0), cx));
+            assert_eq!(
+                current_ui_preferences(cx).main_content_width_dip(),
+                Some(1040.0)
+            );
+            assert!(!set_main_content_width_preference(Some(1040.0), cx));
+            *verified_flag.lock().unwrap() = true;
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(*verified.lock().unwrap());
+        let reloaded = load_persisted_ui_preferences(Some(&ui_pref_path))
+            .expect("persisted ui-preferences.conf should load");
+        assert_eq!(reloaded.main_content_width_dip(), Some(1040.0));
+
+        // Resetting to None persists empty value and reloads as None.
+        let theme_path_reset = theme_path.clone();
+        gpui_platform::headless().run(move |cx| {
+            gpui_component::init(cx);
+            let fonts = FontConfig::detect(cx);
+            cx.set_global(GpuiTheme::new(ThemeMode::Dark, fonts));
+            init_theme_preference(ThemeMode::Dark, Some(theme_path_reset), cx);
+            assert_eq!(
+                current_ui_preferences(cx).main_content_width_dip(),
+                Some(1040.0)
+            );
+            assert!(set_main_content_width_preference(None, cx));
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        let reloaded_reset = load_persisted_ui_preferences(Some(&ui_pref_path))
+            .expect("reset ui-preferences.conf should load");
+        assert_eq!(reloaded_reset.main_content_width_dip(), None);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

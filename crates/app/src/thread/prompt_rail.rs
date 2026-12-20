@@ -50,10 +50,10 @@ pub fn should_show_prompt_anchor_rail(
         && main_width >= PROMPT_RAIL_MIN_MAIN_WIDTH
 }
 
-// The outside 4 DIP belong to the scrollbar. In a 784 DIP pane the center is
-// exactly 16 DIP past the 720 DIP reading column.
-fn rail_right(main_width: f32) -> f32 {
-    let gutter = ((main_width - 720.) / 2.).max(32.);
+// The outside 4 DIP belong to the scrollbar. In a 784 DIP pane with the default
+// 720 DIP reading column the center is exactly 16 DIP past the reading column.
+pub(crate) fn rail_right(main_width: f32, content_width: f32) -> f32 {
+    let gutter = ((main_width - content_width) / 2.).max(32.);
     gutter - (gutter - 16.).min(28.) - HIT / 2.
 }
 
@@ -208,6 +208,7 @@ pub struct PromptAnchorRailProps<'a> {
     pub pending_jump_item_id: Option<&'a str>,
     pub viewport_width: f32,
     pub main_width: f32,
+    pub content_width: f32,
     pub transcript_viewport_height: f32,
 }
 
@@ -301,7 +302,7 @@ pub fn render_prompt_anchor_rail(
     Some(
         div()
             .absolute()
-            .right(px(rail_right(props.main_width)))
+            .right(px(rail_right(props.main_width, props.content_width)))
             .top(px(12.))
             .w(px(HIT))
             .h(px(height))
@@ -541,9 +542,21 @@ mod tests {
 
     #[test]
     fn wo037_gutter_geometry_and_dense_ticks_do_not_overlap() {
-        assert_eq!(rail_right(912.), 56.);
-        assert_eq!(rail_right(784.), 4.);
-        assert_eq!(rail_right(540.), 4.);
+        assert_eq!(rail_right(912., 720.), 56.);
+        assert_eq!(rail_right(784., 720.), 4.);
+        assert_eq!(rail_right(540., 720.), 4.);
+        // Dynamic content width keeps the rail clear of the reading track at max width and
+        // hugged beside the prose column when narrowed.
+        assert_eq!(rail_right(1192., 1128.), 4.);
+        assert_eq!(rail_right(1192., 960.), 76.);
+        assert_eq!(rail_right(1192., 520.), 296.);
+        // At max content width (main_width - 64), rail left edge is at right = 28 <= gutter (32).
+        for main_w in [784., 960., 1192., 1600.] {
+            let max_content = main_w - 64.;
+            let right_offset = rail_right(main_w, max_content);
+            assert!(right_offset >= 4.);
+            assert!(right_offset + HIT <= (main_w - max_content) / 2.);
+        }
         let anchors: Vec<_> = (0..100)
             .map(|i| make_anchor(i, "a", i as usize + 1))
             .collect();

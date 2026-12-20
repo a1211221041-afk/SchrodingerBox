@@ -22,6 +22,7 @@ use gpui::{
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
+use workbench_core::layout::{MAIN_CONTENT_COMPOSER_EXTRA, MAIN_CONTENT_DEFAULT_WIDTH};
 use workbench_core::model::{
     AgyActiveModeView, AgyModeOption, AgyPlanSnapshot, AgyPlanStepStatus, DraftAnnotation,
     HarnessKind, ImageAttachment, ModelOption, ThinkingLevel, ThreadReference, TurnMetrics,
@@ -454,6 +455,7 @@ pub fn compute_composer_geometry(
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ComposerPopoverViewportState {
     pub main_width: f32,
+    pub content_width: f32,
     pub viewport_height: f32,
     pub is_drawer_mode: bool,
 }
@@ -462,6 +464,7 @@ impl Default for ComposerPopoverViewportState {
     fn default() -> Self {
         Self {
             main_width: 760.0,
+            content_width: MAIN_CONTENT_DEFAULT_WIDTH,
             viewport_height: 900.0,
             is_drawer_mode: false,
         }
@@ -480,12 +483,21 @@ pub fn estimate_composer_host_width(
     } else {
         760.0
     };
+    let content_w = if viewport.content_width.is_finite() && viewport.content_width > 0.0 {
+        viewport.content_width
+    } else {
+        MAIN_CONTENT_DEFAULT_WIDTH
+    };
     match placement {
         ComposerPlacement::CenteredEmpty => {
             let side_pad = if viewport.is_drawer_mode { 14.0 } else { 28.0 };
-            (main_w - side_pad * 2.0).clamp(240.0, 680.0)
+            let max_w = content_w.max(240.0);
+            (main_w - side_pad * 2.0).clamp(240.0, max_w)
         }
-        ComposerPlacement::BottomDock => (main_w - 24.0).clamp(240.0, 752.0),
+        ComposerPlacement::BottomDock => {
+            let max_w = (content_w + MAIN_CONTENT_COMPOSER_EXTRA).max(240.0);
+            (main_w - 24.0).clamp(240.0, max_w)
+        }
     }
 }
 
@@ -1023,6 +1035,7 @@ pub fn render_composer_card(
             let vp = window.viewport_size();
             ComposerPopoverViewportState {
                 main_width: f32::from(vp.width),
+                content_width: MAIN_CONTENT_DEFAULT_WIDTH,
                 viewport_height: f32::from(vp.height),
                 is_drawer_mode: f32::from(vp.width) < 760.0,
             }
@@ -1184,7 +1197,15 @@ pub fn render_composer_card(
             } else {
                 36.
             };
-            let parent = (main - gutters).min(752.);
+            let content_w = if popover_viewport.content_width.is_finite()
+                && popover_viewport.content_width > 0.0
+            {
+                popover_viewport.content_width
+            } else {
+                MAIN_CONTENT_DEFAULT_WIDTH
+            };
+            let dock_max = (content_w + MAIN_CONTENT_COMPOSER_EXTRA).max(240.0);
+            let parent = (main - gutters).min(dock_max);
             el.w(px(host_width))
                 .ml(px((parent - host_width) / 2.))
                 .mb(px(2.))
@@ -4365,6 +4386,7 @@ mod tests {
     fn measured_toolbar_keeps_anchors_and_reduces_low_priority_controls_first() {
         let canvas = ComposerPopoverViewportState {
             main_width: 784.,
+            content_width: MAIN_CONTENT_DEFAULT_WIDTH,
             viewport_height: 680.,
             is_drawer_mode: false,
         };
@@ -4791,11 +4813,43 @@ mod tests {
             ComposerPlacement::CenteredEmpty,
             ComposerPopoverViewportState {
                 main_width: 900.0,
+                content_width: MAIN_CONTENT_DEFAULT_WIDTH,
                 viewport_height: 900.0,
                 is_drawer_mode: false,
             },
         );
-        assert_eq!(empty_host, 680.0);
+        assert_eq!(empty_host, 720.0);
+
+        // Dynamic main content width expands both BottomDock and CenteredEmpty host widths cleanly.
+        let widened_viewport = ComposerPopoverViewportState {
+            main_width: 1200.0,
+            content_width: 1000.0,
+            viewport_height: 900.0,
+            is_drawer_mode: false,
+        };
+        assert_eq!(
+            estimate_composer_host_width(ComposerPlacement::BottomDock, widened_viewport),
+            1032.0
+        );
+        assert_eq!(
+            estimate_composer_host_width(ComposerPlacement::CenteredEmpty, widened_viewport),
+            1000.0
+        );
+
+        let narrowed_viewport = ComposerPopoverViewportState {
+            main_width: 1200.0,
+            content_width: 520.0,
+            viewport_height: 900.0,
+            is_drawer_mode: false,
+        };
+        assert_eq!(
+            estimate_composer_host_width(ComposerPlacement::BottomDock, narrowed_viewport),
+            552.0
+        );
+        assert_eq!(
+            estimate_composer_host_width(ComposerPlacement::CenteredEmpty, narrowed_viewport),
+            520.0
+        );
     }
 
     #[test]

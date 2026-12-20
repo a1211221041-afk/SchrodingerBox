@@ -6223,3 +6223,68 @@ fn wo_005_r005_round3_lightbox_defaults_closed_and_guards_modal_keys() {
     let mod_src = include_str!("mod.rs");
     assert!(mod_src.contains("this.is_lightbox_open(cx)"));
 }
+
+#[test]
+fn wo_009_main_content_resize_shell_metrics_and_rail_clearance() {
+    use super::view::shell_metrics;
+    use crate::thread::main_content_resizer_offsets;
+    use crate::thread::prompt_rail::rail_right;
+    use workbench_core::layout::{
+        LayoutState, MAIN_CONTENT_DEFAULT_WIDTH, MAIN_CONTENT_MIN_WIDTH, MainContentResizeSide,
+        WindowChromeMode,
+    };
+
+    let mut state = LayoutState::new(WindowChromeMode::Custom);
+    state.right_panel_desired_width = 440.;
+    state.right_panel_user_open = Some(false);
+
+    // Wide viewport with right panel closed: main_width = 1600 - 248 = 1352, max content = 1288.
+    let initial = shell_metrics(&state, 1600., 900.);
+    assert_eq!(initial.main_width, 1352.);
+    assert_eq!(initial.main_content_width, MAIN_CONTENT_DEFAULT_WIDTH);
+    assert!(initial.main_content_resizable);
+
+    // Drag right handle outward by +180 DIP -> symmetric +360 DIP => 1080 DIP.
+    let widened = state.drag_main_content_width(
+        initial.main_content_width,
+        180.,
+        MainContentResizeSide::Right,
+        initial.main_width,
+    );
+    assert_eq!(widened, 1080.);
+    assert_eq!(shell_metrics(&state, 1600., 900.).main_content_width, 1080.);
+
+    // Opening right panel shrinks main_width to 1600 - 248 - 440 = 912 (max content = 848),
+    // clamping effective width without overwriting stored 1080 preference.
+    state.ensure_right_panel_visible(1600.);
+    let with_right = shell_metrics(&state, 1600., 900.);
+    assert_eq!(with_right.main_width, 912.);
+    assert_eq!(with_right.main_content_width, 848.);
+    assert_eq!(state.main_content_desired_width, Some(1080.));
+
+    // Closing right panel restores the exact 1080 DIP user width.
+    state.close_right_panel(1600.);
+    assert_eq!(shell_metrics(&state, 1600., 900.).main_content_width, 1080.);
+
+    // Narrow drawer viewport clamps cleanly and disables handles when headroom <= min width.
+    let narrow = shell_metrics(&state, 520., 700.);
+    assert_eq!(narrow.main_width, 520. - 56.);
+    assert!(!narrow.main_content_resizable);
+    assert_eq!(narrow.main_content_width, narrow.main_width - 64.);
+    assert_eq!(state.main_content_desired_width, Some(1080.));
+
+    // Resizer handle never overlaps the 24 DIP Prompt Anchor Rail across the full resize range.
+    for main_w in [784., 912., 1192., 1600.] {
+        let max_w = main_w - 64.;
+        for content_w in [MAIN_CONTENT_MIN_WIDTH, 720., (MAIN_CONTENT_MIN_WIDTH + max_w) * 0.5, max_w]
+        {
+            let (left_off, right_off) = main_content_resizer_offsets(main_w, content_w);
+            assert_eq!(left_off, right_off);
+            let rail_left_from_right = rail_right(main_w, content_w) + 24.;
+            assert!(
+                right_off >= rail_left_from_right,
+                "right resizer ({right_off}) must stay clear of prompt rail ({rail_left_from_right}) at main={main_w}, content={content_w}"
+            );
+        }
+    }
+}

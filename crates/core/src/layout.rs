@@ -29,6 +29,17 @@ pub const DRAWER_BREAKPOINT: f32 = 760.0;
 
 /// Minimum protected width for the center conversation sheet (DIP).
 pub const MAIN_MIN_WIDTH: f32 = 360.0;
+/// Default centered conversation reading width (DIP).
+pub const MAIN_CONTENT_DEFAULT_WIDTH: f32 = 720.0;
+/// Minimum user-resizable conversation reading width when space permits (DIP).
+pub const MAIN_CONTENT_MIN_WIDTH: f32 = 480.0;
+/// Upper sanity cap for persisted user preference width (DIP).
+pub const MAIN_CONTENT_MAX_PREF_WIDTH: f32 = 3840.0;
+/// Reserved horizontal gutter on each side of the centered reading column (DIP):
+/// left holds hanging tool/card icons, right holds scrollbar and the prompt anchor rail.
+pub const MAIN_CONTENT_GUTTER: f32 = 32.0;
+/// Extra horizontal width (DIP) granted to the bottom composer dock relative to the prose track.
+pub const MAIN_CONTENT_COMPOSER_EXTRA: f32 = 32.0;
 /// Default right panel width (DIP).
 pub const RIGHT_PANEL_DEFAULT_WIDTH: f32 = 420.0;
 /// User drag minimum for the right panel when space permits (DIP).
@@ -186,6 +197,13 @@ pub enum DrawerSide {
     Right,
 }
 
+/// Which edge handle of the centered main conversation column is being dragged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainContentResizeSide {
+    Left,
+    Right,
+}
+
 /// Pure input parameters for computing the responsive paper layout metrics.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayoutInput {
@@ -204,6 +222,8 @@ pub struct LayoutInput {
     /// Active mutually exclusive overlay drawer in ultra-narrow mode (`< DRAWER_BREAKPOINT`).
     pub active_drawer: Option<DrawerSide>,
     pub right_panel_desired_width: f32,
+    /// Optional user-preferred centered conversation content width (`None` uses default `720` DIP).
+    pub main_content_desired_width: Option<f32>,
     pub right_panel_tab: RightPanelTab,
     pub chrome_mode: WindowChromeMode,
 }
@@ -220,6 +240,8 @@ pub struct LayoutMetrics {
     pub sidebar_user_open: bool,
     pub sidebar_width: f32,
     pub main_width: f32,
+    pub main_content_width: f32,
+    pub main_content_resizable: bool,
     pub right_panel_visible: bool,
     pub right_panel_is_drawer: bool,
     pub right_panel_auto_collapsed: bool,
@@ -272,6 +294,64 @@ pub fn clamp_right_panel_desired_width(width: f32, viewport_width: f32) -> f32 {
         RIGHT_PANEL_DEFAULT_WIDTH
     };
     candidate.clamp(RIGHT_PANEL_MIN_WIDTH, max_width).round()
+}
+
+/// Normalizes a persisted or requested `main_content_desired_width` (`None` = default `720` DIP).
+pub fn normalize_main_content_desired_width(width: Option<f32>) -> Option<f32> {
+    width.filter(|w| w.is_finite() && *w > 0.0).map(|w| {
+        w.clamp(MAIN_CONTENT_MIN_WIDTH, MAIN_CONTENT_MAX_PREF_WIDTH)
+            .round()
+    })
+}
+
+/// Maximum usable centered content width inside `main_width`, preserving left/right gutters
+/// for hanging card chrome, scrollbar, and the prompt anchor rail.
+pub fn max_main_content_width(main_width: f32) -> f32 {
+    if !main_width.is_finite() || main_width <= 0.0 {
+        return MAIN_CONTENT_DEFAULT_WIDTH;
+    }
+    (main_width - MAIN_CONTENT_GUTTER * 2.0).max(0.0).floor()
+}
+
+/// Returns `true` when `main_width` has enough room above `MAIN_CONTENT_MIN_WIDTH` for
+/// user-controlled horizontal resizing.
+pub fn main_content_resizable(main_width: f32) -> bool {
+    main_width.is_finite() && max_main_content_width(main_width) > MAIN_CONTENT_MIN_WIDTH
+}
+
+/// Computes the effective centered conversation content width for the current `main_width`
+/// without mutating the user's stored `desired_width` preference.
+pub fn effective_main_content_width(desired_width: Option<f32>, main_width: f32) -> f32 {
+    let max_avail = max_main_content_width(main_width);
+    let min_avail = MAIN_CONTENT_MIN_WIDTH.min(max_avail);
+    let target = match desired_width {
+        Some(w) if w.is_finite() => w,
+        _ => MAIN_CONTENT_DEFAULT_WIDTH,
+    };
+    target.clamp(min_avail, max_avail).round()
+}
+
+/// Computes the updated centered content width during a symmetric left/right edge drag,
+/// clamping to `[min(MAIN_CONTENT_MIN_WIDTH, max_avail), max_avail]`.
+pub fn symmetric_drag_main_content_width(
+    start_width: f32,
+    delta_x: f32,
+    side: MainContentResizeSide,
+    main_width: f32,
+) -> f32 {
+    let max_avail = max_main_content_width(main_width);
+    let min_avail = MAIN_CONTENT_MIN_WIDTH.min(max_avail);
+    let base = if start_width.is_finite() {
+        start_width
+    } else {
+        MAIN_CONTENT_DEFAULT_WIDTH
+    };
+    let dx = if delta_x.is_finite() { delta_x } else { 0.0 };
+    let signed_delta = match side {
+        MainContentResizeSide::Right => dx * 2.0,
+        MainContentResizeSide::Left => -dx * 2.0,
+    };
+    (base + signed_delta).clamp(min_avail, max_avail).round()
 }
 
 /// Determines which bar hosts the Windows caption controls.
@@ -345,6 +425,11 @@ pub fn compute_layout(input: &LayoutInput) -> LayoutMetrics {
             sidebar_user_open: input.sidebar_user_open,
             sidebar_width,
             main_width: inner_width,
+            main_content_width: effective_main_content_width(
+                input.main_content_desired_width,
+                inner_width,
+            ),
+            main_content_resizable: main_content_resizable(inner_width),
             right_panel_visible,
             right_panel_is_drawer: right_panel_visible,
             right_panel_auto_collapsed,
@@ -426,6 +511,11 @@ pub fn compute_layout(input: &LayoutInput) -> LayoutMetrics {
         sidebar_user_open: input.sidebar_user_open,
         sidebar_width,
         main_width,
+        main_content_width: effective_main_content_width(
+            input.main_content_desired_width,
+            main_width,
+        ),
+        main_content_resizable: main_content_resizable(main_width),
         right_panel_visible,
         right_panel_is_drawer: false,
         right_panel_auto_collapsed,
@@ -447,6 +537,7 @@ pub struct LayoutState {
     pub is_empty_state: bool,
     pub active_drawer: Option<DrawerSide>,
     pub right_panel_desired_width: f32,
+    pub main_content_desired_width: Option<f32>,
     pub right_panel_tab: RightPanelTab,
     /// True once the user explicitly clicked a right-panel tab (or CLI `--tab` pinned a non-default tab).
     pub right_panel_tab_user_selected: bool,
@@ -466,6 +557,7 @@ impl LayoutState {
             is_empty_state: false,
             active_drawer: None,
             right_panel_desired_width: RIGHT_PANEL_DEFAULT_WIDTH,
+            main_content_desired_width: None,
             right_panel_tab: RightPanelTab::Session,
             right_panel_tab_user_selected: false,
             right_panel_smart_default_initialized: false,
@@ -619,6 +711,32 @@ impl LayoutState {
         self.right_panel_desired_width = candidate.clamp(min_avail, max_avail).round();
     }
 
+    /// Sets or resets (`None`) the user's preferred centered conversation width (DIP).
+    pub fn set_main_content_width(&mut self, width: Option<f32>) {
+        self.main_content_desired_width = normalize_main_content_desired_width(width);
+    }
+
+    /// Resets the centered conversation width back to the default (`720` DIP).
+    pub fn reset_main_content_width(&mut self) {
+        self.main_content_desired_width = None;
+    }
+
+    /// Updates centered conversation width during a live symmetric edge drag.
+    pub fn drag_main_content_width(
+        &mut self,
+        start_width: f32,
+        delta_x: f32,
+        side: MainContentResizeSide,
+        main_width: f32,
+    ) -> f32 {
+        if !main_content_resizable(main_width) {
+            return effective_main_content_width(self.main_content_desired_width, main_width);
+        }
+        let next = symmetric_drag_main_content_width(start_width, delta_x, side, main_width);
+        self.main_content_desired_width = Some(next);
+        next
+    }
+
     pub fn set_right_panel_tab(&mut self, tab: RightPanelTab) {
         self.right_panel_tab = tab;
         self.right_panel_tab_user_selected = true;
@@ -660,6 +778,7 @@ impl LayoutState {
             is_empty_state: self.is_empty_state,
             active_drawer: self.active_drawer,
             right_panel_desired_width: self.right_panel_desired_width,
+            main_content_desired_width: self.main_content_desired_width,
             right_panel_tab: self.right_panel_tab,
             chrome_mode: self.chrome_mode,
         })
@@ -1028,5 +1147,82 @@ mod tests {
         assert!(!should_auto_mark_changes_read(true, true, RightPanelTab::Files, false));
         assert!(!should_auto_mark_changes_read(true, true, RightPanelTab::Session, false));
         assert!(!should_auto_mark_changes_read(true, true, RightPanelTab::Changes, true));
+    }
+
+    #[test]
+    fn wo_009_main_content_width_clamping_symmetric_drag_and_preference_preservation() {
+        // Default follows 720 DIP when space allows and clamps cleanly on narrow main panes.
+        assert_eq!(effective_main_content_width(None, 1200.0), 720.0);
+        assert_eq!(effective_main_content_width(None, 784.0), 720.0);
+        assert_eq!(effective_main_content_width(None, 600.0), 536.0);
+        assert_eq!(effective_main_content_width(None, 420.0), 356.0);
+
+        // Resizable gate requires headroom strictly above MAIN_CONTENT_MIN_WIDTH + 2*gutter (544).
+        assert!(main_content_resizable(784.0));
+        assert!(main_content_resizable(545.0));
+        assert!(!main_content_resizable(544.0));
+        assert!(!main_content_resizable(420.0));
+
+        // Symmetric drag: pulling either edge outward widens by 2x delta_x, inward narrows by 2x.
+        assert_eq!(
+            symmetric_drag_main_content_width(720.0, 50.0, MainContentResizeSide::Right, 1200.0),
+            820.0
+        );
+        assert_eq!(
+            symmetric_drag_main_content_width(720.0, -50.0, MainContentResizeSide::Left, 1200.0),
+            820.0
+        );
+        assert_eq!(
+            symmetric_drag_main_content_width(720.0, -60.0, MainContentResizeSide::Right, 1200.0),
+            600.0
+        );
+        assert_eq!(
+            symmetric_drag_main_content_width(720.0, 60.0, MainContentResizeSide::Left, 1200.0),
+            600.0
+        );
+        // Bounds clamp at [480, main_width - 64].
+        assert_eq!(
+            symmetric_drag_main_content_width(720.0, 500.0, MainContentResizeSide::Right, 1200.0),
+            1136.0
+        );
+        assert_eq!(
+            symmetric_drag_main_content_width(720.0, -500.0, MainContentResizeSide::Right, 1200.0),
+            480.0
+        );
+
+        // Narrowing viewport/opening right panel clamps effective width without destroying preference.
+        let mut state = LayoutState::new(WindowChromeMode::Custom);
+        state.right_panel_user_open = Some(false);
+        state.set_main_content_width(Some(1040.0));
+        assert_eq!(state.main_content_desired_width, Some(1040.0));
+
+        let wide = state.metrics(1600.0, 900.0);
+        assert_eq!(wide.main_content_width, 1040.0);
+        assert!(wide.main_content_resizable);
+
+        // Narrow window clamps effective width, but stored preference remains 1040.
+        let narrow = state.metrics(900.0, 720.0);
+        assert!(narrow.main_content_width < 1040.0);
+        assert_eq!(
+            narrow.main_content_width,
+            max_main_content_width(narrow.main_width)
+        );
+        assert_eq!(state.main_content_desired_width, Some(1040.0));
+
+        // Widening back restores the exact 1040 DIP user preference.
+        let restored = state.metrics(1600.0, 900.0);
+        assert_eq!(restored.main_content_width, 1040.0);
+
+        // Non-resizable drag does not corrupt stored preference.
+        assert_eq!(
+            state.drag_main_content_width(356.0, -40.0, MainContentResizeSide::Right, 420.0),
+            356.0
+        );
+        assert_eq!(state.main_content_desired_width, Some(1040.0));
+
+        // Reset restores None -> 720 DIP default.
+        state.reset_main_content_width();
+        assert_eq!(state.main_content_desired_width, None);
+        assert_eq!(state.metrics(1600.0, 900.0).main_content_width, 720.0);
     }
 }
