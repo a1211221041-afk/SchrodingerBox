@@ -41,6 +41,7 @@ use crate::thread::{
     ThreadSheetProps, render_header_more_menu, render_thread_sheet, render_workspace_quick_menu,
 };
 
+use super::import_sessions::render_import_sessions_modal;
 use super::palette::render_command_palette_modal;
 use super::{MemoryHistoryRing, WorkbenchShell, WorkspaceQuickMenuTarget};
 
@@ -180,6 +181,7 @@ pub struct ShellShortcutGuard {
     pub rename_modal_open: bool,
     pub archive_confirm_open: bool,
     pub runtime_monitor_open: bool,
+    pub import_sessions_open: bool,
     pub editing_user_message: bool,
     pub diff_editor_open: bool,
 }
@@ -239,6 +241,7 @@ pub fn decide_global_shell_shortcut(
         || guard.rename_modal_open
         || guard.archive_confirm_open
         || guard.runtime_monitor_open
+        || guard.import_sessions_open
         || guard.editing_user_message
         || guard.diff_editor_open;
 
@@ -426,6 +429,7 @@ impl WorkbenchShell {
     pub(super) fn has_blocking_modal_overlay(&self, cx: &gpui::App) -> bool {
         self.palette.open
             || self.runtime_monitor_open
+            || self.import_sessions.open
             || self.peer_manager_open
             || self.slash_template_modal_open
             || self.rename_thread_modal.is_some()
@@ -847,6 +851,15 @@ impl WorkbenchShell {
             if self.is_lightbox_open(cx) {
                 self.close_lightbox_with_focus_restore(window, cx);
                 cx.stop_propagation();
+                return;
+            }
+            if self.import_sessions.open {
+                if !self.is_any_input_composing(cx) {
+                    if !self.import_sessions.importing {
+                        self.close_import_sessions_modal(true, window, cx);
+                    }
+                    cx.stop_propagation();
+                }
                 return;
             }
             if self.resizing_right {
@@ -3260,6 +3273,15 @@ impl Render for WorkbenchShell {
         let pending_slash_delete_confirm = self.pending_slash_template_delete_confirm.clone();
         let slash_saved_inline = self.inline_check.is_active("slash-template-save");
         let copied_feedback_key = self.copied_feedback_key().map(str::to_string);
+        let import_sessions_modal = if self.import_sessions.open {
+            let input = self.import_sessions_input.clone();
+            let state = self.import_sessions.clone();
+            Some(render_import_sessions_modal(
+                &theme, &state, &input, vw, vh, cx,
+            ))
+        } else {
+            None
+        };
         let palette_modal = if self.palette.open {
             let palette_input = self.palette_input.clone();
             let mut palette_state = std::mem::take(&mut self.palette);
@@ -3773,6 +3795,8 @@ impl Render for WorkbenchShell {
             })
             // Independent centered `Ctrl+K` quick-search & `>` application command palette (`V4-07`)
             .when_some(palette_modal, |root, modal| root.child(modal))
+            // Centered local external Harness sessions scan & batch import modal (`WO-006`)
+            .when_some(import_sessions_modal, |root, modal| root.child(modal))
             // Root-level full-window darkroom image Lightbox (`005` / D5):
             // Mounted at shell root so composer attachment previews work even when the right panel is closed.
             .child(self.right_files.lightbox.clone())

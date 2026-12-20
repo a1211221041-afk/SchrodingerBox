@@ -1192,6 +1192,25 @@ enum WorkerAsyncResult {
     },
     /// Host-side Relay `/register` daemon state transition (`M7-03`).
     PeerRelayStateChanged(RelayRegistrationState),
+    /// Completed background read-only scan of local external Harness sessions (`WO-006`).
+    LocalSessionsScanned(crate::model::LocalSessionScanSummary),
+    /// One background-parsed external session streamed back to CoreWorker so SQLite writes
+    /// run one session at a time without starving the worker event loop (`WO-006`).
+    LocalSessionImportItemReady {
+        batch_id: u64,
+        item_result: LocalSessionPreparedItem,
+    },
+}
+
+enum LocalSessionPreparedItem {
+    Ready(crate::model::LocalSessionImportItem, Vec<TranscriptItem>),
+    Duplicate,
+    Failed(String),
+}
+
+struct LocalImportBatchState {
+    remaining: usize,
+    outcome: crate::model::LocalSessionImportOutcome,
 }
 
 enum RemoteToolReplyTarget {
@@ -1250,7 +1269,7 @@ struct CoreWorker {
     subscriptions: EventSubscriptionRegistry<SequencedEvent>,
     shared: Arc<SharedChannelState>,
     async_result_tx: Sender<WorkerAsyncResult>,
-    async_result_rx: Receiver<WorkerAsyncResult>,
+    async_result_rx: Option<Receiver<WorkerAsyncResult>>,
     pending_turn_launches: PendingTurnLaunchGuard,
     codex_dispatch_workers: Vec<JoinHandle<()>>,
     codex_factory: Option<CodexClientFactory>,
@@ -1358,6 +1377,14 @@ struct CoreWorker {
     peer_relay_tls: RelayTlsConfig,
     /// When `true`, skips all direct TCP endpoints to force Relay-only mode (`M7-04`).
     peer_disable_direct_for_test: bool,
+    /// Monotonic batch ID generator for streaming local-session imports (`WO-006`).
+    next_local_import_batch_id: u64,
+    /// In-flight per-item streaming local-session import batches (`WO-006`).
+    active_local_imports: HashMap<u64, LocalImportBatchState>,
+    /// Cooperative cancellation flag set before joining local-session scan/import threads (`WO-006`).
+    local_session_cancel: Arc<AtomicBool>,
+    /// Dedicated background worker handles for local-session scan/import (decoupled from Codex).
+    local_session_workers: Vec<JoinHandle<()>>,
 }
 
 #[derive(Debug, Clone)]

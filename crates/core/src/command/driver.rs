@@ -560,6 +560,63 @@ impl CoreWorker {
                     message,
                 });
             }
+            WorkerAsyncResult::LocalSessionsScanned(summary) => {
+                self.emit(CoreEvent::LocalSessionsScanned(summary));
+            }
+            WorkerAsyncResult::LocalSessionImportItemReady {
+                batch_id,
+                item_result,
+            } => {
+                self.local_session_workers.retain(|h| !h.is_finished());
+                let Some(batch) = self.active_local_imports.get_mut(&batch_id) else {
+                    return;
+                };
+                match item_result {
+                    LocalSessionPreparedItem::Duplicate => {
+                        batch.outcome.skipped_duplicate_count += 1;
+                    }
+                    LocalSessionPreparedItem::Failed(msg) => {
+                        batch.outcome.failed_count += 1;
+                        batch.outcome.errors.push(msg);
+                    }
+                    LocalSessionPreparedItem::Ready(item, transcript_items) => {
+                        match self.db.import_local_session(&item, &transcript_items, now) {
+                            Ok(Some((thread, created_ws))) => {
+                                batch.outcome.imported_count += 1;
+                                batch.outcome.imported_threads.push(thread);
+                                if let Some(ws) = created_ws {
+                                    batch.outcome.created_workspaces.push(ws);
+                                }
+                            }
+                            Ok(None) => {
+                                batch.outcome.skipped_duplicate_count += 1;
+                            }
+                            Err(err) => {
+                                batch.outcome.failed_count += 1;
+                                batch.outcome.errors.push(format!(
+                                    "{} ({}): 写入失败: {err}",
+                                    item.title, item.external_session_id
+                                ));
+                            }
+                        }
+                    }
+                }
+                batch.remaining = batch.remaining.saturating_sub(1);
+                if batch.remaining == 0
+                    && let Some(mut finished) = self.active_local_imports.remove(&batch_id)
+                {
+                    finished.outcome.workspaces = self.db.list_projects(now).unwrap_or_default();
+                    self.emit(CoreEvent::LocalSessionsImported(finished.outcome));
+                }
+            }
+        }
+    }
+
+    pub(super) fn shutdown_local_session_workers(&mut self) {
+        self.local_session_cancel.store(true, Ordering::Release);
+        self.active_local_imports.clear();
+        for handle in std::mem::take(&mut self.local_session_workers) {
+            let _ = handle.join();
         }
     }
 }
@@ -658,7 +715,7 @@ pub(super) fn run_worker_loop(
         subscriptions,
         shared,
         async_result_tx,
-        async_result_rx,
+        async_result_rx: Some(async_result_rx),
         pending_turn_launches: PendingTurnLaunchGuard::new(),
         codex_dispatch_workers: Vec::new(),
         codex_factory,
@@ -745,6 +802,10 @@ pub(super) fn run_worker_loop(
         peer_relay_url: initial_peer_relay_url,
         peer_relay_tls,
         peer_disable_direct_for_test,
+        next_local_import_batch_id: 0,
+        active_local_imports: HashMap::new(),
+        local_session_cancel: Arc::new(AtomicBool::new(false)),
+        local_session_workers: Vec::new(),
     };
 
     if let Some(listen_addr) = peer_listen_addr {
@@ -792,13 +853,13 @@ pub(super) fn run_worker_loop(
             && !has_watches
         {
             // Zero-polling idle wait when no Harness process has been lazily started.
-            Some(
-                Selector::new()
-                    .recv(&cmd_rx, WorkerInput::Command)
-                    .recv(&control_rx, WorkerInput::Control)
-                    .recv(&worker.async_result_rx, |res| WorkerInput::Async(Box::new(res)))
-                    .wait(),
-            )
+            let mut selector = Selector::new()
+                .recv(&cmd_rx, WorkerInput::Command)
+                .recv(&control_rx, WorkerInput::Control);
+            if let Some(ref async_rx) = worker.async_result_rx {
+                selector = selector.recv(async_rx, |res| WorkerInput::Async(Box::new(res)));
+            }
+            Some(selector.wait())
         } else {
             let codex_rx = worker
                 .codex_client
@@ -868,8 +929,10 @@ pub(super) fn run_worker_loop(
 
             let mut selector = Selector::new()
                 .recv(&cmd_rx, WorkerInput::Command)
-                .recv(&control_rx, WorkerInput::Control)
-                .recv(&worker.async_result_rx, |res| WorkerInput::Async(Box::new(res)));
+                .recv(&control_rx, WorkerInput::Control);
+            if let Some(ref async_rx) = worker.async_result_rx {
+                selector = selector.recv(async_rx, |res| WorkerInput::Async(Box::new(res)));
+            }
             if let Some(ref reclaim_rx) = worker.reclaim_done_rx {
                 selector = selector.recv(reclaim_rx, WorkerInput::ReclaimDone);
             }
@@ -914,6 +977,8 @@ pub(super) fn run_worker_loop(
                 worker.close_active_remote_thread_view();
                 worker.stop_relay_registration();
                 worker.stop_peer_server();
+                drop(worker.async_result_rx.take());
+                worker.shutdown_local_session_workers();
                 worker.shutdown_codex();
                 worker.shutdown_all_pi();
                 worker.shutdown_all_agy();
@@ -1042,6 +1107,11 @@ pub(super) fn run_worker_loop(
 
         if worker.shared.shutdown_requested.load(Ordering::Acquire) && cmd_rx.is_empty() {
             worker.flush_drafts();
+            worker.close_active_remote_thread_view();
+            worker.stop_relay_registration();
+            worker.stop_peer_server();
+            drop(worker.async_result_rx.take());
+            worker.shutdown_local_session_workers();
             worker.shutdown_codex();
             worker.shutdown_all_pi();
             worker.shutdown_all_agy();

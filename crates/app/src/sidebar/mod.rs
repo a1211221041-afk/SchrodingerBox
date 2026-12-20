@@ -2264,6 +2264,11 @@ pub fn render_sidebar(
             theme,
         )
     };
+    let import_sessions = footer_button(
+        "btn-sidebar-import-sessions",
+        IconName::Inbox,
+        "扫描并导入本地会话",
+    );
     let toggle_theme = footer_button("btn-toggle-theme", theme_icon, "切换明暗主题");
     let settings = footer_button("btn-sidebar-nav-settings", IconName::Settings, "设置");
     let default_engine_label = props.default_new_thread_harness.label();
@@ -2578,6 +2583,9 @@ pub fn render_sidebar(
                         )
                         .child(div().flex_1().min_w(px(0.)).truncate().child(footer_status)),
                 )
+                .child(import_sessions.on_click(cx.listener(|this, _, window, cx| {
+                    this.open_import_sessions_modal(None, window, cx);
+                })))
                 .child(
                     toggle_theme
                         .on_click(cx.listener(|this, _, window, cx| this.toggle_theme(window, cx))),
@@ -4109,7 +4117,7 @@ fn render_harness_icon(
         .text_color(icon.color(theme.mode))
 }
 
-fn render_engine_badge(theme: &GpuiTheme, harness: HarnessKind) -> impl IntoElement {
+pub(crate) fn render_engine_badge(theme: &GpuiTheme, harness: HarnessKind) -> impl IntoElement {
     render_harness_icon(
         theme,
         SidebarHarnessIcon::from_harness_and_model(harness, None),
@@ -6543,7 +6551,39 @@ pub fn render_new_thread_harness_menu(
                                 )
                             })
                     },
-                )),
+                ))
+                .child(div().my(px(2.)).h(px(1.)).bg(theme.line))
+                .child(
+                    div()
+                        .id("btn-new-thread-menu-import-sessions")
+                        .h(px(30.))
+                        .px(px(8.))
+                        .rounded(theme.r_control)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.dismiss_new_thread_harness_menu(cx);
+                            this.open_import_sessions_modal(None, window, cx);
+                        }))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(
+                            svg()
+                                .path(IconName::Inbox.path())
+                                .size(px(13.))
+                                .text_color(theme.text_muted),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .child("扫描并导入本地会话…"),
+                        ),
+                ),
         )
 }
 
@@ -6556,11 +6596,12 @@ pub fn render_workspace_context_menu(
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     const MENU_W: f32 = 224.0;
-    const MENU_H: f32 = 140.0;
+    const MENU_H: f32 = 176.0;
     let clamped_x = menu.x.clamp(8.0, (viewport_width - MENU_W - 8.0).max(8.0));
     let clamped_y = menu.y.clamp(8.0, (viewport_height - MENU_H - 8.0).max(8.0));
     let ws_id_new = menu.workspace_id.clone();
     let ws_path_explorer = menu.workspace_path.clone();
+    let ws_path_import = menu.workspace_path.clone();
 
     div()
         .id("workspace-context-menu-backdrop")
@@ -6639,6 +6680,41 @@ pub fn render_workspace_context_menu(
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme.text)
                                 .child("新建会话"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("btn-ws-ctx-import-sessions")
+                        .h(px(30.))
+                        .px(px(8.))
+                        .rounded(theme.r_control)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.dismiss_workspace_context_menu(cx);
+                            this.open_import_sessions_modal(
+                                Some(ws_path_import.clone()),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(
+                            svg()
+                                .path(IconName::Inbox.path())
+                                .size(px(13.))
+                                .text_color(theme.text_muted),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .child("导入本工作区会话…"),
                         ),
                 )
                 .child(

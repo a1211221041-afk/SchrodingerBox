@@ -264,6 +264,48 @@ fn next_unique_id(prefix: &str, now_ms: i64) -> String {
     format!("{prefix}-{now_ms:x}-{n}")
 }
 
+fn clone_transcript_item_with_id(item: &TranscriptItem, new_id: String) -> TranscriptItem {
+    match item {
+        TranscriptItem::UserMessage {
+            content,
+            timestamp,
+            references,
+            annotations,
+            images,
+            ..
+        } => TranscriptItem::UserMessage {
+            id: new_id,
+            content: content.clone(),
+            timestamp: timestamp.clone(),
+            references: references.clone(),
+            annotations: annotations.clone(),
+            images: images.clone(),
+        },
+        TranscriptItem::AssistantMessage {
+            content,
+            timestamp,
+            is_streaming,
+            ..
+        } => TranscriptItem::assistant(new_id, content.clone(), timestamp.clone(), *is_streaming),
+        TranscriptItem::ToolCall(rec) => {
+            let mut cloned = rec.clone();
+            cloned.id = new_id;
+            TranscriptItem::ToolCall(cloned)
+        }
+        TranscriptItem::Interaction { card, .. } => TranscriptItem::Interaction {
+            item_id: new_id,
+            card: card.clone(),
+        },
+        TranscriptItem::SystemNotice {
+            content, timestamp, ..
+        } => TranscriptItem::SystemNotice {
+            id: new_id,
+            content: content.clone(),
+            timestamp: timestamp.clone(),
+        },
+    }
+}
+
 type RawPairedPeerRow = (
     String,
     String,
@@ -985,6 +1027,271 @@ impl WorkbenchDb {
             )
             .optional()
             .map_err(StoreError::from)
+    }
+
+    /// Finds a local thread ID strictly scoped by `(harness, native_session_id)` for idempotent import.
+    pub fn find_thread_id_by_harness_and_native_session(
+        &self,
+        harness: HarnessKind,
+        native_session_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let trimmed = native_session_id.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT id
+                 FROM threads
+                 WHERE harness = ?1 AND native_session_id = ?2
+                 ORDER BY updated_at_ms DESC
+                 LIMIT 1",
+                params![harness.code(), trimmed],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Returns a map of `(harness, native_session_id) -> ImportedSessionRecord` for all persisted
+    /// local threads (including archived ones) carrying a non-empty `native_session_id`.
+    pub fn list_imported_native_session_map(
+        &self,
+    ) -> Result<
+        BTreeMap<(HarnessKind, String), crate::harness::local_sessions::ImportedSessionRecord>,
+        StoreError,
+    > {
+        let mut stmt = self.conn.prepare(
+            "SELECT harness, native_session_id, id, archived_at_ms
+             FROM threads
+             WHERE native_session_id IS NOT NULL AND TRIM(native_session_id) != ''
+             ORDER BY updated_at_ms DESC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+            ))
+        })?;
+        let mut map = BTreeMap::new();
+        for row in rows {
+            let (harness_code, native_sid, thread_id, archived_at_ms) = row?;
+            let Some(harness) = HarnessKind::from_code(&harness_code) else {
+                continue;
+            };
+            let trimmed_sid = native_sid.trim();
+            if trimmed_sid.is_empty() {
+                continue;
+            }
+            map.entry((harness, trimmed_sid.to_string())).or_insert(
+                crate::harness::local_sessions::ImportedSessionRecord {
+                    thread_id,
+                    archived: archived_at_ms.is_some(),
+                },
+            );
+        }
+        Ok(map)
+    }
+
+    /// Idempotently imports one external local Harness session into SQLite inside a single
+    /// atomic transaction:
+    /// - Rejects empty `external_session_id`, missing/empty `workspace_path` (never silently
+    ///   binds to an unrelated project), and empty `transcript_items` (never occupies the dedupe
+    ///   key with a 0-message stub).
+    /// - Inside one SQLite transaction: checks `(harness, external_session_id)` deduplication,
+    ///   matches or creates the workspace project, inserts the thread row (with
+    ///   `native_session_file` for Pi), deduplicates any duplicate `item_id`s, and writes all
+    ///   transcript items + FTS5 entries so any failure rolls back completely without leaving
+    ///   orphan workspaces.
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_local_session(
+        &mut self,
+        item: &crate::model::LocalSessionImportItem,
+        transcript_items: &[TranscriptItem],
+        now_ms: i64,
+    ) -> Result<Option<(ThreadSummary, Option<WorkspaceProject>)>, StoreError> {
+        let external_id = item.external_session_id.trim();
+        if external_id.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "external_session_id must not be empty".into(),
+            ));
+        }
+        let normalized_ws = crate::model::normalize_local_workspace_path(&item.workspace_path);
+        if normalized_ws.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "会话缺少有效工作区路径，无法自动归属项目".into(),
+            ));
+        }
+        if transcript_items.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "会话没有可导入的有效对话正文（0 条消息）".into(),
+            ));
+        }
+
+        let effective_updated_ms = if item.updated_at_ms > 0 {
+            item.updated_at_ms
+        } else {
+            now_ms
+        };
+
+        let trimmed_title = item.title.trim();
+        let final_title = if trimmed_title.is_empty() {
+            format!("{} 会话", item.harness.label())
+        } else {
+            trimmed_title.to_string()
+        };
+        let model_id = item
+            .model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let native_session_file = if item.harness == HarnessKind::Pi {
+            item.source_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
+
+        let thread_id = next_unique_id("thr", now_ms);
+        let thinking_code = item.thinking_level.map(ThinkingLevel::code);
+
+        let tx = self.conn.transaction()?;
+
+        // 1. Atomic dedupe check strictly by `(harness, external_session_id)`.
+        let existing_tid: Option<String> = tx
+            .query_row(
+                "SELECT id
+                 FROM threads
+                 WHERE harness = ?1 AND native_session_id = ?2
+                 ORDER BY updated_at_ms DESC
+                 LIMIT 1",
+                params![item.harness.code(), external_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if existing_tid.is_some() {
+            return Ok(None);
+        }
+
+        // 2. Match existing workspace or create a new one inside the SAME transaction.
+        let existing_ws_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM projects WHERE path = ?1 COLLATE NOCASE",
+                params![normalized_ws],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let (workspace_id, created_workspace) = if let Some(id) = existing_ws_id {
+            (id, None)
+        } else {
+            let new_ws_id = next_unique_id("ws", now_ms);
+            let mut project = WorkspaceProject::from_local_path(new_ws_id, &normalized_ws);
+            project.is_unity_project = detect_unity_project(&project.path);
+            project.last_active_label = format_relative_time_label(effective_updated_ms, now_ms);
+            tx.execute(
+                "INSERT INTO projects (id, name, path, short_badge, last_active_at_ms, worktree_policy)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    project.id,
+                    project.name,
+                    project.path,
+                    project.short_badge,
+                    effective_updated_ms,
+                    project.worktree_policy.code(),
+                ],
+            )?;
+            let pid = project.id.clone();
+            (pid, Some(project))
+        };
+
+        // 3. Insert thread row.
+        tx.execute(
+            "INSERT INTO threads (
+                id, project_id, title, harness, native_session_id, native_session_file,
+                model_id, thinking_level, status_kind, status_summary,
+                pending_interactions_json, pending_count,
+                elapsed_secs, context_used_tokens, context_window_tokens,
+                created_at_ms, updated_at_ms,
+                turn_changes_json, has_unread_changes,
+                parent_thread_id, delegation_request_id, permission_mode
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                ?7, ?8, 'idle', NULL,
+                '[]', 0,
+                NULL, NULL, NULL,
+                ?9, ?10,
+                '[]', 0,
+                NULL, NULL, NULL
+             )",
+            params![
+                thread_id,
+                workspace_id,
+                final_title,
+                item.harness.code(),
+                external_id,
+                native_session_file,
+                model_id,
+                thinking_code,
+                effective_updated_ms,
+                effective_updated_ms,
+            ],
+        )?;
+
+        // 4. Write all transcript items + FTS5 rows, guaranteeing unique `item_id` within thread.
+        let mut used_item_ids = std::collections::HashSet::<String>::with_capacity(transcript_items.len());
+        let mut dup_counter = 1usize;
+        for t_item in transcript_items {
+            let owned_item = if used_item_ids.contains(t_item.id()) {
+                let mut candidate = format!("{}-dup{}", t_item.id(), dup_counter);
+                while used_item_ids.contains(&candidate) {
+                    dup_counter += 1;
+                    candidate = format!("{}-dup{}", t_item.id(), dup_counter);
+                }
+                dup_counter += 1;
+                used_item_ids.insert(candidate.clone());
+                clone_transcript_item_with_id(t_item, candidate)
+            } else {
+                used_item_ids.insert(t_item.id().to_string());
+                t_item.clone()
+            };
+            insert_transcript_item_in_tx(&tx, &thread_id, &owned_item, effective_updated_ms)?;
+        }
+
+        tx.commit()?;
+
+        let summary = ThreadSummary {
+            id: thread_id,
+            workspace_id,
+            title: final_title,
+            harness: item.harness,
+            native_session_id: Some(external_id.to_string()),
+            model_id,
+            thinking_level: item.thinking_level,
+            state: ThreadRunState::Idle,
+            updated_label: format_relative_time_label(effective_updated_ms, now_ms),
+            updated_at_ms: effective_updated_ms,
+            turn_metrics: TurnMetrics::empty(),
+            pending_interactions: Vec::new(),
+            transcript: Vec::new(),
+            archived_history_pages: Vec::new(),
+            total_transcript_items: transcript_items.len(),
+            earliest_loaded_seq: None,
+            has_older_history: false,
+            transcript_loaded: false,
+            turn_changes: Vec::new(),
+            has_unread_changes: false,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            permission_mode: None,
+        };
+        Ok(Some((summary, created_workspace)))
     }
 
     /// Loads confirmed turn-level file changes persisted for `thread_id` (on-demand; excluded from

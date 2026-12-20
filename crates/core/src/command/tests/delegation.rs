@@ -1490,7 +1490,7 @@ fn m4_03_stale_generation_cancelled_turn_and_r018_resend_race_guards() {
         subscriptions: EventSubscriptionRegistry::new(),
         shared: Arc::new(SharedChannelState::default()),
         async_result_tx: async_tx,
-        async_result_rx: async_rx,
+        async_result_rx: Some(async_rx),
         pending_turn_launches: PendingTurnLaunchGuard::new(),
         codex_dispatch_workers: Vec::new(),
         codex_factory: None,
@@ -1599,6 +1599,10 @@ fn m4_03_stale_generation_cancelled_turn_and_r018_resend_race_guards() {
         peer_relay_url: None,
         peer_relay_tls: RelayTlsConfig::SystemRoots,
         peer_disable_direct_for_test: false,
+        next_local_import_batch_id: 0,
+        active_local_imports: HashMap::new(),
+        local_session_cancel: Arc::new(AtomicBool::new(false)),
+        local_session_workers: Vec::new(),
     };
 
     worker.handle_codex_event(CodexEvent::DynamicToolCallRequested(Box::new(

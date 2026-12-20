@@ -7,6 +7,7 @@ mod automation;
 mod compose;
 mod events;
 mod files;
+pub mod import_sessions;
 mod navigation;
 mod palette;
 #[allow(dead_code)] // `open_peer_manager_modal` left unreferenced after wo-070/071 moved peer config to Settings
@@ -899,6 +900,8 @@ pub struct WorkbenchShell {
     palette_input: Entity<InputState>,
     palette: palette::CommandPaletteState,
     palette_search_task: Option<Task<()>>,
+    import_sessions_input: Entity<InputState>,
+    pub(crate) import_sessions: import_sessions::ImportSessionsModalState,
     sidebar_scroll: ScrollHandle,
     focus_rings: crate::theme::FocusRingRegistry,
     toast: crate::theme::ToastController,
@@ -1144,6 +1147,9 @@ impl WorkbenchShell {
             InputState::new(window, cx)
                 .placeholder("搜索会话标题与正文，或输入 > 执行应用命令…")
         });
+        let import_sessions_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("按标题、工作区路径或会话 ID 过滤…")
+        });
         let workspace_path_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(r"输入本地路径，如 D:\Projects\demo")
@@ -1259,6 +1265,16 @@ impl WorkbenchShell {
                 }
             }),
             cx.subscribe_in(
+                &import_sessions_input,
+                window,
+                |this, state, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) && this.import_sessions.open {
+                        this.import_sessions.query = state.read(cx).value().to_string();
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(
                 &workspace_path_input,
                 window,
                 |this, state, event: &InputEvent, window, cx| match event {
@@ -1325,7 +1341,10 @@ impl WorkbenchShell {
                             let snapshot = state.read(cx);
                             (snapshot.is_composing(), !snapshot.value().trim().is_empty())
                         };
-                        if is_composing || this.is_lightbox_open(cx) {
+                        if is_composing
+                            || this.is_lightbox_open(cx)
+                            || this.import_sessions.open
+                        {
                             return;
                         }
                         // F1/D3/D5: Self-clear an empty Tray menu first; never submit/queue the
@@ -1755,6 +1774,8 @@ impl WorkbenchShell {
             palette_input,
             palette: palette::CommandPaletteState::default(),
             palette_search_task: None,
+            import_sessions_input,
+            import_sessions: import_sessions::ImportSessionsModalState::default(),
             sidebar_scroll: ScrollHandle::new(),
             focus_rings: crate::theme::FocusRingRegistry::default(),
             toast: crate::theme::ToastController::default(),
@@ -2018,6 +2039,7 @@ impl WorkbenchShell {
     pub fn is_any_input_composing(&self, cx: &gpui::App) -> bool {
         self.composer_textarea.read(cx).is_composing()
             || self.palette_input.read(cx).is_composing()
+            || self.import_sessions_input.read(cx).is_composing()
             || self.search_input.read(cx).is_composing()
             || self.library_search_input.read(cx).is_composing()
             || self.workspace_path_input.read(cx).is_composing()

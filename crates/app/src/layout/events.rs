@@ -54,9 +54,9 @@ impl WorkbenchShell {
 
         let post_sync = match &event {
             CoreEvent::InitialStateLoaded(_) => SettingsPostSync::RefreshSnapshot,
-            CoreEvent::WorkspaceOpened { .. } | CoreEvent::ProjectWorktreePolicyUpdated { .. } => {
-                SettingsPostSync::RefreshWorkspaces
-            }
+            CoreEvent::WorkspaceOpened { .. }
+            | CoreEvent::ProjectWorktreePolicyUpdated { .. }
+            | CoreEvent::LocalSessionsImported(_) => SettingsPostSync::RefreshWorkspaces,
             CoreEvent::MemoryTelemetryUpdated(_) => SettingsPostSync::RefreshMemory,
             CoreEvent::ThreadArchived { .. }
             | CoreEvent::ThreadUnarchived { .. }
@@ -1463,6 +1463,78 @@ impl WorkbenchShell {
                 self.store.apply_archived_threads_loaded(archived_threads);
                 true
             }
+            CoreEvent::LocalSessionsScanned(summary) => {
+                self.import_sessions.apply_scan_summary(summary);
+                true
+            }
+            CoreEvent::LocalSessionsImported(outcome) => {
+                let first_imported_tid = outcome.imported_threads.first().map(|t| t.id.clone());
+                let origin_tid = self.import_sessions.import_origin_thread_id.take();
+                let user_stayed_on_origin = self.store.active_thread_id == origin_tid;
+                self.import_sessions.apply_import_outcome(&outcome);
+                self.store.apply_local_sessions_imported(
+                    outcome.workspaces.clone(),
+                    outcome.imported_threads.clone(),
+                );
+                self.mention_pinned_loaded_key = None;
+                self.sync_right_files_workspace_state(cx);
+                if outcome.imported_count > 0 && self.core_handle.is_some() {
+                    // Refresh the sidebar's own SQLite search/pagination view without disturbing Ctrl+K palette.
+                    self.dispatch_search_now(0);
+                }
+
+                let (tone, msg) = if outcome.imported_count > 0 && outcome.failed_count == 0 {
+                    if outcome.skipped_duplicate_count > 0 {
+                        (
+                            crate::theme::ToastTone::Success,
+                            format!(
+                                "已导入 {} 个本地会话，跳过 {} 个已存在会话",
+                                outcome.imported_count, outcome.skipped_duplicate_count
+                            ),
+                        )
+                    } else {
+                        (
+                            crate::theme::ToastTone::Success,
+                            format!("已成功导入 {} 个本地会话", outcome.imported_count),
+                        )
+                    }
+                } else if outcome.imported_count > 0 {
+                    (
+                        crate::theme::ToastTone::Info,
+                        format!(
+                            "已导入 {} 个会话，{} 个失败，{} 个已存在跳过",
+                            outcome.imported_count,
+                            outcome.failed_count,
+                            outcome.skipped_duplicate_count
+                        ),
+                    )
+                } else if outcome.failed_count > 0 {
+                    (
+                        crate::theme::ToastTone::Error,
+                        format!("导入失败（{} 个会话未能导入）", outcome.failed_count),
+                    )
+                } else {
+                    (
+                        crate::theme::ToastTone::Info,
+                        format!(
+                            "所选 {} 个会话均已导入，未重复创建",
+                            outcome.skipped_duplicate_count
+                        ),
+                    )
+                };
+                self.show_toast(tone, msg, cx);
+
+                if outcome.failed_count == 0
+                    && outcome.imported_count > 0
+                    && user_stayed_on_origin
+                {
+                    self.close_import_sessions_modal(false, window, cx);
+                    if let Some(tid) = first_imported_tid {
+                        self.select_thread(tid, None, window, cx);
+                    }
+                }
+                true
+            }
             CoreEvent::Error { operation, message } => {
                 let state = &mut self.right_files.panel;
                 if operation == "LoadOlderTranscriptPage" {
@@ -1531,6 +1603,24 @@ impl WorkbenchShell {
                 }
                 if operation == "LoadTranscriptUntilSeq" {
                     self.pending_prompt_anchor_jump = None;
+                }
+                if operation == "ScanLocalSessions" {
+                    self.import_sessions.scanning = false;
+                    self.import_sessions.error_message = Some(message.clone());
+                    self.show_toast(
+                        crate::theme::ToastTone::Error,
+                        format!("扫描本地会话失败：{message}"),
+                        cx,
+                    );
+                }
+                if operation == "ImportLocalSessions" {
+                    self.import_sessions.importing = false;
+                    self.import_sessions.error_message = Some(message.clone());
+                    self.show_toast(
+                        crate::theme::ToastTone::Error,
+                        format!("导入本地会话失败：{message}"),
+                        cx,
+                    );
                 }
                 if matches!(operation.as_str(), "SubmitPrompt" | "SubmitMediaPrompt")
                     || operation.starts_with("SendRemoteThreadPrompt")

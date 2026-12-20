@@ -8,6 +8,7 @@ pub mod cards;
 pub mod composer;
 pub mod files;
 pub mod fork;
+pub mod import;
 pub mod mention;
 pub mod search;
 pub mod slash;
@@ -76,6 +77,10 @@ pub use fork::{
     DEFAULT_FORK_EXCERPT_MAX_BYTES, DEFAULT_FORK_EXCERPT_MAX_MESSAGES, FORK_DISK_DISCLAIMER,
     ForkMode, REMOTE_FORK_UNSUPPORTED_MESSAGE, ThreadForkInfo, build_fork_excerpt_context_prefix,
     format_fork_origin_summary, format_fork_thread_title,
+};
+pub use import::{
+    DiscoveredLocalSession, LocalSessionImportItem, LocalSessionImportOutcome,
+    LocalSessionScanRoots, LocalSessionScanSummary,
 };
 pub use mention::{
     DEFAULT_MAX_WORKSPACE_SCAN_DEPTH, DEFAULT_MAX_WORKSPACE_SCAN_FILES,
@@ -1904,6 +1909,9 @@ pub struct WorkbenchStore {
     pub persistence_backed: bool,
     /// Authoritative paginated thread IDs returned by SQLite full-text / title / inbox search when backed by DB.
     pub sqlite_search_result_ids: Option<Vec<String>>,
+    /// Recently imported local thread IDs pinned into unfiltered page-0 sidebar views so importing
+    /// older historical sessions is never swept away by the immediate page-0 SQLite refresh (`WO-006`).
+    pub pinned_imported_thread_ids: BTreeSet<String>,
     /// Per-thread title & FTS5 body match snippets/highlights returned by the latest SQLite search (`V3-16`).
     pub search_results_by_thread: BTreeMap<String, ThreadSearchResult>,
     /// Active in-transcript search jump target recorded when clicking a search result (`V3-16`).
@@ -1997,6 +2005,7 @@ impl WorkbenchStore {
             thread_forks: BTreeMap::new(),
             persistence_backed: false,
             sqlite_search_result_ids: None,
+            pinned_imported_thread_ids: BTreeSet::new(),
             search_results_by_thread: BTreeMap::new(),
             active_search_jump: None,
             search_page: 0,
@@ -2064,6 +2073,7 @@ impl WorkbenchStore {
             thread_forks: BTreeMap::new(),
             persistence_backed: true,
             sqlite_search_result_ids: Some(Vec::new()),
+            pinned_imported_thread_ids: BTreeSet::new(),
             search_results_by_thread: BTreeMap::new(),
             active_search_jump: None,
             search_page: 0,
@@ -2740,6 +2750,7 @@ impl WorkbenchStore {
             thread_forks: BTreeMap::new(),
             persistence_backed: false,
             sqlite_search_result_ids: None,
+            pinned_imported_thread_ids: BTreeSet::new(),
             search_results_by_thread: BTreeMap::new(),
             active_search_jump: None,
             search_page: 0,
@@ -4742,8 +4753,9 @@ impl WorkbenchStore {
         }
 
         // Prune stale inactive index rows that are no longer in the current search result set
-        // when starting a fresh page-0 query (preserving the active thread and any pending
-        // optimistic local placeholder thread).
+        // when starting a fresh page-0 query (preserving the active thread, any pending
+        // optimistic local placeholder thread, and recently imported threads when unfiltered).
+        let preserve_imported = !append && page.query.trim().is_empty() && !page.inbox_only;
         if !append {
             let active_id = self.active_thread_id.clone();
             let keep_set: BTreeSet<&str> = next_ids.iter().map(String::as_str).collect();
@@ -4751,7 +4763,25 @@ impl WorkbenchStore {
                 keep_set.contains(t.id.as_str())
                     || active_id.as_deref() == Some(t.id.as_str())
                     || Self::is_optimistic_thread_id(&t.id)
+                    || (preserve_imported && self.pinned_imported_thread_ids.contains(&t.id))
             });
+        }
+        if preserve_imported {
+            for pinned_id in &self.pinned_imported_thread_ids {
+                if self.threads.iter().any(|t| t.id == *pinned_id)
+                    && !self.is_thread_archived(pinned_id)
+                    && !next_ids.iter().any(|id| id == pinned_id)
+                {
+                    next_ids.push(pinned_id.clone());
+                }
+            }
+            if let Some(ref active_id) = self.active_thread_id
+                && self.threads.iter().any(|t| t.id == *active_id)
+                && !self.is_thread_archived(active_id)
+                && !next_ids.iter().any(|id| id == active_id)
+            {
+                next_ids.push(active_id.clone());
+            }
         }
 
         if !append {
@@ -4782,6 +4812,61 @@ impl WorkbenchStore {
     ) {
         self.workspaces = all_projects;
         self.active_workspace_id = project.id;
+    }
+
+    /// Merges newly imported local sessions and refreshed workspaces into the sidebar model,
+    /// immediately exposing new threads in persistence-backed sidebar search views when no
+    /// restrictive sidebar filter is active.
+    pub fn apply_local_sessions_imported(
+        &mut self,
+        workspaces: Vec<WorkspaceProject>,
+        imported_threads: Vec<ThreadSummary>,
+    ) {
+        if !workspaces.is_empty() {
+            self.workspaces = workspaces;
+            if self.active_workspace_id.is_empty()
+                || !self
+                    .workspaces
+                    .iter()
+                    .any(|w| w.id == self.active_workspace_id)
+            {
+                if let Some(first) = self.workspaces.first() {
+                    self.active_workspace_id = first.id.clone();
+                }
+            }
+        }
+        let no_active_sidebar_filter =
+            self.filter.search_query.trim().is_empty() && !self.filter.inbox_only;
+        for thread in imported_threads {
+            let tid = thread.id.clone();
+            self.pinned_imported_thread_ids.insert(tid.clone());
+            if let Some(existing) = self.threads.iter_mut().find(|t| t.id == tid) {
+                *existing = thread;
+            } else {
+                self.threads.push(thread);
+            }
+            if no_active_sidebar_filter
+                && let Some(ref mut ids) = self.sqlite_search_result_ids
+                && !ids.iter().any(|id| id == &tid)
+            {
+                ids.insert(0, tid);
+                self.search_total_matches = self.search_total_matches.saturating_add(1);
+            }
+        }
+        self.threads.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        if no_active_sidebar_filter && let Some(ref mut ids) = self.sqlite_search_result_ids {
+            let order: BTreeMap<&str, usize> = self
+                .threads
+                .iter()
+                .enumerate()
+                .map(|(ix, t)| (t.id.as_str(), ix))
+                .collect();
+            ids.sort_by_key(|id| order.get(id.as_str()).copied().unwrap_or(usize::MAX));
+        }
     }
 
     /// Applies a newly selected thread's SQLite tail page, evicting all inactive thread caches first.
