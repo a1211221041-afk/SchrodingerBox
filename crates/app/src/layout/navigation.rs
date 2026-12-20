@@ -2524,6 +2524,9 @@ impl WorkbenchShell {
             PaletteCommandKind::OpenLocalDir => {
                 self.prompt_open_local_workspace(window, cx);
             }
+            PaletteCommandKind::ImportLocalSessions => {
+                self.open_import_sessions_modal(None, window, cx);
+            }
             PaletteCommandKind::ToggleTheme => {
                 self.toggle_theme(window, cx);
                 let msg = if self.theme_mode == ThemeMode::Dark {

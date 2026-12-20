@@ -23,12 +23,14 @@ use crate::lifecycle::{
 use crate::model::{
     AgyBackgroundStatus, AgyModeOption, AgyPlanSnapshot, AgySlashCommand, ArchivedThreadRecord,
     DraftAnnotation, DraftPayload, HarnessDefaultConfig, HarnessKind, InitialStoreSnapshot,
-    InteractionResolution, ModelOption, PayloadBlobKind, PayloadBlobMeta, PayloadSlice,
-    PayloadSliceRange, PeerTransportKind, PendingInteractionRef, PinnedMessageCandidate,
-    QuestionPromptAnswer, SequencedTranscriptItem, SlashPromptTemplate, StopTurnOutcome,
-    SubmitOrigin, ThinkingLevel, ThreadForkInfo, ThreadPromptAnchor, ThreadReference,
-    ThreadReferenceExcerpt, ThreadRunState, ThreadSearchPage, ThreadSummary, ThreadWorktreeInfo,
-    TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject, WorktreePolicy,
+    InteractionResolution, LocalSessionImportItem, LocalSessionImportOutcome,
+    LocalSessionScanRoots, LocalSessionScanSummary, ModelOption, PayloadBlobKind, PayloadBlobMeta,
+    PayloadSlice, PayloadSliceRange, PeerTransportKind, PendingInteractionRef,
+    PinnedMessageCandidate, QuestionPromptAnswer, SequencedTranscriptItem, SlashPromptTemplate,
+    StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadForkInfo, ThreadPromptAnchor,
+    ThreadReference, ThreadReferenceExcerpt, ThreadRunState, ThreadSearchPage, ThreadSummary,
+    ThreadWorktreeInfo, TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile,
+    WorkspaceProject, WorktreePolicy,
 };
 use crate::peer::{
     HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, RelayTlsConfig,
@@ -648,6 +650,15 @@ pub enum UiCommand {
     },
     /// Loads all persisted archived local threads for the Settings "已归档" view (`WO-007`).
     ListArchivedThreads,
+    /// Read-only scan of external local Harness sessions (Codex / Antigravity `agy` / Pi).
+    ScanLocalSessions {
+        roots: Option<LocalSessionScanRoots>,
+    },
+    /// Idempotently imports selected external local Harness sessions into Workbench SQLite.
+    ImportLocalSessions {
+        items: Vec<LocalSessionImportItem>,
+        roots: Option<LocalSessionScanRoots>,
+    },
     Shutdown,
 }
 
@@ -723,6 +734,8 @@ impl UiCommand {
             Self::ArchiveThread { .. } => "ArchiveThread",
             Self::UnarchiveThread { .. } => "UnarchiveThread",
             Self::ListArchivedThreads => "ListArchivedThreads",
+            Self::ScanLocalSessions { .. } => "ScanLocalSessions",
+            Self::ImportLocalSessions { .. } => "ImportLocalSessions",
             Self::Shutdown => "Shutdown",
         }
     }
@@ -1076,6 +1089,10 @@ pub enum CoreEvent {
     },
     /// Snapshot of all archived local threads for the Settings "已归档" page (`WO-007`).
     ArchivedThreadsLoaded(Vec<ArchivedThreadRecord>),
+    /// Result of a read-only local external session scan (`WO-006`).
+    LocalSessionsScanned(LocalSessionScanSummary),
+    /// Result of a batch idempotent local external session import (`WO-006`).
+    LocalSessionsImported(LocalSessionImportOutcome),
     Error {
         operation: String,
         message: String,

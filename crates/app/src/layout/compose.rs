@@ -3702,6 +3702,7 @@ impl WorkbenchShell {
             rename_modal_open: self.rename_thread_modal.is_some(),
             archive_confirm_open: self.archive_thread_confirm.is_some(),
             runtime_monitor_open: self.runtime_monitor_open,
+            import_sessions_open: self.import_sessions.open,
             editing_user_message: self.editing_user_message.is_some(),
             diff_editor_open,
         };

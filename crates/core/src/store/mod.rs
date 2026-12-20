@@ -987,6 +987,227 @@ impl WorkbenchDb {
             .map_err(StoreError::from)
     }
 
+    /// Finds a local thread ID strictly scoped by `(harness, native_session_id)` for idempotent import.
+    pub fn find_thread_id_by_harness_and_native_session(
+        &self,
+        harness: HarnessKind,
+        native_session_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let trimmed = native_session_id.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT id
+                 FROM threads
+                 WHERE harness = ?1 AND native_session_id = ?2
+                 ORDER BY updated_at_ms DESC
+                 LIMIT 1",
+                params![harness.code(), trimmed],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Returns a map of `(harness, native_session_id) -> thread_id` for all persisted local threads
+    /// that carry a non-empty `native_session_id` (used to mark already-imported external sessions).
+    pub fn list_imported_native_session_map(
+        &self,
+    ) -> Result<BTreeMap<(HarnessKind, String), String>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT harness, native_session_id, id
+             FROM threads
+             WHERE native_session_id IS NOT NULL AND TRIM(native_session_id) != ''
+             ORDER BY updated_at_ms DESC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut map = BTreeMap::new();
+        for row in rows {
+            let (harness_code, native_sid, thread_id) = row?;
+            let Some(harness) = HarnessKind::from_code(&harness_code) else {
+                continue;
+            };
+            let trimmed_sid = native_sid.trim();
+            if trimmed_sid.is_empty() {
+                continue;
+            }
+            map.entry((harness, trimmed_sid.to_string()))
+                .or_insert(thread_id);
+        }
+        Ok(map)
+    }
+
+    /// Idempotently imports one external local Harness session into SQLite:
+    /// - Deduplicates strictly by `(harness, external_session_id)`
+    /// - Matches an existing local workspace by normalized path or auto-registers one
+    /// - Writes thread metadata (`native_session_id`, and `native_session_file` for Pi) and
+    ///   historical transcript items (with FTS5 indexing) inside a single transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_local_session(
+        &mut self,
+        item: &crate::model::LocalSessionImportItem,
+        transcript_items: &[TranscriptItem],
+        now_ms: i64,
+    ) -> Result<Option<(ThreadSummary, Option<WorkspaceProject>)>, StoreError> {
+        let external_id = item.external_session_id.trim();
+        if external_id.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "external_session_id must not be empty".into(),
+            ));
+        }
+        if self
+            .find_thread_id_by_harness_and_native_session(item.harness, external_id)?
+            .is_some()
+        {
+            return Ok(None);
+        }
+
+        let effective_updated_ms = if item.updated_at_ms > 0 {
+            item.updated_at_ms
+        } else {
+            now_ms
+        };
+
+        let normalized_ws = crate::model::normalize_local_workspace_path(&item.workspace_path);
+        let (workspace_id, created_workspace) = if !normalized_ws.is_empty() {
+            let existing_id: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT id FROM projects WHERE path = ?1 COLLATE NOCASE",
+                    params![normalized_ws],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(id) = existing_id {
+                (id, None)
+            } else {
+                let project = self.open_or_create_project(&normalized_ws, effective_updated_ms)?;
+                let pid = project.id.clone();
+                (pid, Some(project))
+            }
+        } else {
+            let fallback_id: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT id FROM projects ORDER BY last_active_at_ms DESC LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(id) = fallback_id {
+                (id, None)
+            } else {
+                let fallback_path = std::env::var("HOME")
+                    .or_else(|_| std::env::var("USERPROFILE"))
+                    .ok()
+                    .map(|p| crate::model::normalize_local_workspace_path(&p))
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or_else(|| ".".to_string());
+                let project = self.open_or_create_project(&fallback_path, effective_updated_ms)?;
+                let pid = project.id.clone();
+                (pid, Some(project))
+            }
+        };
+
+        let trimmed_title = item.title.trim();
+        let final_title = if trimmed_title.is_empty() {
+            format!("{} 会话", item.harness.label())
+        } else {
+            trimmed_title.to_string()
+        };
+        let model_id = item
+            .model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let native_session_file = if item.harness == HarnessKind::Pi {
+            item.source_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
+
+        let thread_id = next_unique_id("thr", now_ms);
+        let thinking_code = item.thinking_level.map(ThinkingLevel::code);
+
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO threads (
+                id, project_id, title, harness, native_session_id, native_session_file,
+                model_id, thinking_level, status_kind, status_summary,
+                pending_interactions_json, pending_count,
+                elapsed_secs, context_used_tokens, context_window_tokens,
+                created_at_ms, updated_at_ms,
+                turn_changes_json, has_unread_changes,
+                parent_thread_id, delegation_request_id, permission_mode
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                ?7, ?8, 'idle', NULL,
+                '[]', 0,
+                NULL, NULL, NULL,
+                ?9, ?10,
+                '[]', 0,
+                NULL, NULL, NULL
+             )",
+            params![
+                thread_id,
+                workspace_id,
+                final_title,
+                item.harness.code(),
+                external_id,
+                native_session_file,
+                model_id,
+                thinking_code,
+                effective_updated_ms,
+                effective_updated_ms,
+            ],
+        )?;
+        for t_item in transcript_items {
+            insert_transcript_item_in_tx(&tx, &thread_id, t_item, effective_updated_ms)?;
+        }
+        tx.commit()?;
+
+        let summary = ThreadSummary {
+            id: thread_id,
+            workspace_id,
+            title: final_title,
+            harness: item.harness,
+            native_session_id: Some(external_id.to_string()),
+            model_id,
+            thinking_level: item.thinking_level,
+            state: ThreadRunState::Idle,
+            updated_label: format_relative_time_label(effective_updated_ms, now_ms),
+            updated_at_ms: effective_updated_ms,
+            turn_metrics: TurnMetrics::empty(),
+            pending_interactions: Vec::new(),
+            transcript: Vec::new(),
+            archived_history_pages: Vec::new(),
+            total_transcript_items: transcript_items.len(),
+            earliest_loaded_seq: None,
+            has_older_history: false,
+            transcript_loaded: false,
+            turn_changes: Vec::new(),
+            has_unread_changes: false,
+            parent_thread_id: None,
+            delegation_request_id: None,
+            delegation_phase: None,
+            permission_mode: None,
+        };
+        Ok(Some((summary, created_workspace)))
+    }
+
     /// Loads confirmed turn-level file changes persisted for `thread_id` (on-demand; excluded from
     /// cold-start/sidebar listings to keep memory bounded).
     pub fn load_thread_turn_changes(

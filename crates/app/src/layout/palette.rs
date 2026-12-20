@@ -47,6 +47,7 @@ pub enum PaletteCommandKind {
     OpenPeers,
     OpenMonitor,
     OpenLocalDir,
+    ImportLocalSessions,
     ToggleTheme,
     ToggleReduceMotion,
     ToggleRightPanel,
@@ -61,7 +62,7 @@ pub struct PaletteCommandSpec {
     pub keywords: &'static str,
 }
 
-pub const PALETTE_COMMANDS: [PaletteCommandSpec; 21] = [
+pub const PALETTE_COMMANDS: [PaletteCommandSpec; 22] = [
     PaletteCommandSpec {
         kind: PaletteCommandKind::NewThreadDefault,
         title: "按默认引擎新建会话",
@@ -189,6 +190,13 @@ pub const PALETTE_COMMANDS: [PaletteCommandSpec; 21] = [
         keywords: "open folder directory local workspace 打开 本地 目录 文件夹",
     },
     PaletteCommandSpec {
+        kind: PaletteCommandKind::ImportLocalSessions,
+        title: "扫描并导入本地会话",
+        description: "只读扫描本机 Codex / agy / Pi 历史会话并批量导入",
+        shortcut: None,
+        keywords: "import scan local sessions codex agy pi 扫描 导入 本地 历史 会话",
+    },
+    PaletteCommandSpec {
         kind: PaletteCommandKind::ToggleTheme,
         title: "切换浅色/深色主题",
         description: "在 Zinc Dark 与 Zinc Light 之间即时切换",
@@ -232,6 +240,7 @@ impl PaletteCommandSpec {
             PaletteCommandKind::OpenPeers => IconName::Globe,
             PaletteCommandKind::OpenMonitor => IconName::Activity,
             PaletteCommandKind::OpenLocalDir => IconName::FolderPlus,
+            PaletteCommandKind::ImportLocalSessions => IconName::Inbox,
             PaletteCommandKind::ToggleTheme => IconName::Sun,
             PaletteCommandKind::ToggleReduceMotion => IconName::Sparkles,
             PaletteCommandKind::ToggleRightPanel => IconName::PanelRightOpen,

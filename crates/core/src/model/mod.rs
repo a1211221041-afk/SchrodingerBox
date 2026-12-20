@@ -8,6 +8,7 @@ pub mod cards;
 pub mod composer;
 pub mod files;
 pub mod fork;
+pub mod import;
 pub mod mention;
 pub mod search;
 pub mod slash;
@@ -76,6 +77,10 @@ pub use fork::{
     DEFAULT_FORK_EXCERPT_MAX_BYTES, DEFAULT_FORK_EXCERPT_MAX_MESSAGES, FORK_DISK_DISCLAIMER,
     ForkMode, REMOTE_FORK_UNSUPPORTED_MESSAGE, ThreadForkInfo, build_fork_excerpt_context_prefix,
     format_fork_origin_summary, format_fork_thread_title,
+};
+pub use import::{
+    DiscoveredLocalSession, LocalSessionImportItem, LocalSessionImportOutcome,
+    LocalSessionScanRoots, LocalSessionScanSummary,
 };
 pub use mention::{
     DEFAULT_MAX_WORKSPACE_SCAN_DEPTH, DEFAULT_MAX_WORKSPACE_SCAN_FILES,
@@ -4782,6 +4787,39 @@ impl WorkbenchStore {
     ) {
         self.workspaces = all_projects;
         self.active_workspace_id = project.id;
+    }
+
+    /// Merges newly imported local sessions and refreshed workspaces into the sidebar model.
+    pub fn apply_local_sessions_imported(
+        &mut self,
+        workspaces: Vec<WorkspaceProject>,
+        imported_threads: Vec<ThreadSummary>,
+    ) {
+        if !workspaces.is_empty() {
+            self.workspaces = workspaces;
+            if self.active_workspace_id.is_empty()
+                || !self
+                    .workspaces
+                    .iter()
+                    .any(|w| w.id == self.active_workspace_id)
+            {
+                if let Some(first) = self.workspaces.first() {
+                    self.active_workspace_id = first.id.clone();
+                }
+            }
+        }
+        for thread in imported_threads {
+            if let Some(existing) = self.threads.iter_mut().find(|t| t.id == thread.id) {
+                *existing = thread;
+            } else {
+                self.threads.push(thread);
+            }
+        }
+        self.threads.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
     }
 
     /// Applies a newly selected thread's SQLite tail page, evicting all inactive thread caches first.

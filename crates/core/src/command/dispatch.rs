@@ -2017,6 +2017,80 @@ impl CoreWorker {
                 .list_archived_threads(now)
                 .map(|list| Some(CoreEvent::ArchivedThreadsLoaded(list)))
                 .map_err(|e| e.to_string()),
+            UiCommand::ScanLocalSessions { roots } => {
+                match self.db.list_imported_native_session_map() {
+                    Ok(existing_map) => {
+                        let summary = crate::harness::local_sessions::scan_local_sessions(
+                            roots.as_ref(),
+                            &existing_map,
+                            now,
+                        );
+                        Ok(Some(CoreEvent::LocalSessionsScanned(summary)))
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            UiCommand::ImportLocalSessions { items, roots } => {
+                let mut outcome = crate::model::LocalSessionImportOutcome::default();
+                for item in &items {
+                    match self.db.find_thread_id_by_harness_and_native_session(
+                        item.harness,
+                        &item.external_session_id,
+                    ) {
+                        Ok(Some(_)) => {
+                            outcome.skipped_duplicate_count += 1;
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            outcome.failed_count += 1;
+                            outcome.errors.push(format!(
+                                "{} ({}): 查重失败: {err}",
+                                item.title, item.external_session_id
+                            ));
+                            continue;
+                        }
+                    }
+
+                    let transcript_items =
+                        match crate::harness::local_sessions::load_local_session_transcript(
+                            item,
+                            roots.as_ref(),
+                        ) {
+                            Ok(list) => list,
+                            Err(err) => {
+                                outcome.failed_count += 1;
+                                outcome.errors.push(format!(
+                                    "{} ({}): 读取历史失败: {err}",
+                                    item.title, item.external_session_id
+                                ));
+                                continue;
+                            }
+                        };
+
+                    match self.db.import_local_session(item, &transcript_items, now) {
+                        Ok(Some((thread, created_ws))) => {
+                            outcome.imported_count += 1;
+                            outcome.imported_threads.push(thread);
+                            if let Some(ws) = created_ws {
+                                outcome.created_workspaces.push(ws);
+                            }
+                        }
+                        Ok(None) => {
+                            outcome.skipped_duplicate_count += 1;
+                        }
+                        Err(err) => {
+                            outcome.failed_count += 1;
+                            outcome.errors.push(format!(
+                                "{} ({}): 写入失败: {err}",
+                                item.title, item.external_session_id
+                            ));
+                        }
+                    }
+                }
+                outcome.workspaces = self.db.list_projects(now).unwrap_or_default();
+                Ok(Some(CoreEvent::LocalSessionsImported(outcome)))
+            }
             UiCommand::SubmitPrompt { .. }
             | UiCommand::SubmitAnnotatedPrompt { .. }
             | UiCommand::SubmitMediaPrompt { .. }
