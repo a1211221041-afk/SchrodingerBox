@@ -5,9 +5,9 @@ pub mod tray;
 
 use gpui::{
     AnyElement, App, Bounds, CursorStyle, Decorations, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, ResizeEdge, StatefulInteractiveElement, Styled, Tiling,
+    MouseButton, ParentElement, Pixels, ResizeEdge, StatefulInteractiveElement, Styled, Tiling,
     TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
-    WindowKind, WindowOptions, div, prelude::FluentBuilder as _, px, size, svg,
+    WindowKind, WindowOptions, div, point, prelude::FluentBuilder as _, px, size, svg,
 };
 use gpui_kit_assets::IconName;
 use workbench_core::layout::{RightPanelTab, WindowChromeMode};
@@ -113,10 +113,11 @@ fn backdrop_uses_platform_default_and_explicit_selection_overrides_legacy_switch
 
 /// Product display brand name.
 pub const APP_DISPLAY_NAME: &str = "许愿机";
-pub const SETTINGS_WINDOW_DEFAULT_WIDTH: f32 = 780.0;
-pub const SETTINGS_WINDOW_DEFAULT_HEIGHT: f32 = 560.0;
+pub const SETTINGS_WINDOW_DEFAULT_WIDTH: f32 = 1170.0;
+pub const SETTINGS_WINDOW_DEFAULT_HEIGHT: f32 = 840.0;
 pub const SETTINGS_WINDOW_MIN_WIDTH: f32 = 640.0;
 pub const SETTINGS_WINDOW_MIN_HEIGHT: f32 = 460.0;
+const SETTINGS_WINDOW_WORK_AREA_MARGIN: f32 = 48.0;
 
 /// Formats the main or secondary window title (e.g. `外观与动效 — 许愿机`).
 pub fn format_window_title(section: &str) -> String {
@@ -306,17 +307,50 @@ pub(crate) fn settings_window_options_template(section_title: &str) -> WindowOpt
     }
 }
 
+fn clamp_axis_to_work_area(default: f32, min: f32, work_area: f32) -> f32 {
+    let available = (work_area - SETTINGS_WINDOW_WORK_AREA_MARGIN)
+        .max(min)
+        .min(work_area);
+    default.min(available)
+}
+
+/// Computes centered secondary-window bounds clamped to the display's visible work area,
+/// keeping a small breathing margin on compact screens without shrinking below the minimum
+/// size (when the work area can hold it) or overflowing the screen bounds.
+pub(crate) fn settings_window_bounds_for_work_area(
+    visible_bounds: Option<Bounds<Pixels>>,
+) -> Bounds<Pixels> {
+    let default_size = size(
+        px(SETTINGS_WINDOW_DEFAULT_WIDTH),
+        px(SETTINGS_WINDOW_DEFAULT_HEIGHT),
+    );
+    let Some(work_area) = visible_bounds
+        .filter(|b| f32::from(b.size.width) > 0.0 && f32::from(b.size.height) > 0.0)
+    else {
+        return Bounds {
+            origin: point(px(0.), px(0.)),
+            size: default_size,
+        };
+    };
+
+    let width = clamp_axis_to_work_area(
+        SETTINGS_WINDOW_DEFAULT_WIDTH,
+        SETTINGS_WINDOW_MIN_WIDTH,
+        f32::from(work_area.size.width),
+    );
+    let height = clamp_axis_to_work_area(
+        SETTINGS_WINDOW_DEFAULT_HEIGHT,
+        SETTINGS_WINDOW_MIN_HEIGHT,
+        f32::from(work_area.size.height),
+    );
+    Bounds::centered_at(work_area.center(), size(px(width), px(height)))
+}
+
 /// Builds non-modal `WindowKind::Normal` options with native OS titlebar for the secondary
 /// Settings window (`V4-22`, P0 Red Line 5: never `Dialog` or `PopUp`).
 pub fn build_settings_window_options(section_title: &str, cx: &App) -> WindowOptions {
-    let bounds = Bounds::centered(
-        None,
-        size(
-            px(SETTINGS_WINDOW_DEFAULT_WIDTH),
-            px(SETTINGS_WINDOW_DEFAULT_HEIGHT),
-        ),
-        cx,
-    );
+    let visible_bounds = cx.primary_display().map(|display| display.visible_bounds());
+    let bounds = settings_window_bounds_for_work_area(visible_bounds);
     let mut options = settings_window_options_template(section_title);
     options.window_bounds = Some(WindowBounds::Windowed(bounds));
     options
@@ -806,5 +840,77 @@ mod tests {
             tiling: Tiling::tiled(),
         }));
         assert!(!secondary_window_uses_custom_titlebar(Decorations::Server));
+    }
+
+    #[test]
+    fn settings_window_default_size_is_1_5x_and_centered_on_large_displays() {
+        assert_eq!(SETTINGS_WINDOW_DEFAULT_WIDTH, 1170.0);
+        assert_eq!(SETTINGS_WINDOW_DEFAULT_HEIGHT, 840.0);
+
+        // 1920x1080 and 1440x900 both comfortably fit 1170x840 with margin.
+        let full_hd = settings_window_bounds_for_work_area(Some(Bounds::new(
+            point(px(0.), px(0.)),
+            size(px(1920.), px(1080.)),
+        )));
+        assert_eq!(full_hd.size, size(px(1170.), px(840.)));
+        assert_eq!(full_hd.origin, point(px(375.), px(120.)));
+
+        let laptop_1440 = settings_window_bounds_for_work_area(Some(Bounds::new(
+            point(px(0.), px(0.)),
+            size(px(1440.), px(900.)),
+        )));
+        assert_eq!(laptop_1440.size, size(px(1170.), px(840.)));
+        assert_eq!(laptop_1440.origin, point(px(135.), px(30.)));
+
+        // Missing display falls back to default 1.5x size at origin.
+        let no_display = settings_window_bounds_for_work_area(None);
+        assert_eq!(no_display.size, size(px(1170.), px(840.)));
+        assert_eq!(no_display.origin, point(px(0.), px(0.)));
+    }
+
+    #[test]
+    fn settings_window_bounds_clamp_and_center_on_compact_displays() {
+        // 1366x768: height clamps to work area minus margin, width stays 1170.
+        let work_1366 = Bounds::new(point(px(0.), px(0.)), size(px(1366.), px(768.)));
+        let b_1366 = settings_window_bounds_for_work_area(Some(work_1366));
+        assert_eq!(b_1366.size, size(px(1170.), px(720.)));
+        assert_eq!(b_1366.origin, point(px(98.), px(24.)));
+        assert!(b_1366.origin.x >= work_1366.origin.x);
+        assert!(b_1366.origin.y >= work_1366.origin.y);
+        assert!(b_1366.origin.x + b_1366.size.width <= work_1366.origin.x + work_1366.size.width);
+        assert!(b_1366.origin.y + b_1366.size.height <= work_1366.origin.y + work_1366.size.height);
+
+        // 1280x720: height clamps to 672, centered without overflowing.
+        let work_1280 = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(720.)));
+        let b_1280 = settings_window_bounds_for_work_area(Some(work_1280));
+        assert_eq!(b_1280.size, size(px(1170.), px(672.)));
+        assert_eq!(b_1280.origin, point(px(55.), px(24.)));
+
+        // 1024x600: both axes clamp while staying above minimum size.
+        let work_1024 = Bounds::new(point(px(0.), px(0.)), size(px(1024.), px(600.)));
+        let b_1024 = settings_window_bounds_for_work_area(Some(work_1024));
+        assert_eq!(b_1024.size, size(px(976.), px(552.)));
+        assert_eq!(b_1024.origin, point(px(24.), px(24.)));
+
+        // Work area just above minimum size: preserves minimum size without overflowing.
+        let work_tight = Bounds::new(point(px(0.), px(0.)), size(px(660.), px(470.)));
+        let b_tight = settings_window_bounds_for_work_area(Some(work_tight));
+        assert_eq!(
+            b_tight.size,
+            size(px(SETTINGS_WINDOW_MIN_WIDTH), px(SETTINGS_WINDOW_MIN_HEIGHT))
+        );
+        assert_eq!(b_tight.origin, point(px(10.), px(5.)));
+
+        // Non-zero origin (secondary monitor or top panel offset): stays inside work area.
+        let work_offset = Bounds::new(point(px(1920.), px(28.)), size(px(1280.), px(692.)));
+        let b_offset = settings_window_bounds_for_work_area(Some(work_offset));
+        assert_eq!(b_offset.size, size(px(1170.), px(644.)));
+        assert_eq!(b_offset.origin, point(px(1975.), px(52.)));
+
+        // Pathological display smaller than min size: never overflows display bounds.
+        let work_tiny = Bounds::new(point(px(0.), px(0.)), size(px(500.), px(400.)));
+        let b_tiny = settings_window_bounds_for_work_area(Some(work_tiny));
+        assert_eq!(b_tiny.size, size(px(500.), px(400.)));
+        assert_eq!(b_tiny.origin, point(px(0.), px(0.)));
     }
 }
