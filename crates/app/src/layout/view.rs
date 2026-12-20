@@ -17,8 +17,9 @@ use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
 use workbench_core::command::UiCommand;
 use workbench_core::layout::{
-    LayoutMetrics, LayoutState, MainContentResizeSide, WindowChromeMode, WindowControlsSlot,
-    effective_main_content_width, main_content_resizable, symmetric_drag_main_content_width,
+    LayoutMetrics, LayoutState, MAIN_MIN_WIDTH, MainContentResizeSide, SIDEBAR_MAX_WIDTH,
+    SIDEBAR_MIN_WIDTH, WindowChromeMode, WindowControlsSlot, effective_main_content_width,
+    effective_sidebar_width, main_content_resizable, symmetric_drag_main_content_width,
 };
 use workbench_core::lifecycle::ReclaimPhase;
 use workbench_core::model::{
@@ -54,6 +55,18 @@ const RAIL_WIDTH: f32 = 56.;
 const MIN_CANVAS: f32 = 720. + 2. * 32.;
 const DOCK_MIN_WIDTH: f32 = RAIL_WIDTH + MIN_CANVAS + DRAWER_WIDTH;
 
+pub(super) fn shell_sidebar_max_width(vw: f32, docked_right_width: f32) -> f32 {
+    let min_main = if docked_right_width > 0. {
+        MIN_CANVAS
+    } else {
+        MAIN_MIN_WIDTH
+    };
+    (vw - docked_right_width - min_main)
+        .max(SIDEBAR_MIN_WIDTH)
+        .min(SIDEBAR_MAX_WIDTH)
+        .floor()
+}
+
 pub(super) fn shell_metrics(layout: &LayoutState, vw: f32, vh: f32) -> LayoutMetrics {
     let mut frame = layout.metrics(vw, vh);
     // Only the shell owns caption hit targets, never the two embedded headers.
@@ -79,12 +92,15 @@ pub(super) fn shell_metrics(layout: &LayoutState, vw: f32, vh: f32) -> LayoutMet
     frame.sidebar_auto_collapsed =
         docked > 0. && vw < TREE_WIDTH + MIN_CANVAS + docked.max(DRAWER_WIDTH);
     frame.sidebar_visible = true;
-    frame.sidebar_width =
-        if !frame.is_drawer_mode && layout.sidebar_user_open && !frame.sidebar_auto_collapsed {
-            TREE_WIDTH
-        } else {
-            RAIL_WIDTH
-        };
+    let sidebar_expanded =
+        !frame.is_drawer_mode && layout.sidebar_user_open && !frame.sidebar_auto_collapsed;
+    let max_sidebar = shell_sidebar_max_width(vw, docked);
+    frame.sidebar_resizable = sidebar_expanded && max_sidebar > SIDEBAR_MIN_WIDTH;
+    frame.sidebar_width = if sidebar_expanded {
+        effective_sidebar_width(layout.sidebar_desired_width, TREE_WIDTH, max_sidebar)
+    } else {
+        RAIL_WIDTH
+    };
     frame.main_width = vw - docked - frame.sidebar_width;
     frame.main_content_width =
         effective_main_content_width(layout.main_content_desired_width, frame.main_width);
@@ -786,6 +802,43 @@ impl WorkbenchShell {
         cx.notify();
     }
 
+    pub fn reset_sidebar_width(&mut self, _window: &Window, cx: &mut Context<Self>) {
+        let anchor_before = self
+            .store
+            .active_display_thread()
+            .and_then(|t| self.transcript.top_anchor_snapshot(t));
+        self.resizing_sidebar = false;
+        self.layout.reset_sidebar_width();
+        crate::theme::set_sidebar_width_preference(None, cx);
+        if let Some(t) = self.store.active_display_thread() {
+            self.transcript.restore_top_anchor_snapshot(t, anchor_before);
+        }
+        cx.notify();
+    }
+
+    fn on_sidebar_resizer_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        if event.click_count >= 2 {
+            self.reset_sidebar_width(window, cx);
+            return;
+        }
+        let vw = f32::from(window.viewport_size().width);
+        let vh = f32::from(window.viewport_size().height);
+        let metrics = shell_metrics(&self.layout, vw, vh);
+        if !metrics.sidebar_resizable {
+            return;
+        }
+        self.sidebar_resize_grab_offset = f32::from(event.position.x) - metrics.sidebar_width;
+        self.sidebar_resize_start_desired = self.layout.sidebar_desired_width;
+        self.resizing_sidebar = true;
+        cx.notify();
+    }
+
     pub(crate) fn reset_main_content_width(&mut self, _window: &Window, cx: &mut Context<Self>) {
         let anchor_before = self
             .store
@@ -997,6 +1050,20 @@ impl WorkbenchShell {
             if self.resizing_right {
                 self.resizing_right = false;
                 self.layout.right_panel_desired_width = self.resize_start_width;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if self.resizing_sidebar {
+                let anchor_before = self
+                    .store
+                    .active_display_thread()
+                    .and_then(|t| self.transcript.top_anchor_snapshot(t));
+                self.resizing_sidebar = false;
+                self.layout.sidebar_desired_width = self.sidebar_resize_start_desired;
+                if let Some(t) = self.store.active_display_thread() {
+                    self.transcript.restore_top_anchor_snapshot(t, anchor_before);
+                }
                 cx.stop_propagation();
                 cx.notify();
                 return;
@@ -1214,6 +1281,29 @@ impl WorkbenchShell {
             cx.notify();
             return;
         }
+        if self.resizing_sidebar {
+            let vw = f32::from(window.viewport_size().width);
+            let vh = f32::from(window.viewport_size().height);
+            let metrics = shell_metrics(&self.layout, vw, vh);
+            let docked_right = if metrics.right_panel_is_drawer {
+                0.
+            } else {
+                metrics.right_panel_width
+            };
+            let max_w = shell_sidebar_max_width(vw, docked_right);
+            let pointer_x = f32::from(event.position.x);
+            let anchor_before = self
+                .store
+                .active_display_thread()
+                .and_then(|t| self.transcript.top_anchor_snapshot(t));
+            self.layout
+                .drag_sidebar_width(pointer_x - self.sidebar_resize_grab_offset, max_w);
+            if let Some(t) = self.store.active_display_thread() {
+                self.transcript.restore_top_anchor_snapshot(t, anchor_before);
+            }
+            cx.notify();
+            return;
+        }
         if !self.resizing_right {
             return;
         }
@@ -1279,6 +1369,11 @@ impl WorkbenchShell {
         }
         if self.resizing_right {
             self.resizing_right = false;
+            changed = true;
+        }
+        if self.resizing_sidebar {
+            self.resizing_sidebar = false;
+            crate::theme::set_sidebar_width_preference(self.layout.sidebar_desired_width, cx);
             changed = true;
         }
         if self.resizing_main_content.take().is_some() {
@@ -3165,8 +3260,15 @@ impl Render for WorkbenchShell {
             is_drawer_mode: metrics.is_drawer_mode,
         });
         let chrome_mode = effective_chrome_mode(self.layout.chrome_mode, window);
-        let resizing = self.resizing_right || self.resizing_main_content.is_some();
+        let resizing_right = self.resizing_right;
+        let resizing_sidebar = self.resizing_sidebar;
+        let resizing = resizing_right || resizing_sidebar || self.resizing_main_content.is_some();
         let main_content_resizing_side = self.resizing_main_content;
+        let overlay_sidebar_width = effective_sidebar_width(
+            self.layout.sidebar_desired_width,
+            TREE_WIDTH,
+            (vw - 48.).max(SIDEBAR_MIN_WIDTH),
+        );
         // Isolate modal dialogs from background transcript TextView selection via `TextSelectionScopeId`.
         let active_scope = if self.peer_manager_open
             || self.slash_template_modal_open
@@ -3685,7 +3787,12 @@ impl Render for WorkbenchShell {
                         cx,
                     ))
                 } else {
-                    root.child(render_sidebar(&theme, sidebar(TREE_WIDTH), window, cx))
+                    root.child(render_sidebar(
+                        &theme,
+                        sidebar(metrics.sidebar_width),
+                        window,
+                        cx,
+                    ))
                 }
             })
             // Center conversation paper sheet (empty state or virtualized active thread)
@@ -3853,15 +3960,110 @@ impl Render for WorkbenchShell {
                             .w(px(2.))
                             .h(px(48.))
                             .rounded_full()
-                            .when(resizing, |el| el.bg(theme.brand))
+                            .when(resizing_right, |el| el.bg(theme.brand))
                             .group_hover("resizer", |s| s.bg(theme.brand.opacity(0.75))),
                     )
-                    .when(resizing, |el| {
+                    .when(resizing_right, |el| {
                         el.child(
                             div()
                                 .id("resizer-width-pill")
                                 .absolute()
                                 .right(px(14.))
+                                .px(px(8.))
+                                .h(px(24.))
+                                .rounded(theme.r_control)
+                                .bg(theme.floating)
+                                .border_1()
+                                .border_color(theme.brand)
+                                .shadow(theme.sh_floating.clone())
+                                .flex()
+                                .items_center()
+                                .font(theme.fonts.mono_font.clone())
+                                .font_features(theme.tabular_nums())
+                                .text_size(theme.fonts.meta())
+                                .text_color(theme.text)
+                                .whitespace_nowrap()
+                                .child(format!("{live_width} DIP")),
+                        )
+                    });
+                root.child(crate::theme::with_neutral_focus(
+                    resizer,
+                    &resizer_fh,
+                    &theme,
+                ))
+            })
+            .when(metrics.sidebar_resizable && !tree_overlay, |root| {
+                let resizer_fh = focus_rings.handle("sidebar-resizer", cx);
+                let live_width = metrics.sidebar_width.round() as i32;
+                let resizer = div()
+                    .id("sidebar-resizer")
+                    .absolute()
+                    .left(px(metrics.sidebar_width - 4.))
+                    .w(px(8.))
+                    .top(px(TOPBAR_HEIGHT))
+                    .bottom(px(0.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .group("sidebar-resizer")
+                    .tooltip(|window, cx| {
+                        Tooltip::new("拖动调整侧栏宽度（双击恢复默认）").build(window, cx)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(Self::on_sidebar_resizer_mouse_down),
+                    )
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        let vw = f32::from(window.viewport_size().width);
+                        let vh = f32::from(window.viewport_size().height);
+                        let m = shell_metrics(&this.layout, vw, vh);
+                        let docked_right = if m.right_panel_is_drawer {
+                            0.
+                        } else {
+                            m.right_panel_width
+                        };
+                        let max_w = shell_sidebar_max_width(vw, docked_right);
+                        match event.keystroke.key.as_str() {
+                            "right" => {
+                                this.layout.drag_sidebar_width(m.sidebar_width + 16., max_w);
+                                crate::theme::set_sidebar_width_preference(
+                                    this.layout.sidebar_desired_width,
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                            "left" => {
+                                this.layout.drag_sidebar_width(m.sidebar_width - 16., max_w);
+                                crate::theme::set_sidebar_width_preference(
+                                    this.layout.sidebar_desired_width,
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                            "home" => {
+                                this.reset_sidebar_width(window, cx);
+                                cx.stop_propagation();
+                            }
+                            _ => {}
+                        }
+                    }))
+                    .child(
+                        div()
+                            .w(px(2.))
+                            .h(px(48.))
+                            .rounded_full()
+                            .when(resizing_sidebar, |el| el.bg(theme.brand))
+                            .group_hover("sidebar-resizer", |s| s.bg(theme.brand.opacity(0.75))),
+                    )
+                    .when(resizing_sidebar, |el| {
+                        el.child(
+                            div()
+                                .id("sidebar-resizer-width-pill")
+                                .absolute()
+                                .left(px(14.))
                                 .px(px(8.))
                                 .h(px(24.))
                                 .rounded(theme.r_control)
@@ -3894,10 +4096,15 @@ impl Render for WorkbenchShell {
                         .top(px(TOPBAR_HEIGHT))
                         .bottom(px(0.))
                         .left(px(0.))
-                        .w(px(TREE_WIDTH))
+                        .w(px(overlay_sidebar_width))
                         .bg(theme.bg)
                         .shadow(theme.sh_overlay.clone())
-                        .child(render_sidebar(&theme, sidebar(TREE_WIDTH), window, cx)),
+                        .child(render_sidebar(
+                            &theme,
+                            sidebar(overlay_sidebar_width),
+                            window,
+                            cx,
+                        )),
                 )
             })
             // Root-level floating sidebar thread context menu (unclipped by sidebar overflow)
@@ -3933,7 +4140,12 @@ impl Render for WorkbenchShell {
             .when(new_thread_menu_open && metrics.sidebar_visible, |root| {
                 let menu_x = metrics.outer_gap + 10.0;
                 let menu_y = TOPBAR_HEIGHT + 46.0;
-                let menu_w = TREE_WIDTH - 20.;
+                let active_sidebar_w = if tree_overlay {
+                    overlay_sidebar_width
+                } else {
+                    metrics.sidebar_width
+                };
+                let menu_w = (active_sidebar_w - 20.).max(180.);
                 root.child(render_new_thread_harness_menu(
                     &theme,
                     menu_x,

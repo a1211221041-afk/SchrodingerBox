@@ -6563,3 +6563,70 @@ fn wo_013_table_lightbox_defaults_closed_and_guards_modal_keys() {
         "TableLightbox scrollbar must use scroll_handle.viewport_bounds() directly"
     );
 }
+
+#[test]
+fn wo_024_shell_metrics_sidebar_width_clamping_reset_and_preference_preservation() {
+    use super::view::{shell_metrics, shell_sidebar_max_width};
+    use workbench_core::layout::{
+        LayoutState, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, WindowChromeMode,
+    };
+
+    let mut state = LayoutState::new(WindowChromeMode::Custom);
+    state.right_panel_desired_width = 440.;
+    state.right_panel_user_open = Some(false);
+
+    // 1. Default expanded sidebar width stays 248 DIP and exposes resize handle.
+    let initial = shell_metrics(&state, 1440., 900.);
+    assert_eq!(initial.sidebar_width, 248.);
+    assert!(initial.sidebar_resizable);
+    assert_eq!(initial.main_width, 1440. - 248.);
+
+    // 2. Dragging sidebar to 420 DIP persists in state and narrows main_width accordingly.
+    let max_no_right = shell_sidebar_max_width(1440., 0.);
+    assert_eq!(max_no_right, SIDEBAR_MAX_WIDTH);
+    assert_eq!(state.drag_sidebar_width(420., max_no_right), 420.);
+    let widened = shell_metrics(&state, 1440., 900.);
+    assert_eq!(widened.sidebar_width, 420.);
+    assert_eq!(widened.main_width, 1440. - 420.);
+    assert_eq!(state.sidebar_desired_width, Some(420.));
+
+    // 3. Opening docked right panel at 1600 clamps effective sidebar width to protect MIN_CANVAS (784)
+    //    WITHOUT overwriting the user's stored 420 DIP preference.
+    state.ensure_right_panel_visible(1600.);
+    let with_right = shell_metrics(&state, 1600., 900.);
+    assert!(!with_right.right_panel_is_drawer);
+    assert_eq!(with_right.right_panel_width, 440.);
+    assert_eq!(with_right.sidebar_width, 376.);
+    assert_eq!(with_right.main_width, 784.);
+    assert!(with_right.sidebar_resizable);
+    assert_eq!(state.sidebar_desired_width, Some(420.));
+
+    // 4. Closing right panel restores the exact 420 DIP preference.
+    state.close_right_panel(1600.);
+    assert_eq!(shell_metrics(&state, 1600., 900.).sidebar_width, 420.);
+
+    // 5. Ultra-narrow drawer mode collapses docked sidebar to 56 DIP rail and disables resize
+    //    while still preserving the user's 420 DIP preference.
+    state.sync_viewport_width(640.);
+    let narrow = shell_metrics(&state, 640., 480.);
+    assert!(narrow.is_drawer_mode);
+    assert_eq!(narrow.sidebar_width, 56.);
+    assert!(!narrow.sidebar_resizable);
+    assert_eq!(state.sidebar_desired_width, Some(420.));
+
+    // 6. Widening back restores 420 DIP; dragging below minimum clamps to 220 DIP; reset restores 248 DIP.
+    state.sync_viewport_width(1440.);
+    assert_eq!(shell_metrics(&state, 1440., 900.).sidebar_width, 420.);
+    assert_eq!(state.drag_sidebar_width(100., max_no_right), SIDEBAR_MIN_WIDTH);
+    assert_eq!(shell_metrics(&state, 1440., 900.).sidebar_width, SIDEBAR_MIN_WIDTH);
+    state.reset_sidebar_width();
+    assert_eq!(state.sidebar_desired_width, None);
+    assert_eq!(shell_metrics(&state, 1440., 900.).sidebar_width, 248.);
+
+    // 7. Verify view.rs mounts sidebar-resizer with col-resize cursor, double-click reset, and persistence.
+    let view_src = include_str!("view.rs");
+    assert!(view_src.contains(".id(\"sidebar-resizer\")"));
+    assert!(view_src.contains("on_sidebar_resizer_mouse_down"));
+    assert!(view_src.contains("reset_sidebar_width"));
+    assert!(view_src.contains("set_sidebar_width_preference"));
+}
