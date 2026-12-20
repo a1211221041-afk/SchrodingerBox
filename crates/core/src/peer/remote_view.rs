@@ -14,14 +14,15 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 
 use super::rpc::{
-    PeerPushEvent, RemoteThreadSummary, RemoteThreadViewUpdate, SubscribeThreadViewResponse,
+    PeerPushEvent, RemoteSharedWorkspaceInfo, RemoteThreadSummary, RemoteThreadViewUpdate,
+    SubscribeThreadViewResponse,
 };
 use crate::model::{
     PendingInteractionRef, SequencedTranscriptItem, ToolPayload, TranscriptItem, TranscriptPage,
 };
 use crate::store::truncate_utf8_bytes;
 
-/// Cached single page of remote host threads fetched on demand (`M6-05`).
+/// Cached single page of remote host threads fetched on demand (`M6-05`, `WO-018`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteHostThreadsPage {
     pub host_id: String,
@@ -36,6 +37,10 @@ pub struct RemoteHostThreadsPage {
     /// `true` when loaded via a pagination `cursor` so UI appends to existing rows.
     #[serde(default)]
     pub is_append: bool,
+    /// Authoritative enabled shared workspaces returned by `list_shared_workspaces` on head refresh
+    /// (`Some(...)` refreshes even 0-thread empty shared workspaces; `None` on append pagination).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_workspaces: Option<Vec<RemoteSharedWorkspaceInfo>>,
 }
 
 /// Cause of an automatic remote thread transcript snapshot resynchronization (`M6-05`).

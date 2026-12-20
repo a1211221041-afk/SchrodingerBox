@@ -1243,6 +1243,11 @@ impl CoreWorker {
                     Some(CoreEvent::InitialStateLoaded(snap))
                 })
                 .map_err(|e| e.to_string()),
+            UiCommand::HydratePinnedThreads { thread_ids } => self
+                .db
+                .load_active_thread_summaries_by_ids(&thread_ids, now)
+                .map(|threads| Some(CoreEvent::PinnedThreadsHydrated { threads }))
+                .map_err(|e| e.to_string()),
             UiCommand::OpenWorkspace { path } => self
                 .db
                 .open_or_create_project(&path, now)

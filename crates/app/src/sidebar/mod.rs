@@ -1633,6 +1633,9 @@ pub struct SidebarRemoteWorkspaceSection<'a> {
     pub peer_status: PeerConnectionStatus,
     pub transport: PeerTransportKind,
     pub shared_workspace_id: String,
+    /// Human-friendly remote workspace display name synced via `list_shared_workspaces`,
+    /// falling back to `shared_workspace_id` when not yet synced.
+    pub workspace_name: String,
     pub families: Vec<SidebarRemoteWorkspaceFamilyEntry<'a>>,
     pub pending_unloaded: Vec<SidebarRemotePendingEntry>,
     pub total_thread_count: usize,
@@ -2023,15 +2026,38 @@ pub fn build_sidebar_projection<'a>(
         let peer_status = store.peer_connection_status(peer);
         let transport = store.peer_transport_kind(peer);
         let host_display_name = store.peer_display_name(&peer.host_id);
-
-        let mut loaded_threads: Vec<&'a RemoteThreadSummary> = store
-            .remote_host_states
-            .get(&peer.host_id)
-            .map(|host_state| {
-                filter_remote_threads(&host_state.threads, &store.filter.search_query)
-                    .into_iter()
-                    .filter(|t| !store.filter.inbox_only || t.pending_interaction_count > 0)
+        let host_state = store.remote_host_states.get(&peer.host_id);
+        let ws_names: BTreeMap<&str, &str> = host_state
+            .map(|hs| {
+                hs.shared_workspaces
+                    .iter()
+                    .map(|sw| (sw.shared_workspace_id.as_str(), sw.name.as_str()))
                     .collect()
+            })
+            .unwrap_or_default();
+
+        let mut loaded_threads: Vec<&'a RemoteThreadSummary> = host_state
+            .map(|hs| {
+                let base = filter_remote_threads(&hs.threads, &store.filter.search_query);
+                if search_needle.is_empty() {
+                    base.into_iter()
+                        .filter(|t| !store.filter.inbox_only || t.pending_interaction_count > 0)
+                        .collect()
+                } else {
+                    let base_ids: BTreeSet<&str> =
+                        base.iter().map(|t| t.thread_id.as_str()).collect();
+                    hs.threads
+                        .iter()
+                        .filter(|t| {
+                            (!store.filter.inbox_only || t.pending_interaction_count > 0)
+                                && (base_ids.contains(t.thread_id.as_str())
+                                    || ws_names.get(t.shared_workspace_id.as_str()).is_some_and(
+                                        |name| name.to_lowercase().contains(&search_needle),
+                                    )
+                                    || host_display_name.to_lowercase().contains(&search_needle))
+                        })
+                        .collect()
+                }
             })
             .unwrap_or_default();
 
@@ -2055,6 +2081,9 @@ pub fn build_sidebar_projection<'a>(
                     .shared_workspace_id
                     .to_lowercase()
                     .contains(&search_needle)
+                || ws_names
+                    .get(active_remote.summary.shared_workspace_id.as_str())
+                    .is_some_and(|name| name.to_lowercase().contains(&search_needle))
                 || host_display_name.to_lowercase().contains(&search_needle);
             if matches_inbox && matches_search {
                 loaded_threads.push(&active_remote.summary);
@@ -2077,7 +2106,7 @@ pub fn build_sidebar_projection<'a>(
 
         // Collect synced unloaded remote pending interactions grouped by `shared_workspace_id`.
         let mut pending_by_ws: BTreeMap<String, Vec<SidebarRemotePendingEntry>> = BTreeMap::new();
-        if let Some(host_state) = store.remote_host_states.get(&peer.host_id) {
+        if let Some(host_state) = host_state {
             let mut pending_by_thread: BTreeMap<&str, SidebarRemotePendingEntry> = BTreeMap::new();
             for item in &host_state.pending_interactions {
                 if loaded_ids.contains(item.thread_id.as_str()) {
@@ -2090,6 +2119,9 @@ pub fn build_sidebar_projection<'a>(
                         .shared_workspace_id
                         .to_lowercase()
                         .contains(&search_needle)
+                    && !ws_names
+                        .get(item.shared_workspace_id.as_str())
+                        .is_some_and(|name| name.to_lowercase().contains(&search_needle))
                     && !host_display_name.to_lowercase().contains(&search_needle)
                 {
                     continue;
@@ -2127,11 +2159,36 @@ pub fn build_sidebar_projection<'a>(
             }
         }
 
-        let all_ws_ids: BTreeSet<String> = threads_by_ws
+        let mut all_ws_ids: BTreeSet<String> = threads_by_ws
             .keys()
             .map(|s| (*s).to_string())
             .chain(pending_by_ws.keys().cloned())
             .collect();
+        // Include synced authorized shared workspaces from the remote peer even when they currently
+        // have 0 remote threads (`WO-018` R-018).
+        if let Some(hs) = host_state {
+            for sw in &hs.shared_workspaces {
+                if sw.shared_workspace_id.trim().is_empty() {
+                    continue;
+                }
+                let has_activity = threads_by_ws.contains_key(sw.shared_workspace_id.as_str())
+                    || pending_by_ws.contains_key(&sw.shared_workspace_id);
+                let ws_matches_search = !search_needle.is_empty()
+                    && !store.filter.inbox_only
+                    && (sw.name.to_lowercase().contains(&search_needle)
+                        || sw
+                            .shared_workspace_id
+                            .to_lowercase()
+                            .contains(&search_needle)
+                        || host_display_name.to_lowercase().contains(&search_needle));
+                if (!store.filter.inbox_only && search_needle.is_empty())
+                    || has_activity
+                    || ws_matches_search
+                {
+                    all_ws_ids.insert(sw.shared_workspace_id.clone());
+                }
+            }
+        }
 
         for sw_id in all_ws_ids {
             let ws_threads = threads_by_ws
@@ -2140,6 +2197,12 @@ pub fn build_sidebar_projection<'a>(
                 .unwrap_or_default();
             let ws_pending = pending_by_ws.remove(&sw_id).unwrap_or_default();
             let total_thread_count = ws_threads.len() + ws_pending.len();
+            let workspace_name = ws_names
+                .get(sw_id.as_str())
+                .map(|name| name.trim())
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| sw_id.clone());
 
             let (pinned_subset, normal_subset) = partition_remote_pinned_threads(
                 &ws_threads,
@@ -2212,6 +2275,7 @@ pub fn build_sidebar_projection<'a>(
                 peer_status,
                 transport,
                 shared_workspace_id: sw_id,
+                workspace_name,
                 families,
                 pending_unloaded: normal_pending,
                 total_thread_count,
@@ -2231,6 +2295,7 @@ pub fn build_sidebar_projection<'a>(
         b.latest_activity_ms
             .cmp(&a.latest_activity_ms)
             .then_with(|| a.host_id.cmp(b.host_id))
+            .then_with(|| a.workspace_name.cmp(&b.workspace_name))
             .then_with(|| a.shared_workspace_id.cmp(&b.shared_workspace_id))
     });
 
@@ -3472,9 +3537,15 @@ fn render_remote_host_status_banner(
         .unwrap_or_else(|| workbench_core::model::infer_peer_transport_kind(peer).label());
     let shared_ws_count = host_state
         .map(|s| {
-            s.threads
+            s.shared_workspaces
                 .iter()
-                .map(|t| t.shared_workspace_id.as_str())
+                .map(|w| w.shared_workspace_id.as_str())
+                .chain(s.threads.iter().map(|t| t.shared_workspace_id.as_str()))
+                .chain(
+                    s.pending_interactions
+                        .iter()
+                        .map(|p| p.shared_workspace_id.as_str()),
+                )
                 .collect::<BTreeSet<_>>()
                 .len()
         })
@@ -4079,7 +4150,7 @@ fn render_threads_body(
                 store,
                 peer,
                 peer_host_groups,
-                has_visible_threads,
+                has_visible_threads || has_workspaces,
                 cx,
             ))
         })
@@ -4382,11 +4453,12 @@ fn render_threads_body(
             )
         })
         .when(show_local_load_more, |inner| {
+            let total = store.search_total_matches;
             let loaded = store
                 .sqlite_search_result_ids
                 .as_ref()
-                .map_or(store.threads.len(), Vec::len);
-            let total = store.search_total_matches;
+                .map_or(store.threads.len(), Vec::len)
+                .min(total);
             inner.child(
                 div()
                     .id("btn-load-more-threads")
@@ -4809,13 +4881,24 @@ fn render_remote_workspace_section(
     } else {
         IconName::ChevronDown
     };
-    let tooltip = format!(
-        "远端共享工作区：{}\n主机：{} ({} · {})",
-        section.shared_workspace_id,
-        section.host_display_name,
-        section.peer_status.label(),
-        section.transport.label()
-    );
+    let tooltip = if section.workspace_name != section.shared_workspace_id {
+        format!(
+            "远端共享工作区：{} ({})\n主机：{} ({} · {})",
+            section.workspace_name,
+            section.shared_workspace_id,
+            section.host_display_name,
+            section.peer_status.label(),
+            section.transport.label()
+        )
+    } else {
+        format!(
+            "远端共享工作区：{}\n主机：{} ({} · {})",
+            section.shared_workspace_id,
+            section.host_display_name,
+            section.peer_status.label(),
+            section.transport.label()
+        )
+    };
     let has_rows = !section.families.is_empty() || !section.pending_unloaded.is_empty();
 
     div()
@@ -4867,7 +4950,7 @@ fn render_remote_workspace_section(
                         .flex_1()
                         .min_w(px(0.))
                         .truncate()
-                        .child(section.shared_workspace_id.clone()),
+                        .child(section.workspace_name.clone()),
                 )
                 .child(render_remote_host_chip(
                     theme,
@@ -4947,7 +5030,14 @@ fn render_remote_workspace_section(
                         .child("该共享工作区会话已置顶"),
                 )
             } else {
-                ws_col
+                ws_col.child(
+                    div()
+                        .pl(px(24.))
+                        .py(px(4.))
+                        .text_size(theme.fonts.micro_label())
+                        .text_color(theme.text_faint)
+                        .child("暂无远端会话"),
+                )
             }
         })
         .into_any_element()
@@ -11034,5 +11124,371 @@ mod tests {
         assert_eq!(rem_r.families.len(), 1);
         assert_eq!(rem_r.families[0].family.root.remote.thread_id, "r-p");
         assert_eq!(rem_r.families[0].family.root.descendant_count, 2);
+    }
+
+    #[test]
+    fn wo_018_r018_pinned_local_thread_beyond_page_one_survives_restart_and_search_reset() {
+        use workbench_core::model::{ArchivedThreadRecord, InitialStoreSnapshot, ThreadSearchPage};
+
+        let mut store = WorkbenchStore::empty_state();
+        let ws1 = WorkspaceProject::from_local_path("ws-1", r"/workspace/alpha");
+        let ws2 = WorkspaceProject::from_local_path("ws-2", r"/workspace/older-ws");
+
+        // Page 0 contains only the latest 50 threads (all in ws-1); older pinned root `thr-old-55`
+        // and its active child `thr-old-56` live in ws-2 outside page 0!
+        let mut page0_threads = Vec::with_capacity(50);
+        for i in 0..50 {
+            let mut t = make_thread(&format!("thr-recent-{i:02}"), None, None);
+            t.workspace_id = "ws-1".into();
+            t.updated_at_ms = 200_000 - (i as i64) * 100;
+            page0_threads.push(t);
+        }
+
+        let mut old_pinned = make_thread("thr-old-55", None, None);
+        old_pinned.workspace_id = "ws-2".into();
+        old_pinned.title = "老版本发布核查（已置顶）".into();
+        old_pinned.updated_at_ms = 10_000;
+
+        let mut old_pinned_child = make_thread(
+            "thr-old-56",
+            Some("thr-old-55"),
+            Some(DelegationPhase::Succeeded),
+        );
+        old_pinned_child.workspace_id = "ws-2".into();
+        old_pinned_child.title = "子代理日志汇总".into();
+        old_pinned_child.updated_at_ms = 10_500;
+
+        let mut archived_pinned = make_thread("thr-archived-99", None, None);
+        archived_pinned.workspace_id = "ws-2".into();
+        archived_pinned.updated_at_ms = 5_000;
+
+        let mut pinned_pref_keys = BTreeSet::new();
+        pinned_pref_keys.insert(local_thread_pref_key("thr-old-55"));
+        pinned_pref_keys.insert(local_thread_pref_key("thr-archived-99"));
+
+        let mut pinned_ids = BTreeSet::new();
+        pinned_ids.insert("thr-old-55".to_string());
+        pinned_ids.insert("thr-archived-99".to_string());
+        store.set_pinned_sidebar_thread_ids(pinned_ids);
+        store.apply_archived_threads_loaded(vec![ArchivedThreadRecord {
+            thread: archived_pinned.clone(),
+            workspace_name: "older-ws".into(),
+            workspace_path: r"/workspace/older-ws".into(),
+            archived_at_ms: 99_000,
+            archived_label: "1 天前".into(),
+            parent_title: None,
+            archived_descendant_count: 0,
+            hierarchy_depth: 0,
+        }]);
+
+        // 1. Cold-start snapshot loads page 0 (50/55 threads), missing `thr-old-55`.
+        store.apply_initial_snapshot(InitialStoreSnapshot {
+            projects: vec![ws1, ws2],
+            threads_page: ThreadSearchPage {
+                query: String::new(),
+                inbox_only: false,
+                page: 0,
+                page_size: 50,
+                total_matches: 55,
+                has_more: true,
+                threads: page0_threads.clone(),
+                results: Vec::new(),
+            },
+            drafts: BTreeMap::new(),
+            draft_payloads: BTreeMap::new(),
+            native_session_files: BTreeMap::new(),
+            thread_worktrees: BTreeMap::new(),
+            thread_forks: BTreeMap::new(),
+            background_host_mode: false,
+            local_host_identity: None,
+            paired_peers: Vec::new(),
+            shared_workspaces: Vec::new(),
+            peer_relay_url: None,
+            agy_workspace_commands: BTreeMap::new(),
+            slash_templates: Vec::new(),
+            harness_defaults: BTreeMap::new(),
+        });
+
+        // 2. Hydration delivers `thr-old-55` + active child `thr-old-56` (and ignores archived `thr-archived-99`).
+        store.apply_hydrated_pinned_threads(vec![
+            old_pinned.clone(),
+            old_pinned_child.clone(),
+            archived_pinned,
+        ]);
+
+        let empty = BTreeSet::new();
+        let proj = build_sidebar_projection(
+            &store,
+            &empty,
+            &SidebarHostFilter::Local,
+            &pinned_pref_keys,
+            &empty,
+            &empty,
+        );
+        assert_eq!(proj.pinned_entries.len(), 1);
+        match &proj.pinned_entries[0] {
+            SidebarPinnedEntry::Local(entry) => {
+                assert_eq!(entry.family.root.thread.id, "thr-old-55");
+                assert_eq!(entry.family.descendants.len(), 1);
+                assert_eq!(entry.family.descendants[0].thread.id, "thr-old-56");
+            }
+            other => panic!("expected pinned local family, got {other:?}"),
+        }
+        // ws-2 reflects total_thread_count=2, pinned_thread_count=2, zero duplicates in normal list!
+        match &proj.workspaces[1] {
+            SidebarWorkspaceSection::Local(ws2_sec) => {
+                assert_eq!(ws2_sec.workspace.id, "ws-2");
+                assert_eq!(ws2_sec.total_thread_count, 2);
+                assert_eq!(ws2_sec.pinned_thread_count, 2);
+                assert!(ws2_sec.families.is_empty());
+            }
+            other => panic!("expected ws-2 local section, got {other:?}"),
+        }
+
+        // 3. Search for non-matching query hides pinned entry cleanly, then clearing search restores it!
+        store.filter.search_query = "no-such-match".into();
+        store.apply_search_page(
+            ThreadSearchPage {
+                query: "no-such-match".into(),
+                inbox_only: false,
+                page: 0,
+                page_size: 50,
+                total_matches: 0,
+                has_more: false,
+                threads: Vec::new(),
+                results: Vec::new(),
+            },
+            false,
+        );
+        let proj_searching = build_sidebar_projection(
+            &store,
+            &empty,
+            &SidebarHostFilter::Local,
+            &pinned_pref_keys,
+            &empty,
+            &empty,
+        );
+        assert!(proj_searching.pinned_entries.is_empty());
+
+        store.filter.search_query.clear();
+        store.apply_search_page(
+            ThreadSearchPage {
+                query: String::new(),
+                inbox_only: false,
+                page: 0,
+                page_size: 50,
+                total_matches: 55,
+                has_more: true,
+                threads: page0_threads,
+                results: Vec::new(),
+            },
+            false,
+        );
+        let proj_restored = build_sidebar_projection(
+            &store,
+            &empty,
+            &SidebarHostFilter::Local,
+            &pinned_pref_keys,
+            &empty,
+            &empty,
+        );
+        assert_eq!(proj_restored.pinned_entries.len(), 1);
+        match &proj_restored.pinned_entries[0] {
+            SidebarPinnedEntry::Local(entry) => {
+                assert_eq!(entry.family.root.thread.id, "thr-old-55");
+                assert_eq!(entry.family.descendants.len(), 1);
+            }
+            other => panic!("expected restored pinned local family, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wo_018_r018_remote_empty_shared_workspaces_visible_with_search_inbox_and_revoked_guards() {
+        use workbench_core::model::RemoteHostSidebarState;
+        use workbench_core::peer::{PairedPeerRecord, RemoteSharedWorkspaceInfo};
+
+        let mut store = WorkbenchStore::empty_state();
+        store.workspaces = vec![WorkspaceProject::from_local_path("ws-local", r"/workspace/local")];
+        store.paired_peers = vec![
+            PairedPeerRecord {
+                host_id: "chaos".into(),
+                display_name: "Chaos-Workstation".into(),
+                cert_sha256: "a".repeat(64),
+                endpoints: vec!["100.64.0.10:7443".into()],
+                relay_url: None,
+                paired_at_ms: 1_000,
+                revoked: false,
+                updated_at_ms: 1_000,
+            },
+            PairedPeerRecord {
+                host_id: "revoked-host".into(),
+                display_name: "Revoked-Box".into(),
+                cert_sha256: "b".repeat(64),
+                endpoints: vec!["100.64.0.11:7443".into()],
+                relay_url: None,
+                paired_at_ms: 1_000,
+                revoked: true,
+                updated_at_ms: 2_000,
+            },
+        ];
+
+        store.remote_host_states.insert(
+            "chaos".into(),
+            RemoteHostSidebarState {
+                status: PeerConnectionStatus::Online,
+                active_transport: Some(PeerTransportKind::Direct),
+                shared_workspaces: vec![
+                    RemoteSharedWorkspaceInfo {
+                        shared_workspace_id: "sws-empty-alpha".into(),
+                        name: "Empty Alpha Repo".into(),
+                    },
+                    RemoteSharedWorkspaceInfo {
+                        shared_workspace_id: "sws-active-api".into(),
+                        name: "Payments API".into(),
+                    },
+                ],
+                threads: vec![RemoteThreadSummary {
+                    host_id: "chaos".into(),
+                    shared_workspace_id: "sws-active-api".into(),
+                    thread_id: "r-pay-1".into(),
+                    title: "Fix invoice rounding".into(),
+                    harness: HarnessKind::Codex,
+                    state: ThreadRunState::Completed,
+                    updated_label: "刚刚".into(),
+                    updated_at_ms: 5_000,
+                    total_transcript_items: 4,
+                    parent_thread_id: None,
+                    delegation_request_id: None,
+                    delegation_phase: None,
+                    pending_interaction_count: 0,
+                }],
+                ..Default::default()
+            },
+        );
+        // Even if stale shared_workspaces existed on a revoked peer, projection must never expose it.
+        store.remote_host_states.insert(
+            "revoked-host".into(),
+            RemoteHostSidebarState {
+                status: PeerConnectionStatus::Revoked,
+                shared_workspaces: vec![RemoteSharedWorkspaceInfo {
+                    shared_workspace_id: "sws-secret".into(),
+                    name: "Revoked Secret".into(),
+                }],
+                ..Default::default()
+            },
+        );
+
+        let empty = BTreeSet::new();
+
+        // 1. Remote host tab surfaces BOTH active (`Payments API`) and 0-thread empty (`Empty Alpha Repo`).
+        let remote_proj = build_sidebar_projection(
+            &store,
+            &empty,
+            &SidebarHostFilter::Remote("chaos".into()),
+            &empty,
+            &empty,
+            &empty,
+        );
+        assert_eq!(remote_proj.workspaces.len(), 2);
+        match &remote_proj.workspaces[0] {
+            SidebarWorkspaceSection::Remote(ws) => {
+                assert_eq!(ws.shared_workspace_id, "sws-active-api");
+                assert_eq!(ws.workspace_name, "Payments API");
+                assert_eq!(ws.total_thread_count, 1);
+                assert_eq!(ws.families.len(), 1);
+            }
+            other => panic!("expected active remote ws first, got {other:?}"),
+        }
+        match &remote_proj.workspaces[1] {
+            SidebarWorkspaceSection::Remote(ws) => {
+                assert_eq!(ws.shared_workspace_id, "sws-empty-alpha");
+                assert_eq!(ws.workspace_name, "Empty Alpha Repo");
+                assert_eq!(ws.total_thread_count, 0);
+                assert!(ws.families.is_empty());
+                assert!(ws.pending_unloaded.is_empty());
+            }
+            other => panic!("expected empty remote ws second, got {other:?}"),
+        }
+
+        // 2. All tab includes local empty ws + chaos active & empty shared ws, never revoked-host.
+        let all_proj = build_sidebar_projection(
+            &store,
+            &empty,
+            &SidebarHostFilter::All,
+            &empty,
+            &empty,
+            &empty,
+        );
+        assert_eq!(all_proj.workspaces.len(), 3);
+        assert!(all_proj.workspaces.iter().all(|w| match w {
+            SidebarWorkspaceSection::Local(_) => true,
+            SidebarWorkspaceSection::Remote(r) => r.host_id == "chaos",
+        }));
+
+        // 3. Local tab never exposes remote empty shared workspaces.
+        let local_proj = build_sidebar_projection(
+            &store,
+            &empty,
+            &SidebarHostFilter::Local,
+            &empty,
+            &empty,
+            &empty,
+        );
+        assert_eq!(local_proj.workspaces.len(), 1);
+        assert!(matches!(
+            local_proj.workspaces[0],
+            SidebarWorkspaceSection::Local(_)
+        ));
+
+        // 4. Search by workspace friendly name matches empty remote shared workspace cleanly.
+        store.filter.search_query = "alpha".into();
+        let search_empty = build_sidebar_projection(
+            &store,
+            &empty,
+            &SidebarHostFilter::Remote("chaos".into()),
+            &empty,
+            &empty,
+            &empty,
+        );
+        assert_eq!(search_empty.workspaces.len(), 1);
+        match &search_empty.workspaces[0] {
+            SidebarWorkspaceSection::Remote(ws) => {
+                assert_eq!(ws.shared_workspace_id, "sws-empty-alpha");
+                assert_eq!(ws.workspace_name, "Empty Alpha Repo");
+            }
+            other => panic!("expected matched empty remote ws, got {other:?}"),
+        }
+
+        // 5. Search by workspace name matches active workspace + its threads.
+        store.filter.search_query = "payments".into();
+        let search_active = build_sidebar_projection(
+            &store,
+            &empty,
+            &SidebarHostFilter::Remote("chaos".into()),
+            &empty,
+            &empty,
+            &empty,
+        );
+        assert_eq!(search_active.workspaces.len(), 1);
+        match &search_active.workspaces[0] {
+            SidebarWorkspaceSection::Remote(ws) => {
+                assert_eq!(ws.shared_workspace_id, "sws-active-api");
+                assert_eq!(ws.families.len(), 1);
+            }
+            other => panic!("expected matched active remote ws, got {other:?}"),
+        }
+
+        // 6. Inbox-only filter hides 0-thread empty shared workspaces cleanly.
+        store.filter.search_query.clear();
+        store.filter.inbox_only = true;
+        let inbox_proj = build_sidebar_projection(
+            &store,
+            &empty,
+            &SidebarHostFilter::Remote("chaos".into()),
+            &empty,
+            &empty,
+            &empty,
+        );
+        assert!(inbox_proj.workspaces.is_empty());
     }
 }

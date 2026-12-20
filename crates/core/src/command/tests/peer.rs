@@ -2008,3 +2008,311 @@ fn wo014_open_remote_thread_backfills_tail_to_latest_user_prompt() {
     let _ = std::fs::remove_dir_all(&dir_a);
     let _ = std::fs::remove_dir_all(&dir_b);
 }
+
+#[test]
+fn wo_018_r018_load_remote_host_threads_syncs_empty_shared_workspaces_and_preserves_pinned_remote()
+{
+    let now = unix_epoch_ms();
+    let dir_a = std::env::temp_dir().join(format!(
+        "gpui-wb-wo018-remote-ws-a-{}-{now}",
+        std::process::id()
+    ));
+    let dir_b = std::env::temp_dir().join(format!(
+        "gpui-wb-wo018-remote-ws-b-{}-{now}",
+        std::process::id()
+    ));
+    let ws_empty_dir = dir_b.join("empty-shared-repo");
+    let ws_active_dir = dir_b.join("active-shared-repo");
+    std::fs::create_dir_all(&ws_empty_dir).unwrap();
+    std::fs::create_dir_all(&ws_active_dir).unwrap();
+
+    let cfg = CoreRuntimeConfig {
+        allow_loopback_peer_for_test: true,
+        ..CoreRuntimeConfig::default()
+    };
+    let host_a = CoreRuntime::spawn_file(dir_a.join("a.db"), cfg.clone());
+    let host_b = CoreRuntime::spawn_file(dir_b.join("b.db"), cfg);
+    let mut guard_a = EventSeqGuard::new();
+    let mut guard_b = EventSeqGuard::new();
+
+    let addr_loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    host_a
+        .try_send(UiCommand::StartPeerServer {
+            addr: addr_loopback,
+            allow_loopback_for_test: true,
+        })
+        .unwrap();
+    let listen_a = loop {
+        if let CoreEvent::PeerServerStarted { listen_addr, .. } =
+            wait_event(&host_a, &mut guard_a).event
+        {
+            break listen_addr;
+        }
+    };
+
+    host_b
+        .try_send(UiCommand::StartPeerServer {
+            addr: addr_loopback,
+            allow_loopback_for_test: true,
+        })
+        .unwrap();
+    let (host_b_id, listen_b) = loop {
+        if let CoreEvent::PeerServerStarted {
+            host_id,
+            listen_addr,
+        } = wait_event(&host_b, &mut guard_b).event
+        {
+            break (host_id, listen_addr);
+        }
+    };
+
+    // Mutual pairing.
+    host_a
+        .try_send(UiCommand::GeneratePairingCode {
+            display_name: "Host-A".into(),
+            endpoints: vec![listen_a],
+            relay_url: None,
+            ttl_ms: None,
+        })
+        .unwrap();
+    let code_a = loop {
+        if let CoreEvent::PairingCodeGenerated(issued) = wait_event(&host_a, &mut guard_a).event
+        {
+            break issued.code;
+        }
+    };
+    host_b
+        .try_send(UiCommand::GeneratePairingCode {
+            display_name: "Host-B".into(),
+            endpoints: vec![listen_b],
+            relay_url: None,
+            ttl_ms: None,
+        })
+        .unwrap();
+    let code_b = loop {
+        if let CoreEvent::PairingCodeGenerated(issued) = wait_event(&host_b, &mut guard_b).event
+        {
+            break issued.code;
+        }
+    };
+    host_a
+        .try_send(UiCommand::ConsumePairingCode { code: code_b })
+        .unwrap();
+    loop {
+        if matches!(
+            wait_event(&host_a, &mut guard_a).event,
+            CoreEvent::PeerPaired { .. }
+        ) {
+            break;
+        }
+    }
+    host_b
+        .try_send(UiCommand::ConsumePairingCode { code: code_a })
+        .unwrap();
+    loop {
+        if matches!(
+            wait_event(&host_b, &mut guard_b).event,
+            CoreEvent::PeerPaired { .. }
+        ) {
+            break;
+        }
+    }
+
+    // Host B enables TWO shared workspaces: one completely empty (0 threads) and one with 3 threads.
+    host_b
+        .try_send(UiCommand::OpenWorkspace {
+            path: ws_empty_dir.to_string_lossy().to_string(),
+        })
+        .unwrap();
+    let empty_proj = loop {
+        if let CoreEvent::WorkspaceOpened { project, .. } =
+            wait_event(&host_b, &mut guard_b).event
+        {
+            break project;
+        }
+    };
+    host_b
+        .try_send(UiCommand::SetSharedWorkspaceEnabled {
+            project_id: empty_proj.id.clone(),
+            shared_workspace_id: Some("sws-empty-repo".into()),
+            enabled: true,
+        })
+        .unwrap();
+    loop {
+        if matches!(
+            wait_event(&host_b, &mut guard_b).event,
+            CoreEvent::SharedWorkspaceUpdated { .. }
+        ) {
+            break;
+        }
+    }
+
+    host_b
+        .try_send(UiCommand::OpenWorkspace {
+            path: ws_active_dir.to_string_lossy().to_string(),
+        })
+        .unwrap();
+    let active_proj = loop {
+        if let CoreEvent::WorkspaceOpened { project, .. } =
+            wait_event(&host_b, &mut guard_b).event
+        {
+            break project;
+        }
+    };
+    host_b
+        .try_send(UiCommand::SetSharedWorkspaceEnabled {
+            project_id: active_proj.id.clone(),
+            shared_workspace_id: Some("sws-active-repo".into()),
+            enabled: true,
+        })
+        .unwrap();
+    loop {
+        if matches!(
+            wait_event(&host_b, &mut guard_b).event,
+            CoreEvent::SharedWorkspaceUpdated { .. }
+        ) {
+            break;
+        }
+    }
+
+    let mut created_ids = Vec::new();
+    for title in ["远端最旧会话", "远端中间会话", "远端最新会话"] {
+        host_b
+            .try_send(UiCommand::CreateThread {
+                workspace_id: active_proj.id.clone(),
+                title: title.into(),
+                harness: HarnessKind::Codex,
+                native_session_id: None,
+                model_id: None,
+                thinking_level: None,
+            })
+            .unwrap();
+        let tid = loop {
+            if let CoreEvent::ThreadCreated { thread, .. } =
+                wait_event(&host_b, &mut guard_b).event
+            {
+                break thread.id;
+            }
+        };
+        created_ids.push(tid);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let oldest_tid = created_ids[0].clone();
+
+    // Host A loads page 0 (limit=2) -> must sync BOTH shared workspaces including 0-thread `sws-empty-repo`!
+    host_a
+        .try_send(UiCommand::LoadRemoteHostThreads {
+            host_id: host_b_id.clone(),
+            shared_workspace_id: None,
+            search: None,
+            cursor: None,
+            limit: 2,
+        })
+        .unwrap();
+    let page0 = loop {
+        if let CoreEvent::RemoteHostThreadsLoaded(page) = wait_event(&host_a, &mut guard_a).event
+            && page.host_id == host_b_id
+        {
+            break page;
+        }
+    };
+    assert_eq!(page0.threads.len(), 2);
+    assert!(page0.has_more);
+    let synced_ws = page0
+        .shared_workspaces
+        .as_ref()
+        .expect("head load must sync remote shared_workspaces");
+    assert_eq!(synced_ws.len(), 2);
+    assert!(
+        synced_ws
+            .iter()
+            .any(|w| w.shared_workspace_id == "sws-empty-repo" && w.name == "empty-shared-repo")
+    );
+    assert!(
+        synced_ws
+            .iter()
+            .any(|w| w.shared_workspace_id == "sws-active-repo" && w.name == "active-shared-repo")
+    );
+
+    let mut store = crate::model::WorkbenchStore::empty_state();
+    let next_cursor = page0.next_cursor.clone();
+    store.apply_remote_host_threads_loaded(page0);
+    assert_eq!(
+        store.remote_host_states[&host_b_id].shared_workspaces.len(),
+        2
+    );
+
+    // Append page 1 (containing `oldest_tid`), pin `oldest_tid`, then trigger a fresh head refresh
+    // (`has_appended_pages = false`): `oldest_tid` must stay preserved while `has_more` is true!
+    host_a
+        .try_send(UiCommand::LoadRemoteHostThreads {
+            host_id: host_b_id.clone(),
+            shared_workspace_id: None,
+            search: None,
+            cursor: next_cursor,
+            limit: 2,
+        })
+        .unwrap();
+    let page1 = loop {
+        if let CoreEvent::RemoteHostThreadsLoaded(page) = wait_event(&host_a, &mut guard_a).event
+            && page.host_id == host_b_id
+            && page.is_append
+        {
+            break page;
+        }
+    };
+    assert!(page1.shared_workspaces.is_none());
+    store.apply_remote_host_threads_loaded(page1);
+    assert!(
+        store.remote_host_states[&host_b_id]
+            .threads
+            .iter()
+            .any(|t| t.thread_id == oldest_tid)
+    );
+
+    let mut pinned_remote = std::collections::BTreeSet::new();
+    pinned_remote.insert((host_b_id.clone(), oldest_tid.clone()));
+    store.set_pinned_remote_thread_keys(pinned_remote);
+    store
+        .remote_host_states
+        .get_mut(&host_b_id)
+        .unwrap()
+        .has_appended_pages = false;
+
+    host_a
+        .try_send(UiCommand::LoadRemoteHostThreads {
+            host_id: host_b_id.clone(),
+            shared_workspace_id: None,
+            search: None,
+            cursor: None,
+            limit: 2,
+        })
+        .unwrap();
+    let refreshed_head = loop {
+        if let CoreEvent::RemoteHostThreadsLoaded(page) = wait_event(&host_a, &mut guard_a).event
+            && page.host_id == host_b_id
+            && !page.is_append
+        {
+            break page;
+        }
+    };
+    assert!(refreshed_head.has_more);
+    assert!(!refreshed_head.threads.iter().any(|t| t.thread_id == oldest_tid));
+    store.apply_remote_host_threads_loaded(refreshed_head);
+    assert!(
+        store.remote_host_states[&host_b_id]
+            .threads
+            .iter()
+            .any(|t| t.thread_id == oldest_tid),
+        "already-loaded pinned remote thread must survive unfiltered head refresh"
+    );
+    assert_eq!(
+        store.remote_host_states[&host_b_id].shared_workspaces.len(),
+        2
+    );
+
+    host_a.shutdown_sync();
+    host_b.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}

@@ -39,7 +39,7 @@ impl CoreWorker {
         };
         let rt = self.peer_net.handle();
         rt.spawn(async move {
-            let result = async {
+            let (result, shared_workspaces) = match async {
                 let client = connect_peer_and_report_transport(
                     &connector,
                     &dial_target,
@@ -47,9 +47,26 @@ impl CoreWorker {
                     &tx,
                 )
                 .await?;
-                client.list_threads(&params).await
+                let threads_resp = client.list_threads(&params).await?;
+                // On head refreshes (`!is_append`), also fetch the peer's authorized shared
+                // workspace list over the same mTLS session so 0-thread empty shared workspaces
+                // appear in the sidebar (`WO-018`).
+                let shared_workspaces = if !is_append {
+                    client
+                        .list_shared_workspaces()
+                        .await
+                        .ok()
+                        .map(|ws_resp| ws_resp.workspaces)
+                } else {
+                    None
+                };
+                Ok::<_, PeerRpcError>((threads_resp, shared_workspaces))
             }
-            .await;
+            .await
+            {
+                Ok((threads_resp, shared_workspaces)) => (Ok(threads_resp), shared_workspaces),
+                Err(err) => (Err(err), None),
+            };
             let pending_sync = result.as_ref().ok().map(|resp| {
                 (resp.host_id.clone(), resp.pending_interactions.clone())
             });
@@ -58,6 +75,7 @@ impl CoreWorker {
                 shared_workspace_id: sw_clone,
                 search: search_text,
                 is_append,
+                shared_workspaces,
                 result,
             });
             if let Some((resp_host_id, pending_interactions)) = pending_sync {

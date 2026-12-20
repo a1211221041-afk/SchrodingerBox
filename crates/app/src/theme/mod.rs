@@ -694,6 +694,32 @@ impl UiPreferences {
         }
     }
 
+    /// Returns all local thread IDs currently pinned in `pinned_threads` (stripping `local:` prefix, `WO-018`).
+    pub fn pinned_local_thread_ids(&self) -> Vec<String> {
+        self.pinned_threads
+            .iter()
+            .filter_map(|key| key.strip_prefix("local:"))
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Returns all remote `(host_id, thread_id)` keys currently pinned in `pinned_threads` (`WO-018`).
+    pub fn pinned_remote_thread_keys(&self) -> BTreeSet<(String, String)> {
+        self.pinned_threads
+            .iter()
+            .filter_map(|key| {
+                let rest = key.strip_prefix("remote:")?;
+                let (host_id, thread_id) = rest.split_once(':')?;
+                let host_id = host_id.trim();
+                let thread_id = thread_id.trim();
+                (!host_id.is_empty() && !thread_id.is_empty())
+                    .then(|| (host_id.to_string(), thread_id.to_string()))
+            })
+            .collect()
+    }
+
     /// Returns `true` if the session key (`local:<id>` / `remote:<host_id>:<id>`) is pinned (`WO-018`).
     #[allow(dead_code)]
     pub fn is_thread_pinned(&self, key: &str) -> bool {
@@ -4132,6 +4158,11 @@ mod tests {
         assert!(prefs.toggle_thread_pinned(remote_key.clone()));
         assert!(prefs.is_thread_pinned(&local_key));
         assert!(prefs.is_thread_pinned(&remote_key));
+        assert_eq!(prefs.pinned_local_thread_ids(), vec!["thr-alpha".to_string()]);
+        assert_eq!(
+            prefs.pinned_remote_thread_keys(),
+            BTreeSet::from([("host-chaos".to_string(), "r-beta".to_string())])
+        );
 
         let local_child = local_thread_pref_key("thr-child-9");
         let remote_child = remote_thread_pref_key("host-eva", "r-child-7");

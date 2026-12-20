@@ -156,6 +156,7 @@ impl WorkbenchShell {
                 let explicit_override = self
                     .lifecycle_mode_explicit
                     .then_some(self.store.background_host_mode);
+                self.sync_pinned_threads_to_store(cx);
                 self.store.apply_initial_snapshot(snapshot);
                 if let Some(bg_override) = explicit_override {
                     self.store.set_background_host_mode(bg_override);
@@ -197,6 +198,10 @@ impl WorkbenchShell {
                 if !self.is_one_shot_automation {
                     self.ensure_slash_sources_loaded(cx);
                 }
+                true
+            }
+            CoreEvent::PinnedThreadsHydrated { threads } => {
+                self.store.apply_hydrated_pinned_threads(threads);
                 true
             }
             CoreEvent::WorkspaceOpened { project, projects } => {

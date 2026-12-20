@@ -1131,10 +1131,30 @@ impl WorkbenchShell {
         }
     }
 
+    /// Mirrors persisted pinned thread keys from `UiPreferences` into `WorkbenchStore` so
+    /// pagination and search refreshes never evict pinned sessions (`WO-018`).
+    pub(super) fn sync_pinned_threads_to_store(&mut self, cx: &gpui::App) {
+        let prefs = crate::theme::current_ui_preferences(cx);
+        let local_ids: BTreeSet<String> = prefs.pinned_local_thread_ids().into_iter().collect();
+        let remote_keys = prefs.pinned_remote_thread_keys();
+        self.store.set_pinned_sidebar_thread_ids(local_ids);
+        self.store.set_pinned_remote_thread_keys(remote_keys);
+    }
+
     /// Toggles sidebar pinned state for a local or remote thread key and persists immediately (`WO-018`).
     pub fn toggle_thread_pinned(&mut self, pref_key: String, cx: &mut Context<Self>) {
         self.thread_context_menu = None;
-        let now_pinned = crate::theme::toggle_pinned_thread_preference(pref_key, cx);
+        let now_pinned = crate::theme::toggle_pinned_thread_preference(pref_key.clone(), cx);
+        self.sync_pinned_threads_to_store(cx);
+        if now_pinned
+            && let Some(local_tid) = pref_key.strip_prefix("local:")
+            && self.core_handle.is_some()
+            && !self.store.threads.iter().any(|t| t.id == local_tid)
+        {
+            self.dispatch_core_command(UiCommand::HydratePinnedThreads {
+                thread_ids: vec![local_tid.to_string()],
+            });
+        }
         self.show_toast(
             crate::theme::ToastTone::Success,
             if now_pinned {

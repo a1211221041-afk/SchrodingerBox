@@ -1147,12 +1147,13 @@ enum WorkerAsyncResult {
         launch: PendingTurnLaunch,
         result: Result<TurnStartResult, HarnessError>,
     },
-    /// Completed on-demand `list_threads` RPC for an expanded remote host (`M6-05`).
+    /// Completed on-demand `list_threads` (+ head `list_shared_workspaces`) RPC for an expanded remote host (`M6-05`, `WO-018`).
     RemoteHostThreadsLoaded {
         host_id: String,
         shared_workspace_id: Option<String>,
         search: String,
         is_append: bool,
+        shared_workspaces: Option<Vec<crate::peer::RemoteSharedWorkspaceInfo>>,
         result: Result<ListRemoteThreadsResponse, PeerRpcError>,
     },
     /// Completed on-demand remote `read_thread` excerpt request for composer insertion (`M6-06`).

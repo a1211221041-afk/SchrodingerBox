@@ -23,8 +23,8 @@ use crate::delegation::DelegationPhase;
 use crate::lifecycle::{DisconnectBannerState, ProcessReclaimReport};
 use crate::peer::{
     HostIdentitySummary, PairedPeerRecord, RemoteHostThreadsPage, RemotePendingInteraction,
-    RemoteResyncReason, RemoteThreadSummary, RemoteThreadViewUpdate, SharedWorkspaceRecord,
-    is_tailnet_ip,
+    RemoteResyncReason, RemoteSharedWorkspaceInfo, RemoteThreadSummary, RemoteThreadViewUpdate,
+    SharedWorkspaceRecord, is_tailnet_ip,
 };
 use crate::process::LifecycleMode;
 use crate::store::truncate_utf8_bytes;
@@ -1526,6 +1526,8 @@ pub struct RemoteHostSidebarState {
     pub loading: bool,
     pub last_error: Option<String>,
     pub threads: Vec<RemoteThreadSummary>,
+    /// Authoritative authorized shared workspaces synced from `list_shared_workspaces` (`WO-018`).
+    pub shared_workspaces: Vec<RemoteSharedWorkspaceInfo>,
     /// Synced pending approvals/questions on this remote host (`V3-06`).
     pub pending_interactions: Vec<RemotePendingInteraction>,
     pub search: String,
@@ -1934,6 +1936,14 @@ pub struct WorkbenchStore {
     /// Recently imported local thread IDs pinned into unfiltered page-0 sidebar views so importing
     /// older historical sessions is never swept away by the immediate page-0 SQLite refresh (`WO-006`).
     pub pinned_imported_thread_ids: BTreeSet<String>,
+    /// Local thread IDs pinned in sidebar preferences (`WO-018`) so SQLite pagination/search resets
+    /// never evict older pinned sessions from memory or the unfiltered sidebar list.
+    pub pinned_sidebar_thread_ids: BTreeSet<String>,
+    /// Local thread IDs hydrated via `HydratePinnedThreads` (pinned roots + active descendants) (`WO-018`).
+    pub hydrated_pinned_thread_ids: BTreeSet<String>,
+    /// Remote `(host_id, thread_id)` keys pinned in sidebar preferences so already-loaded pinned
+    /// remote threads are preserved across unfiltered head refreshes (`WO-018`).
+    pub pinned_remote_thread_keys: BTreeSet<(String, String)>,
     /// Per-thread title & FTS5 body match snippets/highlights returned by the latest SQLite search (`V3-16`).
     pub search_results_by_thread: BTreeMap<String, ThreadSearchResult>,
     /// Active in-transcript search jump target recorded when clicking a search result (`V3-16`).
@@ -2036,6 +2046,9 @@ impl WorkbenchStore {
             persistence_backed: false,
             sqlite_search_result_ids: None,
             pinned_imported_thread_ids: BTreeSet::new(),
+            pinned_sidebar_thread_ids: BTreeSet::new(),
+            hydrated_pinned_thread_ids: BTreeSet::new(),
+            pinned_remote_thread_keys: BTreeSet::new(),
             search_results_by_thread: BTreeMap::new(),
             active_search_jump: None,
             search_page: 0,
@@ -2108,6 +2121,9 @@ impl WorkbenchStore {
             persistence_backed: true,
             sqlite_search_result_ids: Some(Vec::new()),
             pinned_imported_thread_ids: BTreeSet::new(),
+            pinned_sidebar_thread_ids: BTreeSet::new(),
+            hydrated_pinned_thread_ids: BTreeSet::new(),
+            pinned_remote_thread_keys: BTreeSet::new(),
             search_results_by_thread: BTreeMap::new(),
             active_search_jump: None,
             search_page: 0,
@@ -2789,6 +2805,9 @@ impl WorkbenchStore {
             persistence_backed: false,
             sqlite_search_result_ids: None,
             pinned_imported_thread_ids: BTreeSet::new(),
+            pinned_sidebar_thread_ids: BTreeSet::new(),
+            hydrated_pinned_thread_ids: BTreeSet::new(),
+            pinned_remote_thread_keys: BTreeSet::new(),
             search_results_by_thread: BTreeMap::new(),
             active_search_jump: None,
             search_page: 0,
@@ -4287,6 +4306,7 @@ impl WorkbenchStore {
             {
                 st.status = PeerConnectionStatus::Revoked;
                 st.loading = false;
+                st.shared_workspaces.clear();
                 st.pending_interactions.clear();
             }
         }
@@ -4404,10 +4424,14 @@ impl WorkbenchStore {
             .entry(page.host_id.clone())
             .or_default();
         let same_search = entry.search == page.search;
+        let is_unfiltered = page.search.trim().is_empty();
         entry.loading = false;
         entry.status = PeerConnectionStatus::Online;
         entry.last_error = None;
         entry.search = page.search;
+        if let Some(workspaces) = page.shared_workspaces {
+            entry.shared_workspaces = workspaces;
+        }
         if page.is_append {
             entry.next_cursor = page.next_cursor;
             entry.has_more = page.has_more;
@@ -4445,7 +4469,29 @@ impl WorkbenchStore {
             merged.extend(preserved_tail);
             entry.threads = merged;
         } else {
-            entry.threads = page.threads;
+            let fresh_ids: BTreeSet<String> = page
+                .threads
+                .iter()
+                .map(|t| t.thread_id.clone())
+                .collect();
+            let preserved_pinned: Vec<RemoteThreadSummary> = if is_unfiltered && page.has_more {
+                entry
+                    .threads
+                    .iter()
+                    .filter(|t| {
+                        !fresh_ids.contains(&t.thread_id)
+                            && self
+                                .pinned_remote_thread_keys
+                                .contains(&(host_id.clone(), t.thread_id.clone()))
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut merged = page.threads;
+            merged.extend(preserved_pinned);
+            entry.threads = merged;
             entry.next_cursor = page.next_cursor;
             entry.has_more = page.has_more;
             entry.has_appended_pages = false;
@@ -4790,6 +4836,124 @@ impl WorkbenchStore {
         self.background_host_mode = enabled;
     }
 
+    /// Synchronizes the set of user-pinned local thread IDs from `UiPreferences` so pagination and
+    /// search resets never drop pinned older sessions (`WO-018`).
+    pub fn set_pinned_sidebar_thread_ids(&mut self, ids: BTreeSet<String>) {
+        self.pinned_sidebar_thread_ids = ids;
+        let allowed = self.collect_pinned_with_resident_descendants();
+        self.hydrated_pinned_thread_ids
+            .retain(|id| allowed.contains(id));
+    }
+
+    /// Synchronizes the set of user-pinned remote `(host_id, thread_id)` keys (`WO-018`).
+    pub fn set_pinned_remote_thread_keys(&mut self, keys: BTreeSet<(String, String)>) {
+        self.pinned_remote_thread_keys = keys;
+    }
+
+    fn collect_pinned_with_resident_descendants(&self) -> BTreeSet<String> {
+        let mut allowed = self.pinned_sidebar_thread_ids.clone();
+        if allowed.is_empty() {
+            return allowed;
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for thread in &self.threads {
+                if !allowed.contains(&thread.id)
+                    && thread
+                        .parent_thread_id
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|pid| allowed.contains(pid))
+                {
+                    allowed.insert(thread.id.clone());
+                    changed = true;
+                }
+            }
+        }
+        allowed
+    }
+
+    /// Merges lightweight summaries hydrated by `UiCommand::HydratePinnedThreads` for pinned local
+    /// threads (and their active descendants) that fell outside page 0 of SQLite pagination (`WO-018`).
+    pub fn apply_hydrated_pinned_threads(&mut self, threads: Vec<ThreadSummary>) {
+        if threads.is_empty() {
+            return;
+        }
+        let mut newly_hydrated_ids: Vec<String> = Vec::new();
+        for summary in threads {
+            if self.is_thread_archived(&summary.id) {
+                continue;
+            }
+            let id = summary.id.clone();
+            self.hydrate_agy_mode_from_summary(&summary);
+            self.hydrated_pinned_thread_ids.insert(id.clone());
+            newly_hydrated_ids.push(id.clone());
+            if let Some(existing) = self.threads.iter_mut().find(|t| t.id == id) {
+                let keep_loaded = self.active_thread_id.as_deref() == Some(id.as_str())
+                    && existing.transcript_loaded;
+                existing.workspace_id = summary.workspace_id;
+                existing.title = summary.title;
+                existing.harness = summary.harness;
+                existing.native_session_id = summary.native_session_id;
+                existing.model_id = summary.model_id;
+                existing.thinking_level = summary.thinking_level;
+                existing.state = summary.state;
+                existing.updated_label = summary.updated_label;
+                existing.updated_at_ms = summary.updated_at_ms;
+                existing.turn_metrics = summary.turn_metrics;
+                existing.pending_interactions = summary.pending_interactions;
+                existing.total_transcript_items = summary.total_transcript_items;
+                existing.has_unread_changes = summary.has_unread_changes;
+                existing.parent_thread_id = summary.parent_thread_id;
+                existing.delegation_request_id = summary.delegation_request_id;
+                existing.delegation_phase = summary.delegation_phase;
+                if summary.permission_mode.is_some() {
+                    existing.permission_mode = summary.permission_mode;
+                }
+                if !keep_loaded {
+                    existing.has_older_history = summary.has_older_history;
+                }
+            } else {
+                self.threads.push(summary);
+            }
+        }
+
+        // Retain only hydrated entries that still belong to an active pinned root or its descendants.
+        let allowed = self.collect_pinned_with_resident_descendants();
+        self.hydrated_pinned_thread_ids
+            .retain(|id| allowed.contains(id));
+
+        self.threads
+            .sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms).then_with(|| a.id.cmp(&b.id)));
+
+        if self.sqlite_search_result_ids.is_some()
+            && self.filter.search_query.trim().is_empty()
+        {
+            let inbox_only = self.filter.inbox_only;
+            let to_append: Vec<String> = newly_hydrated_ids
+                .into_iter()
+                .filter(|tid| {
+                    allowed.contains(tid)
+                        && !self.is_thread_archived(tid)
+                        && (!inbox_only
+                            || self
+                                .threads
+                                .iter()
+                                .find(|t| t.id == *tid)
+                                .is_some_and(ThreadSummary::has_pending_interactions))
+                })
+                .collect();
+            if let Some(ref mut result_ids) = self.sqlite_search_result_ids {
+                for tid in to_append {
+                    if !result_ids.iter().any(|existing| existing == &tid) {
+                        result_ids.push(tid);
+                    }
+                }
+            }
+        }
+    }
+
     /// Applies one page of SQLite thread title/inbox search results without discarding the
     /// currently open thread's resident transcript.
     pub fn apply_search_page(&mut self, page: ThreadSearchPage, append: bool) {
@@ -4837,8 +5001,9 @@ impl WorkbenchStore {
 
         // Prune stale inactive index rows that are no longer in the current search result set
         // when starting a fresh page-0 query (preserving the active thread, any pending
-        // optimistic local placeholder thread, and recently imported threads when unfiltered).
+        // optimistic local placeholder thread, pinned sidebar threads, and recently imported threads).
         let preserve_imported = !append && page.query.trim().is_empty() && !page.inbox_only;
+        let pinned_keep = self.collect_pinned_with_resident_descendants();
         if !append {
             let active_id = self.active_thread_id.clone();
             let keep_set: BTreeSet<&str> = next_ids.iter().map(String::as_str).collect();
@@ -4846,11 +5011,21 @@ impl WorkbenchStore {
                 keep_set.contains(t.id.as_str())
                     || active_id.as_deref() == Some(t.id.as_str())
                     || Self::is_optimistic_thread_id(&t.id)
+                    || pinned_keep.contains(&t.id)
+                    || self.hydrated_pinned_thread_ids.contains(&t.id)
                     || (preserve_imported && self.pinned_imported_thread_ids.contains(&t.id))
             });
         }
         if preserve_imported {
             for pinned_id in &self.pinned_imported_thread_ids {
+                if self.threads.iter().any(|t| t.id == *pinned_id)
+                    && !self.is_thread_archived(pinned_id)
+                    && !next_ids.iter().any(|id| id == pinned_id)
+                {
+                    next_ids.push(pinned_id.clone());
+                }
+            }
+            for pinned_id in pinned_keep.iter().chain(self.hydrated_pinned_thread_ids.iter()) {
                 if self.threads.iter().any(|t| t.id == *pinned_id)
                     && !self.is_thread_archived(pinned_id)
                     && !next_ids.iter().any(|id| id == pinned_id)
@@ -4864,6 +5039,18 @@ impl WorkbenchStore {
                 && !next_ids.iter().any(|id| id == active_id)
             {
                 next_ids.push(active_id.clone());
+            }
+        } else if !append && page.query.trim().is_empty() && page.inbox_only {
+            for pinned_id in pinned_keep.iter().chain(self.hydrated_pinned_thread_ids.iter()) {
+                if self
+                    .threads
+                    .iter()
+                    .any(|t| t.id == *pinned_id && t.has_pending_interactions())
+                    && !self.is_thread_archived(pinned_id)
+                    && !next_ids.iter().any(|id| id == pinned_id)
+                {
+                    next_ids.push(pinned_id.clone());
+                }
             }
         }
 
@@ -5882,6 +6069,7 @@ impl WorkbenchStore {
             self.search_total_matches = self.search_total_matches.saturating_sub(removed);
         }
         for id in archived_ids {
+            self.hydrated_pinned_thread_ids.remove(id);
             self.search_results_by_thread.remove(id);
             self.disconnect_banners.remove(id);
             self.agy_background_statuses.remove(id);
@@ -8701,6 +8889,7 @@ mod tests {
             next_cursor: Some("cur-2".into()),
             has_more: true,
             is_append: false,
+            shared_workspaces: None,
         });
         assert_eq!(
             store.peer_connection_status(&peer_ts),
@@ -8716,6 +8905,7 @@ mod tests {
             next_cursor: None,
             has_more: false,
             is_append: true,
+            shared_workspaces: None,
         });
         assert_eq!(store.remote_host_states["wb-home"].threads.len(), 2);
 
@@ -8824,6 +9014,7 @@ mod tests {
             next_cursor: None,
             has_more: false,
             is_append: false,
+            shared_workspaces: None,
         });
 
         let active = store.active_remote_thread().expect("active remote thread");
@@ -8874,6 +9065,7 @@ mod tests {
             next_cursor: Some("2500:r-filler".into()),
             has_more: true,
             is_append: false,
+            shared_workspaces: None,
         });
         assert!(
             store.remote_host_states["wb-lab"]
@@ -8891,6 +9083,7 @@ mod tests {
             next_cursor: Some("2500:r-filler".into()),
             has_more: true,
             is_append: false,
+            shared_workspaces: None,
         });
         let ids_after_refresh: Vec<&str> = store.remote_host_states["wb-lab"]
             .threads
