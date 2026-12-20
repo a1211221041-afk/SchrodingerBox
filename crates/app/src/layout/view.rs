@@ -95,7 +95,6 @@ pub(super) fn shell_metrics(layout: &LayoutState, vw: f32, vh: f32) -> LayoutMet
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SignalTab {
     Pending,
-    Children,
     Changes,
 }
 
@@ -117,7 +116,6 @@ pub fn compute_header_plan(
     vw: f32,
     chrome: WindowChromeMode,
     pending_count: usize,
-    children_count: usize,
     changes_count: usize,
     has_context_strip: bool,
 ) -> HeaderPlan {
@@ -143,12 +141,9 @@ pub fn compute_header_plan(
         let mem_w = if p.show_memory { 88.0 } else { 0.0 };
         let search_w = if p.show_search_label { 156.0 } else { 36.0 };
         let pending_visible = pending_count > 0 || !p.hide_zero_signals;
-        let children_visible =
-            !p.collapse_non_pending_signals && (children_count > 0 || !p.hide_zero_signals);
         let changes_visible =
             !p.collapse_non_pending_signals && (changes_count > 0 || !p.hide_zero_signals);
-        let sig_count =
-            usize::from(pending_visible) + usize::from(children_visible) + usize::from(changes_visible);
+        let sig_count = usize::from(pending_visible) + usize::from(changes_visible);
         let sig_w = if sig_count == 0 {
             0.0
         } else {
@@ -1331,7 +1326,6 @@ impl WorkbenchShell {
                 self.right_files.panel.selected = None;
                 InspectorPage::Pending
             }
-            SignalTab::Children => InspectorPage::Family,
             SignalTab::Changes => {
                 self.right_files.panel.change_source = ChangeSource::Confirmed;
                 self.right_files.panel.focus_change_path = None;
@@ -1339,31 +1333,6 @@ impl WorkbenchShell {
             }
         };
         self.open_inspector(page, true, Some(window), cx);
-    }
-
-    fn count_direct_children(&self) -> usize {
-        let store = &self.store;
-        if let Some(remote) = store.active_remote_thread() {
-            return store
-                .remote_host_states
-                .get(&remote.host_id)
-                .map(|st| {
-                    st.threads
-                        .iter()
-                        .filter(|t| {
-                            t.parent_thread_id.as_deref() == Some(remote.summary.thread_id.as_str())
-                        })
-                        .count()
-                })
-                .unwrap_or(0);
-        }
-        store.active_display_thread().map_or(0, |parent| {
-            store
-                .threads
-                .iter()
-                .filter(|t| t.parent_thread_id.as_deref() == Some(parent.id.as_str()))
-                .count()
-        })
     }
 
     fn has_secondary_context_strip(&self) -> bool {
@@ -1404,7 +1373,6 @@ impl WorkbenchShell {
             active.is_some() && remote.is_none() && !store.is_viewing_archived_thread();
         let collapsed =
             metrics.sidebar_width == RAIL_WIDTH && !self.tree_overlay && !metrics.sidebar_is_drawer;
-        let children = self.count_direct_children();
         let changes = active.map_or(0, confirmed_count);
         let pending_count = store.pending_interaction_count();
         let selected = if !metrics.right_panel_visible {
@@ -1412,7 +1380,6 @@ impl WorkbenchShell {
         } else {
             match self.inspector_page {
                 InspectorPage::Pending => Some(SignalTab::Pending),
-                InspectorPage::Family => Some(SignalTab::Children),
                 InspectorPage::Changes => Some(SignalTab::Changes),
                 InspectorPage::Library | InspectorPage::Context | InspectorPage::Background => None,
             }
@@ -1420,12 +1387,11 @@ impl WorkbenchShell {
         let mut visible_signals = Vec::new();
         for (tab, id, label, count) in [
             (SignalTab::Pending, "shell-pending", "待处理", pending_count),
-            (SignalTab::Children, "shell-children", "子会话", children),
             (SignalTab::Changes, "shell-changes", "改动", changes),
         ] {
             let show = match tab {
                 SignalTab::Pending => count > 0 || !plan.hide_zero_signals || selected == Some(tab),
-                SignalTab::Children | SignalTab::Changes => {
+                SignalTab::Changes => {
                     !plan.collapse_non_pending_signals
                         && (count > 0 || !plan.hide_zero_signals || selected == Some(tab))
                 }
@@ -1845,7 +1811,7 @@ impl WorkbenchShell {
                     })
                     .child({
                         let overflow_count = if plan.collapse_non_pending_signals {
-                            children + changes
+                            changes
                         } else {
                             0
                         };
@@ -3552,7 +3518,6 @@ impl Render for WorkbenchShell {
             vw,
             chrome_mode,
             store.pending_interaction_count(),
-            self.count_direct_children(),
             store.active_display_thread().map_or(0, confirmed_count),
             self.has_secondary_context_strip(),
         );

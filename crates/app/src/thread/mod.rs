@@ -3939,42 +3939,6 @@ pub fn render_header_more_menu(
                     )
                     .child(
                         div()
-                            .id("btn-header-more-open-family")
-                            .h(px(30.))
-                            .px(px(8.))
-                            .rounded(theme.r_control)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.hover))
-                            .active(|s| s.bg(theme.active))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.dismiss_header_more_menu(cx);
-                                this.open_inspector(
-                                    crate::right_panel::InspectorPage::Family,
-                                    true,
-                                    Some(window),
-                                    cx,
-                                );
-                            }))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(7.))
-                            .child(
-                                svg()
-                                    .path(IconName::Layers.path())
-                                    .size(px(13.))
-                                    .text_color(theme.text_muted),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(theme.typo.ui_sm_size))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme.text)
-                                    .child("查看关联会话"),
-                            ),
-                    )
-                    .child(
-                        div()
                             .id("btn-header-more-open-monitor")
                             .h(px(30.))
                             .px(px(8.))
