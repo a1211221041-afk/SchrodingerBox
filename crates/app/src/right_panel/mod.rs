@@ -5,6 +5,7 @@
 //! - Preserves `RightPanelTab` enum compatibility and lightweight pending-approval handling without
 //!   redundant workspace file-tree / diff / child-compare / duplicate annotation or queue panels.
 
+pub mod context_offload;
 pub mod files;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -294,6 +295,8 @@ pub struct RightPanelRenderProps<'a> {
     pub has_blocking_overlay: bool,
     pub files: &'a RightPanelFilesState,
     pub library_search_input: &'a gpui::Entity<gpui_component::input::InputState>,
+    pub bili_panel: &'a context_offload::ContextOffloadPanelState,
+    pub bili_endpoint_input: &'a gpui::Entity<gpui_component::input::InputState>,
     pub copied_key: Option<&'a str>,
     pub focus_rings: &'a crate::theme::FocusRingRegistry,
     pub shell: WeakEntity<WorkbenchShell>,
@@ -1530,6 +1533,8 @@ pub fn render_right_panel(
                 store,
                 props.confirmed_slash,
                 &library_entity,
+                props.bili_panel,
+                props.bili_endpoint_input,
                 props.copied_key,
                 props.focus_rings,
                 cx,
@@ -2801,6 +2806,8 @@ fn render_context_tab(
     store: &WorkbenchStore,
     confirmed_slash: Option<&crate::composer::slash::ConfirmedSlashCommand>,
     library_entity: &Entity<files::LibraryPanelState>,
+    bili_panel: &context_offload::ContextOffloadPanelState,
+    bili_endpoint_input: &Entity<gpui_component::input::InputState>,
     copied_key: Option<&str>,
     focus_rings: &crate::theme::FocusRingRegistry,
     cx: &mut Context<WorkbenchShell>,
@@ -3300,6 +3307,15 @@ fn render_context_tab(
                     )
                 })),
         )
+        // Section 2C: Context Offloading (`billion-context` / `bili`) (`WO-023`)
+        .child(context_offload::render_context_offload_section(
+            theme,
+            store,
+            bili_panel,
+            bili_endpoint_input,
+            copied_key,
+            cx,
+        ))
         // Section 3: Compact Session Environment + Quick Actions
         .child(
             div()

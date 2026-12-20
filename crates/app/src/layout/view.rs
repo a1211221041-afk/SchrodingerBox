@@ -443,6 +443,31 @@ impl WorkbenchShell {
         } else {
             self.store.active_thread_usage().cloned()
         };
+        let bili_config = self.store.bili_config();
+        let bili_runtime = &self.store.bili_runtime;
+        let active_tid = if is_remote {
+            None
+        } else {
+            self.store.active_thread_id.as_deref()
+        };
+        let bili_session = self.store.active_thread_bili_offload().cloned();
+        let bili_refreshing =
+            active_tid.is_some_and(|tid| self.store.is_bili_session_refreshing(tid));
+        let bili_last_error = active_tid
+            .and_then(|tid| self.store.bili_session_error_for(tid))
+            .map(str::to_string)
+            .or_else(|| bili_runtime.last_error.clone());
+        let offload = Some(crate::composer::ContextOffloadView {
+            enabled: bili_config.enabled,
+            service: bili_runtime.service_status.clone(),
+            strategy: workbench_core::model::BiliHarnessStrategy::for_harness(harness),
+            harness_enabled: bili_config.is_harness_enabled(harness),
+            needs_engine_restart: !is_remote && self.store.bili_harness_needs_restart(harness),
+            session: bili_session,
+            dashboard_url: bili_runtime.dashboard_url.clone(),
+            refreshing: bili_refreshing,
+            last_error: bili_last_error,
+        });
         crate::composer::ComposerUsageMetricsState {
             harness,
             model_id,
@@ -452,6 +477,7 @@ impl WorkbenchShell {
             agy_quota: self.store.agy_quota.clone(),
             agy_quota_refreshing: self.store.agy_quota_refreshing,
             agy_quota_error: self.store.agy_quota_error.clone(),
+            offload,
         }
     }
 
@@ -3678,6 +3704,8 @@ impl Render for WorkbenchShell {
                     has_blocking_overlay,
                     files: right_files,
                     library_search_input: &self.library_search_input,
+                    bili_panel: &self.bili_panel,
+                    bili_endpoint_input: &self.bili_endpoint_input,
                     copied_key: copied_feedback_key.as_deref(),
                     focus_rings,
                     shell: weak_shell.clone(),

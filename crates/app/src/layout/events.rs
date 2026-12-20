@@ -871,6 +871,17 @@ impl WorkbenchShell {
                     && self.store.active_thread_id.as_deref() == Some(thread_id.as_str())
                 {
                     self.request_thread_prompt_anchors(&thread_id);
+                    if self.core_handle.is_some()
+                        && self.store.active_remote_thread.is_none()
+                        && self.store.bili_config().enabled
+                        && !WorkbenchStore::is_optimistic_thread_id(&thread_id)
+                    {
+                        self.bili_panel.last_session_refresh =
+                            Some((thread_id.clone(), std::time::Instant::now()));
+                        self.dispatch_core_command(UiCommand::RefreshBiliSessionOffload {
+                            thread_id: thread_id.clone(),
+                        });
+                    }
                 }
                 true
             }
@@ -910,7 +921,24 @@ impl WorkbenchShell {
                 true
             }
             CoreEvent::BiliActionFeedback(feedback) => {
+                let show_user_toast = matches!(
+                    feedback.action,
+                    workbench_core::model::BiliActionKind::StartService
+                        | workbench_core::model::BiliActionKind::StopService
+                        | workbench_core::model::BiliActionKind::RestartService
+                        | workbench_core::model::BiliActionKind::TestEndpoint
+                        | workbench_core::model::BiliActionKind::InstallPiPlugin
+                );
+                let toast_tone = if feedback.ok {
+                    crate::theme::ToastTone::Success
+                } else {
+                    crate::theme::ToastTone::Error
+                };
+                let toast_msg = feedback.message.clone();
                 self.store.apply_bili_action_feedback(feedback);
+                if show_user_toast && !toast_msg.trim().is_empty() {
+                    self.show_toast(toast_tone, toast_msg, cx);
+                }
                 true
             }
             CoreEvent::TranscriptItemUpserted { thread_id, item } => {
