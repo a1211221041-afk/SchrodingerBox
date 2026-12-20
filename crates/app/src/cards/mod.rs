@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, Entity, FontWeight, Hsla, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, RenderOnce, SharedString, StatefulInteractiveElement,
-    Styled, WeakEntity, Window, div, prelude::FluentBuilder as _, pulsating_between, px, svg,
+    IntoElement, ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled,
+    WeakEntity, Window, div, prelude::FluentBuilder as _, pulsating_between, px, svg,
 };
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit_assets::IconName;
@@ -753,9 +753,6 @@ fn render_tool_call_rail_item(
     let toggle_thread = thread_id.to_string();
     let toggle_tool = record.id.clone();
     let toggle_shell = shell.clone();
-    let key_thread = thread_id.to_string();
-    let key_tool = record.id.clone();
-    let key_shell = shell.clone();
     let artifact_preview_path = extract_markdown_artifact_path(record);
 
     div()
@@ -787,14 +784,6 @@ fn render_tool_call_rail_item(
                     let _ = toggle_shell.update(cx, |this, cx| {
                         this.toggle_tool_call(toggle_thread.clone(), toggle_tool.clone(), cx);
                     });
-                })
-                .on_key_down(move |event: &KeyDownEvent, _window, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                        cx.stop_propagation();
-                        let _ = key_shell.update(cx, |this, cx| {
-                            this.toggle_tool_call(key_thread.clone(), key_tool.clone(), cx);
-                        });
-                    }
                 })
                 .flex()
                 .flex_row()
@@ -1192,7 +1181,6 @@ fn compact_rail_summary_row(
     shell: WeakEntity<WorkbenchShell>,
     thread: &str,
     on_toggle_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-    on_toggle_key: impl Fn(&KeyDownEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
     let (gutter_icon, gutter_color) = match severity {
         CardRailSeverity::Error => (IconName::CircleX, theme.signal_error),
@@ -1236,7 +1224,6 @@ fn compact_rail_summary_row(
         .hover(|s| s.bg(theme.hover))
         .active(|s| s.bg(theme.active))
         .on_click(on_toggle_click)
-        .on_key_down(on_toggle_key)
         .flex()
         .flex_row()
         .items_stretch()
@@ -1384,9 +1371,6 @@ pub fn render_tool_call_group_card(
     let toggle_thread = thread_id.to_string();
     let toggle_group = group_key.to_string();
     let toggle_shell = shell.clone();
-    let key_thread = thread_id.to_string();
-    let key_group = group_key.to_string();
-    let key_shell = shell.clone();
 
     if !expanded {
         let failure = records
@@ -1412,14 +1396,6 @@ pub fn render_tool_call_group_card(
                     this.toggle_tool_group(toggle_thread.clone(), toggle_group.clone(), cx)
                 });
             },
-            move |event: &KeyDownEvent, _, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    cx.stop_propagation();
-                    let _ = key_shell.update(cx, |this, cx| {
-                        this.toggle_tool_group(key_thread.clone(), key_group.clone(), cx)
-                    });
-                }
-            },
         );
     }
 
@@ -1427,9 +1403,6 @@ pub fn render_tool_call_group_card(
     let bottom_thread = thread_id.to_string();
     let bottom_group = group_key.to_string();
     let bottom_shell = shell.clone();
-    let bottom_key_thread = thread_id.to_string();
-    let bottom_key_group = group_key.to_string();
-    let bottom_key_shell = shell.clone();
     let total_count = records.len();
 
     let header_icon_color = match severity {
@@ -1478,14 +1451,6 @@ pub fn render_tool_call_group_card(
                     let _ = toggle_shell.update(cx, |this, cx| {
                         this.toggle_tool_group(toggle_thread.clone(), toggle_group.clone(), cx);
                     });
-                })
-                .on_key_down(move |event: &KeyDownEvent, _window, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                        cx.stop_propagation();
-                        let _ = key_shell.update(cx, |this, cx| {
-                            this.toggle_tool_group(key_thread.clone(), key_group.clone(), cx);
-                        });
-                    }
                 })
                 .flex()
                 .flex_row()
@@ -1588,18 +1553,6 @@ pub fn render_tool_call_group_card(
                         let _ = bottom_shell.update(cx, |this, cx| {
                             this.toggle_tool_group(bottom_thread.clone(), bottom_group.clone(), cx);
                         });
-                    })
-                    .on_key_down(move |event: &KeyDownEvent, _window, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            cx.stop_propagation();
-                            let _ = bottom_key_shell.update(cx, |this, cx| {
-                                this.toggle_tool_group(
-                                    bottom_key_thread.clone(),
-                                    bottom_key_group.clone(),
-                                    cx,
-                                );
-                            });
-                        }
                     })
                     .flex()
                     .flex_row()
@@ -1815,9 +1768,6 @@ pub fn render_turn_process_card(
     let toggle_thread = thread_id.to_owned();
     let toggle_turn = turn_key.to_owned();
     let toggle_shell = shell.clone();
-    let key_thread = thread_id.to_owned();
-    let key_turn = turn_key.to_owned();
-    let key_shell = shell.clone();
 
     let summary_text = if summary.breakdown.is_empty() {
         format!("已执行 {} 步", summary.total_steps)
@@ -1844,14 +1794,6 @@ pub fn render_turn_process_card(
                 let _ = toggle_shell.update(cx, |this, cx| {
                     this.toggle_turn_process(toggle_thread.clone(), toggle_turn.clone(), cx)
                 });
-            },
-            move |event: &KeyDownEvent, _, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    cx.stop_propagation();
-                    let _ = key_shell.update(cx, |this, cx| {
-                        this.toggle_turn_process(key_thread.clone(), key_turn.clone(), cx)
-                    });
-                }
             },
         );
     }
@@ -1888,14 +1830,6 @@ pub fn render_turn_process_card(
             let _ = toggle_shell.update(cx, |this, cx| {
                 this.toggle_turn_process(toggle_thread.clone(), toggle_turn.clone(), cx)
             });
-        })
-        .on_key_down(move |event: &KeyDownEvent, _, cx| {
-            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                cx.stop_propagation();
-                let _ = key_shell.update(cx, |this, cx| {
-                    this.toggle_turn_process(key_thread.clone(), key_turn.clone(), cx)
-                });
-            }
         })
         .flex()
         .flex_row()
@@ -1971,10 +1905,7 @@ pub fn render_turn_process_card(
 
     let bottom_thread = thread_id.to_string();
     let bottom_turn = turn_key.to_string();
-    let bottom_shell = shell.clone();
-    let bottom_key_thread = thread_id.to_string();
-    let bottom_key_turn = turn_key.to_string();
-    let bottom_key_shell = shell;
+    let bottom_shell = shell;
     let total_steps = summary.total_steps;
     let footer_icon = svg()
         .path(IconName::ChevronUp.path())
@@ -2032,18 +1963,6 @@ pub fn render_turn_process_card(
                     let _ = bottom_shell.update(cx, |this, cx| {
                         this.toggle_turn_process(bottom_thread.clone(), bottom_turn.clone(), cx);
                     });
-                })
-                .on_key_down(move |event: &KeyDownEvent, _window, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                        cx.stop_propagation();
-                        let _ = bottom_key_shell.update(cx, |this, cx| {
-                            this.toggle_turn_process(
-                                bottom_key_thread.clone(),
-                                bottom_key_turn.clone(),
-                                cx,
-                            );
-                        });
-                    }
                 })
                 .flex()
                 .flex_row()
@@ -3991,5 +3910,21 @@ mod tests {
                 window
             );
         }
+    }
+
+    #[test]
+    fn wo021_focusable_on_click_rows_do_not_duplicate_enter_space_key_down() {
+        // Built-in GPUI (`div.rs`) already synthesizes Enter/Space clicks for `focusable + on_click`.
+        // Registering a duplicate Enter/Space `.on_key_down` on those rows double-toggles (press + release).
+        let raw = include_str!("mod.rs");
+        let prod = raw
+            .split("#[cfg(test)]")
+            .next()
+            .expect("cards/mod.rs has production section");
+
+        assert!(
+            !prod.contains(".on_key_down("),
+            "cards/mod.rs must rely on GPUI native focusable().tab_stop(true).on_click(...) without duplicate .on_key_down(...)"
+        );
     }
 }
