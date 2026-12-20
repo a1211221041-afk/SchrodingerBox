@@ -897,6 +897,8 @@ pub struct WorkbenchShell {
     memory_reports_seen: u64,
     search_input: Entity<InputState>,
     pub(crate) library_search_input: Entity<InputState>,
+    pub(crate) bili_endpoint_input: Entity<InputState>,
+    pub(crate) bili_panel: crate::right_panel::context_offload::ContextOffloadPanelState,
     sidebar_filter_open: bool,
     sidebar_scroll_before_filter: Option<gpui::Point<gpui::Pixels>>,
     palette_input: Entity<InputState>,
@@ -1196,6 +1198,20 @@ impl WorkbenchShell {
             InputState::new(window, cx)
                 .placeholder("搜索本会话文件…")
                 .clean_on_escape()
+        });
+        let initial_bili_endpoint = match &store.bili_config().mode {
+            workbench_core::model::BiliRunMode::External { endpoint }
+                if !endpoint.trim().is_empty() =>
+            {
+                endpoint.clone()
+            }
+            _ => workbench_core::model::DEFAULT_BILI_EXTERNAL_ENDPOINT.to_string(),
+        };
+        let bili_endpoint_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx)
+                .placeholder(workbench_core::model::DEFAULT_BILI_EXTERNAL_ENDPOINT);
+            input.set_value(initial_bili_endpoint, window, cx);
+            input
         });
         let palette_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1843,6 +1859,8 @@ impl WorkbenchShell {
             memory_reports_seen: 0,
             search_input,
             library_search_input,
+            bili_endpoint_input,
+            bili_panel: crate::right_panel::context_offload::ContextOffloadPanelState::default(),
             sidebar_filter_open: false,
             sidebar_scroll_before_filter: None,
             palette_input,
@@ -2125,6 +2143,7 @@ impl WorkbenchShell {
             || self.import_sessions_input.read(cx).is_composing()
             || self.search_input.read(cx).is_composing()
             || self.library_search_input.read(cx).is_composing()
+            || self.bili_endpoint_input.read(cx).is_composing()
             || self.workspace_path_input.read(cx).is_composing()
             || self.rename_thread_input.read(cx).is_composing()
             || self.pairing_code_input.read(cx).is_composing()
@@ -2789,6 +2808,321 @@ impl WorkbenchShell {
             self.collapsed_diff_files.insert(full_key);
         }
         cx.notify();
+    }
+
+    // =========================================================================
+    // WO-023: `billion-context` (`bili`) right-panel & bottom-strip actions
+    // =========================================================================
+
+    /// Triggered by clicking the session-bottom minimal `卸载 …` hint:
+    /// expands the right inspector panel and jumps directly to `InspectorPage::Context`
+    /// (`上下文` Tab); if already visible on `InspectorPage::Context`, collapses it cleanly.
+    pub fn toggle_or_open_bili_context_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer_menu = None;
+        let vw = f32::from(window.viewport_size().width);
+        let right_visible = self.layout.metrics(vw, 900.0).right_panel_visible;
+        if right_visible && self.inspector_page == InspectorPage::Context {
+            self.toggle_right_panel(window, cx);
+        } else {
+            self.open_inspector(InspectorPage::Context, true, Some(window), cx);
+        }
+    }
+
+    /// Event-driven on-demand refresh of `bili` health & active local thread session stats
+    /// (zero idle timer polling; throttled to >10s staleness unless `force == true`).
+    pub fn maybe_refresh_bili_on_demand(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.core_handle.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let stale = Duration::from_secs(10);
+        let should_refresh_status = force
+            || self
+                .bili_panel
+                .last_status_refresh
+                .is_none_or(|t| now.saturating_duration_since(t) >= stale);
+        if should_refresh_status {
+            self.bili_panel.last_status_refresh = Some(now);
+            self.dispatch_core_command(UiCommand::RefreshBiliStatus);
+        }
+        let is_remote = self.store.active_remote_thread.is_some();
+        if !is_remote
+            && self.store.bili_config().enabled
+            && let Some(tid) = self.store.active_thread_id.clone()
+            && !WorkbenchStore::is_optimistic_thread_id(&tid)
+        {
+            let should_refresh_session = force
+                || self.bili_panel.last_session_refresh.as_ref().is_none_or(
+                    |(last_tid, t)| {
+                        last_tid != &tid || now.saturating_duration_since(*t) >= stale
+                    },
+                );
+            if should_refresh_session {
+                self.bili_panel.last_session_refresh = Some((tid.clone(), now));
+                self.dispatch_core_command(UiCommand::RefreshBiliSessionOffload { thread_id: tid });
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn refresh_bili_all(&mut self, cx: &mut Context<Self>) {
+        self.maybe_refresh_bili_on_demand(true, cx);
+    }
+
+    pub fn open_bili_dashboard(&mut self, url: String, cx: &mut Context<Self>) {
+        let trimmed = url.trim();
+        let is_loopback_dashboard = trimmed.starts_with("http://127.0.0.1:")
+            || trimmed.starts_with("http://localhost:")
+            || trimmed.starts_with("http://[::1]:");
+        if is_loopback_dashboard {
+            cx.open_url(trimmed);
+        } else {
+            self.show_toast(
+                crate::theme::ToastTone::Error,
+                "安全策略拒绝打开非本机回环 bili 面板地址",
+                cx,
+            );
+        }
+    }
+
+    pub fn toggle_bili_config_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.bili_panel.config_expanded = !self.bili_panel.config_expanded;
+        if self.bili_panel.config_expanded {
+            let endpoint_val = match &self.store.bili_config().mode {
+                workbench_core::model::BiliRunMode::External { endpoint }
+                    if !endpoint.trim().is_empty() =>
+                {
+                    endpoint.clone()
+                }
+                _ => workbench_core::model::DEFAULT_BILI_EXTERNAL_ENDPOINT.to_string(),
+            };
+            self.bili_endpoint_input
+                .update(cx, |input, cx| input.set_value(endpoint_val, window, cx));
+            self.bili_panel.endpoint_error = None;
+            self.maybe_refresh_bili_on_demand(false, cx);
+        } else {
+            self.bili_panel.cancel_risk_confirm();
+        }
+        cx.notify();
+    }
+
+    fn apply_and_persist_bili_config(
+        &mut self,
+        config: workbench_core::model::BiliConfig,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = config.normalized();
+        if cx.has_global::<crate::theme::UiPreferencesState>() {
+            let _ = crate::theme::set_bili_config_preference(normalized.clone(), cx);
+        }
+        self.store.apply_bili_config(normalized.clone());
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::SetBiliConfig { config: normalized });
+        }
+        cx.notify();
+    }
+
+    pub fn set_bili_enabled_action(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let mut next = self.store.bili_config().clone();
+        if next.enabled == enabled {
+            return;
+        }
+        next.enabled = enabled;
+        let is_managed = matches!(next.mode, workbench_core::model::BiliRunMode::Managed);
+        self.apply_and_persist_bili_config(next, cx);
+        if self.core_handle.is_some() {
+            if enabled && is_managed {
+                self.dispatch_core_command(UiCommand::StartBiliService);
+            } else if !enabled && is_managed {
+                self.dispatch_core_command(UiCommand::StopBiliService);
+            } else if enabled {
+                self.dispatch_core_command(UiCommand::RefreshBiliStatus);
+            }
+        }
+    }
+
+    pub fn select_bili_run_mode(
+        &mut self,
+        managed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut next = self.store.bili_config().clone();
+        self.bili_panel.endpoint_error = None;
+        if managed {
+            if matches!(next.mode, workbench_core::model::BiliRunMode::Managed) {
+                return;
+            }
+            next.mode = workbench_core::model::BiliRunMode::Managed;
+        } else {
+            if matches!(next.mode, workbench_core::model::BiliRunMode::External { .. }) {
+                return;
+            }
+            let raw = self.bili_endpoint_input.read(cx).value().trim().to_string();
+            let endpoint = workbench_core::model::normalize_bili_endpoint(&raw).unwrap_or_else(
+                || workbench_core::model::DEFAULT_BILI_EXTERNAL_ENDPOINT.to_string(),
+            );
+            self.bili_endpoint_input.update(cx, |input, cx| {
+                input.set_value(endpoint.clone(), window, cx);
+            });
+            next.mode = workbench_core::model::BiliRunMode::External { endpoint };
+        }
+        self.apply_and_persist_bili_config(next, cx);
+    }
+
+    pub fn save_bili_external_endpoint(&mut self, cx: &mut Context<Self>) {
+        let raw = self.bili_endpoint_input.read(cx).value().trim().to_string();
+        match workbench_core::model::validate_bili_endpoint(&raw) {
+            Ok(normalized) => {
+                self.bili_panel.endpoint_error = None;
+                let mut next = self.store.bili_config().clone();
+                next.mode = workbench_core::model::BiliRunMode::External {
+                    endpoint: normalized,
+                };
+                self.apply_and_persist_bili_config(next, cx);
+                self.show_toast(crate::theme::ToastTone::Success, "已保存 bili 外部服务地址", cx);
+            }
+            Err(err) => {
+                self.bili_panel.endpoint_error = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn test_bili_external_endpoint(&mut self, cx: &mut Context<Self>) {
+        let raw = self.bili_endpoint_input.read(cx).value().trim().to_string();
+        match workbench_core::model::validate_bili_endpoint(&raw) {
+            Ok(normalized) => {
+                self.bili_panel.endpoint_error = None;
+                if self.core_handle.is_some() {
+                    self.dispatch_core_command(UiCommand::TestBiliEndpoint {
+                        endpoint: normalized,
+                    });
+                } else {
+                    self.show_toast(
+                        crate::theme::ToastTone::Info,
+                        "当前回放模式未连接真实 bili 服务",
+                        cx,
+                    );
+                }
+                cx.notify();
+            }
+            Err(err) => {
+                self.bili_panel.endpoint_error = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn start_bili_service(&mut self, cx: &mut Context<Self>) {
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::StartBiliService);
+            cx.notify();
+        }
+    }
+
+    pub fn stop_bili_service(&mut self, cx: &mut Context<Self>) {
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::StopBiliService);
+            cx.notify();
+        }
+    }
+
+    pub fn restart_bili_service(&mut self, cx: &mut Context<Self>) {
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::RestartBiliService);
+            cx.notify();
+        }
+    }
+
+    pub fn install_bili_pi_plugin(&mut self, cx: &mut Context<Self>) {
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::InstallBiliPiPlugin);
+            cx.notify();
+        }
+    }
+
+    /// Requests enabling or disabling `bili` offloading for a single harness.
+    ///
+    /// For high-risk harnesses (`agy` unofficial hook and `Codex` local MITM), enabling NEVER
+    /// takes effect immediately: it opens the inline 2-step confirmation card with a mandatory
+    /// 5-second cooldown timer and writes zero preferences until confirmed.
+    pub fn request_bili_harness_toggle(
+        &mut self,
+        harness: HarnessKind,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let currently_enabled = self.store.bili_config().is_harness_enabled(harness);
+        if enabled
+            && !currently_enabled
+            && workbench_core::model::BiliHarnessStrategy::for_harness(harness)
+                .requires_risk_confirmation()
+        {
+            if self.bili_panel.begin_risk_confirm(harness, Instant::now()) {
+                // Bounded 250ms UI tick ONLY during the 5s cooldown; terminates automatically.
+                let tick_task = cx.spawn(async move |weak, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(250))
+                            .await;
+                        let keep_ticking = weak
+                            .update(cx, |this, cx| {
+                                cx.notify();
+                                this.bili_panel
+                                    .risk_confirm
+                                    .as_ref()
+                                    .is_some_and(|r| !r.can_confirm(Instant::now()))
+                            })
+                            .unwrap_or(false);
+                        if !keep_ticking {
+                            break;
+                        }
+                    }
+                });
+                self.bili_panel.cooldown_tick_task = Some(tick_task);
+            }
+            cx.notify();
+            return;
+        }
+        if !enabled
+            && self
+                .bili_panel
+                .risk_confirm
+                .as_ref()
+                .is_some_and(|r| r.harness == harness)
+        {
+            self.bili_panel.cancel_risk_confirm();
+        }
+        if currently_enabled == enabled {
+            cx.notify();
+            return;
+        }
+        let mut next = self.store.bili_config().clone();
+        next.set_harness_enabled(harness, enabled);
+        self.apply_and_persist_bili_config(next, cx);
+    }
+
+    pub fn cancel_bili_risk_confirm(&mut self, cx: &mut Context<Self>) {
+        self.bili_panel.cancel_risk_confirm();
+        cx.notify();
+    }
+
+    /// Confirms enabling `agy` or `Codex` ONLY after the mandatory 5-second cooldown expires.
+    pub fn confirm_bili_risk_harness(&mut self, harness: HarnessKind, cx: &mut Context<Self>) {
+        if !self
+            .bili_panel
+            .try_accept_risk_confirm(harness, Instant::now())
+        {
+            return;
+        }
+        let mut next = self.store.bili_config().clone();
+        next.set_harness_enabled(harness, true);
+        self.apply_and_persist_bili_config(next, cx);
     }
 }
 

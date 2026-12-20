@@ -6,7 +6,9 @@ pub mod mention;
 pub mod slash;
 pub mod usage_bar;
 
-pub use usage_bar::{COMPOSER_USAGE_BAR_HEIGHT, ComposerUsageMetricsState, UsagePopoverKind};
+pub use usage_bar::{
+    COMPOSER_USAGE_BAR_HEIGHT, ComposerUsageMetricsState, ContextOffloadView, UsagePopoverKind,
+};
 
 /// Fixed vertical chrome height (DIP) of the composer toolbar + padding + session-bottom usage bar.
 pub const COMPOSER_FIXED_CHROME_HEIGHT: f32 = 64.0 + COMPOSER_USAGE_BAR_HEIGHT;

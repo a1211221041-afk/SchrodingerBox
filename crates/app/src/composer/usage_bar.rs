@@ -17,9 +17,9 @@ use gpui::{
 };
 use gpui_component::tooltip::Tooltip;
 use workbench_core::model::{
-    AgyQuotaSnapshot, HarnessKind, QuotaBucket, SessionUsageSnapshot, TurnMetrics,
-    format_compact_tokens, format_cost_micros, format_duration_ms, format_permille_percent,
-    format_speed_x10,
+    AgyQuotaSnapshot, BiliHarnessStrategy, BiliRouteState, BiliServiceStatus, BiliSessionOffload,
+    HarnessKind, QuotaBucket, SessionUsageSnapshot, TurnMetrics, format_compact_tokens,
+    format_cost_micros, format_duration_ms, format_permille_percent, format_speed_x10,
 };
 
 use crate::composer::ComposerPopupMenu;
@@ -35,6 +35,37 @@ pub enum UsagePopoverKind {
     Context,
 }
 
+/// Per-render `billion-context` (`bili`) projection consumed by the session-bottom light hint
+/// (`WO-023`). Uses integer permille ratios exclusively so `ComposerUsageMetricsState` remains `Eq`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextOffloadView {
+    pub enabled: bool,
+    pub service: BiliServiceStatus,
+    pub strategy: BiliHarnessStrategy,
+    pub harness_enabled: bool,
+    pub needs_engine_restart: bool,
+    pub session: Option<BiliSessionOffload>,
+    pub dashboard_url: Option<String>,
+    pub refreshing: bool,
+    pub last_error: Option<String>,
+}
+
+/// Complete 11-state priority state machine for session-bottom `bili` context offloading (`WO-023`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextOffloadPhase {
+    Off,
+    HarnessOff,
+    NotApplicable,
+    Starting,
+    ServiceDown,
+    Degraded,
+    RestartRequired,
+    NotRouted,
+    ToolsOnly,
+    AwaitingFirstTurn,
+    Active { saved_permille: i32 },
+}
+
 /// Per-render snapshot synchronized via `cx.set_global` from `WorkbenchShell::render` for the
 /// session-bottom metrics strip and its detail popovers.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -47,6 +78,7 @@ pub struct ComposerUsageMetricsState {
     pub agy_quota: Option<AgyQuotaSnapshot>,
     pub agy_quota_refreshing: bool,
     pub agy_quota_error: Option<String>,
+    pub offload: Option<ContextOffloadView>,
 }
 
 impl ComposerUsageMetricsState {
@@ -61,6 +93,7 @@ impl gpui::Global for ComposerUsageMetricsState {}
 /// Visual tone for one compact metric segment on the bottom strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsageMetricTone {
+    Faint,
     Muted,
     Caution,
     Danger,
@@ -75,13 +108,16 @@ pub struct UsageStripItem {
 }
 
 /// Pure, GPUI-free projection of the 5 session-bottom telemetry indicators split into the
-/// independent quota trigger segment (`agy` local only) and context/session metrics segment.
+/// independent quota trigger segment (`agy` local only), context/session metrics segment, and
+/// minimal `bili` context-offload light hint (`WO-023`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageStripSummary {
     pub quota_item: Option<UsageStripItem>,
     pub quota_tooltip_text: Option<String>,
     pub context_items: Vec<UsageStripItem>,
     pub context_tooltip_text: String,
+    pub offload_item: Option<UsageStripItem>,
+    pub offload_tooltip_text: Option<String>,
     pub items: Vec<UsageStripItem>,
     pub compact_text: String,
     pub tooltip_text: String,
@@ -207,6 +243,117 @@ fn context_tone(permille: Option<u16>) -> UsageMetricTone {
         Some(p) if p >= 750 => UsageMetricTone::Caution,
         _ => UsageMetricTone::Muted,
     }
+}
+
+/// Resolves the active session's `bili` context-offload phase using strict priority order
+/// covering all 11 states (`WO-023`):
+/// `NotApplicable` (remote) -> `Off` -> `NotApplicable` (route) -> `HarnessOff` -> `Starting` ->
+/// `ServiceDown` -> `Degraded` -> `RestartRequired` -> `NotRouted` -> `ToolsOnly` ->
+/// `Active` / `AwaitingFirstTurn`.
+pub fn resolve_offload_phase(state: &ComposerUsageMetricsState) -> ContextOffloadPhase {
+    if state.is_remote {
+        return ContextOffloadPhase::NotApplicable;
+    }
+    let Some(offload) = state.offload.as_ref().filter(|v| v.enabled) else {
+        return ContextOffloadPhase::Off;
+    };
+    let route = offload.session.as_ref().and_then(|s| s.route);
+    if route == Some(BiliRouteState::RemoteUnsupported) {
+        return ContextOffloadPhase::NotApplicable;
+    }
+    if !offload.harness_enabled {
+        return ContextOffloadPhase::HarnessOff;
+    }
+    match offload.service {
+        BiliServiceStatus::Starting => return ContextOffloadPhase::Starting,
+        BiliServiceStatus::Stopped | BiliServiceStatus::Unreachable(_) => {
+            return ContextOffloadPhase::ServiceDown;
+        }
+        BiliServiceStatus::Degraded(_) => return ContextOffloadPhase::Degraded,
+        BiliServiceStatus::Running { .. } => {}
+    }
+    if offload.needs_engine_restart {
+        return ContextOffloadPhase::RestartRequired;
+    }
+    match route {
+        Some(BiliRouteState::NotRouted) => ContextOffloadPhase::NotRouted,
+        Some(BiliRouteState::ToolsOnly) => ContextOffloadPhase::ToolsOnly,
+        Some(BiliRouteState::Routed) => {
+            let saved = offload
+                .session
+                .as_ref()
+                .and_then(|s| s.stats.as_ref())
+                .and_then(|st| st.saved_permille_signed());
+            match saved {
+                Some(saved_permille) => ContextOffloadPhase::Active { saved_permille },
+                None => ContextOffloadPhase::AwaitingFirstTurn,
+            }
+        }
+        Some(BiliRouteState::RemoteUnsupported) => ContextOffloadPhase::NotApplicable,
+        None => ContextOffloadPhase::AwaitingFirstTurn,
+    }
+}
+
+/// Formats signed permille savings for the compact session-bottom hint (e.g. `−62%`, `+5%`, `0%`).
+/// Positive `saved_permille` indicates net token reduction (`−`); negative indicates expansion (`+`).
+pub fn format_signed_savings_compact(saved_permille: i32) -> String {
+    if saved_permille == 0 {
+        return "0%".to_string();
+    }
+    let sign = if saved_permille > 0 { "−" } else { "+" };
+    let abs = saved_permille.unsigned_abs();
+    let rounded_pct = (abs + 5) / 10;
+    if rounded_pct == 0 {
+        format!("{sign}0.{abs}%")
+    } else {
+        format!("{sign}{rounded_pct}%")
+    }
+}
+
+/// Formats signed permille savings with 0.1% precision for the right-panel overview
+/// (e.g. `−62.1%`, `−62%`, `+5.3%`, `0%`).
+pub fn format_signed_savings_detail(saved_permille: i32) -> String {
+    if saved_permille == 0 {
+        return "0%".to_string();
+    }
+    let sign = if saved_permille > 0 { "−" } else { "+" };
+    let abs = saved_permille.unsigned_abs();
+    if abs.is_multiple_of(10) {
+        format!("{sign}{}%", abs / 10)
+    } else {
+        format!("{sign}{}.{}%", abs / 10, abs % 10)
+    }
+}
+
+/// Projects the minimal session-bottom offload light hint (`None` for remote `NotApplicable` sessions).
+/// Never uses `UsageMetricTone::Danger` and never fabricates `0%` for unmeasured sessions.
+pub fn offload_strip_item(state: &ComposerUsageMetricsState) -> Option<UsageStripItem> {
+    let (text, tone) = match resolve_offload_phase(state) {
+        ContextOffloadPhase::NotApplicable => return None,
+        ContextOffloadPhase::Off | ContextOffloadPhase::HarnessOff => {
+            ("卸载 未开".to_string(), UsageMetricTone::Faint)
+        }
+        ContextOffloadPhase::Starting => ("卸载 启动中…".to_string(), UsageMetricTone::Muted),
+        ContextOffloadPhase::ServiceDown => ("卸载 离线".to_string(), UsageMetricTone::Caution),
+        ContextOffloadPhase::Degraded => ("卸载 降级".to_string(), UsageMetricTone::Caution),
+        ContextOffloadPhase::RestartRequired => {
+            ("卸载 待重启".to_string(), UsageMetricTone::Caution)
+        }
+        ContextOffloadPhase::NotRouted => ("卸载 未接管".to_string(), UsageMetricTone::Caution),
+        ContextOffloadPhase::ToolsOnly => ("卸载 仅工具".to_string(), UsageMetricTone::Muted),
+        ContextOffloadPhase::AwaitingFirstTurn => {
+            ("卸载 待首轮".to_string(), UsageMetricTone::Muted)
+        }
+        ContextOffloadPhase::Active { saved_permille } => (
+            format!("卸载 {}", format_signed_savings_compact(saved_permille)),
+            UsageMetricTone::Muted,
+        ),
+    };
+    Some(UsageStripItem {
+        id: "usage-strip-offload",
+        text,
+        tone,
+    })
 }
 
 /// Builds the truthful compact summary items for the session-bottom status bar, separated into
@@ -353,11 +500,18 @@ pub fn build_usage_strip_summary(state: &ComposerUsageMetricsState) -> UsageStri
         .join(" · ");
     let tooltip_text = format!("{compact_text}（点击展开额度与明细）");
 
+    let offload_item = offload_strip_item(state);
+    let offload_tooltip_text = offload_item
+        .as_ref()
+        .map(|item| format!("{}（点击打开右侧栏上下文卸载）", item.text));
+
     UsageStripSummary {
         quota_item,
         quota_tooltip_text,
         context_items,
         context_tooltip_text,
+        offload_item,
+        offload_tooltip_text,
         items,
         compact_text,
         tooltip_text,
@@ -366,6 +520,7 @@ pub fn build_usage_strip_summary(state: &ComposerUsageMetricsState) -> UsageStri
 
 fn tone_color(theme: &GpuiTheme, tone: UsageMetricTone) -> gpui::Hsla {
     match tone {
+        UsageMetricTone::Faint => theme.text_faint,
         UsageMetricTone::Muted => theme.text_muted,
         UsageMetricTone::Caution => theme.signal_pending_ink,
         UsageMetricTone::Danger => theme.signal_error_ink,
@@ -374,6 +529,7 @@ fn tone_color(theme: &GpuiTheme, tone: UsageMetricTone) -> gpui::Hsla {
 
 fn bar_fill_color(theme: &GpuiTheme, tone: UsageMetricTone) -> gpui::Hsla {
     match tone {
+        UsageMetricTone::Faint => theme.line_strong,
         UsageMetricTone::Muted => theme.brand,
         UsageMetricTone::Caution => theme.signal_pending,
         UsageMetricTone::Danger => theme.signal_error,
@@ -402,10 +558,13 @@ pub fn render_usage_metrics_bar(
     let quota_open = open_popover == Some(UsagePopoverKind::Quota);
     let context_open = open_popover == Some(UsagePopoverKind::Context);
     let show_chevron = host_width >= 380.0;
+    let show_offload_hint = host_width >= 480.0;
     let quota_item = summary.quota_item;
     let quota_tooltip = summary.quota_tooltip_text;
     let has_quota_trigger = quota_item.is_some();
     let context_tooltip = summary.context_tooltip_text;
+    let offload_item = show_offload_hint.then_some(summary.offload_item).flatten();
+    let offload_tooltip = summary.offload_tooltip_text;
 
     div()
         .id("composer-usage-metrics-bar")
@@ -552,6 +711,42 @@ pub fn render_usage_metrics_bar(
                         }),
                 ),
         )
+        .when_some(offload_item, |bar, item| {
+            let tip = offload_tooltip
+                .clone()
+                .unwrap_or_else(|| format!("{}（点击打开右侧栏上下文卸载）", item.text));
+            bar.child(
+                div()
+                    .id("btn-composer-usage-offload-toggle")
+                    .flex_shrink_0()
+                    .px(px(7.))
+                    .py(px(3.))
+                    .rounded(theme.r_control)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .active(|s| s.bg(theme.active))
+                    .flex()
+                    .items_center()
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .capture_any_mouse_down(cx.listener(
+                        |this, event: &MouseDownEvent, window, cx| {
+                            if event.button == MouseButton::Left && !window.has_active_prompt() {
+                                this.toggle_or_open_bili_context_panel(window, cx);
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .child(
+                        div()
+                            .id(SharedString::from(item.id))
+                            .flex_shrink_0()
+                            .text_size(theme.fonts.meta())
+                            .text_color(tone_color(theme, item.tone))
+                            .whitespace_nowrap()
+                            .child(item.text),
+                    ),
+            )
+        })
 }
 
 fn detail_section_heading(theme: &GpuiTheme, title: &'static str) -> impl IntoElement {
@@ -1227,6 +1422,7 @@ mod tests {
             }),
             agy_quota_refreshing: false,
             agy_quota_error: None,
+            offload: None,
         };
 
         let summary = build_usage_strip_summary(&state);
@@ -1432,6 +1628,364 @@ mod tests {
         assert!(
             bar_pos < popover_pos,
             "usage metrics bar must mount before popover so trigger capture runs before on_mouse_down_out"
+        );
+    }
+
+    #[test]
+    fn wo_023_resolve_offload_phase_covers_all_11_states_and_strict_priority() {
+        use workbench_core::model::BiliOffloadStats;
+
+        let make_view = |enabled: bool,
+                         harness_enabled: bool,
+                         service: BiliServiceStatus,
+                         needs_restart: bool,
+                         route: Option<BiliRouteState>,
+                         stats: Option<BiliOffloadStats>| {
+            ContextOffloadView {
+                enabled,
+                service,
+                strategy: BiliHarnessStrategy::PiPlugin,
+                harness_enabled,
+                needs_engine_restart: needs_restart,
+                session: if route.is_some() || stats.is_some() {
+                    Some(BiliSessionOffload {
+                        route,
+                        stats,
+                        sampled_at: Some("14:52:30".into()),
+                        phase: None,
+                        native_session_id: None,
+                        source_endpoint: None,
+                    })
+                } else {
+                    None
+                },
+                dashboard_url: Some("http://127.0.0.1:18787/__bili/".into()),
+                refreshing: false,
+                last_error: None,
+            }
+        };
+
+        let running = BiliServiceStatus::Running {
+            port: 18787,
+            version: "0.4.2".into(),
+        };
+
+        // 1. Off: offload == None or enabled == false (local)
+        let off_none = ComposerUsageMetricsState::default();
+        assert_eq!(resolve_offload_phase(&off_none), ContextOffloadPhase::Off);
+        let strip_off = offload_strip_item(&off_none).expect("local Off shows subtle hint");
+        assert_eq!(strip_off.text, "卸载 未开");
+        assert_eq!(strip_off.tone, UsageMetricTone::Faint);
+        // Existing context_items / compact_text stay completely untouched.
+        let base_summary = build_usage_strip_summary(&off_none);
+        assert_eq!(base_summary.context_items.len(), 4);
+        assert_eq!(
+            base_summary.compact_text,
+            "上下文 — · 性能 — · 缓存 — · 费用 —"
+        );
+
+        let off_flag = ComposerUsageMetricsState {
+            offload: Some(make_view(
+                false,
+                true,
+                running.clone(),
+                true,
+                Some(BiliRouteState::Routed),
+                None,
+            )),
+            ..Default::default()
+        };
+        assert_eq!(resolve_offload_phase(&off_flag), ContextOffloadPhase::Off);
+
+        // 2. NotApplicable: remote session (even when offload == None or active) AND RemoteUnsupported route
+        let remote_off = ComposerUsageMetricsState {
+            is_remote: true,
+            offload: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_offload_phase(&remote_off),
+            ContextOffloadPhase::NotApplicable
+        );
+        assert!(offload_strip_item(&remote_off).is_none());
+
+        let remote_on = ComposerUsageMetricsState {
+            is_remote: true,
+            offload: Some(make_view(
+                true,
+                true,
+                running.clone(),
+                false,
+                Some(BiliRouteState::Routed),
+                Some(BiliOffloadStats {
+                    tokens_before: Some(400_000),
+                    tokens_after: Some(150_000),
+                    ..Default::default()
+                }),
+            )),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_offload_phase(&remote_on),
+            ContextOffloadPhase::NotApplicable
+        );
+        assert!(offload_strip_item(&remote_on).is_none());
+
+        let route_remote_unsupported = ComposerUsageMetricsState {
+            offload: Some(make_view(
+                true,
+                false,
+                BiliServiceStatus::Starting,
+                true,
+                Some(BiliRouteState::RemoteUnsupported),
+                None,
+            )),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_offload_phase(&route_remote_unsupported),
+            ContextOffloadPhase::NotApplicable
+        );
+        assert!(offload_strip_item(&route_remote_unsupported).is_none());
+
+        // 3. HarnessOff beats Starting/ServiceDown/RestartRequired
+        let harness_off = ComposerUsageMetricsState {
+            offload: Some(make_view(
+                true,
+                false,
+                BiliServiceStatus::Starting,
+                true,
+                Some(BiliRouteState::NotRouted),
+                None,
+            )),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_offload_phase(&harness_off),
+            ContextOffloadPhase::HarnessOff
+        );
+        assert_eq!(
+            offload_strip_item(&harness_off).map(|i| (i.text, i.tone)),
+            Some(("卸载 未开".to_string(), UsageMetricTone::Faint))
+        );
+
+        // 4. Starting beats RestartRequired/NotRouted
+        let starting = ComposerUsageMetricsState {
+            offload: Some(make_view(
+                true,
+                true,
+                BiliServiceStatus::Starting,
+                true,
+                Some(BiliRouteState::NotRouted),
+                None,
+            )),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_offload_phase(&starting),
+            ContextOffloadPhase::Starting
+        );
+        assert_eq!(
+            offload_strip_item(&starting).map(|i| (i.text, i.tone)),
+            Some(("卸载 启动中…".to_string(), UsageMetricTone::Muted))
+        );
+
+        // 5. ServiceDown (Stopped & Unreachable) beats RestartRequired
+        for down in [
+            BiliServiceStatus::Stopped,
+            BiliServiceStatus::Unreachable("connection refused".into()),
+        ] {
+            let st = ComposerUsageMetricsState {
+                offload: Some(make_view(
+                    true,
+                    true,
+                    down,
+                    true,
+                    Some(BiliRouteState::NotRouted),
+                    None,
+                )),
+                ..Default::default()
+            };
+            assert_eq!(resolve_offload_phase(&st), ContextOffloadPhase::ServiceDown);
+            assert_eq!(
+                offload_strip_item(&st).map(|i| (i.text, i.tone)),
+                Some(("卸载 离线".to_string(), UsageMetricTone::Caution))
+            );
+        }
+
+        // 6. Degraded beats RestartRequired
+        let degraded = ComposerUsageMetricsState {
+            offload: Some(make_view(
+                true,
+                true,
+                BiliServiceStatus::Degraded("storage slow".into()),
+                true,
+                Some(BiliRouteState::Routed),
+                None,
+            )),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_offload_phase(&degraded),
+            ContextOffloadPhase::Degraded
+        );
+        assert_eq!(
+            offload_strip_item(&degraded).map(|i| (i.text, i.tone)),
+            Some(("卸载 降级".to_string(), UsageMetricTone::Caution))
+        );
+
+        // 7. RestartRequired beats NotRouted/ToolsOnly/Active
+        let restart = ComposerUsageMetricsState {
+            offload: Some(make_view(
+                true,
+                true,
+                running.clone(),
+                true,
+                Some(BiliRouteState::NotRouted),
+                None,
+            )),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_offload_phase(&restart),
+            ContextOffloadPhase::RestartRequired
+        );
+        assert_eq!(
+            offload_strip_item(&restart).map(|i| (i.text, i.tone)),
+            Some(("卸载 待重启".to_string(), UsageMetricTone::Caution))
+        );
+
+        // 8. NotRouted
+        let not_routed = ComposerUsageMetricsState {
+            offload: Some(make_view(
+                true,
+                true,
+                running.clone(),
+                false,
+                Some(BiliRouteState::NotRouted),
+                None,
+            )),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_offload_phase(&not_routed),
+            ContextOffloadPhase::NotRouted
+        );
+        assert_eq!(
+            offload_strip_item(&not_routed).map(|i| (i.text, i.tone)),
+            Some(("卸载 未接管".to_string(), UsageMetricTone::Caution))
+        );
+
+        // 9. ToolsOnly
+        let tools_only = ComposerUsageMetricsState {
+            offload: Some(make_view(
+                true,
+                true,
+                running.clone(),
+                false,
+                Some(BiliRouteState::ToolsOnly),
+                None,
+            )),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_offload_phase(&tools_only),
+            ContextOffloadPhase::ToolsOnly
+        );
+        assert_eq!(
+            offload_strip_item(&tools_only).map(|i| (i.text, i.tone)),
+            Some(("卸载 仅工具".to_string(), UsageMetricTone::Muted))
+        );
+
+        // 10. AwaitingFirstTurn: route == None OR Routed with partial/zero-before stats (NEVER 0%)
+        let awaiting_none = ComposerUsageMetricsState {
+            offload: Some(make_view(true, true, running.clone(), false, None, None)),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_offload_phase(&awaiting_none),
+            ContextOffloadPhase::AwaitingFirstTurn
+        );
+        assert_eq!(
+            offload_strip_item(&awaiting_none).map(|i| (i.text, i.tone)),
+            Some(("卸载 待首轮".to_string(), UsageMetricTone::Muted))
+        );
+
+        let awaiting_partial = ComposerUsageMetricsState {
+            offload: Some(make_view(
+                true,
+                true,
+                running.clone(),
+                false,
+                Some(BiliRouteState::Routed),
+                Some(BiliOffloadStats {
+                    tokens_before: Some(412_000),
+                    tokens_after: None,
+                    ..Default::default()
+                }),
+            )),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_offload_phase(&awaiting_partial),
+            ContextOffloadPhase::AwaitingFirstTurn
+        );
+        let partial_item = offload_strip_item(&awaiting_partial).unwrap();
+        assert_eq!(partial_item.text, "卸载 待首轮");
+        assert!(!partial_item.text.contains("0%"));
+
+        // 11. Active: net reduction (−62%) and net expansion (+5%, never clamped to 0)
+        let active_reduced = ComposerUsageMetricsState {
+            offload: Some(make_view(
+                true,
+                true,
+                running.clone(),
+                false,
+                Some(BiliRouteState::Routed),
+                Some(BiliOffloadStats {
+                    tokens_before: Some(412_000),
+                    tokens_after: Some(156_000),
+                    folded_ranges: Some(7),
+                    prefix_cache_hit_permille: Some(974),
+                }),
+            )),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_offload_phase(&active_reduced),
+            ContextOffloadPhase::Active {
+                saved_permille: 621
+            }
+        );
+        assert_eq!(
+            offload_strip_item(&active_reduced).map(|i| (i.text, i.tone)),
+            Some(("卸载 −62%".to_string(), UsageMetricTone::Muted))
+        );
+
+        let active_expanded = ComposerUsageMetricsState {
+            offload: Some(make_view(
+                true,
+                true,
+                running,
+                false,
+                Some(BiliRouteState::Routed),
+                Some(BiliOffloadStats {
+                    tokens_before: Some(100_000),
+                    tokens_after: Some(105_000),
+                    ..Default::default()
+                }),
+            )),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_offload_phase(&active_expanded),
+            ContextOffloadPhase::Active {
+                saved_permille: -50
+            }
+        );
+        assert_eq!(
+            offload_strip_item(&active_expanded).map(|i| (i.text, i.tone)),
+            Some(("卸载 +5%".to_string(), UsageMetricTone::Muted))
         );
     }
 }
