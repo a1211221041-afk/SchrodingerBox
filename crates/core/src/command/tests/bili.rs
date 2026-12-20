@@ -622,3 +622,413 @@ fn three_harness_launch_factories_isolate_bili_env_per_child_process() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn p1_external_to_managed_switch_resets_running_state_and_flags_drift() {
+    let root = std::env::temp_dir().join(format!(
+        "wb-bili-mode-switch-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let ca_dir = root.join("ca");
+    std::fs::create_dir_all(&ca_dir).unwrap();
+    let combined_ca = ca_dir.join("combined-ca.pem");
+    std::fs::write(
+        &combined_ca,
+        "-----BEGIN CERTIFICATE-----\nMODE\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+
+    let fail_plugin = Arc::new(AtomicBool::new(false));
+    let (ext_port, stop_srv, srv_handle) = spawn_mock_bili_http_server(root.clone(), fail_plugin);
+
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let codex_factory = make_mock_codex_factory(Arc::clone(&spawns));
+    let handle = CoreRuntime::spawn_in_memory_with_factories(
+        CoreRuntimeConfig::default().with_control_pipe(false),
+        Some(codex_factory),
+        None,
+    );
+    let mut guard = EventSeqGuard::new();
+    let mut store = WorkbenchStore::empty_state();
+
+    // 1. Enable External mode pointing at mock server + Codex opt-in; wait until Running.
+    let mut ext_cfg = BiliConfig::default();
+    ext_cfg.enabled = true;
+    ext_cfg.mode = BiliRunMode::External {
+        endpoint: format!("http://127.0.0.1:{ext_port}"),
+    };
+    ext_cfg.set_harness_enabled(HarnessKind::Codex, true);
+    handle
+        .try_send(UiCommand::SetBiliConfig { config: ext_cfg })
+        .unwrap();
+    loop {
+        let ev = wait_event(&handle, &mut guard);
+        if let CoreEvent::BiliServiceStatusUpdated(snap) = ev.event {
+            store.apply_bili_service_status_updated(snap);
+            if matches!(
+                store.bili_service_status(),
+                BiliServiceStatus::Running { port, .. } if *port == ext_port
+            ) {
+                break;
+            }
+        }
+    }
+
+    // 2. Spawn Codex while External is Running -> spawned fingerprint captures ext_port.
+    handle
+        .try_send(UiCommand::RefreshModels {
+            harness: HarnessKind::Codex,
+        })
+        .unwrap();
+    loop {
+        let ev = wait_event(&handle, &mut guard);
+        if matches!(
+            ev.event,
+            CoreEvent::ModelsLoaded {
+                harness: HarnessKind::Codex,
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+    assert!(!store.bili_harness_needs_restart(HarnessKind::Codex));
+
+    // 3. Switch External -> Managed (even using the SAME port number ext_port!).
+    //    Core MUST reset stale External Running status to Stopped and flag Codex as needing restart.
+    let mut managed_cfg = BiliConfig::default();
+    managed_cfg.enabled = true;
+    managed_cfg.mode = BiliRunMode::Managed;
+    managed_cfg.managed_port = ext_port;
+    managed_cfg.set_harness_enabled(HarnessKind::Codex, true);
+    handle
+        .try_send(UiCommand::SetBiliConfig {
+            config: managed_cfg,
+        })
+        .unwrap();
+    loop {
+        let ev = wait_event(&handle, &mut guard);
+        if let CoreEvent::BiliServiceStatusUpdated(snap) = ev.event {
+            store.apply_bili_service_status_updated(snap);
+            if store.bili_config().mode == BiliRunMode::Managed {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        store.bili_service_status(),
+        &BiliServiceStatus::Stopped,
+        "switching External -> Managed must never inherit old External Running status"
+    );
+    assert_eq!(store.bili_runtime.dashboard_url, None);
+    assert!(
+        store.bili_harness_needs_restart(HarnessKind::Codex),
+        "Codex launched under External must be flagged needs_engine_restart after switching to Managed"
+    );
+    assert!(
+        !store
+            .bili_runtime
+            .target_fingerprints
+            .get(&HarnessKind::Codex)
+            .unwrap()
+            .is_active(),
+        "stopped Managed mode must never advertise active target injection from old External port"
+    );
+
+    handle.shutdown();
+    stop_srv.store(true, Ordering::Release);
+    let _ = srv_handle.join();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn p1_managed_port_change_while_managed_running_flags_needs_engine_restart_e2e() {
+    let root = std::env::temp_dir().join(format!(
+        "wb-bili-managed-port-drift-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let ca_dir = root.join("ca");
+    std::fs::create_dir_all(&ca_dir).unwrap();
+    let combined_ca = ca_dir.join("combined-ca.pem");
+    std::fs::write(
+        &combined_ca,
+        "-----BEGIN CERTIFICATE-----\nPORT\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+
+    // Build an in-memory CoreWorker directly to simulate Managed Running on 18787 with a live
+    // Codex client spawned on 18787, then update managed_port -> 18900 via handle_set_bili_config.
+    let db = WorkbenchDb::open_in_memory().unwrap();
+    let (async_tx, _async_rx) = flume::bounded::<WorkerAsyncResult>(16);
+    let (ctrl_tx, _ctrl_rx) = flume::bounded::<ControlCall>(4);
+    let subscriptions = EventSubscriptionRegistry::<SequencedEvent>::new();
+    let sub = subscriptions.subscribe(32);
+
+    let mut initial_cfg = BiliConfig::default();
+    initial_cfg.enabled = true;
+    initial_cfg.mode = BiliRunMode::Managed;
+    initial_cfg.managed_port = 18787;
+    initial_cfg.set_harness_enabled(HarnessKind::Codex, true);
+
+    let mut bili_manager = BiliManager::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fake_bili = root.join("fake-bili");
+        std::fs::write(&fake_bili, "#!/bin/sh\nsleep 30\n").unwrap();
+        let mut perms = std::fs::metadata(&fake_bili).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_bili, perms).unwrap();
+        initial_cfg.binary_override = Some(fake_bili);
+        bili_manager.start_managed(&initial_cfg).unwrap();
+        assert_eq!(bili_manager.managed_port(), Some(18787));
+    }
+
+    let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+    let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+    drop(c2s_read);
+    let codex_client = CodexClient::from_io(s2c_read, c2s_write, None);
+
+    let mut worker = CoreWorker {
+        db,
+        seq_gen: SeqGenerator::new(),
+        subscriptions,
+        shared: Arc::new(SharedChannelState::default()),
+        async_result_tx: async_tx,
+        async_result_rx: None,
+        pending_turn_launches: PendingTurnLaunchGuard::new(),
+        codex_dispatch_workers: Vec::new(),
+        codex_factory: None,
+        codex_client: Some(codex_client),
+        codex_catalog: Vec::new(),
+        pi_factory: None,
+        agy_factory: None,
+        agy_native_home: None,
+        agy_quota_mode: CoreAgyMode::Disabled,
+        agy_quota: None,
+        agy_quota_in_flight: false,
+        agy_quota_worker: None,
+        agy_quota_done_rx: None,
+        agy_quota_last_fetched_at: None,
+        agy_quota_failure_count: 0,
+        price_catalog: Arc::new(ModelPriceCatalog::load_default()),
+        agy_usage_generations: HashMap::new(),
+        agy_usage_in_flight: HashSet::new(),
+        agy_usage_queued: HashMap::new(),
+        codex_last_billed_totals: HashMap::new(),
+        agy_native_reader: Arc::new(FsAgyNativeStateReader::new(None)),
+        agy_idle_reclaim_timeout: None,
+        agy_wake_poll_interval: Duration::from_secs(1),
+        agy_wake_expect_timeout: Duration::from_secs(1),
+        agy_clients: HashMap::new(),
+        agy_session_ids: HashMap::new(),
+        agy_config_options: HashMap::new(),
+        agy_available_models: HashMap::new(),
+        agy_prompt_image_support: HashMap::new(),
+        agy_current_modes: HashMap::new(),
+        agy_pending_mode_restore: HashMap::new(),
+        active_agy_turns: HashMap::new(),
+        agy_aborted_prompt_ids: HashMap::new(),
+        pending_agy_interactions: HashMap::new(),
+        agy_lifecycles: HashMap::new(),
+        agy_last_activity_at: HashMap::new(),
+        agy_auto_reclaim_blocked_kinds: HashMap::new(),
+        agy_reclaim_done_rxs: HashMap::new(),
+        agy_reclaim_workers: HashMap::new(),
+        last_agy_resume_latency_ms: None,
+        last_agy_resumed_session_id: None,
+        agy_background_trackers: HashMap::new(),
+        agy_wake_observers: HashMap::new(),
+        agy_last_emitted_bg_status: HashMap::new(),
+        pi_idle_reclaim_timeout: None,
+        pi_clients: HashMap::new(),
+        pi_catalog: Vec::new(),
+        pi_thinking_levels: Vec::new(),
+        active_pi_turns: HashMap::new(),
+        next_pi_turn_token: 0,
+        pi_aborted_turn_tokens: HashMap::new(),
+        pi_compacting_threads: HashSet::new(),
+        pi_lifecycles: HashMap::new(),
+        pi_last_activity_at: HashMap::new(),
+        pi_auto_reclaim_blocked_kinds: HashMap::new(),
+        pi_reclaim_done_rxs: HashMap::new(),
+        pi_reclaim_workers: HashMap::new(),
+        last_pi_resume_latency_ms: None,
+        last_pi_resumed_session_id: None,
+        pending_pi_interactions: HashMap::new(),
+        codex_lifecycle: ProcessLifecycleQueue::new(),
+        codex_hosted_threads: HashSet::new(),
+        compacting_threads: HashSet::new(),
+        interrupting_turns: HashMap::new(),
+        active_background_tasks: HashMap::new(),
+        reclaim_done_rx: None,
+        reclaim_worker: None,
+        last_resume_latency_ms: None,
+        last_resumed_session_id: None,
+        native_to_local_thread: HashMap::new(),
+        attached_native_threads: HashSet::new(),
+        active_turns: HashMap::new(),
+        cancelled_codex_turns: HashMap::new(),
+        codex_cancelled_unconfirmed_launches: HashMap::new(),
+        pending_server_requests: HashMap::new(),
+        pending_disconnect_checks: HashMap::new(),
+        pending_disconnect_retries: HashMap::new(),
+        last_completed_turn_ids: HashMap::new(),
+        memory_sampler: ProcessTreeSampler::new(),
+        last_memory_sample_at: Instant::now(),
+        notice_seq: 0,
+        control_pipe_name: None,
+        session_credentials: SessionCredentialRegistry::new(),
+        active_delegations_by_child: HashMap::new(),
+        in_flight_watch_wakes: HashMap::new(),
+        host_identity: HostIdentity::generate_ephemeral().unwrap(),
+        pairing_nonces: PairingNonceRegistry::new(),
+        peer_trust_store: LivePeerTrustStore::new(),
+        peer_shared: Arc::new(PeerRuntimeShared::new()),
+        peer_net: Arc::new(PeerNetworkRuntime::new()),
+        peer_control_client: ControlClient::new(ctrl_tx),
+        remote_views: RemoteHostViewManager::new(),
+        active_remote_stream: None,
+        remote_stream_gen: 0,
+        remote_watch_subscribers: HashMap::new(),
+        peer_relay_url: None,
+        peer_relay_tls: RelayTlsConfig::SystemRoots,
+        peer_disable_direct_for_test: false,
+        next_local_import_batch_id: 0,
+        active_local_imports: HashMap::new(),
+        local_session_cancel: Arc::new(AtomicBool::new(false)),
+        local_session_workers: Vec::new(),
+        bili_config: initial_cfg.clone(),
+        bili_manager,
+        bili_injector: BiliLaunchInjector::default(),
+        bili_service_status: BiliServiceStatus::Running {
+            port: 18787,
+            version: "0.5.0".to_string(),
+        },
+        bili_discovered_binary: None,
+        bili_pi_plugin: BiliPiPluginStatus::default(),
+        bili_codex_ca_path: Some(combined_ca.clone()),
+        bili_codex_ca_missing_reason: None,
+        bili_harness_needs_restart: BTreeMap::from([
+            (HarnessKind::Codex, false),
+            (HarnessKind::Pi, false),
+            (HarnessKind::Agy, false),
+        ]),
+        bili_last_checked_at: None,
+        bili_last_error: None,
+        bili_probe_generation: 0,
+        bili_session_in_flight: HashSet::new(),
+        bili_cancel: Arc::new(AtomicBool::new(false)),
+        bili_workers: Vec::new(),
+        codex_bili_fingerprint: None,
+        pi_bili_fingerprints: HashMap::new(),
+        agy_bili_fingerprints: HashMap::new(),
+    };
+
+    // Record Codex spawned while Managed bili was Running on 18787.
+    worker.record_codex_bili_spawn_fingerprint();
+    assert_eq!(
+        worker.codex_bili_fingerprint.as_ref().and_then(|f| f.port),
+        Some(18787)
+    );
+    assert_eq!(
+        worker.bili_harness_needs_restart.get(&HarnessKind::Codex),
+        Some(&false)
+    );
+
+    // Change target managed_port to 18900 while live managed child is STILL Running on 18787!
+    let mut changed_cfg = initial_cfg;
+    changed_cfg.managed_port = 18900;
+    worker.handle_set_bili_config(changed_cfg);
+
+    #[cfg(unix)]
+    assert_eq!(
+        worker.bili_service_status,
+        BiliServiceStatus::Running {
+            port: 18787,
+            version: "0.5.0".to_string()
+        },
+        "actual running status must still truthfully report live managed child on 18787"
+    );
+    assert_eq!(
+        worker.bili_harness_needs_restart.get(&HarnessKind::Codex),
+        Some(&true),
+        "changing target managed_port while Managed service runs on old port MUST flag needs_engine_restart"
+    );
+    assert!(
+        !worker
+            .bili_injector
+            .target_fingerprint(HarnessKind::Codex)
+            .is_active(),
+        "new Codex launches must not receive stale port 18787 once target port changed to 18900"
+    );
+
+    // Verify broadcast event also carries needs_restart[Codex] = true.
+    let mut saw_event = false;
+    while let Some(SubscriberFrame::Event(ev)) = sub.try_recv() {
+        if let CoreEvent::BiliServiceStatusUpdated(snap) = ev.event {
+            assert_eq!(snap.harness_needs_restart.get(&HarnessKind::Codex), Some(&true));
+            saw_event = true;
+        }
+    }
+    assert!(saw_event, "expected BiliServiceStatusUpdated broadcast");
+
+    worker.shutdown_bili();
+    drop(s2c_write);
+    worker.shutdown_codex();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn p1_non_loopback_external_endpoint_rejected_by_core_runtime_commands() {
+    let handle =
+        CoreRuntime::spawn_in_memory(CoreRuntimeConfig::default().with_control_pipe(false));
+    let mut guard = EventSeqGuard::new();
+
+    // 1. TestBiliEndpoint rejects remote host cleanly with loopback policy error.
+    handle
+        .try_send(UiCommand::TestBiliEndpoint {
+            endpoint: "http://192.168.1.50:8787".to_string(),
+        })
+        .unwrap();
+    let fb = loop {
+        let ev = wait_event(&handle, &mut guard);
+        if let CoreEvent::BiliActionFeedback(fb) = ev.event {
+            break fb;
+        }
+    };
+    assert_eq!(fb.action, BiliActionKind::TestEndpoint);
+    assert!(!fb.ok);
+    assert!(fb.message.contains("回环"));
+
+    // 2. SetBiliConfig with remote External endpoint reports Unreachable and keeps all target
+    //    fingerprints inactive (zero env injection).
+    let mut cfg = BiliConfig::default();
+    cfg.enabled = true;
+    cfg.mode = BiliRunMode::External {
+        endpoint: "http://evil.example:8787".to_string(),
+    };
+    cfg.set_harness_enabled(HarnessKind::Pi, true);
+    cfg.set_harness_enabled(HarnessKind::Agy, true);
+    cfg.set_harness_enabled(HarnessKind::Codex, true);
+    handle
+        .try_send(UiCommand::SetBiliConfig { config: cfg })
+        .unwrap();
+    let snap = loop {
+        let ev = wait_event(&handle, &mut guard);
+        if let CoreEvent::BiliServiceStatusUpdated(snap) = ev.event {
+            break snap;
+        }
+    };
+    assert!(matches!(
+        snap.service_status,
+        BiliServiceStatus::Unreachable(ref msg) if msg.contains("回环")
+    ));
+    for h in [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy] {
+        assert!(!snap.target_fingerprints.get(&h).unwrap().is_active());
+    }
+
+    handle.shutdown();
+}

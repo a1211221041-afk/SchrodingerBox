@@ -20,7 +20,7 @@ use crate::harness::bili::{
 };
 use crate::model::{
     BiliActionFeedback, BiliActionKind, BiliConfig, BiliEnvFingerprint, BiliRunMode,
-    BiliRuntimeSnapshot, BiliServiceStatus, BiliSessionOffload,
+    BiliRuntimeSnapshot, BiliServiceStatus, BiliSessionOffload, validate_bili_endpoint,
 };
 
 /// Bounded startup readiness probe backoff schedule for `StartBiliService` / `RestartBiliService`.
@@ -230,19 +230,68 @@ impl CoreWorker {
     pub(super) fn handle_set_bili_config(&mut self, config: BiliConfig) {
         self.prune_finished_bili_workers();
         let next = config.normalized();
-        let switched_away_from_managed = matches!(self.bili_config.mode, BiliRunMode::Managed)
+        let switched_managed_to_external = matches!(self.bili_config.mode, BiliRunMode::Managed)
             && matches!(next.mode, BiliRunMode::External { .. });
+        let switched_external_to_managed = matches!(self.bili_config.mode, BiliRunMode::External { .. })
+            && matches!(next.mode, BiliRunMode::Managed);
+        let external_endpoint_changed = match (&self.bili_config.mode, &next.mode) {
+            (BiliRunMode::External { endpoint: old }, BiliRunMode::External { endpoint: new }) => {
+                old != new
+            }
+            _ => false,
+        };
         let port_changed_in_managed = matches!(self.bili_config.mode, BiliRunMode::Managed)
             && matches!(next.mode, BiliRunMode::Managed)
             && self.bili_config.effective_managed_port() != next.effective_managed_port();
-        if switched_away_from_managed {
+
+        if switched_managed_to_external {
             let _ = self.bili_manager.stop_managed();
             self.bili_service_status = BiliServiceStatus::Stopped;
             self.bili_last_error = None;
+            self.bili_codex_ca_path = None;
+        } else if switched_external_to_managed {
+            // Reset any stale External running status & CA hint so Managed mode never inherits
+            // an old External service state or injects the old External port into new engines.
+            self.bili_codex_ca_path = None;
+            self.bili_last_error = None;
+            match self.bili_manager.check_managed_state() {
+                ManagedBiliProcessState::Alive { .. } => {}
+                ManagedBiliProcessState::NotRunning => {
+                    self.bili_service_status = BiliServiceStatus::Stopped;
+                }
+                ManagedBiliProcessState::Exited { detail, .. } => {
+                    self.bili_service_status = BiliServiceStatus::Unreachable(detail.clone());
+                    self.bili_last_error = Some(detail);
+                }
+            }
+        } else if external_endpoint_changed {
+            // Invalidate prior External running status immediately so drift & new spawns never
+            // observe the old External port while the new endpoint is being validated/probed.
+            self.bili_service_status = BiliServiceStatus::Stopped;
+            self.bili_last_error = None;
+            self.bili_codex_ca_path = None;
         }
+
         self.bili_config = next;
         self.bili_probe_generation = self.bili_probe_generation.saturating_add(1);
         self.refresh_bili_local_metadata();
+
+        let external_validation_err = match &self.bili_config.mode {
+            BiliRunMode::External { endpoint } => validate_bili_endpoint(endpoint).err(),
+            BiliRunMode::Managed => None,
+        };
+
+        if let Some(err) = external_validation_err {
+            if self.bili_config.enabled {
+                self.bili_service_status = BiliServiceStatus::Unreachable(err.clone());
+                self.bili_last_error = Some(err);
+            } else {
+                self.bili_service_status = BiliServiceStatus::Stopped;
+                self.bili_last_error = Some(err);
+            }
+            self.sync_bili_injector_and_restart_flags(true);
+            return;
+        }
 
         if !self.bili_config.enabled && self.bili_manager.managed_port().is_none() {
             self.bili_service_status = BiliServiceStatus::Stopped;
@@ -286,7 +335,19 @@ impl CoreWorker {
                     }));
                 }
             },
-            BiliRunMode::External { .. } => {
+            BiliRunMode::External { endpoint } => {
+                if let Err(err) = validate_bili_endpoint(endpoint) {
+                    self.bili_service_status = BiliServiceStatus::Unreachable(err.clone());
+                    self.bili_last_error = Some(err.clone());
+                    self.bili_last_checked_at = Some(format_hms_now());
+                    self.sync_bili_injector_and_restart_flags(true);
+                    self.emit(CoreEvent::BiliActionFeedback(BiliActionFeedback {
+                        action,
+                        ok: false,
+                        message: err,
+                    }));
+                    return;
+                }
                 self.bili_service_status = BiliServiceStatus::Starting;
                 self.bili_last_error = None;
                 self.sync_bili_injector_and_restart_flags(true);
@@ -365,7 +426,15 @@ impl CoreWorker {
                     self.spawn_bili_status_probe(None);
                 }
             },
-            BiliRunMode::External { .. } => {
+            BiliRunMode::External { endpoint } => {
+                if let Err(err) = validate_bili_endpoint(endpoint) {
+                    self.refresh_bili_local_metadata();
+                    self.bili_service_status = BiliServiceStatus::Unreachable(err.clone());
+                    self.bili_last_error = Some(err);
+                    self.bili_last_checked_at = Some(format_hms_now());
+                    self.sync_bili_injector_and_restart_flags(true);
+                    return;
+                }
                 self.spawn_bili_status_probe(None);
             }
         }

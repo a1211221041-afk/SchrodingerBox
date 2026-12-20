@@ -80,7 +80,8 @@ pub use context_offload::{
     BiliRunMode, BiliRuntimeSnapshot, BiliServiceStatus, BiliSessionOffload,
     DEFAULT_BILI_EXTERNAL_ENDPOINT, DEFAULT_BILI_MANAGED_PORT, DEFAULT_CLOUD_CODE_UPSTREAM_URL,
     DiscoveredBiliBinary, default_bili_harness_enabled, default_bili_harness_enabled_map,
-    normalize_bili_endpoint, parse_bili_endpoint_host_port, recommended_bili_install_command,
+    is_loopback_bili_host, normalize_bili_endpoint, parse_bili_endpoint_host_port,
+    recommended_bili_install_command, validate_bili_endpoint,
 };
 pub use files::{
     DEFAULT_MAX_DIR_CHILDREN, DEFAULT_MAX_FILE_PREVIEW_BYTES,

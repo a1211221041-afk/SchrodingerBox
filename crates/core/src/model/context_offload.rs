@@ -6,6 +6,7 @@
 //! and are never fabricated as `0` or `0%`.
 
 use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -64,42 +65,92 @@ pub fn default_bili_harness_enabled_map() -> BTreeMap<HarnessKind, bool> {
     ])
 }
 
-/// Normalizes a `bili` HTTP endpoint into `http://<host>:<port>` without trailing slash.
+/// Returns `true` iff `host` strictly refers to the local loopback interface
+/// (`127.0.0.1`, `localhost`, or `[::1]` / `::1`).
 ///
-/// Accepts bare `host:port` (implicitly adding `http://`), rejects empty strings, whitespace,
-/// path suffixes, or non-`http` schemes.
-pub fn normalize_bili_endpoint(raw: &str) -> Option<String> {
+/// Any remote host, LAN IP, wildcard (`0.0.0.0`), or lookalike domain (`localhost.evil.com`,
+/// `127.0.0.1.nip.io`) is strictly rejected to prevent exfiltrating session traffic off-box.
+pub fn is_loopback_bili_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed)
+        .trim();
+    if unbracketed.is_empty() {
+        return false;
+    }
+    if unbracketed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match unbracketed.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4 == Ipv4Addr::LOCALHOST,
+        Ok(IpAddr::V6(v6)) => v6 == Ipv6Addr::LOCALHOST,
+        Err(_) => false,
+    }
+}
+
+/// Validates and normalizes a `bili` HTTP endpoint into `http://<loopback_host>:<port>`.
+///
+/// Strictly enforces:
+/// - `http://` scheme (or bare `host:port`, implicitly `http://`); rejects `https://` or other schemes.
+/// - No credentials (`@`), path, query, fragment, or whitespace.
+/// - Non-zero valid TCP port.
+/// - Host MUST be local loopback (`127.0.0.1`, `localhost`, or `[::1]`).
+pub fn validate_bili_endpoint(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
-        return None;
+        return Err("bili 服务地址不能为空且不能包含空白字符".to_string());
     }
     let without_scheme = if let Some(rest) = trimmed.strip_prefix("http://") {
         rest
     } else if let Some(rest) = trimmed.strip_prefix("HTTP://") {
         rest
     } else if trimmed.contains("://") {
-        return None;
+        return Err(format!("bili 服务地址仅支持 http:// 协议：{raw}"));
     } else {
         trimmed
     };
-    if without_scheme.is_empty() || without_scheme.contains('/') || without_scheme.contains('?') {
-        return None;
+    if without_scheme.is_empty()
+        || without_scheme.contains('/')
+        || without_scheme.contains('?')
+        || without_scheme.contains('#')
+        || without_scheme.contains('@')
+    {
+        return Err(format!(
+            "bili 服务地址只能包含本机主机与端口（不得含路径、查询串或凭据）：{raw}"
+        ));
     }
-    let (host, port) = split_host_and_port(without_scheme)?;
+    let (host, port) = split_host_and_port(without_scheme)
+        .ok_or_else(|| format!("bili 服务地址格式或端口无效：{raw}"))?;
     if host.is_empty() || port == 0 {
-        return None;
+        return Err(format!("bili 服务地址主机或端口无效：{raw}"));
     }
-    let formatted_host = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]")
+    if !is_loopback_bili_host(&host) {
+        return Err(format!(
+            "安全策略拒绝非本机回环 bili 服务地址「{host}」：仅允许 127.0.0.1、localhost 或 [::1]"
+        ));
+    }
+    let canonical_host = if host.eq_ignore_ascii_case("localhost") {
+        "localhost".to_string()
+    } else if host.contains(':') {
+        "[::1]".to_string()
     } else {
-        host
+        "127.0.0.1".to_string()
     };
-    Some(format!("http://{formatted_host}:{port}"))
+    Ok(format!("http://{canonical_host}:{port}"))
 }
 
-/// Parses a normalized or raw `bili` HTTP endpoint into `(host, port)`.
+/// Normalizes a `bili` HTTP endpoint into `http://<loopback_host>:<port>` without trailing slash.
+///
+/// Returns `None` for invalid or non-loopback endpoints (see [`validate_bili_endpoint`]).
+pub fn normalize_bili_endpoint(raw: &str) -> Option<String> {
+    validate_bili_endpoint(raw).ok()
+}
+
+/// Parses a normalized or raw local loopback `bili` HTTP endpoint into `(host, port)`.
 pub fn parse_bili_endpoint_host_port(raw: &str) -> Option<(String, u16)> {
-    let normalized = normalize_bili_endpoint(raw)?;
+    let normalized = validate_bili_endpoint(raw).ok()?;
     let authority = normalized.strip_prefix("http://")?;
     split_host_and_port(authority)
 }

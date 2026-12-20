@@ -32,8 +32,8 @@ use crate::model::{
     BILI_COMBINED_CA_FILENAME, BILI_ROOT_CA_FILENAME, BiliBinarySource, BiliConfig,
     BiliEnvFingerprint, BiliOffloadStats, BiliPiPluginStatus, BiliRouteState, BiliRunMode,
     BiliServiceStatus, BiliSessionOffload, DEFAULT_CLOUD_CODE_UPSTREAM_URL, DiscoveredBiliBinary,
-    HarnessKind, normalize_bili_endpoint, parse_bili_endpoint_host_port,
-    recommended_bili_install_command,
+    HarnessKind, parse_bili_endpoint_host_port, recommended_bili_install_command,
+    validate_bili_endpoint,
 };
 use crate::process::ManagedProcessTree;
 use crate::process::discovery::executable_file;
@@ -308,18 +308,22 @@ pub fn install_bili_pi_plugin(
         .map_err(|err| HarnessError::new(format!("启动 bili plugin install pi 失败：{err}")))?;
     let (_stdin, stdout, stderr) = tree.take_stdio();
 
+    let (stdout_tx, stdout_rx) = flume::bounded::<String>(1);
     let stdout_handle = stdout.map(|mut r| {
         thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = r.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).trim().to_string()
+            let text = String::from_utf8_lossy(&buf).trim().to_string();
+            let _ = stdout_tx.send(text);
         })
     });
+    let (stderr_tx, stderr_rx) = flume::bounded::<String>(1);
     let stderr_handle = stderr.map(|mut r| {
         thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = r.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).trim().to_string()
+            let text = String::from_utf8_lossy(&buf).trim().to_string();
+            let _ = stderr_tx.send(text);
         })
     });
 
@@ -329,13 +333,13 @@ pub fn install_bili_pi_plugin(
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = tree.terminate_and_wait(Duration::from_secs(2));
                     break None;
                 }
                 thread::sleep(Duration::from_millis(25));
             }
             Err(err) => {
                 let _ = tree.terminate_and_wait(Duration::from_secs(2));
+                drop(tree);
                 return Err(HarnessError::new(format!(
                     "等待 bili plugin install pi 退出失败：{err}"
                 )));
@@ -343,12 +347,32 @@ pub fn install_bili_pi_plugin(
         }
     };
 
-    let out_text = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let err_text = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    // Always clean up any residual descendant processes BEFORE collecting pipe readers so a
+    // grandchild holding stdout/stderr open can never deadlock the install thread.
+    let _ = tree.terminate_and_wait(Duration::from_secs(2));
+    drop(tree);
+
+    let pipe_join_timeout = Duration::from_millis(300);
+    let out_text = match stdout_handle {
+        Some(h) => match stdout_rx.recv_timeout(pipe_join_timeout) {
+            Ok(text) => {
+                let _ = h.join();
+                text
+            }
+            Err(_) => String::new(),
+        },
+        None => String::new(),
+    };
+    let err_text = match stderr_handle {
+        Some(h) => match stderr_rx.recv_timeout(pipe_join_timeout) {
+            Ok(text) => {
+                let _ = h.join();
+                text
+            }
+            Err(_) => String::new(),
+        },
+        None => String::new(),
+    };
 
     let Some(exit_status) = status else {
         return Err(HarnessError::new(format!(
@@ -613,13 +637,15 @@ pub fn percent_encode_query_value(raw: &str) -> String {
 
 /// Performs a direct HTTP/1.1 `GET` over raw `TcpStream` (explicitly bypassing any system
 /// `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` environment variables) with an end-to-end deadline.
+///
+/// Strictly enforces local loopback addresses only (`127.0.0.1`, `localhost`, `[::1]`) both on
+/// the endpoint string AND on every resolved [`SocketAddr`] before opening a TCP socket.
 fn http_get_direct(
     endpoint: &str,
     path_and_query: &str,
     timeout: Duration,
 ) -> Result<RawHttpResponse, HarnessError> {
-    let normalized = normalize_bili_endpoint(endpoint)
-        .ok_or_else(|| HarnessError::new(format!("无效的 bili 服务地址：{endpoint}")))?;
+    let normalized = validate_bili_endpoint(endpoint).map_err(HarnessError::new)?;
     let (host, port) = parse_bili_endpoint_host_port(&normalized)
         .ok_or_else(|| HarnessError::new(format!("无法解析 bili 地址端口：{endpoint}")))?;
 
@@ -627,10 +653,11 @@ fn http_get_direct(
     let mut addrs: Vec<SocketAddr> = (host.as_str(), port)
         .to_socket_addrs()
         .map_err(|err| HarnessError::new(format!("解析 {host}:{port} 失败：{err}")))?
+        .filter(|addr| addr.ip().is_loopback())
         .collect();
     if addrs.is_empty() {
         return Err(HarnessError::new(format!(
-            "地址 {host}:{port} 未解析到任何可用套接字地址"
+            "安全策略拒绝连接非本机回环地址：{host}:{port}"
         )));
     }
     // Prefer IPv4 loopback first when resolving `localhost` so dual-stack hosts match `127.0.0.1`.
@@ -1201,13 +1228,12 @@ fn infer_bili_route_state(
     None
 }
 
-/// Calls `GET /__bili/health` directly (bypassing system proxy).
+/// Calls `GET /__bili/health` directly (bypassing system proxy, loopback-only).
 pub fn fetch_bili_health(
     endpoint: &str,
     timeout: Duration,
 ) -> Result<BiliHealthProbe, HarnessError> {
-    let normalized = normalize_bili_endpoint(endpoint)
-        .ok_or_else(|| HarnessError::new(format!("无效的 bili 服务地址：{endpoint}")))?;
+    let normalized = validate_bili_endpoint(endpoint).map_err(HarnessError::new)?;
     let (_, port) = parse_bili_endpoint_host_port(&normalized)
         .ok_or_else(|| HarnessError::new(format!("无法解析 bili 端口：{endpoint}")))?;
     let resp = http_get_direct(&normalized, "/__bili/health", timeout)?;
@@ -1215,7 +1241,7 @@ pub fn fetch_bili_health(
     Ok(parse_bili_health_json(resp.status_code, &resp.body, port))
 }
 
-/// Calls `GET /__bili/status` directly (bypassing system proxy).
+/// Calls `GET /__bili/status` directly (bypassing system proxy, loopback-only).
 pub fn fetch_bili_status(
     endpoint: &str,
     timeout: Duration,
@@ -1224,15 +1250,14 @@ pub fn fetch_bili_status(
     parse_bili_status_json(resp.status_code, &resp.body)
 }
 
-/// Calls `GET /__bili/plugin/status?conversationId=<native_id>` directly (bypassing system proxy).
+/// Calls `GET /__bili/plugin/status?conversationId=<native_id>` directly (bypassing system proxy, loopback-only).
 pub fn fetch_bili_session_offload(
     endpoint: &str,
     native_conversation_id: &str,
     sampled_at: String,
     timeout: Duration,
 ) -> Result<BiliSessionOffload, HarnessError> {
-    let normalized = normalize_bili_endpoint(endpoint)
-        .ok_or_else(|| HarnessError::new(format!("无效的 bili 服务地址：{endpoint}")))?;
+    let normalized = validate_bili_endpoint(endpoint).map_err(HarnessError::new)?;
     let query = format!(
         "/__bili/plugin/status?conversationId={}",
         percent_encode_query_value(native_conversation_id)
@@ -1247,17 +1272,19 @@ pub fn fetch_bili_session_offload(
     )
 }
 
-/// Performs a complete health + status probe against `endpoint`.
+/// Performs a complete health + status probe against a loopback-validated `endpoint`.
 pub fn probe_bili_endpoint(endpoint: &str, timeout: Duration) -> BiliEndpointProbe {
-    let Some(normalized) = normalize_bili_endpoint(endpoint) else {
-        let msg = format!("无效的 bili 服务地址：{endpoint}");
-        return BiliEndpointProbe {
-            endpoint: endpoint.to_string(),
-            status: BiliServiceStatus::Unreachable(msg.clone()),
-            data_dir: None,
-            combined_ca_path: None,
-            error: Some(msg),
-        };
+    let normalized = match validate_bili_endpoint(endpoint) {
+        Ok(norm) => norm,
+        Err(msg) => {
+            return BiliEndpointProbe {
+                endpoint: endpoint.to_string(),
+                status: BiliServiceStatus::Unreachable(msg.clone()),
+                data_dir: None,
+                combined_ca_path: None,
+                error: Some(msg),
+            };
+        }
     };
 
     match fetch_bili_health(&normalized, timeout) {
@@ -1399,10 +1426,35 @@ pub fn merge_codex_no_proxy(existing: Option<&str>) -> String {
     entries.join(",")
 }
 
+/// Resolves the validated local-loopback target `(endpoint, port)` from `config`.
+///
+/// Returns `None` if an External endpoint is invalid or non-loopback (preventing any
+/// off-box injection into child Harness environments).
+pub fn resolve_target_bili_endpoint(config: &BiliConfig) -> Option<(String, u16)> {
+    match &config.mode {
+        BiliRunMode::Managed => {
+            let port = config.effective_managed_port();
+            let ep = validate_bili_endpoint(&format!("http://127.0.0.1:{port}")).ok()?;
+            Some((ep, port))
+        }
+        BiliRunMode::External { endpoint } => {
+            let norm = validate_bili_endpoint(endpoint).ok()?;
+            let (_, port) = parse_bili_endpoint_host_port(&norm)?;
+            Some((norm, port))
+        }
+    }
+}
+
 /// Pure function computing the exact per-process environment variables and [`BiliEnvFingerprint`]
 /// to inject for `harness` under `ctx` (following design doc §2.2).
 ///
+/// Enforces:
 /// - Never mutates process-global environment variables.
+/// - Strictly validates local loopback target endpoints (`127.0.0.1`, `localhost`, `[::1]`).
+/// - Strictly separates **target config** (`ctx.config.mode` / `managed_port` / `endpoint`) from
+///   **actual running status** (`ctx.service_status`): only treats the service as live for
+///   injection when `Running.port` matches the target port, never injecting a stale port after
+///   mode switch or managed port change.
 /// - For Codex, strictly validates `combined-ca.pem` via [`validate_combined_ca_file`] and
 ///   refuses to inject anything if missing or invalid (never falling back to `root-ca.pem`).
 pub fn build_bili_launch_injection(
@@ -1418,40 +1470,29 @@ pub fn build_bili_launch_injection(
         };
     }
 
-    let running_endpoint = match ctx.service_status {
-        BiliServiceStatus::Running { port, .. } => match &ctx.config.mode {
-            BiliRunMode::Managed => Some((format!("http://127.0.0.1:{port}"), port)),
-            BiliRunMode::External { endpoint } => {
-                let norm = normalize_bili_endpoint(endpoint)
-                    .unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
-                let parsed_port = parse_bili_endpoint_host_port(&norm)
-                    .map(|(_, p)| p)
-                    .unwrap_or(port);
-                Some((norm, parsed_port))
-            }
-        },
+    let Some((target_ep, target_port)) = resolve_target_bili_endpoint(&ctx.config) else {
+        return BiliLaunchInjection {
+            env: Vec::new(),
+            fingerprint: BiliEnvFingerprint::inactive(),
+        };
+    };
+
+    let running_matching_target = match &ctx.service_status {
+        BiliServiceStatus::Running {
+            port: running_port, ..
+        } if *running_port == target_port => Some((target_ep.clone(), target_port)),
         _ => None,
     };
 
     match harness {
         HarnessKind::Pi => {
-            if !ctx.pi_plugin_installed && running_endpoint.is_none() {
+            if !ctx.pi_plugin_installed && running_matching_target.is_none() {
                 return BiliLaunchInjection {
                     env: Vec::new(),
                     fingerprint: BiliEnvFingerprint::inactive(),
                 };
             }
-            let resolved = running_endpoint.or_else(|| {
-                let ep = ctx.config.configured_endpoint()?;
-                let port = parse_bili_endpoint_host_port(&ep).map(|(_, p)| p)?;
-                Some((ep, port))
-            });
-            let Some((endpoint, port)) = resolved else {
-                return BiliLaunchInjection {
-                    env: Vec::new(),
-                    fingerprint: BiliEnvFingerprint::inactive(),
-                };
-            };
+            let (endpoint, port) = running_matching_target.unwrap_or((target_ep, target_port));
             BiliLaunchInjection {
                 env: vec![("BILI_PROXY_URL".to_string(), endpoint.clone())],
                 fingerprint: BiliEnvFingerprint {
@@ -1464,7 +1505,7 @@ pub fn build_bili_launch_injection(
             }
         }
         HarnessKind::Agy => {
-            let Some((endpoint, port)) = running_endpoint else {
+            let Some((endpoint, port)) = running_matching_target else {
                 return BiliLaunchInjection {
                     env: Vec::new(),
                     fingerprint: BiliEnvFingerprint::inactive(),
@@ -1489,7 +1530,7 @@ pub fn build_bili_launch_injection(
             }
         }
         HarnessKind::Codex => {
-            let Some((endpoint, port)) = running_endpoint else {
+            let Some((endpoint, port)) = running_matching_target else {
                 return BiliLaunchInjection {
                     env: Vec::new(),
                     fingerprint: BiliEnvFingerprint::inactive(),
@@ -1621,12 +1662,46 @@ pub enum ManagedBiliProcessState {
     Exited { port: u16, detail: String },
 }
 
+/// Bounded grace period when joining the stderr drain thread after terminating the process tree.
+/// Prevents `CoreWorker` from ever deadlocking even if an escaped descendant still holds stderr.
+const BILI_STDERR_JOIN_TIMEOUT: Duration = Duration::from_millis(300);
+
 struct ManagedBiliChild {
     tree: ManagedProcessTree,
     port: u16,
     binary_path: PathBuf,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
+    stderr_done_rx: Option<flume::Receiver<()>>,
     stderr_thread: Option<JoinHandle<()>>,
+}
+
+impl ManagedBiliChild {
+    /// Terminates and drops the entire managed process tree FIRST so any descendant holding the
+    /// stderr pipe write end is closed before joining the drain thread (bounded, deadlock-free).
+    fn teardown_and_reap(mut self, terminate_timeout: Duration) -> (Result<(), crate::process::JobError>, Option<String>) {
+        let term_res = self.tree.terminate_and_wait(terminate_timeout);
+        // Drop the tree before waiting on stderr EOF so all OS handles owned by the tree are released.
+        drop(self.tree);
+
+        if let Some(handle) = self.stderr_thread.take() {
+            let drained = match self.stderr_done_rx.take() {
+                Some(rx) => rx.recv_timeout(BILI_STDERR_JOIN_TIMEOUT).is_ok(),
+                None => handle.is_finished(),
+            };
+            if drained || handle.is_finished() {
+                let _ = handle.join();
+            }
+            // If an escaped setsid grandchild still holds stderr open past the bounded wait,
+            // leave the drain thread detached so CoreWorker/shutdown can NEVER deadlock.
+        }
+
+        let last_stderr = self
+            .stderr_lines
+            .lock()
+            .ok()
+            .and_then(|lines| lines.back().cloned());
+        (term_res, last_stderr)
+    }
 }
 
 /// Manages the lifecycle of an optional workbench-owned `bili` subprocess.
@@ -1651,6 +1726,10 @@ impl BiliManager {
     }
 
     /// Checks whether the managed `bili` child process is still alive (reaping if exited).
+    ///
+    /// When the root process has exited, terminates and drops any residual descendant process tree
+    /// BEFORE bounded-joining the stderr drain thread so a grandchild holding stderr can never
+    /// deadlock `CoreWorker`.
     pub fn check_managed_state(&mut self) -> ManagedBiliProcessState {
         let Some(ref mut child) = self.child else {
             return ManagedBiliProcessState::NotRunning;
@@ -1661,16 +1740,9 @@ impl BiliManager {
                 root_pid: child.tree.root_pid(),
             },
             Ok(Some(status)) => {
-                let port = child.port;
-                let stderr_excerpt = child
-                    .stderr_lines
-                    .lock()
-                    .ok()
-                    .and_then(|lines| lines.back().cloned());
-                if let Some(handle) = child.stderr_thread.take() {
-                    let _ = handle.join();
-                }
-                self.child = None;
+                let exited = self.child.take().expect("child present");
+                let port = exited.port;
+                let (_, stderr_excerpt) = exited.teardown_and_reap(Duration::from_secs(2));
                 let detail = match stderr_excerpt {
                     Some(line) if !line.is_empty() => {
                         format!("托管 bili 进程已退出（{status}）：{line}")
@@ -1734,47 +1806,52 @@ impl BiliManager {
             .map_err(|err| HarnessError::new(format!("启动托管 bili 进程失败：{err}")))?;
         let (_, _, stderr) = tree.take_stdio();
         let stderr_lines = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_BILI_STDERR_LINES)));
-        let stderr_thread = stderr.map(|err_pipe| {
-            let buf = Arc::clone(&stderr_lines);
-            thread::Builder::new()
-                .name("bili-stderr-drain".to_string())
-                .spawn(move || {
-                    let reader = BufReader::new(err_pipe);
-                    for line in reader.lines().map_while(Result::ok) {
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        if let Ok(mut guard) = buf.lock() {
-                            if guard.len() >= MAX_BILI_STDERR_LINES {
-                                guard.pop_front();
+        let (stderr_done_rx, stderr_thread) = match stderr {
+            Some(err_pipe) => {
+                let buf = Arc::clone(&stderr_lines);
+                let (done_tx, done_rx) = flume::bounded::<()>(1);
+                let handle = thread::Builder::new()
+                    .name("bili-stderr-drain".to_string())
+                    .spawn(move || {
+                        let reader = BufReader::new(err_pipe);
+                        for line in reader.lines().map_while(Result::ok) {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
                             }
-                            guard.push_back(trimmed.to_string());
+                            if let Ok(mut guard) = buf.lock() {
+                                if guard.len() >= MAX_BILI_STDERR_LINES {
+                                    guard.pop_front();
+                                }
+                                guard.push_back(trimmed.to_string());
+                            }
                         }
-                    }
-                })
-                .ok()
-        }).flatten();
+                        let _ = done_tx.try_send(());
+                    })
+                    .ok();
+                (handle.as_ref().map(|_| done_rx), handle)
+            }
+            None => (None, None),
+        };
 
         self.child = Some(ManagedBiliChild {
             tree,
             port: desired_port,
             binary_path: binary,
             stderr_lines,
+            stderr_done_rx,
             stderr_thread,
         });
         Ok(desired_port)
     }
 
-    /// Terminates any workbench-managed `bili` process tree and waits until zero PIDs remain.
+    /// Terminates any workbench-managed `bili` process tree and safely reaps the stderr drain
+    /// thread without ever risking deadlock on Stop/Shutdown.
     pub fn stop_managed(&mut self) -> Result<bool, HarnessError> {
-        let Some(mut child) = self.child.take() else {
+        let Some(child) = self.child.take() else {
             return Ok(false);
         };
-        let term_res = child.tree.terminate_and_wait(Duration::from_secs(3));
-        if let Some(handle) = child.stderr_thread.take() {
-            let _ = handle.join();
-        }
+        let (term_res, _) = child.teardown_and_reap(Duration::from_secs(3));
         term_res.map_err(|err| HarnessError::new(format!("停止托管 bili 进程树失败：{err}")))?;
         Ok(true)
     }
@@ -2510,6 +2587,252 @@ mod tests {
 
         assert!(mgr.stop_managed().expect("stop managed bili"));
         assert_eq!(mgr.check_managed_state(), ManagedBiliProcessState::NotRunning);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p1_loopback_only_validation_enforced_across_endpoint_http_and_env_injection() {
+        use crate::model::{is_loopback_bili_host, validate_bili_endpoint};
+
+        // 1. Endpoint validation accepts strictly 127.0.0.1 / localhost / [::1].
+        assert!(is_loopback_bili_host("127.0.0.1"));
+        assert!(is_loopback_bili_host("localhost"));
+        assert!(is_loopback_bili_host("LOCALHOST"));
+        assert!(is_loopback_bili_host("::1"));
+        assert!(is_loopback_bili_host("[::1]"));
+        assert_eq!(
+            validate_bili_endpoint("127.0.0.1:8787/").unwrap(),
+            "http://127.0.0.1:8787"
+        );
+        assert_eq!(
+            validate_bili_endpoint("http://LOCALHOST:18787").unwrap(),
+            "http://localhost:18787"
+        );
+        assert_eq!(
+            validate_bili_endpoint("http://[::1]:8787/").unwrap(),
+            "http://[::1]:8787"
+        );
+
+        // Non-loopback, remote IP, wildcard, lookalike domains, and non-http schemes MUST be rejected.
+        for bad in [
+            "http://evil.example.com:8787",
+            "http://192.168.1.10:8787",
+            "http://10.0.0.5:8787",
+            "http://0.0.0.0:8787",
+            "http://127.0.0.2:8787",
+            "http://localhost.evil.com:8787",
+            "http://127.0.0.1.nip.io:8787",
+            "http://[2001:db8::1]:8787",
+            "https://127.0.0.1:8787",
+            "http://user:pass@127.0.0.1:8787",
+            "http://127.0.0.1:8787/extra",
+        ] {
+            assert!(
+                validate_bili_endpoint(bad).is_err(),
+                "expected endpoint `{bad}` to be rejected"
+            );
+        }
+
+        // 2. HTTP observation layer rejects non-loopback immediately without connecting.
+        let health_err =
+            fetch_bili_health("http://192.168.1.99:8787", DEFAULT_BILI_HTTP_TIMEOUT).unwrap_err();
+        assert!(health_err.message.contains("回环"));
+        let status_err =
+            fetch_bili_status("http://evil.example:8787", DEFAULT_BILI_HTTP_TIMEOUT).unwrap_err();
+        assert!(status_err.message.contains("回环"));
+        let session_err = fetch_bili_session_offload(
+            "http://10.0.0.8:8787",
+            "native-1",
+            "12:00:00".into(),
+            DEFAULT_BILI_HTTP_TIMEOUT,
+        )
+        .unwrap_err();
+        assert!(session_err.message.contains("回环"));
+        let probe = probe_bili_endpoint("http://evil.example:8787", DEFAULT_BILI_HTTP_TIMEOUT);
+        assert!(matches!(probe.status, BiliServiceStatus::Unreachable(ref m) if m.contains("回环")));
+
+        // 3. Env injection layer NEVER injects a non-loopback endpoint for ANY harness.
+        let root = unique_temp_dir("loopback-inject");
+        let ca_dir = root.join("ca");
+        std::fs::create_dir_all(&ca_dir).unwrap();
+        let combined_ca = ca_dir.join("combined-ca.pem");
+        std::fs::write(&combined_ca, "CERT-COMBINED").unwrap();
+
+        let mut cfg = BiliConfig::default();
+        cfg.enabled = true;
+        cfg.mode = BiliRunMode::External {
+            endpoint: "http://evil.example:8787".to_string(),
+        };
+        cfg.set_harness_enabled(HarnessKind::Pi, true);
+        cfg.set_harness_enabled(HarnessKind::Agy, true);
+        cfg.set_harness_enabled(HarnessKind::Codex, true);
+
+        let ctx = BiliLaunchContext {
+            config: cfg,
+            // Even if a stale Running status were present, non-loopback config MUST block injection.
+            service_status: BiliServiceStatus::Running {
+                port: 8787,
+                version: "0.5.0".to_string(),
+            },
+            pi_plugin_installed: true,
+            codex_combined_ca_path: Some(combined_ca),
+        };
+        for harness in [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy] {
+            let inj = build_bili_launch_injection(harness, &ctx, &[], None);
+            assert!(
+                inj.env.is_empty(),
+                "non-loopback endpoint must never inject env into {harness:?}"
+            );
+            assert_eq!(inj.fingerprint, BiliEnvFingerprint::inactive());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p1_managed_port_change_while_running_flags_drift_and_never_injects_stale_port() {
+        let root = unique_temp_dir("port-drift");
+        let ca_dir = root.join("ca");
+        std::fs::create_dir_all(&ca_dir).unwrap();
+        let combined_ca = ca_dir.join("combined-ca.pem");
+        std::fs::write(&combined_ca, "CERT-COMBINED").unwrap();
+
+        let mut cfg = BiliConfig::default();
+        cfg.enabled = true;
+        cfg.mode = BiliRunMode::Managed;
+        cfg.managed_port = 18787;
+        cfg.set_harness_enabled(HarnessKind::Pi, true);
+        cfg.set_harness_enabled(HarnessKind::Agy, true);
+        cfg.set_harness_enabled(HarnessKind::Codex, true);
+
+        let running_ctx = BiliLaunchContext {
+            config: cfg.clone(),
+            service_status: BiliServiceStatus::Running {
+                port: 18787,
+                version: "0.5.0".to_string(),
+            },
+            pi_plugin_installed: true,
+            codex_combined_ca_path: Some(combined_ca.clone()),
+        };
+
+        let spawned_codex =
+            build_bili_launch_injection(HarnessKind::Codex, &running_ctx, &[], None).fingerprint;
+        let spawned_agy =
+            build_bili_launch_injection(HarnessKind::Agy, &running_ctx, &[], None).fingerprint;
+        let spawned_pi =
+            build_bili_launch_injection(HarnessKind::Pi, &running_ctx, &[], None).fingerprint;
+        assert_eq!(spawned_codex.port, Some(18787));
+        assert_eq!(spawned_agy.port, Some(18787));
+        assert_eq!(spawned_pi.port, Some(18787));
+
+        // User changes target `managed_port` to 18900 while actual service is still Running on 18787.
+        let mut updated_ctx = running_ctx;
+        updated_ctx.config.managed_port = 18900;
+
+        let next_codex = build_bili_launch_injection(HarnessKind::Codex, &updated_ctx, &[], None);
+        assert!(
+            next_codex.env.is_empty(),
+            "Codex must not inject stale port 18787 when target port is 18900"
+        );
+        assert_ne!(next_codex.fingerprint, spawned_codex);
+
+        let next_agy = build_bili_launch_injection(HarnessKind::Agy, &updated_ctx, &[], None);
+        assert!(
+            next_agy.env.is_empty(),
+            "agy must not inject stale port 18787 when target port is 18900"
+        );
+        assert_ne!(next_agy.fingerprint, spawned_agy);
+
+        let next_pi = build_bili_launch_injection(HarnessKind::Pi, &updated_ctx, &[], None);
+        assert_eq!(
+            next_pi.env,
+            vec![(
+                "BILI_PROXY_URL".to_string(),
+                "http://127.0.0.1:18900".to_string()
+            )]
+        );
+        assert_eq!(next_pi.fingerprint.port, Some(18900));
+        assert_ne!(next_pi.fingerprint, spawned_pi);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p1_managed_root_exit_with_grandchild_holding_stderr_never_deadlocks() {
+        let root = unique_temp_dir("grandchild-stderr");
+        let gc_pid_file = root.join("grandchild.pid");
+        let fake_bili = root.join("bili");
+        // Root writes an error to stderr, spawns a grandchild that inherits stderr and sleeps 30s,
+        // then exits immediately with code 1.
+        let script = format!(
+            "#!/bin/sh\n\
+             echo 'fatal: bind failed' >&2\n\
+             sleep 30 &\n\
+             echo $! > \"{}\"\n\
+             exit 1\n",
+            gc_pid_file.display()
+        );
+        write_executable_stub(&fake_bili, &script);
+
+        let mut cfg = BiliConfig::default();
+        cfg.enabled = true;
+        cfg.managed_port = 18895;
+        cfg.binary_override = Some(fake_bili);
+
+        let mut mgr = BiliManager::new();
+        mgr.start_managed(&cfg).expect("start managed bili");
+
+        // Wait until grandchild PID file is written so we know the grandchild actually inherited stderr.
+        let mut grandchild_pid: Option<u32> = None;
+        for _ in 0..80 {
+            if let Ok(raw) = std::fs::read_to_string(&gc_pid_file)
+                && let Ok(pid) = raw.trim().parse::<u32>()
+            {
+                grandchild_pid = Some(pid);
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let gc_pid = grandchild_pid.expect("grandchild pid should be recorded");
+
+        // Poll `check_managed_state`: must detect root exit, terminate grandchild, and return
+        // promptly without ever deadlocking on stderr join.
+        let started = Instant::now();
+        let mut exited_detail: Option<String> = None;
+        for _ in 0..80 {
+            match mgr.check_managed_state() {
+                ManagedBiliProcessState::Exited { detail, .. } => {
+                    exited_detail = Some(detail);
+                    break;
+                }
+                ManagedBiliProcessState::Alive { .. } => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                ManagedBiliProcessState::NotRunning => break,
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "check_managed_state must not deadlock when grandchild holds stderr"
+        );
+        let detail = exited_detail.expect("expected Exited state");
+        assert!(
+            detail.contains("fatal: bind failed"),
+            "expected stderr line preserved, got: {detail}"
+        );
+        assert_eq!(mgr.check_managed_state(), ManagedBiliProcessState::NotRunning);
+
+        // Confirm the grandchild was actually killed when the residual process tree was torn down.
+        let mut gc_dead = false;
+        for _ in 0..40 {
+            if !crate::process::is_process_alive(gc_pid) {
+                gc_dead = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(gc_dead, "grandchild pid {gc_pid} must be terminated on root exit");
 
         let _ = std::fs::remove_dir_all(&root);
     }
