@@ -1915,6 +1915,14 @@ impl TranscriptController {
         )
     }
 
+    /// Returns `true` when the transcript list is at the top boundary (`item_ix == 0` with
+    /// `offset_in_item <= 1px`) or does not overflow vertically.
+    pub fn is_at_top_boundary(&self) -> bool {
+        let top = self.list_state.logical_scroll_top();
+        (top.item_ix == 0 && top.offset_in_item <= px(1.))
+            || self.list_state.max_offset_for_scrollbar().y <= px(0.)
+    }
+
     pub fn copied_feedback_key(&self) -> Option<&str> {
         self.copied_feedback_key.as_deref()
     }
@@ -4183,6 +4191,9 @@ fn render_thread_transcript_body(
         .flex()
         .flex_col()
         .track_focus(&transcript_focus)
+        .on_scroll(cx.listener(|this, event, _, cx| {
+            this.maybe_auto_load_earlier_on_scroll(event, cx);
+        }))
         .when(show_fork_empty_banner, |shell_div| {
             let fork = active_fork_info.expect("checked is_some");
             let mode_desc = match fork.fork_mode {

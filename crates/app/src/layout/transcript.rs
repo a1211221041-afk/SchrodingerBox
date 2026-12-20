@@ -1119,6 +1119,13 @@ impl WorkbenchShell {
         let Some(thread_id) = self.store.active_thread_id.clone() else {
             return;
         };
+        if self
+            .pending_history_anchor
+            .as_ref()
+            .is_some_and(|(pending_tid, _)| pending_tid == &thread_id)
+        {
+            return;
+        }
         let fallback_top = self
             .store
             .active_thread()
@@ -1149,6 +1156,29 @@ impl WorkbenchShell {
             self.transcript
                 .apply_history_prepend(thread, prepended, fallback_top);
             cx.notify();
+        }
+    }
+
+    pub(crate) fn maybe_auto_load_earlier_on_scroll(
+        &mut self,
+        event: &gpui::ScrollEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let delta_y: f32 = event.delta.pixel_delta(gpui::px(20.)).y.into();
+        let Some(thread) = self.store.active_thread() else {
+            return;
+        };
+        let already_loading = self
+            .pending_history_anchor
+            .as_ref()
+            .is_some_and(|(pending_tid, _)| pending_tid == &thread.id);
+        if should_auto_load_earlier_on_scroll(
+            delta_y,
+            self.transcript.is_at_top_boundary(),
+            thread.has_more_history(),
+            already_loading,
+        ) {
+            self.load_earlier_history(cx);
         }
     }
 
@@ -1972,4 +2002,39 @@ fn wo040_watch_click_focuses_exact_approval_and_child_without_leaving_parent() {
         .detach();
     });
     assert_eq!(rx.try_recv(), Ok(true));
+}
+
+pub(crate) fn should_auto_load_earlier_on_scroll(
+    delta_y_px: f32,
+    at_top_boundary: bool,
+    has_more_history: bool,
+    already_loading: bool,
+) -> bool {
+    delta_y_px > 0.0 && at_top_boundary && has_more_history && !already_loading
+}
+
+#[cfg(test)]
+#[test]
+fn scroll_up_at_top_boundary_auto_loads_earlier_history_only_when_eligible() {
+    assert!(should_auto_load_earlier_on_scroll(24.0, true, true, false));
+    assert!(
+        !should_auto_load_earlier_on_scroll(0.0, true, true, false),
+        "zero delta must not trigger"
+    );
+    assert!(
+        !should_auto_load_earlier_on_scroll(-24.0, true, true, false),
+        "downward scroll must not trigger"
+    );
+    assert!(
+        !should_auto_load_earlier_on_scroll(24.0, false, true, false),
+        "scroll away from top boundary must not trigger"
+    );
+    assert!(
+        !should_auto_load_earlier_on_scroll(24.0, true, false, false),
+        "must not trigger when no older history exists"
+    );
+    assert!(
+        !should_auto_load_earlier_on_scroll(24.0, true, true, true),
+        "must guard against duplicate concurrent older-page loads"
+    );
 }
