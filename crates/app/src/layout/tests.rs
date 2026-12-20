@@ -6248,4 +6248,37 @@ fn wo_013_table_lightbox_defaults_closed_and_guards_modal_keys() {
     let main_src = include_str!("../main.rs");
     assert!(main_src.contains("Maximize2,"));
     assert!(main_src.contains("Table,"));
+
+    // R-013 regression guards:
+    // 1. Independent backdrop sibling handles click-to-close while panel stays occluded without
+    //    `stop_propagation()` on MouseDown so drag selection inside the fullscreen table works.
+    // 2. Custom table MarkdownNode populates `.text(plain_text)` so cross-table copy retains content.
+    // 3. Lightbox mounts `.focus_trap(...)` so Tab / Shift+Tab cannot escape to background shell.
+    // 4. Fullscreen Scrollbar uses `scroll_handle.viewport_bounds()` directly (not `.viewport_from_layout()`).
+    let table_src = include_str!("../thread/table.rs");
+    assert!(table_src.contains(".id(\"table-fullscreen-backdrop\")"));
+    assert!(table_src.contains(".focus_trap(\"table-fullscreen-lightbox-trap\", focus)"));
+    assert!(table_src.contains(".text(plain_text)"));
+    let panel_block = table_src
+        .split(".id(\"table-fullscreen-panel\")")
+        .nth(1)
+        .and_then(|s| s.split("// Header bar").next())
+        .expect("table-fullscreen-panel section must exist");
+    assert!(
+        panel_block.contains(".occlude()"),
+        "panel must occlude backdrop hits"
+    );
+    assert!(
+        !panel_block.contains("on_mouse_down"),
+        "panel container must NOT intercept MouseDown or TextSelection drag selection will break"
+    );
+    let lightbox_sb_block = table_src
+        .split(".id(\"table-lightbox-scrollbar\")")
+        .nth(1)
+        .and_then(|s| s.split("),").next())
+        .expect("table-lightbox-scrollbar section must exist");
+    assert!(
+        !lightbox_sb_block.contains("viewport_from_layout"),
+        "TableLightbox scrollbar must use scroll_handle.viewport_bounds() directly"
+    );
 }

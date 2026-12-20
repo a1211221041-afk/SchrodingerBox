@@ -24,8 +24,8 @@ use gpui::{
     WeakEntity, Window, div, point, prelude::FluentBuilder as _, px, relative, rems, svg,
 };
 use gpui_base::{
-    GlobalState, Scrollbar, ScrollbarAxis, ScrollbarHandle as _, ScrollbarMode, TextSelection,
-    text::markdown_ast as mdast,
+    FocusTrapElement as _, GlobalState, Scrollbar, ScrollbarAxis, ScrollbarHandle as _,
+    ScrollbarMode, TextSelection, text::markdown_ast as mdast,
 };
 use gpui_component::text::{
     MarkdownExtensions, MarkdownNode, MarkdownParseContext, TextView, TextViewState, TextViewStyle,
@@ -48,6 +48,9 @@ pub const WORKBENCH_TABLE_PARSER_REVISION: u64 = 13;
 pub struct ParsedTableBlock {
     /// Original GFM Markdown source for this table (preserves bold/italic/code/links/alignments).
     pub markdown: SharedString,
+    /// Plain-text representation (`\t`-delimited cells, `\n`-delimited rows) used by `MarkdownNode::text`
+    /// so cross-table selection/copy never drops table contents.
+    pub plain_text: SharedString,
     /// Header cell plain text.
     pub headers: Vec<String>,
     /// Body rows as plain text cells.
@@ -213,6 +216,31 @@ pub fn estimate_table_preferred_width_px(
     total
 }
 
+/// Formats table header and body rows into tab-delimited plain text so cross-table selection
+/// and clipboard copy retain complete table content.
+pub fn format_table_plain_text(headers: &[String], rows: &[Vec<String>]) -> String {
+    let mut lines = Vec::with_capacity(rows.len() + 1);
+    let header_line = headers
+        .iter()
+        .map(|cell| cell.trim().replace('\n', " "))
+        .collect::<Vec<_>>()
+        .join("\t");
+    if !header_line.trim().is_empty() {
+        lines.push(header_line);
+    }
+    for row in rows {
+        let row_line = row
+            .iter()
+            .map(|cell| cell.trim().replace('\n', " "))
+            .collect::<Vec<_>>()
+            .join("\t");
+        if !row_line.trim().is_empty() {
+            lines.push(row_line);
+        }
+    }
+    lines.join("\n")
+}
+
 /// Extracts a [`ParsedTableBlock`] from a GFM `mdast::Table` AST node.
 pub fn extract_parsed_table_from_mdast(
     table: &mdast::Table,
@@ -250,6 +278,7 @@ pub fn extract_parsed_table_from_mdast(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .unwrap_or_else(|| serialize_fallback_gfm_table(&table.align, &headers, &rows));
+    let plain_text = format_table_plain_text(&headers, &rows);
 
     let inline_preferred_width_px =
         estimate_table_preferred_width_px(&headers, &rows, 14.0, 1.85, 148.0, 380.0);
@@ -258,6 +287,7 @@ pub fn extract_parsed_table_from_mdast(
 
     Some(ParsedTableBlock {
         markdown: SharedString::from(source_markdown),
+        plain_text: SharedString::from(plain_text),
         body_row_count: rows.len(),
         headers,
         rows,
@@ -282,12 +312,16 @@ pub fn parse_markdown_table_node(
         .position()
         .map(|pos| (parse_cx.offset() + pos.start.offset)..(parse_cx.offset() + pos.end.offset));
     let data = extract_parsed_table_from_mdast(table, parse_cx.node_source(node), span)?;
+    let plain_text = data.plain_text.clone();
     let source_markdown = data.markdown.clone();
 
-    // Leave `MarkdownNode::text` empty so dragging a selection from prose above the table to prose
-    // below it never duplicates table cells (the nested selectable `TextView` provides exact cell
-    // selection text in document order). Keep `.markdown(...)` for Markdown serialization fidelity.
-    Some(MarkdownNode::new(WORKBENCH_TABLE_BLOCK_NAME, data).markdown(source_markdown))
+    // Populate both plain text and Markdown on the custom block node so dragging a selection
+    // from prose above the table across to prose below preserves the full table in the clipboard.
+    Some(
+        MarkdownNode::new(WORKBENCH_TABLE_BLOCK_NAME, data)
+            .text(plain_text)
+            .markdown(source_markdown),
+    )
 }
 
 /// Builds the inner `TextViewStyle` for a table rendered inside our custom scroll viewport.
@@ -918,12 +952,12 @@ impl Render for TableLightbox {
         let overlay = div()
             .id("table-fullscreen-lightbox")
             .track_focus(focus)
+            .focus_trap("table-fullscreen-lightbox-trap", focus)
             .occlude()
             .relative()
             .w(viewport.width)
             .h(viewport.height)
             .overflow_hidden()
-            .bg(gpui::rgba(0x07080be8))
             .flex()
             .items_center()
             .justify_center()
@@ -942,6 +976,15 @@ impl Render for TableLightbox {
                         return;
                     }
                 }
+                // Let plain Tab / Shift+Tab reach Root's focus-trap traversal so focus cycles
+                // strictly among the modal's own controls and never escapes to background controls.
+                if ev.keystroke.key.eq_ignore_ascii_case("tab")
+                    && !mods.control
+                    && !mods.alt
+                    && !mods.platform
+                {
+                    return;
+                }
                 cx.stop_propagation();
                 match ev.keystroke.key.as_str() {
                     "escape" => {
@@ -956,21 +999,32 @@ impl Render for TableLightbox {
                     _ => {}
                 }
             }))
-            // Clicking dimmed backdrop outside the table panel closes the lightbox.
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|view, _, window, cx| {
-                    cx.stop_propagation();
-                    let _ = view.close_and_restore_focus(window, cx);
-                }),
+            // Independent sibling backdrop layer behind the modal panel:
+            // clicking outside the panel closes the lightbox, while clicks/drags inside the
+            // occluded panel never reach this backdrop and never need `stop_propagation()` on
+            // panel MouseDown (keeping GPUI bubble-phase `TextSelection` drag selection intact).
+            .child(
+                div()
+                    .id("table-fullscreen-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .bg(gpui::rgba(0x07080be8))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, _, window, cx| {
+                            cx.stop_propagation();
+                            let _ = view.close_and_restore_focus(window, cx);
+                        }),
+                    )
+                    .on_scroll(|_, _, cx| {
+                        cx.stop_propagation();
+                    }),
             )
-            // Prevent wheel events on backdrop from leaking to the underlying transcript.
-            .on_scroll(|_, _, cx| {
-                cx.stop_propagation();
-            })
             .child(
                 div()
                     .id("table-fullscreen-panel")
+                    .relative()
+                    .occlude()
                     .w(px(panel_w))
                     .h(px(panel_h))
                     .rounded(theme.r_lg)
@@ -981,10 +1035,6 @@ impl Render for TableLightbox {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    // Stop propagation so clicking/dragging inside the panel never dismisses it.
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
                     // Header bar
                     .child(
                         div()
@@ -1050,6 +1100,9 @@ impl Render for TableLightbox {
                                     .child(
                                         div()
                                             .id("table-lightbox-copy")
+                                            .focusable()
+                                            .tab_stop(true)
+                                            .focus_visible(|s| s.border_color(theme.accent_ink))
                                             .h(px(28.))
                                             .px(px(9.))
                                             .rounded(theme.r_control)
@@ -1119,6 +1172,9 @@ impl Render for TableLightbox {
                                     .child(
                                         div()
                                             .id("table-lightbox-close")
+                                            .focusable()
+                                            .tab_stop(true)
+                                            .focus_visible(|s| s.border_color(theme.accent_ink))
                                             .h(px(28.))
                                             .px(px(9.))
                                             .rounded(theme.r_control)
@@ -1158,14 +1214,16 @@ impl Render for TableLightbox {
                                     ),
                             ),
                     )
-                    // Bidirectional scrollable table canvas
+                    // Bidirectional scrollable table canvas:
+                    // Padding lives inside the scrolled track so `#table-lightbox-scroll-viewport`
+                    // occupies the full unpadded container and `Scrollbar::new(&self.scroll_handle)`
+                    // tracks `scroll_handle.viewport_bounds()` directly with zero 32px drag mismatch.
                     .child(
                         div()
                             .flex_1()
                             .min_h(px(0.))
                             .min_w(px(0.))
                             .relative()
-                            .p(px(16.))
                             .child(
                                 div()
                                     .id("table-lightbox-scroll-viewport")
@@ -1176,9 +1234,10 @@ impl Render for TableLightbox {
                                         vp.child(
                                             div()
                                                 .min_w_full()
-                                                .w(px(self.preferred_width_px))
-                                                .pb(px(18.))
-                                                .pr(px(18.))
+                                                .w(px(self.preferred_width_px + 32.))
+                                                .p(px(16.))
+                                                .pb(px(24.))
+                                                .pr(px(24.))
                                                 .text_size(px(theme.typo.prose_size))
                                                 .line_height(px(theme.typo.prose_line_height_dip()))
                                                 .text_color(theme.text)
@@ -1206,8 +1265,7 @@ impl Render for TableLightbox {
                                     Scrollbar::new(&self.scroll_handle)
                                         .id("table-lightbox-scrollbar")
                                         .axis(ScrollbarAxis::Both)
-                                        .mode(ScrollbarMode::Always)
-                                        .viewport_from_layout(),
+                                        .mode(ScrollbarMode::Always),
                                 ),
                             ),
                     ),
@@ -1386,6 +1444,7 @@ mod tests {
     fn wo_013_table_block_dimensions_and_lightbox_defaults() {
         let block = ParsedTableBlock {
             markdown: SharedString::from("| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |"),
+            plain_text: SharedString::from("A\tB\n1\t2\n3\t4"),
             headers: vec!["A".into(), "B".into()],
             rows: vec![
                 vec!["1".into(), "2".into()],
@@ -1398,6 +1457,7 @@ mod tests {
             span: Some(0..42),
         };
         assert_eq!(block.dimensions_label(), "2 列 · 2 行");
+        assert_eq!(block.plain_text.as_ref(), "A\tB\n1\t2\n3\t4");
 
         let lb = TableLightbox::default();
         assert!(!lb.is_open());
@@ -1458,6 +1518,10 @@ mod tests {
         assert_eq!(extracted.col_count, 2);
         assert_eq!(extracted.body_row_count, 1);
         assert_eq!(extracted.markdown.as_ref(), raw_md);
+        assert_eq!(
+            extracted.plain_text.as_ref(),
+            "模块\t文件路径\n表格\tcrates/app/src/thread/table.rs"
+        );
         assert_eq!(extracted.span, Some(10..80));
 
         // When node_source is absent, fallback serialization still yields valid GFM Markdown.
@@ -1466,5 +1530,22 @@ mod tests {
         assert!(fallback.markdown.contains("| 模块 | 文件路径 |"));
         assert!(fallback.markdown.contains("| :-- | --: |"));
         assert!(fallback.markdown.contains("crates/app/src/thread/table.rs"));
+        assert_eq!(
+            fallback.plain_text.as_ref(),
+            "模块\t文件路径\n表格\tcrates/app/src/thread/table.rs"
+        );
+    }
+
+    #[test]
+    fn wo_013_r013_format_table_plain_text_preserves_cells_for_cross_table_copy() {
+        let headers = vec![" 工单 ".into(), "说明".into(), "状态".into()];
+        let rows = vec![
+            vec!["013".into(), "行内横滚\n全屏灯箱".into(), "完成".into()],
+            vec!["014".into(), "后续任务".into(), "待开始".into()],
+        ];
+        assert_eq!(
+            format_table_plain_text(&headers, &rows),
+            "工单\t说明\t状态\n013\t行内横滚 全屏灯箱\t完成\n014\t后续任务\t待开始"
+        );
     }
 }
