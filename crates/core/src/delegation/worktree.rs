@@ -760,6 +760,11 @@ pub fn provision_managed_worktree(
 
     let target_str = target_dir.to_string_lossy().to_string();
     let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
     cmd.current_dir(&canonical_root)
         .arg("worktree")
         .arg("add")

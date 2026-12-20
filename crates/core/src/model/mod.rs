@@ -280,9 +280,14 @@ pub fn normalize_local_workspace_path(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let without_trailing = trimmed.trim_end_matches(['\\', '/']);
+    let unified: std::borrow::Cow<'_, str> = if cfg!(windows) {
+        std::borrow::Cow::Owned(trimmed.replace('/', "\\"))
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    };
+    let without_trailing = unified.trim_end_matches(['\\', '/']);
     if without_trailing.is_empty() {
-        return trimmed.chars().take(1).collect();
+        return unified.chars().take(1).collect();
     }
     if without_trailing.len() == 2 && without_trailing.ends_with(':') {
         format!("{without_trailing}\\")
@@ -10085,5 +10090,39 @@ mod tests {
         assert_eq!(active.transcript.len(), 28);
         assert_eq!(active.transcript[0].id(), "old-u-1");
         assert!(!active.has_more_history());
+    }
+
+    #[test]
+    fn wo052_normalize_local_workspace_path_unifies_separators_and_preserves_drive_root() {
+        assert_eq!(normalize_local_workspace_path("   "), "");
+        assert_eq!(normalize_local_workspace_path("C:"), r"C:\");
+        assert_eq!(normalize_local_workspace_path(r"C:\"), r"C:\");
+        assert_eq!(normalize_local_workspace_path("C:/"), r"C:\");
+
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                normalize_local_workspace_path("C:/Users/x/repo"),
+                r"C:\Users\x\repo"
+            );
+            assert_eq!(
+                normalize_local_workspace_path("C:/Users/x/repo/"),
+                r"C:\Users\x\repo"
+            );
+            assert_eq!(
+                normalize_local_workspace_path(r"C:\Users\x\repo\"),
+                r"C:\Users\x\repo"
+            );
+            assert_eq!(
+                normalize_local_workspace_path("C:/Users/x/repo"),
+                normalize_local_workspace_path(r"C:\Users\x\repo\")
+            );
+        }
+
+        #[cfg(not(windows))]
+        {
+            assert_eq!(normalize_local_workspace_path("/work/repo/"), "/work/repo");
+            assert_eq!(normalize_local_workspace_path("/"), "/");
+        }
     }
 }

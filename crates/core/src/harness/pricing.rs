@@ -679,9 +679,20 @@ fn price_name_candidates(model: &str) -> Vec<String> {
 }
 
 fn default_models_dev_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+        })?;
+    #[cfg(not(windows))]
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)?;
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())?;
     let path = home
         .join(".codexhost")
         .join("pricing")

@@ -279,7 +279,75 @@ fn calendar_parts_for_epoch_ms(epoch_ms: i64) -> Option<(i32, u32, u32, u32, u32
     ))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn calendar_parts_for_epoch_ms(epoch_ms: i64) -> Option<(i32, u32, u32, u32, u32)> {
+    use std::ffi::c_void;
+    use std::ptr::null;
+
+    #[repr(C)]
+    struct WinFileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    #[allow(dead_code)]
+    struct WinSystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn FileTimeToSystemTime(
+            lp_file_time: *const WinFileTime,
+            lp_system_time: *mut WinSystemTime,
+        ) -> i32;
+        fn SystemTimeToTzSpecificLocalTime(
+            lp_time_zone_information: *const c_void,
+            lp_universal_time: *const WinSystemTime,
+            lp_local_time: *mut WinSystemTime,
+        ) -> i32;
+    }
+
+    const UNIX_TO_WINDOWS_EPOCH_MS: i128 = 11_644_473_600_000;
+    let win_ms = i128::from(epoch_ms) + UNIX_TO_WINDOWS_EPOCH_MS;
+    if win_ms < 0 {
+        return None;
+    }
+    let ticks = u64::try_from(win_ms.checked_mul(10_000)?).ok()?;
+    let ft = WinFileTime {
+        dw_low_date_time: (ticks & 0xFFFF_FFFF) as u32,
+        dw_high_date_time: (ticks >> 32) as u32,
+    };
+    let mut utc_st = WinSystemTime::default();
+    let mut local_st = WinSystemTime::default();
+    // SAFETY: `ft`, `utc_st`, and `local_st` are valid stack structs; null TZ uses current local TZ.
+    unsafe {
+        if FileTimeToSystemTime(&ft, &mut utc_st) == 0 {
+            return None;
+        }
+        if SystemTimeToTzSpecificLocalTime(null(), &utc_st, &mut local_st) == 0 {
+            return None;
+        }
+    }
+    Some((
+        i32::from(local_st.year),
+        u32::from(local_st.month),
+        u32::from(local_st.day),
+        u32::from(local_st.hour),
+        u32::from(local_st.minute),
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
 fn calendar_parts_for_epoch_ms(epoch_ms: i64) -> Option<(i32, u32, u32, u32, u32)> {
     let secs = epoch_ms.div_euclid(1000);
     let days = secs.div_euclid(86_400);
@@ -10522,5 +10590,60 @@ mod tests {
         assert_eq!(msgs.messages[1].item_seq, s2);
         assert_ne!(msgs.messages[1].timestamp, "刚刚");
         assert_eq!(msgs.messages[2].timestamp, "09:42");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wo052_windows_calendar_parts_match_local_time() {
+        #[repr(C)]
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct WinSystemTime {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetLocalTime(lp_system_time: *mut WinSystemTime);
+        }
+        let read_local = || -> (i32, u32, u32, u32, u32) {
+            let mut st = WinSystemTime::default();
+            // SAFETY: `GetLocalTime` writes a valid `SYSTEMTIME` struct in-place.
+            unsafe {
+                GetLocalTime(&mut st);
+            }
+            (
+                i32::from(st.year),
+                u32::from(st.month),
+                u32::from(st.day),
+                u32::from(st.hour),
+                u32::from(st.minute),
+            )
+        };
+
+        let before = read_local();
+        let now_ms = current_epoch_ms();
+        let after = read_local();
+
+        let parts = calendar_parts_for_epoch_ms(now_ms).expect("valid local calendar parts");
+        assert!(
+            parts == before || parts == after,
+            "expected local calendar parts {before:?} or {after:?}, got {parts:?}"
+        );
+        let expected_before = format!("{:02}:{:02}", before.3, before.4);
+        let expected_after = format!("{:02}:{:02}", after.3, after.4);
+        let label = format_transcript_timestamp_label(now_ms, now_ms);
+        assert!(
+            label == expected_before || label == expected_after,
+            "expected local HH:MM {expected_before} or {expected_after}, got {label}"
+        );
+        // Pre-1601 epoch_ms must degrade cleanly to None without overflow.
+        assert!(calendar_parts_for_epoch_ms(-20_000_000_000_000).is_none());
     }
 }
