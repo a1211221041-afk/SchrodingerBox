@@ -2767,3 +2767,171 @@ fn wo_018_r018_hydrate_pinned_threads_restores_paged_out_local_pinned_family_and
     handle.shutdown_sync();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wo_026_r031_hydrate_restores_cross_page_unpinned_and_pinned_session_tabs_and_skips_deleted_or_archived() {
+    let now = unix_epoch_ms();
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-wb-wo026-r031-tab-hydrate-{}-{now}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("workbench.db");
+    let ws_dir = dir.join("ws-main");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    // Seed 54 active roots so DEFAULT_THREAD_SEARCH_PAGE_SIZE (50) pushes older tabs outside page 0,
+    // plus an active child under the unpinned cross-page tab and an archived thread.
+    let (unpinned_tab_id, unpinned_child_id, pinned_tab_id, archived_tab_id) = {
+        let mut db = WorkbenchDb::open(&db_path).unwrap();
+        let proj = crate::model::WorkspaceProject::from_local_path(
+            "ws-main",
+            ws_dir.to_string_lossy().as_ref(),
+        );
+        db.upsert_project(&proj, now - 200_000).unwrap();
+
+        let mut unpinned_id = String::new();
+        let mut pinned_id = String::new();
+        for idx in 0..54 {
+            let ts = now - (60 - idx as i64) * 1_000;
+            let thr = db
+                .create_thread(
+                    &proj.id,
+                    &format!("会话 #{idx:02}"),
+                    HarnessKind::Codex,
+                    None,
+                    None,
+                    None,
+                    ts,
+                )
+                .unwrap();
+            if idx == 1 {
+                pinned_id = thr.id;
+            } else if idx == 2 {
+                unpinned_id = thr.id;
+            }
+        }
+
+        let child = db
+            .create_thread(
+                &proj.id,
+                "跨页非置顶标签的子会话",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                now - 57_500,
+            )
+            .unwrap();
+        db.set_thread_lineage(
+            &child.id,
+            Some(&unpinned_id),
+            Some("dlg-r031-child"),
+            now - 57_500,
+        )
+        .unwrap();
+
+        let archived = db
+            .create_thread(
+                &proj.id,
+                "已归档标签会话",
+                HarnessKind::Pi,
+                None,
+                None,
+                None,
+                now - 59_500,
+            )
+            .unwrap();
+        db.archive_thread_cascade(&archived.id, now - 100).unwrap();
+
+        (unpinned_id, child.id, pinned_id, archived.id)
+    };
+    let deleted_tab_id = "thr-deleted-never-existed".to_string();
+
+    let handle = CoreRuntime::spawn_file(db_path, CoreRuntimeConfig::default());
+    let mut guard = EventSeqGuard::new();
+    let mut store = WorkbenchStore::empty_state();
+    store.set_pinned_sidebar_thread_ids(std::collections::BTreeSet::from([pinned_tab_id.clone()]));
+    store.set_session_tab_local_thread_ids(std::collections::BTreeSet::from([
+        unpinned_tab_id.clone(),
+        pinned_tab_id.clone(),
+        archived_tab_id.clone(),
+        deleted_tab_id.clone(),
+    ]));
+
+    handle
+        .try_send(UiCommand::LoadInitialState {
+            thread_page_size: crate::model::DEFAULT_THREAD_SEARCH_PAGE_SIZE,
+        })
+        .unwrap();
+    handle
+        .try_send(UiCommand::HydratePinnedThreads {
+            thread_ids: vec![
+                unpinned_tab_id.clone(),
+                pinned_tab_id.clone(),
+                archived_tab_id.clone(),
+                deleted_tab_id.clone(),
+            ],
+        })
+        .unwrap();
+
+    match wait_event(&handle, &mut guard).event {
+        CoreEvent::InitialStateLoaded(snap) => {
+            assert_eq!(snap.threads_page.threads.len(), 50);
+            assert!(snap.threads_page.has_more);
+            assert!(!snap.threads_page.threads.iter().any(|t| t.id == unpinned_tab_id));
+            assert!(!snap.threads_page.threads.iter().any(|t| t.id == pinned_tab_id));
+            store.apply_initial_snapshot(snap);
+        }
+        other => panic!("expected InitialStateLoaded, got {other:?}"),
+    }
+
+    match wait_event(&handle, &mut guard).event {
+        CoreEvent::PinnedThreadsHydrated { threads } => {
+            let hydrated_ids: std::collections::BTreeSet<&str> =
+                threads.iter().map(|t| t.id.as_str()).collect();
+            assert!(hydrated_ids.contains(unpinned_tab_id.as_str()));
+            assert!(hydrated_ids.contains(unpinned_child_id.as_str()));
+            assert!(hydrated_ids.contains(pinned_tab_id.as_str()));
+            assert!(!hydrated_ids.contains(archived_tab_id.as_str()));
+            assert!(!hydrated_ids.contains(deleted_tab_id.as_str()));
+            store.apply_hydrated_pinned_threads(threads);
+        }
+        other => panic!("expected PinnedThreadsHydrated, got {other:?}"),
+    }
+
+    // Both unpinned & pinned cross-page tabs and active child are resident in store.threads,
+    // while deleted & archived tabs are absent.
+    assert!(store.threads.iter().any(|t| t.id == unpinned_tab_id));
+    assert!(store.threads.iter().any(|t| t.id == unpinned_child_id));
+    assert!(store.threads.iter().any(|t| t.id == pinned_tab_id));
+    assert!(!store.threads.iter().any(|t| t.id == archived_tab_id));
+    assert!(!store.threads.iter().any(|t| t.id == deleted_tab_id));
+
+    // Unpinned session tab must NOT pollute sidebar search result IDs, whereas pinned tab stays visible.
+    let search_ids = store.sqlite_search_result_ids.as_ref().unwrap();
+    assert!(search_ids.contains(&pinned_tab_id));
+    assert!(!search_ids.contains(&unpinned_tab_id));
+
+    // Subsequent page-0 search refresh must NOT evict the unpinned cross-page session tab or its child.
+    handle
+        .try_send(UiCommand::SearchThreads {
+            query: String::new(),
+            inbox_only: false,
+            page: 0,
+            page_size: crate::model::DEFAULT_THREAD_SEARCH_PAGE_SIZE,
+        })
+        .unwrap();
+    match wait_event(&handle, &mut guard).event {
+        CoreEvent::SearchResults(page) => {
+            store.apply_search_page(page, false);
+        }
+        other => panic!("expected SearchResults, got {other:?}"),
+    }
+    assert!(store.threads.iter().any(|t| t.id == unpinned_tab_id));
+    assert!(store.threads.iter().any(|t| t.id == unpinned_child_id));
+    assert!(store.threads.iter().any(|t| t.id == pinned_tab_id));
+
+    handle.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}

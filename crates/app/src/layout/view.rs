@@ -39,7 +39,9 @@ use crate::sidebar::{
     render_new_thread_harness_menu, render_rename_thread_modal, render_sidebar,
     render_thread_context_menu, render_workspace_context_menu,
 };
-use crate::theme::{GpuiTheme, ToastTone, render_toast_overlay, toggle_theme_mode};
+use crate::theme::{
+    GpuiTheme, SessionNavMode, ToastTone, render_toast_overlay_with_action, toggle_theme_mode,
+};
 use crate::thread::annotations::{render_annotation_popover, render_floating_annotate_button};
 use crate::thread::{
     ThreadSheetProps, render_header_more_menu, render_thread_sheet, render_workspace_quick_menu,
@@ -954,6 +956,11 @@ impl WorkbenchShell {
                 .focus_handle(cx)
                 .is_focused(window)
             || self
+                .all_tabs_search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
                 .pairing_code_input
                 .read(cx)
                 .focus_handle(cx)
@@ -1146,6 +1153,11 @@ impl WorkbenchShell {
                 self.close_runtime_monitor(cx);
                 self.restore_overlay_focus_or_preferred(window, cx);
                 cx.stop_propagation();
+                return;
+            }
+            if self.session_tab_menu.take().is_some() {
+                cx.stop_propagation();
+                cx.notify();
                 return;
             }
             let vw = f32::from(window.viewport_size().width);
@@ -1758,6 +1770,8 @@ impl WorkbenchShell {
         );
 
         let chrome = effective_chrome_mode(self.layout.chrome_mode, window);
+        let is_tabs_mode =
+            crate::theme::current_ui_preferences(cx).session_nav_mode == SessionNavMode::Tabs;
         div()
             .id("shell-topbar")
             .absolute()
@@ -1901,10 +1915,10 @@ impl WorkbenchShell {
                             theme,
                         )
                     })
-                    .when(plan.show_workspace_label, |group| {
+                    .when(!is_tabs_mode && plan.show_workspace_label, |group| {
                         group.child(div().text_color(theme.text_faint.opacity(0.7)).child("/"))
                     })
-                    .child(title_element)
+                    .when(!is_tabs_mode, |group| group.child(title_element))
                     .when_some(remote, |group, remote| {
                         let host_full = format!(
                             "远端主机：{} ({})",
@@ -3641,6 +3655,27 @@ impl Render for WorkbenchShell {
             .map(|(_, item_id, _)| item_id.as_str());
         let prompt_rail_scroll = &self.prompt_rail_scroll;
 
+        let ui_prefs = crate::theme::current_ui_preferences(cx);
+        let is_tabs_mode = ui_prefs.session_nav_mode == SessionNavMode::Tabs;
+        let tab_strip_height = if is_tabs_mode {
+            super::session_tabs::TAB_STRIP_HEIGHT
+        } else {
+            0.0
+        };
+        let session_tab_models = if is_tabs_mode {
+            super::session_tabs::build_session_tab_models(
+                store,
+                &ui_prefs,
+                &self.last_turn_outcomes,
+                self.draft_tab_open,
+            )
+        } else {
+            Vec::new()
+        };
+        let session_tab_menu = self.session_tab_menu.clone();
+        let all_tabs_search_input = &self.all_tabs_search_input;
+        let toast_undo_tab_pending = self.toast_undo_tab_pending;
+
         let local_action_path = self.active_session_local_path();
         let header_plan = compute_header_plan(
             vw,
@@ -3649,7 +3684,7 @@ impl Render for WorkbenchShell {
             store.active_display_thread().map_or(0, confirmed_count),
             self.has_secondary_context_strip(),
         );
-        let plan_popover_top = TOPBAR_HEIGHT + header_plan.context_height;
+        let plan_popover_top = TOPBAR_HEIGHT + tab_strip_height + header_plan.context_height;
         let runtime_monitor_modal = self
             .runtime_monitor_open
             .then(|| self.render_runtime_monitor_modal(&theme, vh, cx));
@@ -3662,7 +3697,25 @@ impl Render for WorkbenchShell {
             focus_rings,
             cx,
         );
-        let ui_prefs = crate::theme::current_ui_preferences(cx);
+        let shell_top_context: AnyElement = if is_tabs_mode {
+            let tab_strip = super::session_tabs::render_session_tab_strip(
+                &theme,
+                &session_tab_models,
+                session_tab_menu.as_ref(),
+                &self.tabs_scroll,
+                cx,
+            );
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .child(tab_strip)
+                .child(context)
+                .into_any_element()
+        } else {
+            context
+        };
         let sidebar = |width| SidebarRenderProps {
             width,
             store,
@@ -3680,6 +3733,8 @@ impl Render for WorkbenchShell {
             pinned_threads: &ui_prefs.pinned_threads,
             detached_threads: &ui_prefs.detached_threads,
             hidden_workspaces: &ui_prefs.hidden_workspaces,
+            unread_threads: &ui_prefs.unread_threads,
+            last_turn_outcomes: &self.last_turn_outcomes,
             peer_host_groups,
             host_filter: sidebar_host_filter,
             workspace_path_input,
@@ -3776,6 +3831,7 @@ impl Render for WorkbenchShell {
                         &theme,
                         store,
                         &ui_prefs.detached_threads,
+                        is_tabs_mode,
                         focus_rings,
                         cx,
                     ))
@@ -3792,7 +3848,7 @@ impl Render for WorkbenchShell {
             .child(render_thread_sheet(
                 &theme,
                 ThreadSheetProps {
-                    shell_context: Some(context),
+                    shell_context: Some(shell_top_context),
                     metrics: &metrics,
                     viewport_width: vw,
                     viewport_height: vh,
@@ -4107,11 +4163,32 @@ impl Render for WorkbenchShell {
                     menu,
                     &ui_prefs.pinned_threads,
                     &ui_prefs.detached_threads,
+                    &ui_prefs.unread_threads,
                     vw,
                     vh,
                     cx,
                 ))
             })
+            // Root-level floating top session tab overlay (child dropdown / all-tabs / context menu, `WO-026`)
+            .when_some(
+                is_tabs_mode.then_some(session_tab_menu).flatten(),
+                |root, menu| {
+                    root.child(super::session_tabs::render_session_tab_overlay(
+                        &theme,
+                        &menu,
+                        &session_tab_models,
+                        &ui_prefs.pinned_threads,
+                        &ui_prefs.unread_threads,
+                        all_tabs_search_input,
+                        TOPBAR_HEIGHT + tab_strip_height,
+                        metrics.sidebar_width,
+                        metrics.main_width,
+                        vw,
+                        vh,
+                        cx,
+                    ))
+                },
+            )
             // Root-level floating sidebar workspace context menu (`V4-17`)
             .when_some(workspace_context_menu, |root, menu| {
                 root.child(render_workspace_context_menu(&theme, menu, vw, vh, cx))
@@ -4223,7 +4300,7 @@ impl Render for WorkbenchShell {
                     div()
                         .id("shell-contextual-error-banner")
                         .absolute()
-                        .top(px(TOPBAR_HEIGHT + header_plan.context_height + 8.))
+                        .top(px(TOPBAR_HEIGHT + tab_strip_height + header_plan.context_height + 8.))
                         .left(px(metrics.sidebar_width + 16.))
                         .max_w(px(520.0_f32.min((metrics.main_width - 32.).max(240.))))
                         .px(px(12.))
@@ -4294,13 +4371,19 @@ impl Render for WorkbenchShell {
             })
             // Unified non-blocking Toast notification (at most 1, auto-dismiss + Esc, `V4-08`)
             .when_some(toast_item, |root, item| {
-                root.child(render_toast_overlay(
+                let undo_handler = toast_undo_tab_pending.then(|| {
+                    cx.listener(|this, _, window, cx| {
+                        this.undo_last_closed_session_tab(window, cx);
+                    })
+                });
+                root.child(render_toast_overlay_with_action(
                     &theme,
                     &item,
                     "main-shell",
                     cx.listener(|this, _, _, cx| {
                         this.dismiss_toast(cx);
                     }),
+                    undo_handler,
                 ))
             })
             // Client-side edge/corner resize handles for CSD environments (e.g. GNOME Wayland).

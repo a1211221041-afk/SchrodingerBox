@@ -170,6 +170,18 @@ pub const fn should_auto_mark_changes_read(
         && matches!(active_tab, RightPanelTab::Changes)
 }
 
+/// Pure gate determining whether the user is actively viewing a thread in the foreground (`WO-029`).
+///
+/// Requires the main window to be active, the target thread to be the displayed thread, and no
+/// blocking modal overlay to be obscuring the conversation.
+pub const fn is_viewing_thread(
+    window_active: bool,
+    is_displayed: bool,
+    blocking_modal: bool,
+) -> bool {
+    window_active && is_displayed && !blocking_modal
+}
+
 /// Active bottom capsule navigation item in the left sidebar (unified with `model::SidebarNavTab`).
 pub use crate::model::SidebarNavTab as SidebarNavSection;
 
@@ -1407,5 +1419,14 @@ mod tests {
         state.reset_sidebar_width();
         assert_eq!(state.sidebar_desired_width, None);
         assert_eq!(state.metrics(1440.0, 900.0).sidebar_width, SIDEBAR_WIDE_WIDTH);
+    }
+
+    #[test]
+    fn wo_029_is_viewing_thread_requires_active_window_displayed_and_unblocked() {
+        assert!(is_viewing_thread(true, true, false));
+        assert!(!is_viewing_thread(false, true, false));
+        assert!(!is_viewing_thread(true, false, false));
+        assert!(!is_viewing_thread(true, true, true));
+        assert!(!is_viewing_thread(false, false, true));
     }
 }

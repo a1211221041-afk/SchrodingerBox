@@ -15,6 +15,7 @@ pub(crate) use navigation::{LibraryAssetJumpPlan, resolve_library_asset_jump_pla
 mod palette;
 #[allow(dead_code)] // `open_peer_manager_modal` left unreferenced after wo-070/071 moved peer config to Settings
 mod peers;
+pub mod session_tabs;
 #[cfg(test)]
 mod tests;
 mod transcript;
@@ -282,6 +283,22 @@ pub(crate) fn apply_main_shell_default_harness(_harness: HarnessKind, cx: &mut g
     };
     shell.update(cx, |this, cx| {
         this.sync_global_default_harness(cx);
+    });
+}
+
+/// Applies a `SessionNavMode` change initiated from Settings to the live main shell (`WO-026`).
+pub(crate) fn apply_main_shell_session_nav_mode(
+    mode: crate::theme::SessionNavMode,
+    cx: &mut gpui::App,
+) {
+    let Some(shell) = cx
+        .try_global::<MainShellBridge>()
+        .and_then(|b| b.shell.upgrade())
+    else {
+        return;
+    };
+    shell.update(cx, |this, cx| {
+        this.apply_session_nav_mode(mode, cx);
     });
 }
 
@@ -897,6 +914,7 @@ pub struct WorkbenchShell {
     last_core_error: Option<String>,
     contextual_error: Option<crate::theme::ContextualError>,
     initial_state_loaded: bool,
+    pending_session_tab_reconcile_after_hydrate: bool,
     reclaim_reports_seen: u64,
     memory_reports_seen: u64,
     search_input: Entity<InputState>,
@@ -914,6 +932,13 @@ pub struct WorkbenchShell {
     focus_rings: crate::theme::FocusRingRegistry,
     toast: crate::theme::ToastController,
     toast_timer_task: Option<Task<()>>,
+    toast_undo_tab_pending: bool,
+    session_tab_menu: Option<session_tabs::SessionTabMenuState>,
+    all_tabs_search_input: Entity<InputState>,
+    tabs_scroll: ScrollHandle,
+    closed_tabs_stack: Vec<(String, usize)>,
+    closed_this_run: BTreeSet<String>,
+    draft_tab_open: bool,
     inline_check: crate::theme::InlineCheckState,
     inline_check_task: Option<Task<()>>,
     pending_slash_template_delete_confirm: Option<String>,
@@ -971,6 +996,8 @@ pub struct WorkbenchShell {
     sidebar_host_filter: SidebarHostFilter,
     remote_sync: RemoteHostSyncTracker,
     window_is_active: bool,
+    manual_unread_hold: Option<String>,
+    last_turn_outcomes: BTreeMap<String, crate::theme::TurnOutcome>,
     pending_remote_focus_interaction: Option<(String, String, String)>,
     _remote_sync_poll_task: Option<Task<()>>,
     submit_guard: SubmitGuardState,
@@ -1008,6 +1035,7 @@ pub struct WorkbenchShell {
     expanded_agy_plan_threads: BTreeSet<String>,
     expanded_watch_notice_raw_ids: HashSet<String>,
     collapsed_watch_notice_ids: HashSet<String>,
+    expanded_user_messages: HashSet<String>,
     agy_background_card_expanded: bool,
     right_panel_tab: RightPanelViewTab,
     inspector_page: InspectorPage,
@@ -1091,6 +1119,8 @@ impl WorkbenchShell {
             initial_harness_defaults,
             initial_pinned_local_ids,
             initial_pinned_remote_keys,
+            initial_session_tab_local_ids,
+            initial_hydrate_local_ids,
             initial_bili_config,
         ) = if cx.has_global::<crate::theme::UiPreferencesState>() {
             let prefs = crate::theme::current_ui_preferences(cx);
@@ -1098,6 +1128,8 @@ impl WorkbenchShell {
                 prefs.to_core_harness_defaults(),
                 prefs.pinned_local_thread_ids(),
                 prefs.pinned_remote_thread_keys(),
+                prefs.session_tab_local_thread_ids(),
+                prefs.startup_hydrate_local_thread_ids(),
                 prefs.bili_config,
             )
         } else {
@@ -1105,14 +1137,20 @@ impl WorkbenchShell {
                 BTreeMap::new(),
                 Vec::new(),
                 BTreeSet::new(),
+                Vec::new(),
+                Vec::new(),
                 workbench_core::model::BiliConfig::default(),
             )
         };
+        let mut pending_session_tab_reconcile_after_hydrate = false;
         let (mut store, core_handle) = if let Some(handle) = shared_core_handle {
             let mut st = WorkbenchStore::empty_for_persistence();
             st.set_background_host_mode(initial_background_host_mode);
             st.set_pinned_sidebar_thread_ids(initial_pinned_local_ids.iter().cloned().collect());
             st.set_pinned_remote_thread_keys(initial_pinned_remote_keys);
+            st.set_session_tab_local_thread_ids(
+                initial_session_tab_local_ids.iter().cloned().collect(),
+            );
             st.apply_bili_config(initial_bili_config.clone());
             if !initial_harness_defaults.is_empty() {
                 let _ = handle.try_send(UiCommand::SyncAllHarnessDefaults {
@@ -1133,10 +1171,12 @@ impl WorkbenchShell {
             let _ = handle.try_send(UiCommand::LoadInitialState {
                 thread_page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
             });
-            if !initial_pinned_local_ids.is_empty() {
-                let _ = handle.try_send(UiCommand::HydratePinnedThreads {
-                    thread_ids: initial_pinned_local_ids,
-                });
+            if !initial_hydrate_local_ids.is_empty() {
+                pending_session_tab_reconcile_after_hydrate = handle
+                    .try_send(UiCommand::HydratePinnedThreads {
+                        thread_ids: initial_hydrate_local_ids,
+                    })
+                    .is_ok();
             }
             let _ = handle.try_send(UiCommand::ListArchivedThreads);
             if let Some(ref tid) = initial_active_thread_id {
@@ -1153,6 +1193,9 @@ impl WorkbenchShell {
             st.set_background_host_mode(initial_background_host_mode);
             st.set_pinned_sidebar_thread_ids(initial_pinned_local_ids.iter().cloned().collect());
             st.set_pinned_remote_thread_keys(initial_pinned_remote_keys);
+            st.set_session_tab_local_thread_ids(
+                initial_session_tab_local_ids.iter().cloned().collect(),
+            );
             st.apply_bili_config(initial_bili_config);
             (st, None)
         };
@@ -1231,6 +1274,11 @@ impl WorkbenchShell {
         });
         let rename_thread_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("输入新的会话标题…")
+        });
+        let all_tabs_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("搜索已打开的标签…")
+                .clean_on_escape()
         });
         let pairing_code_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1781,12 +1829,14 @@ impl WorkbenchShell {
                                 let _ = handle.try_send(UiCommand::LoadInitialState {
                                     thread_page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
                                 });
-                                let pinned_ids = crate::theme::current_ui_preferences(cx)
-                                    .pinned_local_thread_ids();
-                                if !pinned_ids.is_empty() {
-                                    let _ = handle.try_send(UiCommand::HydratePinnedThreads {
-                                        thread_ids: pinned_ids,
-                                    });
+                                let hydrate_ids = crate::theme::current_ui_preferences(cx)
+                                    .startup_hydrate_local_thread_ids();
+                                if !hydrate_ids.is_empty() {
+                                    this.pending_session_tab_reconcile_after_hydrate = handle
+                                        .try_send(UiCommand::HydratePinnedThreads {
+                                            thread_ids: hydrate_ids,
+                                        })
+                                        .is_ok();
                                 }
                                 // R-018: also resynchronize the currently open thread's transcript stream.
                                 if let Some(active_tid) = this.store.active_thread_id.clone() {
@@ -1806,6 +1856,11 @@ impl WorkbenchShell {
         });
 
         layout.set_empty_state(store.active_display_thread().is_none());
+        if crate::theme::current_ui_preferences(cx).session_nav_mode
+            == crate::theme::SessionNavMode::Tabs
+        {
+            layout.sidebar_user_open = false;
+        }
         let vw = f32::from(window.viewport_size().width);
         let vh = f32::from(window.viewport_size().height);
         let last_right_panel_visible = layout.metrics(vw, vh).right_panel_visible;
@@ -1860,6 +1915,7 @@ impl WorkbenchShell {
             last_core_error: None,
             contextual_error: None,
             initial_state_loaded: false,
+            pending_session_tab_reconcile_after_hydrate,
             reclaim_reports_seen: 0,
             memory_reports_seen: 0,
             search_input,
@@ -1877,6 +1933,13 @@ impl WorkbenchShell {
             focus_rings: crate::theme::FocusRingRegistry::default(),
             toast: crate::theme::ToastController::default(),
             toast_timer_task: None,
+            toast_undo_tab_pending: false,
+            session_tab_menu: None,
+            all_tabs_search_input,
+            tabs_scroll: ScrollHandle::new(),
+            closed_tabs_stack: Vec::new(),
+            closed_this_run: BTreeSet::new(),
+            draft_tab_open: false,
             inline_check: crate::theme::InlineCheckState::default(),
             inline_check_task: None,
             pending_slash_template_delete_confirm: None,
@@ -1934,6 +1997,8 @@ impl WorkbenchShell {
             sidebar_host_filter: SidebarHostFilter::Local,
             remote_sync: RemoteHostSyncTracker::new(initial_window_active),
             window_is_active: initial_window_active,
+            manual_unread_hold: None,
+            last_turn_outcomes: BTreeMap::new(),
             pending_remote_focus_interaction: None,
             _remote_sync_poll_task: remote_sync_poll_task,
             submit_guard: SubmitGuardState::default(),
@@ -1974,6 +2039,7 @@ impl WorkbenchShell {
             expanded_agy_plan_threads: BTreeSet::new(),
             expanded_watch_notice_raw_ids: HashSet::new(),
             collapsed_watch_notice_ids: HashSet::new(),
+            expanded_user_messages: HashSet::new(),
             agy_background_card_expanded: false,
             right_panel_tab,
             inspector_page: InspectorPage::from_core_tab(right_panel_tab),
@@ -2151,6 +2217,7 @@ impl WorkbenchShell {
             || self.bili_endpoint_input.read(cx).is_composing()
             || self.workspace_path_input.read(cx).is_composing()
             || self.rename_thread_input.read(cx).is_composing()
+            || self.all_tabs_search_input.read(cx).is_composing()
             || self.pairing_code_input.read(cx).is_composing()
             || self.relay_url_input.read(cx).is_composing()
             || self.annotation_input.read(cx).is_composing()
@@ -2187,6 +2254,7 @@ impl WorkbenchShell {
         message: impl Into<String>,
         cx: &mut Context<Self>,
     ) {
+        self.toast_undo_tab_pending = false;
         let toast_id = self.toast.show(tone, message);
         let duration = crate::theme::TOAST_DEFAULT_DURATION;
         self.toast_timer_task = Some(cx.spawn(async move |weak, cx| {
@@ -2194,6 +2262,30 @@ impl WorkbenchShell {
             let _ = weak.update(cx, |this, cx| {
                 if this.toast.dismiss_if_id(toast_id) {
                     this.toast_timer_task = None;
+                    this.toast_undo_tab_pending = false;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn show_toast_with_undo_tab(
+        &mut self,
+        message: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast_undo_tab_pending = true;
+        let toast_id = self
+            .toast
+            .show_with_action(crate::theme::ToastTone::Info, message, "撤销");
+        let duration = Duration::from_secs(5);
+        self.toast_timer_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(duration).await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.toast.dismiss_if_id(toast_id) {
+                    this.toast_timer_task = None;
+                    this.toast_undo_tab_pending = false;
                     cx.notify();
                 }
             });
@@ -2232,6 +2324,7 @@ impl WorkbenchShell {
     pub fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
         if self.toast.dismiss() {
             self.toast_timer_task = None;
+            self.toast_undo_tab_pending = false;
             cx.notify();
         }
     }

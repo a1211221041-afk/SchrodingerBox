@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use gpui::{
     App, BoxShadow, FocusHandle, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Global,
     HighlightStyle, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
-    SharedString, StatefulInteractiveElement, StyleRefinement, Styled, div, point, px, rems, rgb,
-    svg,
+    SharedString, StatefulInteractiveElement, StyleRefinement, Styled, div, point,
+    prelude::FluentBuilder as _, px, rems, rgb, svg,
 };
 use gpui_base::{
     ReduceMotionPreference, apply_system_reduce_motion, set_reduce_motion_preference,
@@ -478,6 +478,73 @@ pub fn thread_reference_pref_key(reference: &ThreadReference) -> String {
     }
 }
 
+/// Maximum number of persisted top session tabs (`WO-026`).
+pub const MAX_SESSION_TABS: usize = 64;
+
+/// Where active top-level sessions are primarily presented (`WO-026`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionNavMode {
+    #[default]
+    Sidebar,
+    Tabs,
+}
+
+impl SessionNavMode {
+    pub const ALL: [Self; 2] = [Self::Sidebar, Self::Tabs];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Sidebar => "sidebar",
+            Self::Tabs => "tabs",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "sidebar" => Some(Self::Sidebar),
+            "tabs" => Some(Self::Tabs),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Sidebar => "左侧栏",
+            Self::Tabs => "顶部标签页",
+        }
+    }
+
+    pub const fn desc(self) -> &'static str {
+        match self {
+            Self::Sidebar => "在左侧树状侧栏中管理所有工作区与活跃会话",
+            Self::Tabs => "活跃会话固定在主区域顶部按活跃时间降序排列，侧栏自动收成快捷栏",
+        }
+    }
+}
+
+/// Outcome of the most recent completed/failed turn stored for sidebar/tab unread badges (`WO-029`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnOutcome {
+    Done,
+    Failed,
+}
+
+impl TurnOutcome {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "failed" => Self::Failed,
+            _ => Self::Done,
+        }
+    }
+}
+
 /// Shared UI & engine preferences persisted alongside `theme-preference.txt` (`V4-27`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiPreferences {
@@ -504,6 +571,14 @@ pub struct UiPreferences {
     pub detached_threads: BTreeSet<String>,
     /// Local workspace IDs removed/hidden from the sidebar workspace list without deleting SQLite history (`WO-018`).
     pub hidden_workspaces: BTreeSet<String>,
+    /// Stable keys (`local:<id>` / `remote:<host_id>:<id>`) of sessions with unread turn results (`WO-029`).
+    pub unread_threads: BTreeMap<String, TurnOutcome>,
+    /// Active session navigation mode (`Sidebar` vs `Tabs`, `WO-026`).
+    pub session_nav_mode: SessionNavMode,
+    /// Deduplicated top-level session keys kept in the top session tab strip (`WO-026`, cap 64).
+    pub session_tabs: Vec<String>,
+    /// Active top-level tab key restored across restarts (`WO-026`).
+    pub session_tab_active: Option<String>,
     /// Persisted `billion-context` (`bili`) context-offload configuration (`WO-022`).
     /// Defaults to `enabled = false`, `Managed`, `Pi = true`, `Agy = false`, `Codex = false`.
     pub bili_config: BiliConfig,
@@ -530,6 +605,10 @@ impl Default for UiPreferences {
             pinned_threads: BTreeSet::new(),
             detached_threads: BTreeSet::new(),
             hidden_workspaces: BTreeSet::new(),
+            unread_threads: BTreeMap::new(),
+            session_nav_mode: SessionNavMode::Sidebar,
+            session_tabs: Vec::new(),
+            session_tab_active: None,
             bili_config: BiliConfig::default(),
         }
     }
@@ -732,6 +811,39 @@ impl UiPreferences {
             .collect()
     }
 
+    /// Returns all local thread IDs persisted in `session_tabs` (stripping `local:` prefix, `WO-026` / `R-031`).
+    pub fn session_tab_local_thread_ids(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for key in &self.session_tabs {
+            if let Some(id) = key.strip_prefix("local:").map(str::trim)
+                && !id.is_empty()
+                && seen.insert(id.to_string())
+            {
+                out.push(id.to_string());
+            }
+        }
+        out
+    }
+
+    /// Returns the deduplicated union of local thread IDs to hydrate via `HydratePinnedThreads`
+    /// on startup / resync (`session_tabs` first so all `<= 64` tabs stay well within the SQLite
+    /// hydration cap, followed by `pinned_threads`, `WO-018` / `WO-026` / `R-031`).
+    pub fn startup_hydrate_local_thread_ids(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for id in self
+            .session_tab_local_thread_ids()
+            .into_iter()
+            .chain(self.pinned_local_thread_ids())
+        {
+            if seen.insert(id.clone()) {
+                out.push(id);
+            }
+        }
+        out
+    }
+
     /// Returns all remote `(host_id, thread_id)` keys currently pinned in `pinned_threads` (`WO-018`).
     pub fn pinned_remote_thread_keys(&self) -> BTreeSet<(String, String)> {
         self.pinned_threads
@@ -829,6 +941,143 @@ impl UiPreferences {
         } else {
             self.hidden_workspaces.remove(&cleaned)
         }
+    }
+
+    /// Returns the persisted unread turn outcome for `key`, if any (`WO-029`).
+    pub fn thread_unread(&self, key: &str) -> Option<TurnOutcome> {
+        self.unread_threads.get(key).copied()
+    }
+
+    /// Marks `key` as having an unread turn result (`WO-029`), returning `true` when modified.
+    pub fn set_thread_unread(&mut self, key: String, outcome: TurnOutcome) -> bool {
+        let cleaned = sanitize_single_line(&key);
+        if cleaned.is_empty() {
+            return false;
+        }
+        if self.unread_threads.get(&cleaned).copied() == Some(outcome) {
+            false
+        } else {
+            self.unread_threads.insert(cleaned, outcome);
+            true
+        }
+    }
+
+    /// Clears the unread mark for `key` (`WO-029`), returning `true` when modified.
+    pub fn clear_thread_unread(&mut self, key: &str) -> bool {
+        self.unread_threads.remove(key).is_some()
+    }
+
+    /// Clears unread marks for a batch of keys (`WO-029`), returning how many were removed.
+    pub fn clear_threads_unread(&mut self, keys: &[String]) -> usize {
+        let mut removed = 0;
+        for key in keys {
+            if self.unread_threads.remove(key).is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Clears all unread marks matching `prefix` (e.g. `remote:<host_id>:` on peer removal, `WO-029`).
+    pub fn clear_unread_prefix(&mut self, prefix: &str) -> usize {
+        let before = self.unread_threads.len();
+        self.unread_threads.retain(|k, _| !k.starts_with(prefix));
+        before.saturating_sub(self.unread_threads.len())
+    }
+
+    /// Updates the session navigation mode (`Sidebar` vs `Tabs`, `WO-026`), returning `true` when changed.
+    pub fn set_session_nav_mode(&mut self, mode: SessionNavMode) -> bool {
+        if self.session_nav_mode == mode {
+            false
+        } else {
+            self.session_nav_mode = mode;
+            true
+        }
+    }
+
+    /// Adds a top-level session key to `session_tabs` if absent (`WO-026`), respecting `MAX_SESSION_TABS`.
+    pub fn open_session_tab(&mut self, key: String, insert_after: Option<&str>) -> bool {
+        let cleaned = sanitize_single_line(&key);
+        if cleaned.is_empty() || self.session_tabs.iter().any(|k| k == &cleaned) {
+            return false;
+        }
+        if self.session_tabs.len() >= MAX_SESSION_TABS {
+            return false;
+        }
+        if let Some(after) = insert_after
+            && let Some(pos) = self.session_tabs.iter().position(|k| k == after)
+        {
+            self.session_tabs.insert(pos + 1, cleaned);
+        } else {
+            self.session_tabs.push(cleaned);
+        }
+        true
+    }
+
+    /// Removes `key` from `session_tabs` and returns its prior index (`WO-026`).
+    pub fn close_session_tab(&mut self, key: &str) -> Option<usize> {
+        let pos = self.session_tabs.iter().position(|k| k == key)?;
+        self.session_tabs.remove(pos);
+        if self.session_tab_active.as_deref() == Some(key) {
+            self.session_tab_active = None;
+        }
+        Some(pos)
+    }
+
+    /// Batch-removes `keys` from `session_tabs` (`WO-026`), returning `(key, prior_index)` entries removed.
+    pub fn close_session_tabs(&mut self, keys: &[String]) -> Vec<(String, usize)> {
+        let mut removed = Vec::new();
+        for key in keys {
+            if let Some(pos) = self.close_session_tab(key) {
+                removed.push((key.clone(), pos));
+            }
+        }
+        removed
+    }
+
+    /// Sets or clears the active top session tab key (only accepting keys present in `session_tabs`, `WO-026`).
+    pub fn set_session_tab_active(&mut self, key: Option<String>) -> bool {
+        let normalized = key
+            .map(|k| sanitize_single_line(&k))
+            .filter(|k| !k.is_empty() && self.session_tabs.iter().any(|existing| existing == k));
+        if self.session_tab_active == normalized {
+            false
+        } else {
+            self.session_tab_active = normalized;
+            true
+        }
+    }
+
+    /// Replaces `from` with `to` in `session_tabs`, deduplicating if `to` already exists (`WO-026`).
+    pub fn replace_session_tab(&mut self, from: &str, to: String) -> bool {
+        let clean_to = sanitize_single_line(&to);
+        if clean_to.is_empty() || from == clean_to {
+            return false;
+        }
+        let Some(from_idx) = self.session_tabs.iter().position(|k| k == from) else {
+            return false;
+        };
+        if self.session_tabs.iter().any(|k| k == &clean_to) {
+            self.session_tabs.remove(from_idx);
+        } else {
+            self.session_tabs[from_idx] = clean_to.clone();
+        }
+        if self.session_tab_active.as_deref() == Some(from) {
+            self.session_tab_active = Some(clean_to);
+        }
+        true
+    }
+
+    /// Retains only tab keys matching `keep`, returning how many tabs were removed (`WO-026`).
+    pub fn retain_session_tabs(&mut self, keep: impl Fn(&str) -> bool) -> usize {
+        let before = self.session_tabs.len();
+        self.session_tabs.retain(|k| keep(k));
+        if let Some(ref active) = self.session_tab_active
+            && !self.session_tabs.iter().any(|k| k == active)
+        {
+            self.session_tab_active = None;
+        }
+        before.saturating_sub(self.session_tabs.len())
     }
 
     /// Projects per-harness effective default model & thinking level for SQLite `app_preferences` sync (`WO-012`).
@@ -1024,6 +1273,35 @@ impl UiPreferences {
                 out.push('\n');
             }
         }
+        for (key, outcome) in &self.unread_threads {
+            let clean = sanitize_single_line(key);
+            if !clean.is_empty() {
+                out.push_str("unread_thread=");
+                out.push_str(&clean);
+                out.push('|');
+                out.push_str(outcome.key());
+                out.push('\n');
+            }
+        }
+        out.push_str("session_nav_mode=");
+        out.push_str(self.session_nav_mode.key());
+        out.push('\n');
+        for key in &self.session_tabs {
+            let clean = sanitize_single_line(key);
+            if !clean.is_empty() {
+                out.push_str("session_tab=");
+                out.push_str(&clean);
+                out.push('\n');
+            }
+        }
+        if let Some(active) = self.session_tab_active.as_deref() {
+            let clean = sanitize_single_line(active);
+            if !clean.is_empty() && self.session_tabs.iter().any(|k| k == &clean) {
+                out.push_str("session_tab_active=");
+                out.push_str(&clean);
+                out.push('\n');
+            }
+        }
         out
     }
 
@@ -1031,6 +1309,7 @@ impl UiPreferences {
         let mut prefs = Self::default();
         let mut parsed_bili_mode: Option<String> = None;
         let mut parsed_bili_endpoint: Option<String> = None;
+        let mut parsed_session_tab_active: Option<String> = None;
         for line in raw.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -1149,6 +1428,27 @@ impl UiPreferences {
                 "hidden_workspace" => {
                     prefs.set_workspace_hidden(val.to_string(), true);
                 }
+                "unread_thread" => {
+                    let (thread_key, outcome) = match val.rsplit_once('|') {
+                        Some((k, out)) => (k, TurnOutcome::from_key(out)),
+                        None => (val, TurnOutcome::Done),
+                    };
+                    prefs.set_thread_unread(thread_key.to_string(), outcome);
+                }
+                "session_nav_mode" => {
+                    if let Some(mode) = SessionNavMode::from_key(val) {
+                        prefs.session_nav_mode = mode;
+                    }
+                }
+                "session_tab" => {
+                    let _ = prefs.open_session_tab(val.to_string(), None);
+                }
+                "session_tab_active" => {
+                    let clean = sanitize_single_line(val);
+                    if !clean.is_empty() {
+                        parsed_session_tab_active = Some(clean);
+                    }
+                }
                 "bili_enabled" => {
                     if let Some(enabled) = parse_conf_bool(val) {
                         prefs.bili_config.enabled = enabled;
@@ -1206,6 +1506,9 @@ impl UiPreferences {
             prefs.bili_config.mode = BiliRunMode::Managed;
         }
         prefs.bili_config = prefs.bili_config.normalized();
+        if let Some(active) = parsed_session_tab_active {
+            prefs.set_session_tab_active(Some(active));
+        }
         prefs
     }
 }
@@ -1364,6 +1667,26 @@ pub struct ThemeTokens {
     pub space_row_gap: Pixels,
     pub space_control_h: Pixels,
     pub reduce_motion: bool,
+}
+
+/// Oryn Wish Slip warm-charcoal / warm-paper background RGB constants (`WO-027`).
+pub const WISH_SLIP_DARK_BG_RGB: u32 = 0x262321;
+pub const WISH_SLIP_LIGHT_BG_RGB: u32 = 0xf6f1e7;
+
+/// Derived palette for user message Wish Slip cards (`WO-027`).
+#[derive(Debug, Clone, Copy)]
+pub struct WishSlipColors {
+    pub bg: Hsla,
+    pub border: Hsla,
+    pub border_hover: Hsla,
+    pub border_focus: Hsla,
+    pub ribbon: Hsla,
+    pub ribbon_lit: Hsla,
+    pub ribbon_ghost: Hsla,
+    pub divider: Hsla,
+    pub chip_bg: Hsla,
+    pub chip_border: Hsla,
+    pub chip_hover: Hsla,
 }
 
 impl Global for GpuiTheme {}
@@ -1658,20 +1981,26 @@ impl GpuiTheme {
         }
     }
 
-    /// Immediate next-frame press background for neutral surface controls (`V4-08`).
-    /// Derived role colors for user message bubbles `(bg, border, label)` (`005` / A1).
-    pub fn user_bubble_colors(&self) -> (Hsla, Hsla, Hsla) {
-        match self.mode {
-            ThemeMode::Dark => (
-                Hsla::from(gpui::rgb(0x202634)),
-                Hsla::from(gpui::rgb(0x8aa5e8)).opacity(0.24),
-                Hsla::from(gpui::rgb(0x91bce7)),
-            ),
-            ThemeMode::Light => (
-                Hsla::from(gpui::rgb(0xe0e6f0)),
-                Hsla::from(gpui::rgb(0x4a669c)).opacity(0.22),
-                Hsla::from(gpui::rgb(0x2f5080)),
-            ),
+    /// Derived role colors for user message Wish Slip cards (`WO-027`).
+    pub fn wish_slip_colors(&self) -> WishSlipColors {
+        let dark = self.mode == ThemeMode::Dark;
+        let b = self.brand;
+        WishSlipColors {
+            bg: Hsla::from(gpui::rgb(if dark {
+                WISH_SLIP_DARK_BG_RGB
+            } else {
+                WISH_SLIP_LIGHT_BG_RGB
+            })),
+            border: b.opacity(0.16),
+            border_hover: b.opacity(0.28),
+            border_focus: b.opacity(0.60),
+            ribbon: b.opacity(if dark { 0.50 } else { 0.42 }),
+            ribbon_lit: b,
+            ribbon_ghost: self.text_ghost,
+            divider: b.opacity(if dark { 0.10 } else { 0.12 }),
+            chip_bg: b.opacity(if dark { 0.06 } else { 0.05 }),
+            chip_border: b.opacity(0.14),
+            chip_hover: b.opacity(if dark { 0.10 } else { 0.08 }),
         }
     }
 
@@ -2402,6 +2731,121 @@ pub fn set_hidden_workspace_preference(workspace_id: String, hidden: bool, cx: &
     })
 }
 
+/// Marks a local or remote thread key as unread with `outcome` and persists immediately (`WO-029`).
+pub fn set_thread_unread_preference(key: String, outcome: TurnOutcome, cx: &mut App) -> bool {
+    update_ui_preferences_if_changed(cx, |prefs| prefs.set_thread_unread(key, outcome))
+}
+
+/// Clears the unread mark for `key` and persists immediately (`WO-029`).
+pub fn clear_thread_unread_preference(key: &str, cx: &mut App) -> bool {
+    update_ui_preferences_if_changed(cx, |prefs| prefs.clear_thread_unread(key))
+}
+
+/// Batch-clears unread marks for `keys` in a single atomic disk write (`WO-029`), returning removed count.
+pub fn clear_threads_unread_preference(keys: &[String], cx: &mut App) -> usize {
+    let mut removed = 0;
+    update_ui_preferences_if_changed(cx, |prefs| {
+        removed = prefs.clear_threads_unread(keys);
+        removed > 0
+    });
+    removed
+}
+
+/// Batch-clears all unread marks matching `prefix` in a single atomic write (`WO-029`).
+pub fn clear_unread_prefix_preference(prefix: &str, cx: &mut App) -> usize {
+    let mut removed = 0;
+    update_ui_preferences_if_changed(cx, |prefs| {
+        removed = prefs.clear_unread_prefix(prefix);
+        removed > 0
+    });
+    removed
+}
+
+/// Persists the active session navigation mode (`Sidebar` vs `Tabs`, `WO-026`).
+pub fn set_session_nav_mode_preference(mode: SessionNavMode, cx: &mut App) -> bool {
+    update_ui_preferences_if_changed(cx, |prefs| prefs.set_session_nav_mode(mode))
+}
+
+/// Opens (adds if missing) `key` in `session_tabs` and persists immediately (`WO-026`).
+pub fn open_session_tab_preference(
+    key: String,
+    insert_after: Option<&str>,
+    cx: &mut App,
+) -> bool {
+    update_ui_preferences_if_changed(cx, |prefs| prefs.open_session_tab(key, insert_after))
+}
+
+/// Closes `key` from `session_tabs` and persists immediately (`WO-026`), returning prior index.
+pub fn close_session_tab_preference(key: &str, cx: &mut App) -> Option<usize> {
+    let mut pos = None;
+    update_ui_preferences_if_changed(cx, |prefs| {
+        pos = prefs.close_session_tab(key);
+        pos.is_some()
+    });
+    pos
+}
+
+/// Batch-closes `keys` from `session_tabs` in one atomic write (`WO-026`).
+pub fn close_session_tabs_preference(keys: &[String], cx: &mut App) -> Vec<(String, usize)> {
+    let mut removed = Vec::new();
+    update_ui_preferences_if_changed(cx, |prefs| {
+        removed = prefs.close_session_tabs(keys);
+        !removed.is_empty()
+    });
+    removed
+}
+
+/// Sets or clears `session_tab_active` and persists immediately (`WO-026`).
+pub fn set_session_tab_active_preference(key: Option<String>, cx: &mut App) -> bool {
+    update_ui_preferences_if_changed(cx, |prefs| prefs.set_session_tab_active(key))
+}
+
+/// Replaces `from` with `to` in `session_tabs` and persists immediately (`WO-026`).
+pub fn replace_session_tab_preference(from: &str, to: String, cx: &mut App) -> bool {
+    update_ui_preferences_if_changed(cx, |prefs| prefs.replace_session_tab(from, to))
+}
+
+/// Retains only session tabs satisfying `keep` in one atomic write (`WO-026`), returning removed count.
+pub fn retain_session_tabs_preference(
+    keep: impl Fn(&str) -> bool,
+    cx: &mut App,
+) -> usize {
+    let mut removed = 0;
+    update_ui_preferences_if_changed(cx, |prefs| {
+        removed = prefs.retain_session_tabs(&keep);
+        removed > 0
+    });
+    removed
+}
+
+/// Atomically reconciles persisted session tabs & active tab key (`WO-026` / `R-031`).
+pub fn reconcile_session_tabs_preference(
+    reconcile: impl FnOnce(&mut UiPreferences) -> bool,
+    cx: &mut App,
+) -> bool {
+    update_ui_preferences_if_changed(cx, reconcile)
+}
+
+/// Seeds `session_tabs` in one atomic write when empty (`WO-026`).
+pub fn seed_session_tabs_preference(
+    keys: Vec<String>,
+    active: Option<String>,
+    cx: &mut App,
+) -> bool {
+    update_ui_preferences_if_changed(cx, |prefs| {
+        let mut changed = false;
+        for key in keys {
+            if prefs.open_session_tab(key, None) {
+                changed = true;
+            }
+        }
+        if prefs.set_session_tab_active(active) {
+            changed = true;
+        }
+        changed
+    })
+}
+
 /// Hydrates per-harness defaults from Core SQLite `app_preferences` only when local UI
 /// preferences have no model/thinking defaults configured yet (`WO-012`).
 pub fn hydrate_harness_defaults_if_unset(
@@ -2765,6 +3209,7 @@ pub struct ToastItem {
     pub id: u64,
     pub tone: ToastTone,
     pub message: String,
+    pub action_label: Option<String>,
     pub created_at: Instant,
     pub duration: Duration,
 }
@@ -2781,6 +3226,25 @@ impl ToastController {
         self.show_with_duration(tone, message, TOAST_DEFAULT_DURATION)
     }
 
+    pub fn show_with_action(
+        &mut self,
+        tone: ToastTone,
+        message: impl Into<String>,
+        action_label: impl Into<String>,
+    ) -> u64 {
+        self.next_id = self.next_id.saturating_add(1);
+        let id = self.next_id;
+        self.current = Some(ToastItem {
+            id,
+            tone,
+            message: message.into(),
+            action_label: Some(action_label.into()),
+            created_at: Instant::now(),
+            duration: Duration::from_secs(5),
+        });
+        id
+    }
+
     pub fn show_with_duration(
         &mut self,
         tone: ToastTone,
@@ -2793,6 +3257,7 @@ impl ToastController {
             id,
             tone,
             message: message.into(),
+            action_label: None,
             created_at: Instant::now(),
             duration,
         });
@@ -2895,6 +3360,26 @@ pub fn render_toast_overlay<F>(
 where
     F: Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static,
 {
+    render_toast_overlay_with_action(
+        theme,
+        item,
+        id_prefix,
+        on_dismiss,
+        None::<fn(&gpui::ClickEvent, &mut gpui::Window, &mut App)>,
+    )
+}
+
+pub fn render_toast_overlay_with_action<F, A>(
+    theme: &GpuiTheme,
+    item: &ToastItem,
+    id_prefix: &'static str,
+    on_dismiss: F,
+    on_action: Option<A>,
+) -> impl IntoElement
+where
+    F: Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static,
+    A: Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static,
+{
     let sig = theme.signal(item.tone.priority());
     let icon_color = if item.tone == ToastTone::Info {
         theme.text_muted
@@ -2955,6 +3440,40 @@ where
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text)
                         .child(item.message.clone()),
+                )
+                .when_some(
+                    item.action_label.clone().zip(on_action),
+                    |row, (label, handler)| {
+                        row.child(
+                            div()
+                                .id(SharedString::from(format!("{id_prefix}-toast-action")))
+                                .h(px(24.))
+                                .px(px(8.))
+                                .rounded(theme.r_chip)
+                                .bg(theme.accent_soft)
+                                .border_1()
+                                .border_color(theme.brand.opacity(0.35))
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(move |ev, window, cx| {
+                                    cx.stop_propagation();
+                                    handler(ev, window, cx);
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.accent_ink)
+                                        .child(label),
+                                ),
+                        )
+                    },
                 )
                 .child(
                     div()
@@ -3278,6 +3797,19 @@ mod tests {
                 remote_thread_pref_key("host-eva", "r-child-2"),
             ]),
             hidden_workspaces: BTreeSet::from(["ws-hidden-1".to_string()]),
+            unread_threads: BTreeMap::from([
+                (local_thread_pref_key("thr-unread-1"), TurnOutcome::Done),
+                (
+                    remote_thread_pref_key("host-eva", "r-unread-2"),
+                    TurnOutcome::Failed,
+                ),
+            ]),
+            session_nav_mode: SessionNavMode::Tabs,
+            session_tabs: vec![
+                local_thread_pref_key("thr-tab-1"),
+                remote_thread_pref_key("host-eva", "r-tab-2"),
+            ],
+            session_tab_active: Some(local_thread_pref_key("thr-tab-1")),
             bili_config: BiliConfig::default(),
         };
         persist_ui_preferences_to_path(&pref_path, &custom).expect("persist ui prefs");
@@ -4649,5 +5181,157 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn wo_029_unread_threads_conf_roundtrips_and_defaults_unknown_outcome_to_done() {
+        let mut prefs = UiPreferences::default();
+        assert!(prefs.set_thread_unread(local_thread_pref_key("t-1"), TurnOutcome::Done));
+        assert!(!prefs.set_thread_unread(local_thread_pref_key("t-1"), TurnOutcome::Done));
+        assert!(prefs.set_thread_unread(
+            remote_thread_pref_key("ubuntu-lab", "r-2"),
+            TurnOutcome::Failed,
+        ));
+
+        let serialized = prefs.to_conf_string();
+        assert!(serialized.contains("unread_thread=local:t-1|done\n"));
+        assert!(serialized.contains("unread_thread=remote:ubuntu-lab:r-2|failed\n"));
+
+        let reparsed = UiPreferences::from_conf_str(&serialized);
+        assert_eq!(reparsed.unread_threads, prefs.unread_threads);
+
+        let with_unknown = UiPreferences::from_conf_str(concat!(
+            "unread_thread=local:t-unknown|weird\n",
+            "unread_thread=local:t-no-pipe\n",
+            "unread_thread=local:t-fail|FAILED\n",
+        ));
+        assert_eq!(
+            with_unknown.thread_unread("local:t-unknown"),
+            Some(TurnOutcome::Done)
+        );
+        assert_eq!(
+            with_unknown.thread_unread("local:t-no-pipe"),
+            Some(TurnOutcome::Done)
+        );
+        assert_eq!(
+            with_unknown.thread_unread("local:t-fail"),
+            Some(TurnOutcome::Failed)
+        );
+
+        let mut batch = with_unknown;
+        assert_eq!(
+            batch.clear_threads_unread(&[
+                "local:t-unknown".to_string(),
+                "local:missing".to_string(),
+                "local:t-fail".to_string(),
+            ]),
+            2
+        );
+        assert_eq!(batch.unread_threads.len(), 1);
+    }
+
+    #[test]
+    fn wo_026_session_tabs_preferences_roundtrip_dedup_cap_and_legacy_compat() {
+        // Legacy file without 026 keys defaults to Sidebar & empty tabs.
+        let legacy = UiPreferences::from_conf_str("prose_size=standard\ndensity=standard\n");
+        assert_eq!(legacy.session_nav_mode, SessionNavMode::Sidebar);
+        assert!(legacy.session_tabs.is_empty());
+        assert_eq!(legacy.session_tab_active, None);
+
+        // Round-trip + dedup + cap 64 + active validation.
+        let mut prefs = UiPreferences::default();
+        assert!(prefs.set_session_nav_mode(SessionNavMode::Tabs));
+        assert!(!prefs.set_session_nav_mode(SessionNavMode::Tabs));
+        assert!(prefs.open_session_tab("local:a".into(), None));
+        assert!(!prefs.open_session_tab("local:a".into(), None));
+        assert!(prefs.open_session_tab("remote:h1:b".into(), Some("local:a")));
+        assert!(prefs.set_session_tab_active(Some("remote:h1:b".into())));
+        assert!(prefs.set_session_tab_active(Some("local:missing".into())));
+        assert_eq!(prefs.session_tab_active.as_deref(), None);
+        assert!(!prefs.set_session_tab_active(Some("local:missing".into())));
+        assert!(prefs.set_session_tab_active(Some("local:a".into())));
+
+        let conf = prefs.to_conf_string();
+        assert!(conf.contains("session_nav_mode=tabs\n"));
+        assert!(conf.contains("session_tab=local:a\n"));
+        assert!(conf.contains("session_tab=remote:h1:b\n"));
+        assert!(conf.contains("session_tab_active=local:a\n"));
+        let reparsed = UiPreferences::from_conf_str(&conf);
+        assert_eq!(reparsed.session_nav_mode, SessionNavMode::Tabs);
+        assert_eq!(
+            reparsed.session_tabs,
+            vec!["local:a".to_string(), "remote:h1:b".to_string()]
+        );
+        assert_eq!(reparsed.session_tab_active.as_deref(), Some("local:a"));
+
+        // Invalid active tab in conf is dropped cleanly.
+        let stale_active = UiPreferences::from_conf_str(concat!(
+            "session_nav_mode=tabs\n",
+            "session_tab=local:a\n",
+            "session_tab_active=local:gone\n",
+        ));
+        assert_eq!(stale_active.session_tab_active, None);
+
+        // Cap at MAX_SESSION_TABS (64).
+        let mut capped = UiPreferences::default();
+        for i in 0..80 {
+            let _ = capped.open_session_tab(format!("local:t-{i}"), None);
+        }
+        assert_eq!(capped.session_tabs.len(), MAX_SESSION_TABS);
+
+        // Replace merges cleanly when target already exists.
+        assert!(prefs.replace_session_tab("remote:h1:b", "local:a".into()));
+        assert_eq!(prefs.session_tabs, vec!["local:a".to_string()]);
+    }
+
+    #[test]
+    fn wo_027_wish_slip_colors_meet_wcag_contrast_in_dark_and_light() {
+        use workbench_core::theme::contrast_ratio;
+
+        let fonts = FontConfig {
+            ui_font: Font {
+                family: SharedString::from("Segoe UI"),
+                features: FontFeatures::default(),
+                fallbacks: Some(FontFallbacks::default()),
+                weight: FontWeight::NORMAL,
+                style: FontStyle::Normal,
+            },
+            mono_font: Font {
+                family: SharedString::from("Consolas"),
+                features: FontFeatures::default(),
+                fallbacks: Some(FontFallbacks::default()),
+                weight: FontWeight::NORMAL,
+                style: FontStyle::Normal,
+            },
+        };
+
+        for (mode, slip_bg_rgb) in [
+            (ThemeMode::Dark, WISH_SLIP_DARK_BG_RGB),
+            (ThemeMode::Light, WISH_SLIP_LIGHT_BG_RGB),
+        ] {
+            let p = ColorPalette::for_mode(mode);
+            let text_ratio = contrast_ratio(p.text, slip_bg_rgb);
+            let faint_ratio = contrast_ratio(p.text_faint, slip_bg_rgb);
+            let accent_ratio = contrast_ratio(p.accent_ink, slip_bg_rgb);
+            assert!(
+                text_ratio >= 7.0,
+                "mode={mode:?} text contrast on Wish Slip bg too low: {text_ratio:.2}"
+            );
+            assert!(
+                faint_ratio >= 4.5,
+                "mode={mode:?} text_faint contrast on Wish Slip bg too low: {faint_ratio:.2}"
+            );
+            assert!(
+                accent_ratio >= 4.5,
+                "mode={mode:?} accent_ink contrast on Wish Slip bg too low: {accent_ratio:.2}"
+            );
+
+            let theme = GpuiTheme::new(mode, fonts.clone());
+            let slip = theme.wish_slip_colors();
+            assert_eq!(slip.ribbon_lit, theme.brand);
+            assert_eq!(slip.ribbon_ghost, theme.text_ghost);
+            assert!(slip.border.a < slip.border_hover.a);
+            assert!(slip.border_hover.a < slip.border_focus.a);
+        }
     }
 }

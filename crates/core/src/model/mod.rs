@@ -56,8 +56,8 @@ pub use attachments::{
     compose_prompt_with_file_paths, encode_bounded_thumbnail_png, format_byte_size,
     ingest_image_bytes, is_supported_image_file_extension, load_thumbnail_png_bytes,
     normalize_supported_mime_type, resolve_attachment_path, sha256_hex, sha256_hex_file,
-    validate_draft_image_addition, validate_image_attachments_batch, validate_image_dimensions,
-    validate_relative_attachment_path,
+    split_trailing_file_paths, validate_draft_image_addition, validate_image_attachments_batch,
+    validate_image_dimensions, validate_relative_attachment_path,
 };
 pub use cards::{
     ApprovalDetail, ApprovalTargetKind, DiffHunk, DiffLine, DiffLineKind, InteractionCard,
@@ -1954,6 +1954,9 @@ pub struct WorkbenchStore {
     pub pinned_sidebar_thread_ids: BTreeSet<String>,
     /// Local thread IDs hydrated via `HydratePinnedThreads` (pinned roots + active descendants) (`WO-018`).
     pub hydrated_pinned_thread_ids: BTreeSet<String>,
+    /// Local thread IDs currently open in persisted top session tabs (`WO-026` / `R-031`), kept
+    /// resident in `threads` across page-0 search refreshes without polluting sidebar search rows.
+    pub session_tab_thread_ids: BTreeSet<String>,
     /// Remote `(host_id, thread_id)` keys pinned in sidebar preferences so already-loaded pinned
     /// remote threads are preserved across unfiltered head refreshes (`WO-018`).
     pub pinned_remote_thread_keys: BTreeSet<(String, String)>,
@@ -2075,6 +2078,7 @@ impl WorkbenchStore {
             pinned_imported_thread_ids: BTreeSet::new(),
             pinned_sidebar_thread_ids: BTreeSet::new(),
             hydrated_pinned_thread_ids: BTreeSet::new(),
+            session_tab_thread_ids: BTreeSet::new(),
             pinned_remote_thread_keys: BTreeSet::new(),
             pinned_remote_thread_cache: BTreeMap::new(),
             search_results_by_thread: BTreeMap::new(),
@@ -2156,6 +2160,7 @@ impl WorkbenchStore {
             pinned_imported_thread_ids: BTreeSet::new(),
             pinned_sidebar_thread_ids: BTreeSet::new(),
             hydrated_pinned_thread_ids: BTreeSet::new(),
+            session_tab_thread_ids: BTreeSet::new(),
             pinned_remote_thread_keys: BTreeSet::new(),
             pinned_remote_thread_cache: BTreeMap::new(),
             search_results_by_thread: BTreeMap::new(),
@@ -2846,6 +2851,7 @@ impl WorkbenchStore {
             pinned_imported_thread_ids: BTreeSet::new(),
             pinned_sidebar_thread_ids: BTreeSet::new(),
             hydrated_pinned_thread_ids: BTreeSet::new(),
+            session_tab_thread_ids: BTreeSet::new(),
             pinned_remote_thread_keys: BTreeSet::new(),
             pinned_remote_thread_cache: BTreeMap::new(),
             search_results_by_thread: BTreeMap::new(),
@@ -4957,8 +4963,14 @@ impl WorkbenchStore {
         }
     }
 
-    fn collect_pinned_with_resident_descendants(&self) -> BTreeSet<String> {
-        let mut allowed = self.pinned_sidebar_thread_ids.clone();
+    /// Synchronizes local thread IDs currently open in persisted top session tabs (`WO-026` / `R-031`)
+    /// so page-0 search/filter refreshes never evict hydrated cross-page tab roots or their active children.
+    pub fn set_session_tab_local_thread_ids(&mut self, ids: BTreeSet<String>) {
+        self.session_tab_thread_ids = ids;
+    }
+
+    fn collect_with_resident_descendants(&self, roots: &BTreeSet<String>) -> BTreeSet<String> {
+        let mut allowed = roots.clone();
         if allowed.is_empty() {
             return allowed;
         }
@@ -4979,6 +4991,14 @@ impl WorkbenchStore {
             }
         }
         allowed
+    }
+
+    fn collect_pinned_with_resident_descendants(&self) -> BTreeSet<String> {
+        self.collect_with_resident_descendants(&self.pinned_sidebar_thread_ids)
+    }
+
+    fn collect_session_tab_with_resident_descendants(&self) -> BTreeSet<String> {
+        self.collect_with_resident_descendants(&self.session_tab_thread_ids)
     }
 
     /// Merges lightweight summaries hydrated by `UiCommand::HydratePinnedThreads` for pinned local
@@ -5108,9 +5128,11 @@ impl WorkbenchStore {
 
         // Prune stale inactive index rows that are no longer in the current search result set
         // when starting a fresh page-0 query (preserving the active thread, any pending
-        // optimistic local placeholder thread, pinned sidebar threads, and recently imported threads).
+        // optimistic local placeholder thread, pinned sidebar threads, open top session tabs,
+        // and recently imported threads).
         let preserve_imported = !append && page.query.trim().is_empty() && !page.inbox_only;
         let pinned_keep = self.collect_pinned_with_resident_descendants();
+        let session_tab_keep = self.collect_session_tab_with_resident_descendants();
         if !append {
             let active_id = self.active_thread_id.clone();
             let keep_set: BTreeSet<&str> = next_ids.iter().map(String::as_str).collect();
@@ -5120,6 +5142,7 @@ impl WorkbenchStore {
                     || Self::is_optimistic_thread_id(&t.id)
                     || pinned_keep.contains(&t.id)
                     || self.hydrated_pinned_thread_ids.contains(&t.id)
+                    || session_tab_keep.contains(&t.id)
                     || (preserve_imported && self.pinned_imported_thread_ids.contains(&t.id))
             });
         }
@@ -6182,6 +6205,7 @@ impl WorkbenchStore {
         }
         for id in archived_ids {
             self.hydrated_pinned_thread_ids.remove(id);
+            self.session_tab_thread_ids.remove(id);
             self.search_results_by_thread.remove(id);
             self.disconnect_banners.remove(id);
             self.agy_background_statuses.remove(id);

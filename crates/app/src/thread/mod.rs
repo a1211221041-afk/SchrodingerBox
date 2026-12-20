@@ -15,15 +15,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, AppContext as _, Context, CursorStyle, Entity, FocusHandle, FollowMode, Hsla,
-    Image, InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListOffset, ListState,
-    MouseButton, ObjectFit, ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement,
-    Styled, StyledImage as _, Task, WeakEntity, Window, div, img, list,
-    prelude::FluentBuilder as _, px, svg,
+    Animation, AnimationExt as _, AnyElement, AppContext as _, Context, CursorStyle, Entity,
+    FocusHandle, FollowMode, Hsla, Image, InteractiveElement, IntoElement, KeyDownEvent,
+    ListAlignment, ListOffset, ListState, MouseButton, ObjectFit, ParentElement, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage as _, Task, WeakEntity, Window,
+    div, img, list, prelude::FluentBuilder as _, px, svg,
 };
 use gpui_base::{GlobalState, TextSelectionScopeId};
 use gpui_component::input::{InputState, Textarea, TextareaState};
 use gpui_component::text::{TextView, TextViewState};
+use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
 use workbench_core::layout::{
     LayoutMetrics, MAIN_CONTENT_COMPOSER_EXTRA, MainContentResizeSide, THREAD_HEADER_HEIGHT,
@@ -31,11 +32,12 @@ use workbench_core::layout::{
 };
 use workbench_core::lifecycle::DisconnectBannerState;
 use workbench_core::model::{
-    ActiveRemoteThreadState, AgyBackgroundStatus, DraftAnnotation, FORK_DISK_DISCLAIMER, ForkMode,
-    HarnessKind, ScrollAnchorState, ScrollCommand, StreamApplyResult, StreamDeltaBatcher,
-    ThreadForkInfo, ThreadPromptAnchor, ThreadReference, ThreadRunState, ThreadSummary,
-    ThreadWorktreeInfo, ToolCallRecord, TranscriptItem, WorkbenchStore, format_fork_origin_summary,
-    is_watch_wake_user_message, parse_workbench_anchor_url, resolve_assistant_annotation_context,
+    ActiveRemoteThreadState, AgyBackgroundStatus, DraftAnnotation, FORK_DISK_DISCLAIMER,
+    FilePathAttachment, ForkMode, HarnessKind, ScrollAnchorState, ScrollCommand, StreamApplyResult,
+    StreamDeltaBatcher, ThreadForkInfo, ThreadPromptAnchor, ThreadReference, ThreadRunState,
+    ThreadSummary, ThreadWorktreeInfo, ToolCallRecord, TranscriptItem, WorkbenchStore,
+    format_fork_origin_summary, is_watch_wake_user_message, parse_workbench_anchor_url,
+    resolve_assistant_annotation_context, split_trailing_file_paths,
 };
 use workbench_core::peer::PairedPeerRecord;
 use workbench_core::theme::{SignalPriority, ThemeMode};
@@ -49,7 +51,7 @@ use crate::composer::{
     format_reference_chip_title, format_reference_host_tag, render_composer_card,
 };
 use crate::layout::{WorkbenchShell, WorkspaceQuickMenuTarget};
-use crate::theme::GpuiTheme;
+use crate::theme::{GpuiTheme, WishSlipColors};
 use crate::thread::annotations::{TranscriptTextViewCache, render_anchor_jump_pills};
 use crate::thread::watch_notice::{
     WatchNoticeRenderState, parse_watch_wake_notice, render_watch_wake_notice,
@@ -4242,6 +4244,9 @@ fn render_thread_transcript_body(
         .state
         .is_running()
         .then_some(thread.turn_metrics.elapsed_secs.unwrap_or(0));
+    let last_active_user_msg_id: Option<String> =
+        resolve_last_active_user_message_id(thread.state.is_running(), &thread.transcript)
+            .map(str::to_string);
     let completed_label = matches!(thread.state, ThreadRunState::Completed)
         .then(|| format!("回合已完成 · {}", thread.updated_label));
     let show_fork_empty_banner = thread.transcript.is_empty() && active_fork_info.is_some();
@@ -4392,6 +4397,8 @@ fn render_thread_transcript_body(
                         question_input: Option<Entity<InputState>>,
                         question_textarea: Option<Entity<TextareaState>>,
                         user_edit_state: UserMessageEditRenderState,
+                        user_lifecycle: UserMessageLifecycle,
+                        user_msg_expanded: bool,
                         watch_notice: Option<WatchNoticeRenderState>,
                         is_first: bool,
                         is_last: bool,
@@ -4513,6 +4520,17 @@ fn render_thread_transcript_body(
                                 }
                                 _ => UserMessageEditRenderState::Hidden,
                             };
+                            let (user_lifecycle, user_msg_expanded) = match item {
+                                TranscriptItem::UserMessage { id, .. } => (
+                                    resolve_user_message_lifecycle(
+                                        &active_thread.id,
+                                        id,
+                                        last_active_user_msg_id.as_deref(),
+                                    ),
+                                    shell_ref.is_user_message_expanded(id),
+                                ),
+                                _ => (UserMessageLifecycle::Settled, false),
+                            };
                             let watch_notice = match item {
                                 TranscriptItem::UserMessage { id, content, .. } => {
                                     parse_watch_wake_notice(content).map(|notice| {
@@ -4579,6 +4597,8 @@ fn render_thread_transcript_body(
                                 question_input,
                                 question_textarea,
                                 user_edit_state,
+                                user_lifecycle,
+                                user_msg_expanded,
                                 watch_notice,
                                 is_first,
                                 is_last,
@@ -4975,6 +4995,8 @@ fn render_thread_transcript_body(
                         question_input,
                         question_textarea,
                         user_edit_state,
+                        user_lifecycle,
+                        user_msg_expanded,
                         watch_notice,
                         is_first,
                         is_last,
@@ -4991,10 +5013,11 @@ fn render_thread_transcript_body(
                                     images,
                                     ..
                                 } => {
+                                    let (body, _) = split_trailing_file_paths(content);
                                     let (tv, thumbs) = shell_entity.update(cx, |this, cx| {
-                                        let tv = if !content.is_empty() {
+                                        let tv = if !body.trim().is_empty() {
                                             Some(this.ensure_user_message_text_view(
-                                                &thread_id, id, content, cx,
+                                                &thread_id, id, body, cx,
                                             ))
                                         } else {
                                             None
@@ -5064,6 +5087,8 @@ fn render_thread_transcript_body(
                             question_input,
                             question_textarea,
                             user_edit_state,
+                            user_lifecycle,
+                            user_msg_expanded,
                             watch_notice,
                             approve_sweep,
                             content_width,
@@ -5392,6 +5417,8 @@ fn render_virtual_transcript_row(
     question_input: Option<Entity<InputState>>,
     question_textarea: Option<Entity<TextareaState>>,
     user_edit_state: UserMessageEditRenderState,
+    user_lifecycle: UserMessageLifecycle,
+    user_msg_expanded: bool,
     watch_notice: Option<WatchNoticeRenderState>,
     approve_sweep: Option<f32>,
     content_width: f32,
@@ -5406,14 +5433,22 @@ fn render_virtual_transcript_row(
         TranscriptItem::UserMessage { .. } => 0.,
         _ => 0.,
     };
+    let is_wish_slip =
+        matches!(item, TranscriptItem::UserMessage { .. }) && watch_notice.is_none();
     let top_pad = if is_first {
         px(16.)
-    } else if matches!(item, TranscriptItem::UserMessage { .. }) && watch_notice.is_none() {
-        px(20.)
+    } else if is_wish_slip {
+        px(24.)
     } else {
         px(0.)
     };
-    let bottom_pad = if is_last { px(24.) } else { px(12.) };
+    let bottom_pad = if is_last {
+        px(24.)
+    } else if is_wish_slip {
+        px(10.)
+    } else {
+        px(12.)
+    };
 
     div()
         .w_full()
@@ -5445,6 +5480,8 @@ fn render_virtual_transcript_row(
                 question_input,
                 question_textarea,
                 user_edit_state,
+                user_lifecycle,
+                user_msg_expanded,
                 watch_notice,
                 approve_sweep,
                 shell,
@@ -5474,6 +5511,8 @@ fn render_transcript_item(
     question_input: Option<Entity<InputState>>,
     question_textarea: Option<Entity<TextareaState>>,
     user_edit_state: UserMessageEditRenderState,
+    user_lifecycle: UserMessageLifecycle,
+    user_msg_expanded: bool,
     watch_notice: Option<WatchNoticeRenderState>,
     approve_sweep: Option<f32>,
     shell: WeakEntity<WorkbenchShell>,
@@ -5518,6 +5557,8 @@ fn render_transcript_item(
                     is_anchor_jump_target,
                     copied_key,
                     user_edit_state,
+                    user_lifecycle,
+                    user_msg_expanded,
                     shell,
                 )
                 .into_any_element()
@@ -5640,7 +5681,73 @@ enum UserMessageEditRenderState {
     },
 }
 
-/// Returns `true` when the「编辑」action button should be rendered on a user message bubble (`WO-029`).
+/// Lifecycle state of a Wish Slip user message card (`WO-027`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UserMessageLifecycle {
+    Settled,
+    Sending,
+    Active,
+}
+
+const USER_MSG_FOLD_MAX_LINES: usize = 16;
+const USER_MSG_FOLD_MAX_CHARS: usize = 1200;
+const USER_MSG_FOLD_VISIBLE_LINES: usize = 10;
+
+fn resolve_last_active_user_message_id(
+    is_running: bool,
+    transcript: &[TranscriptItem],
+) -> Option<&str> {
+    if !is_running {
+        return None;
+    }
+    transcript.iter().rev().find_map(|item| match item {
+        TranscriptItem::UserMessage { id, content, .. }
+            if !is_watch_wake_user_message(content) =>
+        {
+            Some(id.as_str())
+        }
+        _ => None,
+    })
+}
+
+fn resolve_user_message_lifecycle(
+    thread_id: &str,
+    item_id: &str,
+    last_active_user_msg_id: Option<&str>,
+) -> UserMessageLifecycle {
+    if WorkbenchStore::is_optimistic_thread_id(thread_id) {
+        UserMessageLifecycle::Sending
+    } else if last_active_user_msg_id == Some(item_id) {
+        UserMessageLifecycle::Active
+    } else {
+        UserMessageLifecycle::Settled
+    }
+}
+
+/// Returns `Some((line_count, char_count))` when user message body exceeds the 027 fold threshold
+/// (`> 16` lines OR `> 1200` chars).
+fn user_message_fold_stats(body: &str) -> Option<(usize, usize)> {
+    if body.is_empty() {
+        return None;
+    }
+    let line_count = body.lines().count();
+    let char_count = body.chars().count();
+    if line_count > USER_MSG_FOLD_MAX_LINES || char_count > USER_MSG_FOLD_MAX_CHARS {
+        Some((line_count, char_count))
+    } else {
+        None
+    }
+}
+
+fn format_user_message_expand_label(line_count: usize, char_count: usize) -> String {
+    if line_count > USER_MSG_FOLD_MAX_LINES {
+        format!("展开全部 · 共 {line_count} 行")
+    } else {
+        format!("展开全部 · 共 {char_count} 字")
+    }
+}
+
+/// Returns `true` when the「编辑重跑」action button should be rendered on a user message card (`WO-029`).
 ///
 /// Strictly limited to local, non-archived, idle `agy` threads and non-`[workbench thread watch]`
 /// user messages (never shown on Codex, Pi, remote, archived, optimistic, busy, or watch-wake messages).
@@ -5660,13 +5767,7 @@ pub(crate) fn can_show_user_message_edit_button(
         && !is_watch_wake_user_message(content)
 }
 
-/// Computes the v7.2 misty blue-gray user bubble palette directly from `theme.mode`
-/// so WO-050 stays zero-dependency with parallel theme work (`WO-048`).
-fn user_bubble_colors(theme: &GpuiTheme) -> (Hsla, Hsla, Hsla) {
-    theme.user_bubble_colors()
-}
-
-/// Computes the v7.2 harness signature accent color for the left-aligned AI byline.
+/// Computes the v7.2 harness signature accent color for the left-aligned AI byline & reference chips.
 fn assistant_harness_accent(theme: &GpuiTheme, harness: HarnessKind) -> Hsla {
     match (theme.mode, harness) {
         (ThemeMode::Dark, HarnessKind::Codex) => gpui::Hsla::from(gpui::rgb(0x90b5ff)),
@@ -5678,13 +5779,17 @@ fn assistant_harness_accent(theme: &GpuiTheme, harness: HarnessKind) -> Hsla {
     }
 }
 
-fn render_assistant_harness_icon(theme: &GpuiTheme, harness: HarnessKind) -> impl IntoElement {
-    let accent = assistant_harness_accent(theme, harness);
-    let icon = match harness {
+fn harness_icon(harness: HarnessKind) -> IconName {
+    match harness {
         HarnessKind::Codex => IconName::Terminal,
         HarnessKind::Agy => IconName::Sparkles,
         HarnessKind::Pi => IconName::Cpu,
-    };
+    }
+}
+
+fn render_assistant_harness_icon(theme: &GpuiTheme, harness: HarnessKind) -> impl IntoElement {
+    let accent = assistant_harness_accent(theme, harness);
+    let icon = harness_icon(harness);
     div()
         .size(px(22.))
         .flex_shrink_0()
@@ -5696,6 +5801,45 @@ fn render_assistant_harness_icon(theme: &GpuiTheme, harness: HarnessKind) -> imp
         .items_center()
         .justify_center()
         .child(svg().path(icon.path()).size(px(14.)).text_color(accent))
+}
+
+fn render_wish_slip_edge_highlight(theme: &GpuiTheme) -> impl IntoElement {
+    div()
+        .absolute()
+        .top_0()
+        .left(px(12.))
+        .right(px(12.))
+        .h(px(1.))
+        .bg(theme.glass_edge)
+}
+
+fn render_wish_slip_ribbon(
+    theme: &GpuiTheme,
+    slip: WishSlipColors,
+    item_id: &str,
+    lit: bool,
+    ignite: bool,
+) -> AnyElement {
+    let ribbon_color = if lit { slip.ribbon_lit } else { slip.ribbon };
+    let base = div()
+        .absolute()
+        .right(px(-1.))
+        .top(px(12.))
+        .bottom(px(12.))
+        .w(px(2.))
+        .rounded_full()
+        .bg(ribbon_color);
+    if ignite && !theme.reduce_motion {
+        base.with_animation(
+            SharedString::from(format!("wish-ignite-{item_id}")),
+            Animation::new(Duration::from_millis(240))
+                .with_easing(gpui_base::animation::ease_out_cubic),
+            |el, t| el.opacity(0.5 + 0.5 * t),
+        )
+        .into_any_element()
+    } else {
+        base.into_any_element()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5716,11 +5860,18 @@ fn render_user_message(
     is_anchor_jump_target: bool,
     copied_key: Option<&str>,
     edit_state: UserMessageEditRenderState,
+    lifecycle: UserMessageLifecycle,
+    user_msg_expanded: bool,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
     let feedback_key = format!("msg:{item_id}");
     let copied = copied_key == Some(feedback_key.as_str());
-    let (bubble_bg, bubble_border, user_accent) = user_bubble_colors(theme);
+    let slip = theme.wish_slip_colors();
+    let (body, trailing_files) = split_trailing_file_paths(content);
+    let has_attachments = !references.is_empty()
+        || !annotations.is_empty()
+        || !images.is_empty()
+        || !trailing_files.is_empty();
 
     let show_edit_btn = match edit_state {
         UserMessageEditRenderState::InlineEditing {
@@ -5735,38 +5886,33 @@ fn render_user_message(
             return div()
                 .w_full()
                 .flex()
-                .flex_row()
-                .justify_end()
+                .flex_col()
+                .items_end()
                 .child(
                     div()
-                        .w(gpui::relative(0.74))
+                        .relative()
+                        .w_full()
                         .min_w(px(280.))
-                        .max_w_full()
-                        .px(px(15.))
+                        .px(px(16.))
                         .py(px(12.))
-                        .rounded_tl(px(13.))
-                        .rounded_tr(px(13.))
+                        .rounded_tl(px(12.))
+                        .rounded_tr(px(12.))
                         .rounded_br(px(4.))
-                        .rounded_bl(px(13.))
-                        .bg(bubble_bg)
+                        .rounded_bl(px(12.))
+                        .bg(slip.bg)
                         .border_1()
-                        .border_color(theme.brand.opacity(0.48))
+                        .border_color(slip.border_focus)
                         .shadow(theme.sh_xs.clone())
+                        .child(render_wish_slip_edge_highlight(theme))
+                        .child(render_wish_slip_ribbon(theme, slip, item_id, true, false))
                         .flex()
                         .flex_col()
-                        .gap(px(10.))
                         .child(
                             div()
                                 .w_full()
-                                .min_h(px(72.))
-                                .px(px(10.))
-                                .py(px(8.))
-                                .rounded(theme.r_control)
-                                .bg(theme.panel)
-                                .border_1()
-                                .border_color(theme.line)
-                                .text_size(px(theme.typo.ui_size))
-                                .line_height(px(theme.typo.ui_line_height))
+                                .min_h(px(78.))
+                                .text_size(px(theme.typo.prose_size))
+                                .line_height(px(theme.typo.prose_line_height_dip()))
                                 .text_color(theme.text)
                                 .child(
                                     Textarea::new(&textarea)
@@ -5775,22 +5921,41 @@ fn render_user_message(
                                         .text_size(px(theme.typo.ui_size)),
                                 ),
                         )
+                        .child(div().w_full().h(px(1.)).my(px(10.)).bg(slip.divider))
                         .child(
                             div()
                                 .w_full()
                                 .flex()
                                 .flex_row()
+                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
                                 .gap(px(8.))
                                 .child(
                                     div()
-                                        .text_size(theme.fonts.caption())
-                                        .text_color(theme.text_faint)
-                                        .child("Esc 取消 · Ctrl+Enter 回退并重跑"),
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(10.))
+                                        .when(has_attachments, |row| {
+                                            row.child(
+                                                div()
+                                                    .text_size(theme.fonts.caption())
+                                                    .text_color(theme.text_faint)
+                                                    .child("只改文字 · 引用与附件不在此处修改"),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .text_size(theme.fonts.caption())
+                                                .text_color(theme.text_faint)
+                                                .child("Esc 取消 · Ctrl+Enter 回退并重跑"),
+                                        ),
                                 )
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .flex()
                                         .flex_row()
                                         .items_center()
@@ -5803,7 +5968,6 @@ fn render_user_message(
                                                 .h(px(30.))
                                                 .px(px(11.))
                                                 .rounded(theme.r_control)
-                                                .bg(theme.panel)
                                                 .border_1()
                                                 .border_color(theme.line)
                                                 .cursor_pointer()
@@ -5833,20 +5997,26 @@ fn render_user_message(
                                                 .px(px(12.))
                                                 .rounded(theme.r_control)
                                                 .bg(if submit_enabled {
-                                                    theme.ink
+                                                    theme.brand
                                                 } else {
                                                     theme.inset
                                                 })
                                                 .border_1()
                                                 .border_color(if submit_enabled {
-                                                    theme.ink
+                                                    theme.brand
                                                 } else {
                                                     theme.line
                                                 })
                                                 .when(submit_enabled, |el| {
                                                     el.cursor_pointer()
-                                                        .hover(|s| s.opacity(0.92))
-                                                        .active(|s| s.opacity(0.84))
+                                                        .hover(|s| {
+                                                            s.bg(theme.brand_hover)
+                                                                .border_color(theme.brand_hover)
+                                                        })
+                                                        .active(|s| {
+                                                            s.bg(theme.brand_press)
+                                                                .border_color(theme.brand_press)
+                                                        })
                                                         .on_click(move |_, window, cx| {
                                                             cx.stop_propagation();
                                                             let _ =
@@ -5858,13 +6028,26 @@ fn render_user_message(
                                                         })
                                                 })
                                                 .flex()
+                                                .flex_row()
                                                 .items_center()
+                                                .gap(px(5.))
+                                                .child(
+                                                    svg()
+                                                        .path(IconName::RotateCcw.path())
+                                                        .size(px(13.))
+                                                        .flex_shrink_0()
+                                                        .text_color(if submit_enabled {
+                                                            theme.brand_fg
+                                                        } else {
+                                                            theme.text_faint
+                                                        }),
+                                                )
                                                 .child(
                                                     div()
                                                         .text_size(theme.fonts.caption())
                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(if submit_enabled {
-                                                            theme.ink_fg
+                                                            theme.brand_fg
                                                         } else {
                                                             theme.text_faint
                                                         })
@@ -5883,143 +6066,304 @@ fn render_user_message(
         UserMessageEditRenderState::Hidden => false,
     };
 
+    let wide = body.contains("```") || !images.is_empty();
+    let has_body = text_view_state.is_some();
+    let has_chips = !references.is_empty() || !trailing_files.is_empty();
+    let has_evidence = !annotations.is_empty() || !images.is_empty() || has_chips;
+    let fold_stats = if has_body {
+        user_message_fold_stats(body)
+    } else {
+        None
+    };
+    let effectively_expanded = user_msg_expanded || is_search_target || is_anchor_jump_target;
+    let border = if is_anchor_jump_target {
+        slip.border_focus
+    } else if is_search_target {
+        theme.search_match_border()
+    } else {
+        slip.border
+    };
+    let ribbon_lit = lifecycle == UserMessageLifecycle::Active || is_anchor_jump_target;
+    let ribbon_ignite = lifecycle == UserMessageLifecycle::Active;
+
     div()
         .w_full()
         .flex()
-        .flex_row()
-        .justify_end()
+        .flex_col()
+        .items_end()
+        .group("message")
         .child(
             div()
-                .group("message")
                 .relative()
-                // C2: Keep short user prompts compact at 74%, but relax to full reading lane
-                // when the message contains fenced code blocks or image attachments.
-                .max_w(gpui::relative(
-                    if content.contains("```") || !images.is_empty() {
-                        1.0
-                    } else {
-                        0.74
-                    },
-                ))
+                .max_w(gpui::relative(if wide { 1.0 } else { 0.74 }))
                 .min_w(px(0.))
-                .px(px(15.))
-                .pt(px(10.))
-                .pb(px(14.))
-                .rounded_tl(px(13.))
-                .rounded_tr(px(13.))
+                .px(px(16.))
+                .py(px(12.))
+                .rounded_tl(px(12.))
+                .rounded_tr(px(12.))
                 .rounded_br(px(4.))
-                .rounded_bl(px(13.))
-                .shadow(theme.sh_xs.clone())
-                .bg(bubble_bg)
+                .rounded_bl(px(12.))
+                .bg(slip.bg)
                 .border_1()
-                .border_color(if is_anchor_jump_target {
-                    theme.brand.opacity(0.82)
-                } else if is_search_target {
-                    theme.search_match_border()
-                } else {
-                    bubble_border
+                .border_color(border)
+                .shadow(theme.sh_xs.clone())
+                .when(!is_anchor_jump_target && !is_search_target, |card| {
+                    card.hover(|s| s.border_color(slip.border_hover))
                 })
+                .child(render_wish_slip_edge_highlight(theme))
+                .child(render_wish_slip_ribbon(
+                    theme,
+                    slip,
+                    item_id,
+                    ribbon_lit,
+                    ribbon_ignite,
+                ))
                 .flex()
                 .flex_col()
-                .gap(px(6.))
-                // Right-aligned user byline: hover actions (edit/copy) + timestamp + 「你」
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(8.))
-                        .child(
-                            message_actions(item_id)
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.))
-                                .when(show_edit_btn, |row| {
-                                    row.child(render_user_message_edit_button(
-                                        theme,
-                                        thread_id,
-                                        item_id,
-                                        content.to_string(),
-                                        shell.clone(),
-                                    ))
-                                })
-                                .child(render_message_copy_button(
-                                    theme,
-                                    item_id,
-                                    feedback_key,
-                                    content.to_string(),
-                                    copied,
-                                    shell.clone(),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .font(theme.fonts.mono_font.clone())
-                                .font_features(theme.tabular_nums())
-                                .text_size(theme.fonts.meta())
-                                .text_color(theme.text_faint)
-                                .flex_shrink_0()
-                                .child(timestamp.to_string()),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme.fonts.ui_sm())
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(user_accent)
-                                .flex_shrink_0()
-                                .child("你"),
-                        ),
-                )
-                .when(!references.is_empty(), |bubble| {
-                    bubble.child(render_readonly_reference_chips(
-                        theme,
-                        item_id,
-                        references,
-                        paired_peers,
-                    ))
-                })
-                .when(!annotations.is_empty(), |bubble| {
-                    bubble.child(render_readonly_user_annotations(
-                        theme,
-                        item_id,
-                        annotations,
-                        shell.clone(),
-                    ))
-                })
-                .when(!images.is_empty(), |bubble| {
-                    bubble.child(render_user_message_images(
-                        theme,
-                        item_id,
-                        images,
-                        image_thumbs,
-                        viewer,
-                        shell.clone(),
-                    ))
-                })
-                .when_some(text_view_state, |bubble, tv_state| {
+                .when_some(text_view_state, |card, tv_state| {
                     let mut tv = TextView::new(&tv_state)
                         .selectable(true)
                         .scrollable(false)
                         .style(theme.markdown_text_view_style())
                         .inline_code_style(theme.inline_code_text_view_style());
-                    if table::text_may_contain_table(content) {
+                    if table::text_may_contain_table(body) {
                         tv = tv.markdown_extensions(table::transcript_table_markdown_extensions(
                             item_id.to_string(),
                             false,
                             shell.clone(),
                         ));
                     }
-                    bubble.child(
+                    let is_folded = fold_stats.is_some() && !effectively_expanded;
+                    let body_block = div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .text_size(px(theme.typo.prose_size))
+                        .line_height(px(theme.typo.prose_line_height_dip()))
+                        .text_color(theme.text)
+                        .when(is_folded, |el| {
+                            el.relative()
+                                .max_h(px(
+                                    USER_MSG_FOLD_VISIBLE_LINES as f32
+                                        * theme.typo.prose_line_height_dip(),
+                                ))
+                                .overflow_hidden()
+                        })
+                        .child(tv)
+                        .when(is_folded, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .h(px(48.))
+                                    .bg(gpui::linear_gradient(
+                                        180.,
+                                        gpui::linear_color_stop(slip.bg.opacity(0.), 0.),
+                                        gpui::linear_color_stop(slip.bg, 1.),
+                                    )),
+                            )
+                        });
+                    let card = card.child(body_block);
+                    if let Some((line_count, char_count)) = fold_stats {
+                        let tid = thread_id.to_string();
+                        let mid = item_id.to_string();
+                        let fold_shell = shell.clone();
+                        let (icon, label) = if effectively_expanded {
+                            (IconName::ChevronUp, "收起".to_string())
+                        } else {
+                            (
+                                IconName::ChevronDown,
+                                format_user_message_expand_label(line_count, char_count),
+                            )
+                        };
+                        card.child(
+                            div()
+                                .id(SharedString::from(format!("btn-fold-user-msg-{item_id}")))
+                                .focusable()
+                                .tab_stop(true)
+                                .focus_visible(|s| s.bg(theme.active))
+                                .w_full()
+                                .h(px(26.))
+                                .mt(px(4.))
+                                .px(px(6.))
+                                .rounded(theme.r_control)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(slip.chip_hover))
+                                .active(|s| s.bg(theme.active))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    GlobalState::suppress_text_selection(cx);
+                                    cx.stop_propagation();
+                                })
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = fold_shell.update(cx, |this, cx| {
+                                        this.toggle_user_message_fold(
+                                            tid.clone(),
+                                            mid.clone(),
+                                            cx,
+                                        );
+                                    });
+                                })
+                                .child(
+                                    svg()
+                                        .path(icon.path())
+                                        .size(px(13.))
+                                        .flex_shrink_0()
+                                        .text_color(theme.accent_ink),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme.fonts.caption())
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.accent_ink)
+                                        .child(label),
+                                ),
+                        )
+                    } else {
+                        card
+                    }
+                })
+                .when(has_body && has_evidence, |card| {
+                    card.child(div().w_full().h(px(1.)).my(px(10.)).bg(slip.divider))
+                })
+                .when(has_evidence, |card| {
+                    card.child(
                         div()
                             .w_full()
-                            .min_w(px(0.))
-                            .text_size(px(theme.typo.prose_size))
-                            .line_height(px(theme.typo.prose_size * 1.65))
-                            .text_color(theme.text)
-                            .child(tv),
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .when(!annotations.is_empty(), |stack| {
+                                stack.child(render_readonly_user_annotations(
+                                    theme,
+                                    slip,
+                                    item_id,
+                                    annotations,
+                                    shell.clone(),
+                                ))
+                            })
+                            .when(!images.is_empty(), |stack| {
+                                stack.child(render_user_message_images(
+                                    theme,
+                                    slip,
+                                    item_id,
+                                    images,
+                                    image_thumbs,
+                                    viewer,
+                                    shell.clone(),
+                                ))
+                            })
+                            .when(has_chips, |stack| {
+                                stack.child(render_evidence_chips(
+                                    theme,
+                                    slip,
+                                    item_id,
+                                    references,
+                                    &trailing_files,
+                                    paired_peers,
+                                ))
+                            }),
+                    )
+                }),
+        )
+        // External footer meta row below the Wish Slip: hover actions + lifecycle status + always-visible timestamp
+        .child(
+            div()
+                .w_full()
+                .h(px(24.))
+                .mt(px(2.))
+                .pr(px(2.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(6.))
+                .when(lifecycle == UserMessageLifecycle::Sending, |row| {
+                    row.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.))
+                            .flex_shrink_0()
+                            .child(
+                                svg()
+                                    .path(IconName::CircleDashed.path())
+                                    .size(px(12.))
+                                    .flex_shrink_0()
+                                    .text_color(theme.text_faint),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme.fonts.caption())
+                                    .text_color(theme.text_faint)
+                                    .child("投递中…"),
+                            ),
+                    )
+                })
+                .when(lifecycle != UserMessageLifecycle::Sending, |row| {
+                    row.child(
+                        message_actions(item_id)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(render_message_copy_button(
+                                theme,
+                                item_id,
+                                feedback_key,
+                                content.to_string(),
+                                copied,
+                                true,
+                                shell.clone(),
+                            ))
+                            .when(show_edit_btn, |actions| {
+                                actions.child(render_user_message_edit_button(
+                                    theme,
+                                    thread_id,
+                                    item_id,
+                                    content.to_string(),
+                                    shell.clone(),
+                                ))
+                            }),
+                    )
+                    .when(lifecycle == UserMessageLifecycle::Active, |row| {
+                        row.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .w(px(6.))
+                                        .h(px(6.))
+                                        .rounded_full()
+                                        .bg(theme.brand)
+                                        .flex_shrink_0(),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme.fonts.caption())
+                                        .text_color(theme.accent_ink)
+                                        .child("处理中"),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .font(theme.fonts.mono_font.clone())
+                            .font_features(theme.tabular_nums())
+                            .text_size(theme.fonts.meta())
+                            .text_color(theme.text_faint)
+                            .flex_shrink_0()
+                            .child(timestamp.to_string()),
                     )
                 }),
         )
@@ -6049,8 +6393,8 @@ fn render_user_message_edit_button(
         .focusable()
         .tab_stop(true)
         .focus_visible(|s| s.bg(theme.active))
-        .h(px(26.))
-        .px(px(7.))
+        .h(px(24.))
+        .px(px(6.))
         .rounded(theme.r_sm)
         .cursor_pointer()
         .flex()
@@ -6074,14 +6418,14 @@ fn render_user_message_edit_button(
         .child(
             svg()
                 .path(IconName::Pencil.path())
-                .size(px(11.))
+                .size(px(12.))
                 .text_color(theme.text_faint),
         )
         .child(
             div()
                 .text_size(px(theme.typo.caption_size))
                 .text_color(theme.text_faint)
-                .child("编辑"),
+                .child("编辑重跑"),
         )
 }
 
@@ -6322,24 +6666,33 @@ impl gpui::Render for Lightbox {
 
 fn render_user_message_images(
     theme: &GpuiTheme,
+    slip: WishSlipColors,
     item_id: &str,
     images: &[workbench_core::model::ImageAttachment],
     image_thumbs: &[Option<Arc<Image>>],
     viewer: &Entity<Lightbox>,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
+    let (thumb_w, thumb_h) = match images.len() {
+        1 => (240., 150.),
+        2..=4 => (112., 84.),
+        _ => (88., 66.),
+    };
     div()
         .id(SharedString::from(format!("user-msg-images-{item_id}")))
         .w_full()
         .flex()
         .flex_row()
         .flex_wrap()
-        .justify_end()
-        .gap(px(8.))
+        .gap(px(6.))
         .children(images.iter().enumerate().map(|(idx, att)| {
             let thumb = image_thumbs.get(idx).and_then(|o| o.clone());
-            let caption = format!("{}×{} · {}", att.width, att.height, att.format_size());
             let name = att.display_name();
+            let tooltip_text = if thumb.is_some() {
+                format!("{name} · {}×{} · {}", att.width, att.height, att.format_size())
+            } else {
+                format!("图片缺失 · {name}")
+            };
             let viewer = viewer.clone();
             let attachment = att.clone();
             let shell = shell.clone();
@@ -6358,17 +6711,17 @@ fn render_user_message_images(
                         view.open(attachment.clone(), path, window, cx)
                     });
                 })
-                .rounded(theme.r_control)
+                .rounded(theme.r_md)
                 .bg(theme.inset)
                 .border_1()
-                .border_color(theme.line)
+                .border_color(slip.chip_border)
+                .hover(|s| s.border_color(theme.brand.opacity(0.40)))
                 .overflow_hidden()
-                .flex()
-                .flex_col()
+                .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
                 .child(match thumb {
                     Some(thumb_img) => div()
-                        .w(px(136.))
-                        .h(px(96.))
+                        .w(px(thumb_w))
+                        .h(px(thumb_h))
                         .bg(theme.bg)
                         .overflow_hidden()
                         .flex()
@@ -6376,40 +6729,40 @@ fn render_user_message_images(
                         .justify_center()
                         .child(
                             img(thumb_img)
-                                .w(px(136.))
-                                .h(px(96.))
+                                .w(px(thumb_w))
+                                .h(px(thumb_h))
                                 .object_fit(ObjectFit::Cover),
                         ),
                     None => div()
-                        .w(px(136.))
-                        .h(px(64.))
-                        .px(px(8.))
+                        .w(px(thumb_w))
+                        .h(px(thumb_h))
+                        .px(px(6.))
                         .bg(theme.inset)
                         .flex()
+                        .flex_col()
                         .items_center()
                         .justify_center()
+                        .gap(px(4.))
+                        .child(
+                            svg()
+                                .path(IconName::CircleAlert.path())
+                                .size(px(13.))
+                                .flex_shrink_0()
+                                .text_color(theme.text_faint),
+                        )
                         .child(
                             div()
                                 .text_size(px(theme.typo.caption_size))
                                 .text_color(theme.text_faint)
-                                .child(format!("附件缺失 · {name}")),
+                                .child("图片缺失"),
                         ),
                 })
-                .child(
-                    div()
-                        .px(px(6.))
-                        .py(px(3.))
-                        .max_w(px(136.))
-                        .text_size(px(theme.typo.caption_size))
-                        .text_color(theme.text_faint)
-                        .truncate()
-                        .child(caption),
-                )
         }))
 }
 
 fn render_readonly_user_annotations(
     theme: &GpuiTheme,
+    slip: WishSlipColors,
     item_id: &str,
     annotations: &[DraftAnnotation],
     shell: WeakEntity<WorkbenchShell>,
@@ -6430,14 +6783,10 @@ fn render_readonly_user_annotations(
                 .id(SharedString::from(format!(
                     "user-msg-ann-card-{item_id}-{idx}"
                 )))
-                .px(px(8.))
-                .py(px(5.))
+                .w_full()
                 .rounded(theme.r_control)
-                .bg(theme.inset)
-                .border_1()
-                .border_color(theme.line)
                 .cursor_pointer()
-                .hover(|s| s.bg(theme.hover))
+                .hover(|s| s.bg(slip.chip_hover))
                 .active(|s| s.bg(theme.active))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     GlobalState::suppress_text_selection(cx);
@@ -6450,61 +6799,70 @@ fn render_readonly_user_annotations(
                     });
                 })
                 .flex()
-                .flex_col()
-                .gap(px(2.))
+                .flex_row()
+                .items_stretch()
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.))
+                        .w(px(2.))
+                        .my(px(4.))
+                        .rounded_full()
+                        .bg(theme.brand.opacity(0.35))
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .flex_1()
                         .min_w(px(0.))
+                        .px(px(10.))
+                        .py(px(6.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
                         .child(
                             div()
-                                .px(px(5.))
-                                .h(px(24.))
-                                .rounded(theme.r_chip)
-                                .bg(theme.panel)
-                                .border_1()
-                                .border_color(theme.line)
                                 .flex()
+                                .flex_row()
                                 .items_center()
-                                .flex_shrink_0()
+                                .gap(px(5.))
+                                .min_w(px(0.))
                                 .child(
                                     div()
                                         .font_features(theme.tabular_nums())
                                         .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme.text_muted)
+                                        .text_color(theme.accent_ink)
+                                        .flex_shrink_0()
                                         .child(format!("#{num}")),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_size(px(theme.typo.caption_size))
+                                        .text_color(theme.text_muted)
+                                        .truncate()
+                                        .child(format!("「{quote}」")),
                                 ),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .text_size(px(theme.typo.caption_size))
-                                .text_color(theme.text_faint)
-                                .truncate()
-                                .child(format!("「{quote}」")),
-                        ),
+                        .when(!note.is_empty(), |card| {
+                            card.child(
+                                div()
+                                    .text_size(px(theme.typo.ui_sm_size))
+                                    .text_color(theme.text)
+                                    .line_clamp(2)
+                                    .child(note),
+                            )
+                        }),
                 )
-                .when(!note.is_empty(), |card| {
-                    card.child(
-                        div()
-                            .text_size(px(theme.typo.ui_sm_size))
-                            .text_color(theme.text)
-                            .truncate()
-                            .child(note),
-                    )
-                })
         }))
 }
 
-fn render_readonly_reference_chips(
+fn render_evidence_chips(
     theme: &GpuiTheme,
+    slip: WishSlipColors,
     item_id: &str,
     references: &[ThreadReference],
+    files: &[FilePathAttachment],
     paired_peers: &[PairedPeerRecord],
 ) -> impl IntoElement {
     div()
@@ -6514,76 +6872,121 @@ fn render_readonly_reference_chips(
         .flex_row()
         .flex_wrap()
         .items_center()
-        .justify_end()
-        .gap(px(5.))
+        .gap(px(6.))
         .children(references.iter().enumerate().map(|(idx, reference)| {
             let short_title = format_reference_chip_title(&reference.title);
             let remote_host_tag = format_reference_host_tag(reference, paired_peers);
+            let accent = assistant_harness_accent(theme, reference.harness);
+            let icon = harness_icon(reference.harness);
+            let host_summary = remote_host_tag.as_deref().unwrap_or("本机");
+            let tooltip_text = format!(
+                "{} · {} · {}",
+                reference.title,
+                host_summary,
+                reference.harness.label()
+            );
 
             div()
                 .id(SharedString::from(format!(
                     "user-msg-ref-chip-{item_id}-{idx}"
                 )))
-                .h(px(30.))
-                .px(px(6.))
-                .max_w(px(380.))
+                .h(px(26.))
+                .px(px(8.))
                 .rounded(theme.r_control)
-                .bg(theme.inset)
+                .bg(slip.chip_bg)
                 .border_1()
-                .border_color(theme.line)
+                .border_color(slip.chip_border)
+                .hover(|s| s.bg(slip.chip_hover))
+                .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(5.))
-                .when_some(remote_host_tag, |chip, host_tag| {
-                    chip.child(
-                        div()
-                            .px(px(5.))
-                            .h(px(24.))
-                            .rounded(theme.r_chip)
-                            .bg(theme.panel)
-                            .border_1()
-                            .border_color(theme.line)
-                            .flex()
-                            .items_center()
-                            .flex_shrink_0()
-                            .child(
-                                div()
-                                    .text_size(px(theme.typo.caption_size))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_muted)
-                                    .child(host_tag),
-                            ),
-                    )
-                })
+                .gap(px(6.))
                 .child(
-                    div()
-                        .px(px(5.))
-                        .h(px(24.))
-                        .rounded(theme.r_chip)
-                        .bg(theme.panel)
-                        .border_1()
-                        .border_color(theme.line)
-                        .flex()
-                        .items_center()
+                    svg()
+                        .path(icon.path())
+                        .size(px(13.))
                         .flex_shrink_0()
-                        .child(
-                            div()
-                                .text_size(px(theme.typo.caption_size))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.text_muted)
-                                .child(reference.harness.label()),
-                        ),
+                        .text_color(accent),
                 )
                 .child(
                     div()
-                        .flex_1()
+                        .max_w(px(260.))
                         .min_w(px(0.))
                         .text_size(px(theme.typo.caption_size))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme.text)
                         .truncate()
                         .child(short_title),
+                )
+                .when_some(remote_host_tag, |chip, host_tag| {
+                    chip.child(
+                        div()
+                            .h(px(18.))
+                            .px(px(5.))
+                            .rounded(theme.r_chip)
+                            .bg(theme.accent_soft)
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(3.))
+                            .child(
+                                svg()
+                                    .path(IconName::Server.path())
+                                    .size(px(11.))
+                                    .flex_shrink_0()
+                                    .text_color(theme.accent_ink),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme.fonts.meta())
+                                    .text_color(theme.accent_ink)
+                                    .child(host_tag),
+                            ),
+                    )
+                })
+        }))
+        .children(files.iter().enumerate().map(|(idx, file)| {
+            let icon = if file.is_dir {
+                IconName::Folder
+            } else {
+                IconName::FileText
+            };
+            let display_name = file.display_name();
+            let full_path = file.path.clone();
+
+            div()
+                .id(SharedString::from(format!(
+                    "user-msg-file-chip-{item_id}-{idx}"
+                )))
+                .h(px(26.))
+                .px(px(8.))
+                .rounded(theme.r_control)
+                .bg(slip.chip_bg)
+                .border_1()
+                .border_color(slip.chip_border)
+                .hover(|s| s.bg(slip.chip_hover))
+                .tooltip(move |window, cx| Tooltip::new(full_path.clone()).build(window, cx))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    svg()
+                        .path(icon.path())
+                        .size(px(13.))
+                        .flex_shrink_0()
+                        .text_color(theme.text_muted),
+                )
+                .child(
+                    div()
+                        .max_w(px(260.))
+                        .min_w(px(0.))
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(theme.text)
+                        .truncate()
+                        .child(display_name),
                 )
         }))
 }
@@ -6718,6 +7121,7 @@ fn render_assistant_message(
                             feedback_key,
                             raw_content.to_string(),
                             copied,
+                            false,
                             shell.clone(),
                         ))
                         .when(!is_streaming && allow_fork, |row| {
@@ -6944,6 +7348,7 @@ fn render_process_assistant_note(
                     feedback_key,
                     raw_content.to_string(),
                     copied,
+                    false,
                     shell.clone(),
                 )),
         )
@@ -7005,15 +7410,19 @@ fn render_message_copy_button(
     feedback_key: String,
     payload: String,
     copied: bool,
+    compact: bool,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
+    let btn_h = if compact { 24. } else { 26. };
+    let btn_px = if compact { 6. } else { 7. };
+    let icon_sz = if compact { 12. } else { 11. };
     div()
         .id(SharedString::from(format!("btn-copy-msg-{item_id}")))
         .focusable()
         .tab_stop(true)
         .focus_visible(|s| s.bg(theme.active))
-        .h(px(26.))
-        .px(px(7.))
+        .h(px(btn_h))
+        .px(px(btn_px))
         .rounded(theme.r_sm)
         .cursor_pointer()
         .flex()
@@ -7036,7 +7445,7 @@ fn render_message_copy_button(
                 } else {
                     IconName::Copy.path()
                 })
-                .size(px(11.))
+                .size(px(icon_sz))
                 .text_color(if copied {
                     theme.good_ink
                 } else {
@@ -8503,5 +8912,116 @@ mod tests {
         assert_eq!(active.transcript[51].id(), "latest-final-reply");
         assert!(active.has_more_history());
         assert_eq!(active.archived_history_page_count(), 1);
+    }
+
+    #[test]
+    fn wo_027_user_message_long_text_fold_thresholds_and_labels() {
+        assert_eq!(user_message_fold_stats(""), None);
+
+        // Exactly 16 short lines -> NOT folded.
+        let sixteen_lines = (0..16).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        assert_eq!(user_message_fold_stats(&sixteen_lines), None);
+
+        // 17 lines -> folded, reports line count.
+        let seventeen_lines = (0..17).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let (lines, chars) = user_message_fold_stats(&seventeen_lines).expect("17 lines folds");
+        assert_eq!(lines, 17);
+        assert_eq!(format_user_message_expand_label(lines, chars), "展开全部 · 共 17 行");
+
+        // Exactly 1200 chars on 1 line -> NOT folded.
+        let exact_1200 = "字".repeat(1200);
+        assert_eq!(user_message_fold_stats(&exact_1200), None);
+
+        // 1201 chars on 1 line -> folded, reports char count.
+        let over_1200 = "字".repeat(1201);
+        let (lines2, chars2) = user_message_fold_stats(&over_1200).expect("1201 chars folds");
+        assert_eq!(lines2, 1);
+        assert_eq!(chars2, 1201);
+        assert_eq!(
+            format_user_message_expand_label(lines2, chars2),
+            "展开全部 · 共 1201 字"
+        );
+    }
+
+    #[test]
+    fn wo_027_user_message_lifecycle_resolves_sending_active_and_settled_skipping_watch() {
+        let transcript = vec![
+            TranscriptItem::UserMessage {
+                id: "u1".into(),
+                content: "第一个愿望".into(),
+                timestamp: "21:30".into(),
+                references: Vec::new(),
+                annotations: Vec::new(),
+                images: Vec::new(),
+            },
+            TranscriptItem::UserMessage {
+                id: "u2".into(),
+                content: "第二个愿望".into(),
+                timestamp: "21:35".into(),
+                references: Vec::new(),
+                annotations: Vec::new(),
+                images: Vec::new(),
+            },
+            TranscriptItem::UserMessage {
+                id: "watch-wake".into(),
+                content: "[workbench thread watch]\n- thread thr-child: completed".into(),
+                timestamp: "21:36".into(),
+                references: Vec::new(),
+                annotations: Vec::new(),
+                images: Vec::new(),
+            },
+        ];
+
+        assert_eq!(resolve_last_active_user_message_id(false, &transcript), None);
+        assert_eq!(
+            resolve_last_active_user_message_id(true, &transcript),
+            Some("u2")
+        );
+
+        assert_eq!(
+            resolve_user_message_lifecycle("thr-real", "u2", Some("u2")),
+            UserMessageLifecycle::Active
+        );
+        assert_eq!(
+            resolve_user_message_lifecycle("thr-real", "u1", Some("u2")),
+            UserMessageLifecycle::Settled
+        );
+        let optimistic_tid = format!("{}1", WorkbenchStore::OPTIMISTIC_THREAD_ID_PREFIX);
+        assert_eq!(
+            resolve_user_message_lifecycle(&optimistic_tid, "u2", Some("u2")),
+            UserMessageLifecycle::Sending
+        );
+    }
+
+    #[test]
+    fn wo_027_wish_slip_source_removes_you_byline_and_has_no_repeating_ribbon_animation() {
+        let src = include_str!("mod.rs");
+        let prod_end = src.find("#[cfg(test)]").unwrap_or(src.len());
+        let prod_src = &src[..prod_end];
+
+        let user_msg_start = prod_src
+            .find("fn render_user_message(")
+            .expect("render_user_message must exist");
+        let user_msg_end = prod_src[user_msg_start..]
+            .find("fn message_actions(")
+            .map(|off| user_msg_start + off)
+            .expect("message_actions must follow render_user_message");
+        let user_msg_src = &prod_src[user_msg_start..user_msg_end];
+
+        assert!(user_msg_src.contains("theme.wish_slip_colors()"));
+        assert!(user_msg_src.contains("render_wish_slip_ribbon("));
+        assert!(user_msg_src.contains("prose_line_height_dip()"));
+        assert!(!user_msg_src.contains(".child(\"你\")"));
+        assert!(!user_msg_src.contains("prose_size * 1.65"));
+
+        let ribbon_start = prod_src
+            .find("fn render_wish_slip_ribbon(")
+            .expect("render_wish_slip_ribbon must exist");
+        let ribbon_src = &prod_src[ribbon_start..user_msg_start];
+        assert!(
+            !ribbon_src.contains(".repeat()"),
+            "Wish Slip ribbon animation must be one-shot (no .repeat())"
+        );
+        assert!(ribbon_src.contains("theme.reduce_motion"));
     }
 }
