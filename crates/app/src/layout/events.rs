@@ -896,6 +896,24 @@ impl WorkbenchShell {
                     .apply_agy_quota_updated(quota, refreshing, error);
                 true
             }
+            CoreEvent::BiliServiceStatusUpdated(snapshot) => {
+                self.store.apply_bili_service_status_updated(snapshot);
+                true
+            }
+            CoreEvent::BiliSessionOffloadUpdated {
+                thread_id,
+                offload,
+                refreshing,
+                error,
+            } => {
+                self.store
+                    .apply_bili_session_offload_updated(&thread_id, offload, refreshing, error);
+                true
+            }
+            CoreEvent::BiliActionFeedback(feedback) => {
+                self.store.apply_bili_action_feedback(feedback);
+                true
+            }
             CoreEvent::TranscriptItemUpserted { thread_id, item } => {
                 let is_interaction = matches!(item.item, TranscriptItem::Interaction { .. });
                 let affects_prompt_anchors = match &item.item {

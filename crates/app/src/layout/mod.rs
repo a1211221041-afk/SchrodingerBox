@@ -1078,26 +1078,48 @@ impl WorkbenchShell {
                     std::process::id()
                 ))
             });
-        let (initial_harness_defaults, initial_pinned_local_ids, initial_pinned_remote_keys) =
-            if cx.has_global::<crate::theme::UiPreferencesState>() {
-                let prefs = crate::theme::current_ui_preferences(cx);
-                (
-                    prefs.to_core_harness_defaults(),
-                    prefs.pinned_local_thread_ids(),
-                    prefs.pinned_remote_thread_keys(),
-                )
-            } else {
-                (BTreeMap::new(), Vec::new(), BTreeSet::new())
-            };
+        let (
+            initial_harness_defaults,
+            initial_pinned_local_ids,
+            initial_pinned_remote_keys,
+            initial_bili_config,
+        ) = if cx.has_global::<crate::theme::UiPreferencesState>() {
+            let prefs = crate::theme::current_ui_preferences(cx);
+            (
+                prefs.to_core_harness_defaults(),
+                prefs.pinned_local_thread_ids(),
+                prefs.pinned_remote_thread_keys(),
+                prefs.bili_config,
+            )
+        } else {
+            (
+                BTreeMap::new(),
+                Vec::new(),
+                BTreeSet::new(),
+                workbench_core::model::BiliConfig::default(),
+            )
+        };
         let (mut store, core_handle) = if let Some(handle) = shared_core_handle {
             let mut st = WorkbenchStore::empty_for_persistence();
             st.set_background_host_mode(initial_background_host_mode);
             st.set_pinned_sidebar_thread_ids(initial_pinned_local_ids.iter().cloned().collect());
             st.set_pinned_remote_thread_keys(initial_pinned_remote_keys);
+            st.apply_bili_config(initial_bili_config.clone());
             if !initial_harness_defaults.is_empty() {
                 let _ = handle.try_send(UiCommand::SyncAllHarnessDefaults {
                     defaults: initial_harness_defaults,
                 });
+            }
+            let _ = handle.try_send(UiCommand::SetBiliConfig {
+                config: initial_bili_config.clone(),
+            });
+            if initial_bili_config.enabled
+                && matches!(
+                    initial_bili_config.mode,
+                    workbench_core::model::BiliRunMode::Managed
+                )
+            {
+                let _ = handle.try_send(UiCommand::StartBiliService);
             }
             let _ = handle.try_send(UiCommand::LoadInitialState {
                 thread_page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
@@ -1122,6 +1144,7 @@ impl WorkbenchShell {
             st.set_background_host_mode(initial_background_host_mode);
             st.set_pinned_sidebar_thread_ids(initial_pinned_local_ids.iter().cloned().collect());
             st.set_pinned_remote_thread_keys(initial_pinned_remote_keys);
+            st.apply_bili_config(initial_bili_config);
             (st, None)
         };
         // Sample real Windows/Linux Private Working Set on startup (zero subprocesses).

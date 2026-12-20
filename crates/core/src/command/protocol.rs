@@ -22,8 +22,9 @@ use crate::lifecycle::{
 };
 use crate::model::{
     AgyBackgroundStatus, AgyModeOption, AgyPlanSnapshot, AgyQuotaSnapshot, AgySlashCommand,
-    ArchivedThreadRecord, DraftAnnotation, DraftPayload, HarnessDefaultConfig, HarnessKind,
-    InitialStoreSnapshot, InteractionResolution, LocalSessionImportItem, LocalSessionImportOutcome,
+    ArchivedThreadRecord, BiliActionFeedback, BiliConfig, BiliRuntimeSnapshot, BiliSessionOffload,
+    DraftAnnotation, DraftPayload, HarnessDefaultConfig, HarnessKind, InitialStoreSnapshot,
+    InteractionResolution, LocalSessionImportItem, LocalSessionImportOutcome,
     LocalSessionScanRoots, LocalSessionScanSummary, ModelOption, PayloadBlobKind, PayloadBlobMeta,
     PayloadSlice, PayloadSliceRange, PeerTransportKind, PendingInteractionRef,
     PinnedMessageCandidate, QuestionPromptAnswer, SequencedTranscriptItem, SessionUsageSnapshot,
@@ -155,6 +156,8 @@ pub struct CoreRuntimeConfig {
     pub peer_relay_tls: RelayTlsConfig,
     /// When `true`, skips all direct TCP endpoints and forces outbound peer RPCs over Relay (`M7-04`).
     pub peer_disable_direct_for_test: bool,
+    /// Optional initial `billion-context` (`bili`) configuration applied at runtime boot (`WO-022`).
+    pub bili_config: Option<BiliConfig>,
 }
 
 impl Default for CoreRuntimeConfig {
@@ -177,6 +180,7 @@ impl Default for CoreRuntimeConfig {
             peer_relay_url: None,
             peer_relay_tls: RelayTlsConfig::SystemRoots,
             peer_disable_direct_for_test: false,
+            bili_config: None,
         }
     }
 }
@@ -269,6 +273,11 @@ impl CoreRuntimeConfig {
 
     pub fn with_peer_disable_direct_for_test(mut self, disable: bool) -> Self {
         self.peer_disable_direct_for_test = disable;
+        self
+    }
+
+    pub fn with_bili_config(mut self, config: BiliConfig) -> Self {
+        self.bili_config = Some(config);
         self
     }
 }
@@ -669,6 +678,30 @@ pub enum UiCommand {
     RefreshAgyQuota {
         force: bool,
     },
+    /// Updates `billion-context` (`bili`) configuration, updates per-process launch injection,
+    /// and recomputes `bili_harness_needs_restart` without force-killing active engines (`WO-022`).
+    SetBiliConfig {
+        config: BiliConfig,
+    },
+    /// Starts the workbench-managed `bili` process (or probes external service) (`WO-022`).
+    StartBiliService,
+    /// Stops any workbench-managed `bili` process tree cleanly (`WO-022`).
+    StopBiliService,
+    /// Restarts the workbench-managed `bili` process tree cleanly (`WO-022`).
+    RestartBiliService,
+    /// On-demand probe of `bili` binary, Pi plugin, `/__bili/health`, `/__bili/status`, and
+    /// Codex `combined-ca.pem` (zero idle timer polling, `WO-022`).
+    RefreshBiliStatus,
+    /// On-demand query of `/__bili/plugin/status?conversationId=<native_id>` for `thread_id` (`WO-022`).
+    RefreshBiliSessionOffload {
+        thread_id: String,
+    },
+    /// Asynchronously runs `bili plugin install pi` and refreshes Pi plugin inspection (`WO-022`).
+    InstallBiliPiPlugin,
+    /// Tests connectivity to an arbitrary `bili` endpoint without mutating saved config (`WO-022`).
+    TestBiliEndpoint {
+        endpoint: String,
+    },
     Shutdown,
 }
 
@@ -748,6 +781,14 @@ impl UiCommand {
             Self::ScanLocalSessions { .. } => "ScanLocalSessions",
             Self::ImportLocalSessions { .. } => "ImportLocalSessions",
             Self::RefreshAgyQuota { .. } => "RefreshAgyQuota",
+            Self::SetBiliConfig { .. } => "SetBiliConfig",
+            Self::StartBiliService => "StartBiliService",
+            Self::StopBiliService => "StopBiliService",
+            Self::RestartBiliService => "RestartBiliService",
+            Self::RefreshBiliStatus => "RefreshBiliStatus",
+            Self::RefreshBiliSessionOffload { .. } => "RefreshBiliSessionOffload",
+            Self::InstallBiliPiPlugin => "InstallBiliPiPlugin",
+            Self::TestBiliEndpoint { .. } => "TestBiliEndpoint",
             Self::Shutdown => "Shutdown",
         }
     }
@@ -942,6 +983,19 @@ pub enum CoreEvent {
         refreshing: bool,
         error: Option<String>,
     },
+    /// Authoritative `billion-context` (`bili`) runtime status, plugin/CA check, and per-harness
+    /// `needs_engine_restart` drift snapshot (`WO-022`).
+    BiliServiceStatusUpdated(BiliRuntimeSnapshot),
+    /// Per-thread on-demand `/__bili/plugin/status` observation (`offload == None` on error
+    /// preserves the previously stored snapshot in `WorkbenchStore`, `WO-022`).
+    BiliSessionOffloadUpdated {
+        thread_id: String,
+        offload: Option<BiliSessionOffload>,
+        refreshing: bool,
+        error: Option<String>,
+    },
+    /// Structured feedback from user-initiated `bili` actions (start/stop/restart/test/install, `WO-022`).
+    BiliActionFeedback(BiliActionFeedback),
     /// Started or completed transcript item persisted/upserted in SQLite.
     TranscriptItemUpserted {
         thread_id: String,

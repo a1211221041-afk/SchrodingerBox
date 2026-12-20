@@ -1481,6 +1481,7 @@ rl.on('line', (line) => {{
         Some(pi_factory),
         Some(agy_factory),
         None,
+        BiliLaunchInjector::default(),
     );
     let mut guard = EventSeqGuard::new();
 
@@ -1772,6 +1773,7 @@ rl.on('line', (line) => {{
         Some(pi_factory),
         Some(agy_factory),
         None,
+        BiliLaunchInjector::default(),
     );
     let mut guard = EventSeqGuard::new();
 

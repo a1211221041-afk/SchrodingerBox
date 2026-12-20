@@ -58,6 +58,7 @@ impl CoreWorker {
             self.codex_client = Some(client);
             self.codex_lifecycle.mark_active();
             self.attached_native_threads.clear();
+            self.record_codex_bili_spawn_fingerprint();
             self.sample_and_emit_memory();
         }
         Ok(self.codex_client.as_ref().expect("codex client present"))
@@ -91,6 +92,7 @@ impl CoreWorker {
         self.cancelled_codex_turns.clear();
         self.codex_cancelled_unconfirmed_launches.clear();
         self.pending_server_requests.clear();
+        self.codex_bili_fingerprint = None;
     }
 
     pub(super) fn dispatch_codex_prompt(
@@ -715,6 +717,7 @@ impl CoreWorker {
             }
         }
         self.shutdown_codex();
+        self.sync_bili_injector_and_restart_flags(false);
         for check in pending_checks_to_emit {
             self.emit(CoreEvent::DisconnectCheckPending {
                 thread_id: check.thread_id,
