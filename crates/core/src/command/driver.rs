@@ -560,6 +560,47 @@ impl CoreWorker {
                     message,
                 });
             }
+            WorkerAsyncResult::LocalSessionsScanned(summary) => {
+                self.emit(CoreEvent::LocalSessionsScanned(summary));
+            }
+            WorkerAsyncResult::LocalSessionsImportPrepared {
+                prepared,
+                skipped_duplicate_count,
+                errors,
+            } => {
+                let mut outcome = crate::model::LocalSessionImportOutcome {
+                    imported_count: 0,
+                    skipped_duplicate_count,
+                    failed_count: errors.len(),
+                    created_workspaces: Vec::new(),
+                    workspaces: Vec::new(),
+                    imported_threads: Vec::new(),
+                    errors,
+                };
+                for (item, transcript_items) in prepared {
+                    match self.db.import_local_session(&item, &transcript_items, now) {
+                        Ok(Some((thread, created_ws))) => {
+                            outcome.imported_count += 1;
+                            outcome.imported_threads.push(thread);
+                            if let Some(ws) = created_ws {
+                                outcome.created_workspaces.push(ws);
+                            }
+                        }
+                        Ok(None) => {
+                            outcome.skipped_duplicate_count += 1;
+                        }
+                        Err(err) => {
+                            outcome.failed_count += 1;
+                            outcome.errors.push(format!(
+                                "{} ({}): 写入失败: {err}",
+                                item.title, item.external_session_id
+                            ));
+                        }
+                    }
+                }
+                outcome.workspaces = self.db.list_projects(now).unwrap_or_default();
+                self.emit(CoreEvent::LocalSessionsImported(outcome));
+            }
         }
     }
 }

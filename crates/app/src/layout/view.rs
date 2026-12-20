@@ -853,6 +853,15 @@ impl WorkbenchShell {
                 cx.stop_propagation();
                 return;
             }
+            if self.import_sessions.open {
+                if !self.is_any_input_composing(cx) {
+                    if !self.import_sessions.importing {
+                        self.close_import_sessions_modal(true, window, cx);
+                    }
+                    cx.stop_propagation();
+                }
+                return;
+            }
             if self.resizing_right {
                 self.resizing_right = false;
                 self.layout.right_panel_desired_width = self.resize_start_width;
@@ -903,13 +912,6 @@ impl WorkbenchShell {
             if self.runtime_monitor_open {
                 self.close_runtime_monitor(cx);
                 self.restore_overlay_focus_or_preferred(window, cx);
-                cx.stop_propagation();
-                return;
-            }
-            if self.import_sessions.open && !self.is_any_input_composing(cx) {
-                if !self.import_sessions.importing {
-                    self.close_import_sessions_modal(true, window, cx);
-                }
                 cx.stop_propagation();
                 return;
             }

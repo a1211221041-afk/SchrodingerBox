@@ -1651,7 +1651,7 @@ impl WorkbenchShell {
         cx.notify();
     }
 
-    fn dispatch_search_now(&mut self, page: usize) {
+    pub(super) fn dispatch_search_now(&mut self, page: usize) {
         self.search_debounce_task = None;
         if self.core_handle.is_some() {
             let query = self.store.filter.search_query.clone();

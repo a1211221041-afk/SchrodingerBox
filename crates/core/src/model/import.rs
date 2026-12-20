@@ -46,11 +46,22 @@ pub struct DiscoveredLocalSession {
     pub already_imported: bool,
     /// Existing Workbench `thread_id` when `already_imported` is `true`.
     pub existing_thread_id: Option<String>,
+    /// Whether the existing Workbench thread is currently archived.
+    #[serde(default)]
+    pub existing_thread_archived: bool,
+    /// Non-empty reason when this session cannot currently be imported (e.g. missing workspace cwd
+    /// or 0 importable messages).
+    #[serde(default)]
+    pub unimportable_reason: Option<String>,
 }
 
 impl DiscoveredLocalSession {
     pub fn dedupe_key(&self) -> (HarnessKind, String) {
         (self.harness, self.external_session_id.clone())
+    }
+
+    pub fn is_importable(&self) -> bool {
+        !self.already_imported && self.unimportable_reason.is_none()
     }
 
     pub fn to_import_item(&self) -> LocalSessionImportItem {

@@ -4789,7 +4789,9 @@ impl WorkbenchStore {
         self.active_workspace_id = project.id;
     }
 
-    /// Merges newly imported local sessions and refreshed workspaces into the sidebar model.
+    /// Merges newly imported local sessions and refreshed workspaces into the sidebar model,
+    /// immediately exposing new threads in persistence-backed sidebar search views when no
+    /// restrictive sidebar filter is active.
     pub fn apply_local_sessions_imported(
         &mut self,
         workspaces: Vec<WorkspaceProject>,
@@ -4808,11 +4810,21 @@ impl WorkbenchStore {
                 }
             }
         }
+        let no_active_sidebar_filter =
+            self.filter.search_query.trim().is_empty() && !self.filter.inbox_only;
         for thread in imported_threads {
-            if let Some(existing) = self.threads.iter_mut().find(|t| t.id == thread.id) {
+            let tid = thread.id.clone();
+            if let Some(existing) = self.threads.iter_mut().find(|t| t.id == tid) {
                 *existing = thread;
             } else {
                 self.threads.push(thread);
+            }
+            if no_active_sidebar_filter
+                && let Some(ref mut ids) = self.sqlite_search_result_ids
+                && !ids.iter().any(|id| id == &tid)
+            {
+                ids.insert(0, tid);
+                self.search_total_matches = self.search_total_matches.saturating_add(1);
             }
         }
         self.threads.sort_by(|a, b| {
@@ -4820,6 +4832,15 @@ impl WorkbenchStore {
                 .cmp(&a.updated_at_ms)
                 .then_with(|| a.id.cmp(&b.id))
         });
+        if no_active_sidebar_filter && let Some(ref mut ids) = self.sqlite_search_result_ids {
+            let order: BTreeMap<&str, usize> = self
+                .threads
+                .iter()
+                .enumerate()
+                .map(|(ix, t)| (t.id.as_str(), ix))
+                .collect();
+            ids.sort_by_key(|id| order.get(id.as_str()).copied().unwrap_or(usize::MAX));
+        }
     }
 
     /// Applies a newly selected thread's SQLite tail page, evicting all inactive thread caches first.

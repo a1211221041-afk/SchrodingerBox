@@ -13,8 +13,9 @@ use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
 use workbench_core::command::UiCommand;
 use workbench_core::model::{
-    DiscoveredLocalSession, HarnessKind, LocalSessionImportItem, LocalSessionImportOutcome,
-    LocalSessionScanSummary, normalize_local_workspace_path, split_search_terms,
+    DEFAULT_TRANSCRIPT_PAGE_SIZE, DiscoveredLocalSession, HarnessKind, LocalSessionImportItem,
+    LocalSessionImportOutcome, LocalSessionScanSummary, normalize_local_workspace_path,
+    split_search_terms,
 };
 
 use crate::sidebar::render_engine_badge;
@@ -37,6 +38,9 @@ pub struct ImportSessionsModalState {
     pub only_current_workspace: bool,
     pub current_workspace_path: Option<String>,
     pub error_message: Option<String>,
+    /// Active thread ID snapshot captured when submitting an import batch so late responses
+    /// never hijack a thread the user manually switched to in the meantime.
+    pub import_origin_thread_id: Option<String>,
     pub scroll_handle: ScrollHandle,
 }
 
@@ -55,6 +59,7 @@ impl Default for ImportSessionsModalState {
             only_current_workspace: false,
             current_workspace_path: None,
             error_message: None,
+            import_origin_thread_id: None,
             scroll_handle: ScrollHandle::new(),
         }
     }
@@ -80,14 +85,14 @@ impl ImportSessionsModalState {
         self.sessions = summary.sessions;
         self.skipped_count = summary.skipped_count;
         self.skipped_samples = summary.skipped_samples;
-        // Retain selections only for sessions still present and unimported.
-        let valid_unimported: BTreeSet<(HarnessKind, String)> = self
+        // Retain selections only for sessions still present and importable.
+        let valid_importable: BTreeSet<(HarnessKind, String)> = self
             .sessions
             .iter()
-            .filter(|s| !s.already_imported)
+            .filter(|s| s.is_importable())
             .map(DiscoveredLocalSession::dedupe_key)
             .collect();
-        self.selected_keys.retain(|k| valid_unimported.contains(k));
+        self.selected_keys.retain(|k| valid_importable.contains(k));
     }
 
     pub fn apply_import_outcome(&mut self, outcome: &LocalSessionImportOutcome) {
@@ -100,6 +105,8 @@ impl ImportSessionsModalState {
                 if session.harness == thread.harness && session.external_session_id == native_sid {
                     session.already_imported = true;
                     session.existing_thread_id = Some(thread.id.clone());
+                    session.existing_thread_archived = false;
+                    session.unimportable_reason = None;
                 }
             }
             self.selected_keys
@@ -172,7 +179,7 @@ impl ImportSessionsModalState {
             .into_iter()
             .filter_map(|idx| {
                 let s = self.sessions.get(idx)?;
-                (!s.already_imported).then(|| s.dedupe_key())
+                s.is_importable().then(|| s.dedupe_key())
             })
             .collect()
     }
@@ -199,12 +206,12 @@ impl ImportSessionsModalState {
     }
 
     pub fn toggle_selection(&mut self, harness: HarnessKind, external_session_id: &str) {
-        let is_unimported = self.sessions.iter().any(|s| {
+        let is_importable = self.sessions.iter().any(|s| {
             s.harness == harness
                 && s.external_session_id == external_session_id
-                && !s.already_imported
+                && s.is_importable()
         });
-        if !is_unimported {
+        if !is_importable {
             return;
         }
         let key = (harness, external_session_id.to_string());
@@ -216,7 +223,7 @@ impl ImportSessionsModalState {
     pub fn selected_import_items(&self) -> Vec<LocalSessionImportItem> {
         self.sessions
             .iter()
-            .filter(|s| !s.already_imported && self.selected_keys.contains(&s.dedupe_key()))
+            .filter(|s| s.is_importable() && self.selected_keys.contains(&s.dedupe_key()))
             .map(DiscoveredLocalSession::to_import_item)
             .collect()
     }
@@ -254,9 +261,10 @@ impl WorkbenchShell {
             .filter(|p| !p.is_empty());
 
         self.import_sessions.open = true;
-        self.import_sessions.scanning = true;
+        self.import_sessions.scanning = false;
         self.import_sessions.importing = false;
         self.import_sessions.error_message = None;
+        self.import_sessions.import_origin_thread_id = None;
         self.import_sessions.selected_keys.clear();
         self.import_sessions.engine_filter = None;
         self.import_sessions.query.clear();
@@ -269,7 +277,17 @@ impl WorkbenchShell {
             input.focus(window, cx);
         });
 
-        self.dispatch_core_command(UiCommand::ScanLocalSessions { roots: None });
+        match self.try_dispatch_core_command(UiCommand::ScanLocalSessions { roots: None }) {
+            Ok(()) => {
+                if self.core_handle.is_some() {
+                    self.import_sessions.scanning = true;
+                }
+            }
+            Err(err) => {
+                self.import_sessions.error_message = Some(format!("扫描指令派发失败：{err}"));
+                self.show_toast(ToastTone::Error, format!("扫描本地会话失败：{err}"), cx);
+            }
+        }
         cx.notify();
     }
 
@@ -295,9 +313,18 @@ impl WorkbenchShell {
         if self.import_sessions.scanning || self.import_sessions.importing {
             return;
         }
-        self.import_sessions.scanning = true;
         self.import_sessions.error_message = None;
-        self.dispatch_core_command(UiCommand::ScanLocalSessions { roots: None });
+        match self.try_dispatch_core_command(UiCommand::ScanLocalSessions { roots: None }) {
+            Ok(()) => {
+                if self.core_handle.is_some() {
+                    self.import_sessions.scanning = true;
+                }
+            }
+            Err(err) => {
+                self.import_sessions.error_message = Some(format!("重新扫描派发失败：{err}"));
+                self.show_toast(ToastTone::Error, format!("重新扫描失败：{err}"), cx);
+            }
+        }
         cx.notify();
     }
 
@@ -307,13 +334,70 @@ impl WorkbenchShell {
         }
         let items = self.import_sessions.selected_import_items();
         if items.is_empty() {
-            self.show_toast(ToastTone::Info, "请先勾选至少一个未导入会话", cx);
+            self.show_toast(ToastTone::Info, "请先勾选至少一个可导入会话", cx);
             return;
         }
-        self.import_sessions.importing = true;
         self.import_sessions.error_message = None;
-        self.dispatch_core_command(UiCommand::ImportLocalSessions { items, roots: None });
+        let origin_tid = self.store.active_thread_id.clone();
+        match self.try_dispatch_core_command(UiCommand::ImportLocalSessions { items, roots: None })
+        {
+            Ok(()) => {
+                if self.core_handle.is_some() {
+                    self.import_sessions.importing = true;
+                    self.import_sessions.import_origin_thread_id = origin_tid;
+                }
+            }
+            Err(err) => {
+                self.import_sessions.importing = false;
+                self.import_sessions.error_message = Some(format!("导入指令派发失败：{err}"));
+                self.show_toast(ToastTone::Error, format!("导入本地会话失败：{err}"), cx);
+            }
+        }
         cx.notify();
+    }
+
+    pub fn open_imported_thread_from_modal(
+        &mut self,
+        thread_id: String,
+        archived_hint: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.import_sessions.importing {
+            return;
+        }
+        if archived_hint || self.store.is_thread_archived(&thread_id) {
+            self.show_toast(
+                ToastTone::Info,
+                "该会话已归档，可在「设置 → 已归档」中查看或恢复",
+                cx,
+            );
+            return;
+        }
+        if self.store.threads.iter().any(|t| t.id == thread_id) {
+            self.close_import_sessions_modal(false, window, cx);
+            self.select_thread(thread_id, None, window, cx);
+            return;
+        }
+        if self.core_handle.is_some() {
+            self.close_import_sessions_modal(false, window, cx);
+            if self.store.active_remote_thread.is_some() {
+                self.dispatch_core_command(UiCommand::CloseRemoteThread);
+                self.store.active_remote_thread = None;
+            }
+            self.cold_start_ignition.interrupt();
+            self.store.active_thread_id = Some(thread_id.clone());
+            self.store.focused_interaction_id = None;
+            if let Err(err) = self.try_dispatch_core_command(UiCommand::SelectThread {
+                thread_id,
+                tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+            }) {
+                self.show_toast(ToastTone::Error, format!("加载已导入会话失败：{err}"), cx);
+            }
+            cx.notify();
+        } else {
+            self.show_toast(ToastTone::Info, "未在当前会话列表中找到该条目", cx);
+        }
     }
 }
 
@@ -330,8 +414,8 @@ pub fn render_import_sessions_modal(
 
     let filtered_indices = state.filtered_indices();
     let total_count = state.sessions.len();
-    let unimported_total = state.sessions.iter().filter(|s| !s.already_imported).count();
-    let filtered_unimported_count = state.unimported_filtered_keys().len();
+    let importable_total = state.sessions.iter().filter(|s| s.is_importable()).count();
+    let filtered_importable_count = state.unimported_filtered_keys().len();
     let all_unimported_selected = state.all_filtered_unimported_selected();
     let selected_count = state.selected_keys.len();
     let has_current_ws = state.current_workspace_path.is_some();
@@ -351,6 +435,7 @@ pub fn render_import_sessions_modal(
         .id("import-sessions-modal-backdrop")
         .absolute()
         .inset_0()
+        .occlude()
         .bg(theme.scrim)
         .flex()
         .items_center()
@@ -358,9 +443,16 @@ pub fn render_import_sessions_modal(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
                 if !this.import_sessions.importing {
                     this.close_import_sessions_modal(true, window, cx);
                 }
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|_, _, _, cx| {
+                cx.stop_propagation();
             }),
         )
         .child(
@@ -377,6 +469,9 @@ pub fn render_import_sessions_modal(
                 .flex_col()
                 .overflow_hidden()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_down(MouseButton::Right, |_, _, cx| {
                     cx.stop_propagation();
                 })
                 // Header
@@ -424,7 +519,7 @@ pub fn render_import_sessions_modal(
                                             "正在只读扫描…".to_string()
                                         } else {
                                             format!(
-                                                "共 {total_count} 个 · 未导入 {unimported_total} 个"
+                                                "共 {total_count} 个 · 可导入 {importable_total} 个"
                                             )
                                         }),
                                 ),
@@ -474,14 +569,20 @@ pub fn render_import_sessions_modal(
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .text_color(theme.text_muted)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(theme.hover).text_color(theme.text))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            if !this.import_sessions.importing {
-                                                this.close_import_sessions_modal(true, window, cx);
-                                            }
-                                        }))
+                                        .text_color(if state.importing {
+                                            theme.text_faint
+                                        } else {
+                                            theme.text_muted
+                                        })
+                                        .when(!state.importing, |el| {
+                                            el.cursor_pointer()
+                                                .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.close_import_sessions_modal(
+                                                        true, window, cx,
+                                                    );
+                                                }))
+                                        })
                                         .child(svg().path(IconName::X.path()).size(px(14.))),
                                 ),
                         ),
@@ -626,7 +727,7 @@ pub fn render_import_sessions_modal(
                                         .child("仅当前工作区"),
                                 ),
                         )
-                        // Search input + select-all bar
+                        // Search input (>= 15 DIP prose/ui size) + select-all bar
                         .child(
                             div()
                                 .flex()
@@ -636,7 +737,7 @@ pub fn render_import_sessions_modal(
                                     div()
                                         .flex_1()
                                         .min_w(px(0.))
-                                        .h(px(32.))
+                                        .h(px(34.))
                                         .px(px(9.))
                                         .rounded(theme.r_control)
                                         .bg(theme.inset)
@@ -648,7 +749,7 @@ pub fn render_import_sessions_modal(
                                         .child(
                                             svg()
                                                 .path(IconName::Search.path())
-                                                .size(px(13.))
+                                                .size(px(14.))
                                                 .text_color(theme.text_muted)
                                                 .flex_shrink_0(),
                                         )
@@ -657,14 +758,14 @@ pub fn render_import_sessions_modal(
                                                 Input::new(search_input)
                                                     .appearance(false)
                                                     .bordered(false)
-                                                    .text_size(theme.fonts.caption()),
+                                                    .text_size(px(theme.typo.ui_size)),
                                             ),
                                         ),
                                 )
                                 .child(
                                     div()
                                         .id("btn-import-toggle-select-all")
-                                        .h(px(32.))
+                                        .h(px(34.))
                                         .px(px(10.))
                                         .rounded(theme.r_control)
                                         .bg(theme.raised)
@@ -674,20 +775,25 @@ pub fn render_import_sessions_modal(
                                         .items_center()
                                         .gap(px(5.))
                                         .text_size(theme.fonts.caption())
-                                        .text_color(if filtered_unimported_count == 0 {
-                                            theme.text_faint
-                                        } else {
-                                            theme.text
-                                        })
-                                        .when(filtered_unimported_count > 0, |el| {
-                                            el.cursor_pointer()
-                                                .hover(|s| s.bg(theme.hover))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.import_sessions
-                                                        .toggle_select_all_unimported();
-                                                    cx.notify();
-                                                }))
-                                        })
+                                        .text_color(
+                                            if filtered_importable_count == 0 || state.importing {
+                                                theme.text_faint
+                                            } else {
+                                                theme.text
+                                            },
+                                        )
+                                        .when(
+                                            filtered_importable_count > 0 && !state.importing,
+                                            |el| {
+                                                el.cursor_pointer()
+                                                    .hover(|s| s.bg(theme.hover))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.import_sessions
+                                                            .toggle_select_all_unimported();
+                                                        cx.notify();
+                                                    }))
+                                            },
+                                        )
                                         .child(
                                             svg()
                                                 .path(if all_unimported_selected {
@@ -698,9 +804,9 @@ pub fn render_import_sessions_modal(
                                                 .size(px(13.)),
                                         )
                                         .child(if all_unimported_selected {
-                                            format!("取消全选 ({filtered_unimported_count})")
+                                            format!("取消全选 ({filtered_importable_count})")
                                         } else {
-                                            format!("全选未导入 ({filtered_unimported_count})")
+                                            format!("全选未导入 ({filtered_importable_count})")
                                         }),
                                 ),
                         ),
@@ -793,17 +899,21 @@ pub fn render_import_sessions_modal(
                             )
                         })
                         .when(!filtered_indices.is_empty(), |list| {
+                            let importing = state.importing;
                             list.children(filtered_indices.into_iter().filter_map(|idx| {
                                 let session = state.sessions.get(idx)?;
                                 let key = session.dedupe_key();
                                 let selected = state.selected_keys.contains(&key);
                                 let already_imported = session.already_imported;
+                                let archived_hint = session.existing_thread_archived;
                                 let existing_tid = session.existing_thread_id.clone();
+                                let unimportable_reason = session.unimportable_reason.clone();
+                                let importable = session.is_importable();
                                 let harness = session.harness;
                                 let ext_id = session.external_session_id.clone();
                                 let title = session.title.clone();
                                 let ws_display = if session.workspace_path.is_empty() {
-                                    "（未记录工作区路径）".to_string()
+                                    "（缺少工作区路径，无法自动归属）".to_string()
                                 } else {
                                     session.workspace_path.clone()
                                 };
@@ -821,7 +931,7 @@ pub fn render_import_sessions_modal(
                                         .rounded(theme.r_control)
                                         .bg(if selected {
                                             theme.accent_soft
-                                        } else if already_imported {
+                                        } else if already_imported || !importable {
                                             theme.inset
                                         } else {
                                             theme.raised
@@ -835,7 +945,7 @@ pub fn render_import_sessions_modal(
                                         .flex()
                                         .items_center()
                                         .gap(px(10.))
-                                        .when(!already_imported, |row| {
+                                        .when(importable && !importing, |row| {
                                             row.cursor_pointer()
                                                 .hover(|s| {
                                                     if selected {
@@ -850,25 +960,27 @@ pub fn render_import_sessions_modal(
                                                     cx.notify();
                                                 }))
                                         })
-                                        .when(already_imported && existing_tid.is_some(), |row| {
-                                            let tid = existing_tid.clone().unwrap_or_default();
-                                            row.cursor_pointer()
-                                                .hover(|s| s.bg(theme.hover))
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.close_import_sessions_modal(
-                                                            false, window, cx,
-                                                        );
-                                                        this.select_thread(
-                                                            tid.clone(),
-                                                            None,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                ))
-                                        })
-                                        // Checkbox / imported indicator
+                                        .when(
+                                            already_imported
+                                                && existing_tid.is_some()
+                                                && !importing,
+                                            |row| {
+                                                let tid = existing_tid.clone().unwrap_or_default();
+                                                row.cursor_pointer()
+                                                    .hover(|s| s.bg(theme.hover))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.open_imported_thread_from_modal(
+                                                                tid.clone(),
+                                                                archived_hint,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                            },
+                                        )
+                                        // Checkbox / imported / unimportable indicator
                                         .child(
                                             div()
                                                 .size(px(18.))
@@ -878,6 +990,8 @@ pub fn render_import_sessions_modal(
                                                 .justify_center()
                                                 .text_color(if already_imported {
                                                     theme.good
+                                                } else if !importable {
+                                                    theme.text_faint
                                                 } else if selected {
                                                     theme.brand
                                                 } else {
@@ -887,6 +1001,8 @@ pub fn render_import_sessions_modal(
                                                     svg()
                                                         .path(if already_imported {
                                                             IconName::CircleCheck.path()
+                                                        } else if !importable {
+                                                            IconName::CircleAlert.path()
                                                         } else if selected {
                                                             IconName::SquareCheck.path()
                                                         } else {
@@ -920,11 +1036,15 @@ pub fn render_import_sessions_modal(
                                                                 .font_weight(
                                                                     gpui::FontWeight::MEDIUM,
                                                                 )
-                                                                .text_color(if already_imported {
-                                                                    theme.text_muted
-                                                                } else {
-                                                                    theme.text
-                                                                })
+                                                                .text_color(
+                                                                    if already_imported
+                                                                        || !importable
+                                                                    {
+                                                                        theme.text_muted
+                                                                    } else {
+                                                                        theme.text
+                                                                    },
+                                                                )
                                                                 .child(title),
                                                         ),
                                                 )
@@ -957,12 +1077,45 @@ pub fn render_import_sessions_modal(
                                                                     .rounded(theme.r_chip)
                                                                     .bg(theme.inset)
                                                                     .border_1()
-                                                                    .border_color(theme.good)
+                                                                    .border_color(if archived_hint {
+                                                                        theme.line_strong
+                                                                    } else {
+                                                                        theme.good
+                                                                    })
                                                                     .text_size(theme.fonts.meta())
-                                                                    .text_color(theme.good)
-                                                                    .child("已导入 · 打开"),
+                                                                    .text_color(if archived_hint {
+                                                                        theme.text_muted
+                                                                    } else {
+                                                                        theme.good
+                                                                    })
+                                                                    .child(if archived_hint {
+                                                                        "已导入 · 已归档"
+                                                                    } else {
+                                                                        "已导入 · 打开"
+                                                                    }),
                                                             )
                                                         })
+                                                        .when_some(
+                                                            unimportable_reason,
+                                                            |meta, reason| {
+                                                                meta.child(
+                                                                    div()
+                                                                        .px(px(6.))
+                                                                        .py(px(1.))
+                                                                        .rounded(theme.r_chip)
+                                                                        .bg(theme.inset)
+                                                                        .border_1()
+                                                                        .border_color(theme.line)
+                                                                        .text_size(
+                                                                            theme.fonts.meta(),
+                                                                        )
+                                                                        .text_color(
+                                                                            theme.text_faint,
+                                                                        )
+                                                                        .child(reason),
+                                                                )
+                                                            },
+                                                        )
                                                         .child(
                                                             div()
                                                                 .text_size(theme.fonts.meta())
@@ -1009,7 +1162,7 @@ pub fn render_import_sessions_modal(
                                             "正在将选中会话与历史消息写入本地 SQLite…".to_string()
                                         } else if selected_count > 0 {
                                             format!(
-                                                "已选择 {selected_count} 个未导入会话，导入后将保留原生会话 ID 支持直接续聊"
+                                                "已选择 {selected_count} 个可导入会话，导入后将保留原生会话 ID 支持直接续聊"
                                             )
                                         } else {
                                             "导入按「引擎 + 原生会话 ID」幂等防重，绝不修改外部源文件"
@@ -1035,14 +1188,20 @@ pub fn render_import_sessions_modal(
                                         .flex()
                                         .items_center()
                                         .text_size(theme.fonts.caption())
-                                        .text_color(theme.text)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(theme.hover))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            if !this.import_sessions.importing {
-                                                this.close_import_sessions_modal(true, window, cx);
-                                            }
-                                        }))
+                                        .text_color(if state.importing {
+                                            theme.text_faint
+                                        } else {
+                                            theme.text
+                                        })
+                                        .when(!state.importing, |el| {
+                                            el.cursor_pointer()
+                                                .hover(|s| s.bg(theme.hover))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.close_import_sessions_modal(
+                                                        true, window, cx,
+                                                    );
+                                                }))
+                                        })
                                         .child("关闭"),
                                 )
                                 .child(
@@ -1101,7 +1260,7 @@ mod tests {
         GlobalShortcutDecision, ShellShortcutGuard, decide_global_shell_shortcut,
     };
     use gpui::Modifiers;
-    use workbench_core::model::{ThreadSummary, WorkspaceProject};
+    use workbench_core::model::{ThreadSummary, WorkbenchStore, WorkspaceProject};
 
     fn sample_discovered(
         harness: HarnessKind,
@@ -1109,6 +1268,7 @@ mod tests {
         title: &str,
         ws: &str,
         already_imported: bool,
+        unimportable_reason: Option<&str>,
     ) -> DiscoveredLocalSession {
         DiscoveredLocalSession {
             harness,
@@ -1117,17 +1277,19 @@ mod tests {
             workspace_path: ws.to_string(),
             updated_at_ms: 1_790_000_000_000,
             updated_label: "5 分钟前".to_string(),
-            message_count: 6,
+            message_count: if unimportable_reason.is_some() { 0 } else { 6 },
             source_path: Some(format!("/tmp/{id}.jsonl")),
             model_id: None,
             thinking_level: None,
             already_imported,
             existing_thread_id: already_imported.then(|| format!("thr-{id}")),
+            existing_thread_archived: false,
+            unimportable_reason: unimportable_reason.map(str::to_string),
         }
     }
 
     #[test]
-    fn wo_006_import_modal_filters_and_select_all_unimported() {
+    fn wo_006_import_modal_filters_unimportable_and_select_all_unimported() {
         let mut state = ImportSessionsModalState::default();
         state.current_workspace_path = Some("/workspace/alpha".to_string());
         state.apply_scan_summary(LocalSessionScanSummary {
@@ -1138,6 +1300,7 @@ mod tests {
                     "修复登录鉴权",
                     "/workspace/alpha",
                     false,
+                    None,
                 ),
                 sample_discovered(
                     HarnessKind::Agy,
@@ -1145,6 +1308,7 @@ mod tests {
                     "排查渲染卡顿",
                     "/workspace/alpha",
                     true,
+                    None,
                 ),
                 sample_discovered(
                     HarnessKind::Pi,
@@ -1152,23 +1316,33 @@ mod tests {
                     "重构 SQLite 索引",
                     "/workspace/beta",
                     false,
+                    None,
+                ),
+                sample_discovered(
+                    HarnessKind::Agy,
+                    "agy-empty",
+                    "无正文占位",
+                    "/workspace/alpha",
+                    false,
+                    Some("无有效对话正文，暂不可导入"),
                 ),
             ],
             skipped_count: 1,
             skipped_samples: vec!["bad.jsonl".to_string()],
         });
 
-        assert_eq!(state.filtered_indices().len(), 3);
-        assert_eq!(state.count_for_engine(None), 3);
+        assert_eq!(state.filtered_indices().len(), 4);
+        assert_eq!(state.count_for_engine(None), 4);
         assert_eq!(state.count_for_engine(Some(HarnessKind::Codex)), 1);
-        assert_eq!(state.count_for_engine(Some(HarnessKind::Agy)), 1);
+        assert_eq!(state.count_for_engine(Some(HarnessKind::Agy)), 2);
         assert_eq!(state.count_for_engine(Some(HarnessKind::Pi)), 1);
 
-        // Already-imported items cannot be selected.
+        // Already-imported and unimportable items cannot be selected.
         state.toggle_selection(HarnessKind::Agy, "agy-1");
+        state.toggle_selection(HarnessKind::Agy, "agy-empty");
         assert!(state.selected_keys.is_empty());
 
-        // Select-all selects only unimported items in the current filter.
+        // Select-all selects only importable unimported items in the current filter.
         state.toggle_select_all_unimported();
         assert_eq!(state.selected_keys.len(), 2);
         assert!(state.all_filtered_unimported_selected());
@@ -1179,7 +1353,7 @@ mod tests {
 
         // Filter by current workspace + keyword.
         state.only_current_workspace = true;
-        assert_eq!(state.filtered_indices().len(), 2);
+        assert_eq!(state.filtered_indices().len(), 3);
         state.query = "登录".to_string();
         assert_eq!(state.filtered_indices(), vec![0]);
 
@@ -1221,7 +1395,7 @@ mod tests {
             failed_count: 0,
             created_workspaces: Vec::new(),
             workspaces: vec![WorkspaceProject::from_local_path("ws-1", "/workspace/alpha")],
-            imported_threads: vec![imported_thread],
+            imported_threads: vec![imported_thread.clone()],
             errors: Vec::new(),
         });
         assert!(state.sessions[0].already_imported);
@@ -1230,6 +1404,19 @@ mod tests {
             Some("thr-new-1")
         );
         assert!(state.selected_keys.is_empty());
+
+        // Regression (R-006 P1-2): persistence-backed empty store immediately surfaces newly
+        // imported threads in sidebar `filtered_workspace_groups()` without losing search state.
+        let mut store = WorkbenchStore::empty_for_persistence();
+        assert!(store.filtered_workspace_groups().is_empty());
+        store.apply_local_sessions_imported(
+            vec![WorkspaceProject::from_local_path("ws-1", "/workspace/alpha")],
+            vec![imported_thread],
+        );
+        let groups = store.filtered_workspace_groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].threads.len(), 1);
+        assert_eq!(groups[0].threads[0].id, "thr-new-1");
     }
 
     #[test]

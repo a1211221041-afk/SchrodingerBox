@@ -2020,76 +2020,80 @@ impl CoreWorker {
             UiCommand::ScanLocalSessions { roots } => {
                 match self.db.list_imported_native_session_map() {
                     Ok(existing_map) => {
-                        let summary = crate::harness::local_sessions::scan_local_sessions(
-                            roots.as_ref(),
-                            &existing_map,
-                            now,
-                        );
-                        Ok(Some(CoreEvent::LocalSessionsScanned(summary)))
+                        self.prune_finished_dispatch_workers();
+                        let result_tx = self.async_result_tx.clone();
+                        let spawn_res = thread::Builder::new()
+                            .name("local-session-scan".to_string())
+                            .spawn(move || {
+                                let summary = crate::harness::local_sessions::scan_local_sessions(
+                                    roots.as_ref(),
+                                    &existing_map,
+                                    now,
+                                );
+                                let _ = result_tx
+                                    .send(WorkerAsyncResult::LocalSessionsScanned(summary));
+                            });
+                        match spawn_res {
+                            Ok(handle) => {
+                                self.codex_dispatch_workers.push(handle);
+                                Ok(None)
+                            }
+                            Err(err) => Err(format!("启动本地会话扫描线程失败：{err}")),
+                        }
                     }
                     Err(e) => Err(e.to_string()),
                 }
             }
             UiCommand::ImportLocalSessions { items, roots } => {
-                let mut outcome = crate::model::LocalSessionImportOutcome::default();
-                for item in &items {
-                    match self.db.find_thread_id_by_harness_and_native_session(
-                        item.harness,
-                        &item.external_session_id,
-                    ) {
-                        Ok(Some(_)) => {
-                            outcome.skipped_duplicate_count += 1;
-                            continue;
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            outcome.failed_count += 1;
-                            outcome.errors.push(format!(
-                                "{} ({}): 查重失败: {err}",
-                                item.title, item.external_session_id
-                            ));
-                            continue;
-                        }
-                    }
-
-                    let transcript_items =
-                        match crate::harness::local_sessions::load_local_session_transcript(
-                            item,
-                            roots.as_ref(),
-                        ) {
-                            Ok(list) => list,
-                            Err(err) => {
-                                outcome.failed_count += 1;
-                                outcome.errors.push(format!(
-                                    "{} ({}): 读取历史失败: {err}",
-                                    item.title, item.external_session_id
-                                ));
+                let existing_map = match self.db.list_imported_native_session_map() {
+                    Ok(m) => m,
+                    Err(e) => return self.emit(CoreEvent::Error {
+                        operation: op.to_string(),
+                        message: e.to_string(),
+                    }),
+                };
+                self.prune_finished_dispatch_workers();
+                let result_tx = self.async_result_tx.clone();
+                let spawn_res = thread::Builder::new()
+                    .name("local-session-import-parse".to_string())
+                    .spawn(move || {
+                        let mut prepared = Vec::new();
+                        let mut skipped_duplicate_count = 0usize;
+                        let mut errors = Vec::new();
+                        for item in items {
+                            let key = (item.harness, item.external_session_id.trim().to_string());
+                            if !key.1.is_empty() && existing_map.contains_key(&key) {
+                                skipped_duplicate_count += 1;
                                 continue;
                             }
-                        };
-
-                    match self.db.import_local_session(item, &transcript_items, now) {
-                        Ok(Some((thread, created_ws))) => {
-                            outcome.imported_count += 1;
-                            outcome.imported_threads.push(thread);
-                            if let Some(ws) = created_ws {
-                                outcome.created_workspaces.push(ws);
+                            match crate::harness::local_sessions::load_local_session_transcript(
+                                &item,
+                                roots.as_ref(),
+                            ) {
+                                Ok(transcript_items) => {
+                                    prepared.push((item, transcript_items));
+                                }
+                                Err(err) => {
+                                    errors.push(format!(
+                                        "{} ({}): 读取/校验历史失败: {err}",
+                                        item.title, item.external_session_id
+                                    ));
+                                }
                             }
                         }
-                        Ok(None) => {
-                            outcome.skipped_duplicate_count += 1;
-                        }
-                        Err(err) => {
-                            outcome.failed_count += 1;
-                            outcome.errors.push(format!(
-                                "{} ({}): 写入失败: {err}",
-                                item.title, item.external_session_id
-                            ));
-                        }
+                        let _ = result_tx.send(WorkerAsyncResult::LocalSessionsImportPrepared {
+                            prepared,
+                            skipped_duplicate_count,
+                            errors,
+                        });
+                    });
+                match spawn_res {
+                    Ok(handle) => {
+                        self.codex_dispatch_workers.push(handle);
+                        Ok(None)
                     }
+                    Err(err) => Err(format!("启动本地会话导入解析线程失败：{err}")),
                 }
-                outcome.workspaces = self.db.list_projects(now).unwrap_or_default();
-                Ok(Some(CoreEvent::LocalSessionsImported(outcome)))
             }
             UiCommand::SubmitPrompt { .. }
             | UiCommand::SubmitAnnotatedPrompt { .. }

@@ -3553,7 +3553,7 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_lightbox_open(cx) {
+        if self.is_lightbox_open(cx) || self.import_sessions.open {
             cx.stop_propagation();
             return;
         }
@@ -3591,6 +3591,13 @@ impl WorkbenchShell {
         }
         if self.is_lightbox_open(cx) {
             self.close_lightbox_with_focus_restore(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.import_sessions.open {
+            if !self.import_sessions.importing {
+                self.close_import_sessions_modal(true, window, cx);
+            }
             cx.stop_propagation();
             return;
         }

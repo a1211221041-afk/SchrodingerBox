@@ -1192,6 +1192,14 @@ enum WorkerAsyncResult {
     },
     /// Host-side Relay `/register` daemon state transition (`M7-03`).
     PeerRelayStateChanged(RelayRegistrationState),
+    /// Completed background read-only scan of local external Harness sessions (`WO-006`).
+    LocalSessionsScanned(crate::model::LocalSessionScanSummary),
+    /// Completed background parsing of selected external local sessions ready for atomic SQLite import (`WO-006`).
+    LocalSessionsImportPrepared {
+        prepared: Vec<(crate::model::LocalSessionImportItem, Vec<TranscriptItem>)>,
+        skipped_duplicate_count: usize,
+        errors: Vec<String>,
+    },
 }
 
 enum RemoteToolReplyTarget {

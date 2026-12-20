@@ -1469,6 +1469,9 @@ impl WorkbenchShell {
             }
             CoreEvent::LocalSessionsImported(outcome) => {
                 let first_imported_tid = outcome.imported_threads.first().map(|t| t.id.clone());
+                let origin_tid = self.import_sessions.import_origin_thread_id.take();
+                let modal_still_open = self.import_sessions.open;
+                let user_stayed_on_origin = self.store.active_thread_id == origin_tid;
                 self.import_sessions.apply_import_outcome(&outcome);
                 self.store.apply_local_sessions_imported(
                     outcome.workspaces.clone(),
@@ -1476,6 +1479,10 @@ impl WorkbenchShell {
                 );
                 self.mention_pinned_loaded_key = None;
                 self.sync_right_files_workspace_state(cx);
+                if outcome.imported_count > 0 && self.core_handle.is_some() {
+                    // Refresh the sidebar's own SQLite search/pagination view without disturbing Ctrl+K palette.
+                    self.dispatch_search_now(0);
+                }
 
                 let (tone, msg) = if outcome.imported_count > 0 && outcome.failed_count == 0 {
                     if outcome.skipped_duplicate_count > 0 {
@@ -1505,10 +1512,7 @@ impl WorkbenchShell {
                 } else if outcome.failed_count > 0 {
                     (
                         crate::theme::ToastTone::Error,
-                        format!(
-                            "导入失败（{} 个会话未能导入）",
-                            outcome.failed_count
-                        ),
+                        format!("导入失败（{} 个会话未能导入）", outcome.failed_count),
                     )
                 } else {
                     (
@@ -1521,7 +1525,10 @@ impl WorkbenchShell {
                 };
                 self.show_toast(tone, msg, cx);
 
-                if outcome.failed_count == 0 && outcome.imported_count > 0 {
+                if outcome.failed_count == 0
+                    && outcome.imported_count > 0
+                    && (modal_still_open || user_stayed_on_origin)
+                {
                     self.close_import_sessions_modal(false, window, cx);
                     if let Some(tid) = first_imported_tid {
                         self.select_thread(tid, None, window, cx);
