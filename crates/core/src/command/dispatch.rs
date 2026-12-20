@@ -2145,6 +2145,10 @@ impl CoreWorker {
                     Err(err) => Err(format!("启动本地会话导入解析线程失败：{err}")),
                 }
             }
+            UiCommand::RefreshAgyQuota { force } => {
+                self.trigger_agy_quota_refresh(force);
+                Ok(None)
+            }
             UiCommand::SubmitPrompt { .. }
             | UiCommand::SubmitAnnotatedPrompt { .. }
             | UiCommand::SubmitMediaPrompt { .. }
@@ -2216,6 +2220,27 @@ impl CoreWorker {
                         mode_id: confirmed_mode,
                     });
                 }
+                let persisted_usage = self
+                    .db
+                    .load_thread_usage_metrics(&thread_id)
+                    .ok()
+                    .flatten();
+                let mut pending_agy_usage_obs: Option<AgyTurnObservation> = None;
+                let mut should_refresh_agy_quota = false;
+                if thread.harness == HarnessKind::Agy {
+                    pending_agy_usage_obs = Some(AgyTurnObservation {
+                        active_model_id: thread.model_id.clone(),
+                        acp_context_used: thread.turn_metrics.context_used_tokens,
+                        acp_context_window: thread.turn_metrics.context_window_tokens,
+                        prompt_usage: None,
+                        host_ttft_ms: None,
+                        host_stream_duration_ms: None,
+                        turn_duration_ms: None,
+                        previous_usage: persisted_usage.clone(),
+                        is_turn_completion: false,
+                    });
+                    should_refresh_agy_quota = true;
+                }
                 let page_res = match target_seq {
                     Some(seq) => self
                         .db
@@ -2226,11 +2251,19 @@ impl CoreWorker {
                     .and_then(|tail_page| {
                         let draft = self.db.load_draft(Some(&thread_id))?;
                         thread.turn_changes = self.db.load_thread_turn_changes(&thread_id)?;
-                        Ok(Some(CoreEvent::ThreadSelected {
+                        self.emit(CoreEvent::ThreadSelected {
                             thread,
                             tail_page,
                             draft,
-                        }))
+                            usage: persisted_usage,
+                        });
+                        if let Some(obs) = pending_agy_usage_obs {
+                            self.schedule_agy_usage_collect(&thread_id, obs, now);
+                        }
+                        if should_refresh_agy_quota {
+                            self.trigger_agy_quota_refresh(false);
+                        }
+                        Ok(None)
                     })
                     .map_err(|e| e.to_string())
             }

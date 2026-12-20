@@ -609,6 +609,113 @@ impl CoreWorker {
                     self.emit(CoreEvent::LocalSessionsImported(finished.outcome));
                 }
             }
+            WorkerAsyncResult::AgyQuotaFetched { result, force } => {
+                self.agy_quota_in_flight = false;
+                self.agy_quota_done_rx = None;
+                if let Some(handle) = self.agy_quota_worker.take()
+                    && handle.is_finished()
+                {
+                    let _ = handle.join();
+                }
+                self.agy_quota_last_fetched_at = Some(Instant::now());
+                match result {
+                    Ok(snapshot) => {
+                        self.agy_quota_failure_count = 0;
+                        self.agy_quota = Some(snapshot.clone());
+                        self.emit(CoreEvent::AgyQuotaUpdated {
+                            quota: Some(snapshot),
+                            refreshing: false,
+                            error: None,
+                        });
+                    }
+                    Err(err) => {
+                        let bump = if err.severe { 2 } else { 1 };
+                        self.agy_quota_failure_count =
+                            self.agy_quota_failure_count.saturating_add(bump).min(4);
+                        if force {
+                            self.emit(CoreEvent::AgyQuotaUpdated {
+                                quota: self.agy_quota.clone(),
+                                refreshing: false,
+                                error: Some(err.message),
+                            });
+                        } else {
+                            self.emit(CoreEvent::AgyQuotaUpdated {
+                                quota: self.agy_quota.clone(),
+                                refreshing: false,
+                                error: if self.agy_quota.is_none() {
+                                    Some(err.message)
+                                } else {
+                                    None
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+            WorkerAsyncResult::AgyUsageCollected {
+                thread_id,
+                generation,
+                usage,
+            } => {
+                self.agy_usage_in_flight.remove(&thread_id);
+                let latest_gen = self
+                    .agy_usage_generations
+                    .get(&thread_id)
+                    .copied()
+                    .unwrap_or(0);
+                let should_apply = generation >= latest_gen && !usage.is_empty();
+                if should_apply {
+                    let _ = self.db.update_thread_usage_metrics(&thread_id, &usage);
+                    if let Some(native_win) = usage.context_window_tokens.filter(|&w| w > 0) {
+                        let updated_turn_metrics =
+                            if let Some(turn) = self.active_agy_turns.get_mut(&thread_id) {
+                                if turn.turn_metrics.context_window_tokens != Some(native_win) {
+                                    turn.turn_metrics.context_window_tokens = Some(native_win);
+                                    Some(turn.turn_metrics.clone())
+                                } else {
+                                    None
+                                }
+                            } else if let Ok(Some(mut meta)) =
+                                self.db.get_thread_metadata(&thread_id, now)
+                            {
+                                if meta.turn_metrics.context_window_tokens != Some(native_win) {
+                                    meta.turn_metrics.context_window_tokens = Some(native_win);
+                                    Some(meta.turn_metrics)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                        if let Some(metrics) = updated_turn_metrics {
+                            // R-007 round-2: never touch `updated_at_ms` when persisting async
+                            // context-window discovery on historical sessions.
+                            let _ = self
+                                .db
+                                .update_thread_context_window_without_touching_recency(
+                                    &thread_id,
+                                    native_win,
+                                );
+                            self.emit(CoreEvent::TurnMetricsUpdated {
+                                thread_id: thread_id.clone(),
+                                turn_metrics: metrics,
+                            });
+                        }
+                    }
+                    self.emit(CoreEvent::ThreadUsageUpdated {
+                        thread_id: thread_id.clone(),
+                        usage,
+                    });
+                }
+                if let Some(mut next_job) = self.agy_usage_queued.remove(&thread_id) {
+                    // Refresh `previous_usage` from the latest committed SQLite snapshot before
+                    // dispatching the coalesced follow-up job (R-007 round-2).
+                    if let Ok(Some(committed)) = self.db.load_thread_usage_metrics(&thread_id) {
+                        next_job.observation.previous_usage = Some(committed);
+                    }
+                    self.dispatch_agy_usage_collect_job(thread_id, next_job);
+                }
+            }
         }
     }
 
@@ -635,6 +742,7 @@ pub(super) fn run_worker_loop(
     pi_idle_reclaim_timeout: Option<Duration>,
     agy_idle_reclaim_timeout: Option<Duration>,
     agy_native_home: Option<PathBuf>,
+    agy_quota_mode: CoreAgyMode,
     agy_native_reader: Arc<dyn AgyNativeStateReader>,
     agy_wake_poll_interval: Duration,
     agy_wake_expect_timeout: Duration,
@@ -724,6 +832,18 @@ pub(super) fn run_worker_loop(
         pi_factory,
         agy_factory,
         agy_native_home,
+        agy_quota_mode,
+        agy_quota: None,
+        agy_quota_in_flight: false,
+        agy_quota_worker: None,
+        agy_quota_done_rx: None,
+        agy_quota_last_fetched_at: None,
+        agy_quota_failure_count: 0,
+        price_catalog: Arc::new(ModelPriceCatalog::load_default()),
+        agy_usage_generations: HashMap::new(),
+        agy_usage_in_flight: HashSet::new(),
+        agy_usage_queued: HashMap::new(),
+        codex_last_billed_totals: HashMap::new(),
         agy_native_reader,
         agy_idle_reclaim_timeout,
         agy_wake_poll_interval,
@@ -973,6 +1093,10 @@ pub(super) fn run_worker_loop(
         match input {
             Some(WorkerInput::Command(Ok(UiCommand::Shutdown)))
             | Some(WorkerInput::Command(Err(_))) => {
+                worker
+                    .shared
+                    .shutdown_requested
+                    .store(true, Ordering::Release);
                 worker.flush_drafts();
                 worker.close_active_remote_thread_view();
                 worker.stop_relay_registration();

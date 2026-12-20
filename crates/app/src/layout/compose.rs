@@ -1451,6 +1451,23 @@ impl WorkbenchShell {
             let active_harness = self.store.active_harness();
             let _ = self.auto_sync_new_session_harness_models(active_harness, cx);
         }
+        if self.composer_menu == Some(ComposerPopupMenu::UsageMetrics)
+            && self.store.active_harness() == HarnessKind::Agy
+            && self.store.active_remote_thread.is_none()
+            && self.store.agy_quota.is_none()
+            && !self.store.agy_quota_refreshing
+        {
+            self.refresh_agy_quota(false, cx);
+        }
+        cx.notify();
+    }
+
+    /// Dispatches an asynchronous, non-blocking `agy --print=/usage` quota query to `CoreRuntime`.
+    pub fn refresh_agy_quota(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.store.agy_quota_refreshing {
+            return;
+        }
+        self.dispatch_core_command(UiCommand::RefreshAgyQuota { force });
         cx.notify();
     }
 

@@ -3,9 +3,11 @@
 pub mod agy;
 pub mod agy_background;
 pub mod agy_rollback;
+pub mod agy_usage;
 pub mod codex;
 pub mod local_sessions;
 pub mod pi;
+pub mod pricing;
 
 use std::ffi::OsStr;
 use std::fmt;

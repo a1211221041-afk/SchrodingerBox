@@ -2704,6 +2704,61 @@ impl WorkbenchDb {
         Ok(rows > 0)
     }
 
+    /// Persists a thread's rich usage/performance/cache/cost snapshot in SQLite (`Schema v15`).
+    ///
+    /// Intentionally does NOT modify `updated_at_ms` so viewing or refreshing telemetry on an
+    /// older thread never alters sidebar recency ordering (R-007 P2).
+    pub fn update_thread_usage_metrics(
+        &mut self,
+        thread_id: &str,
+        usage: &crate::model::SessionUsageSnapshot,
+    ) -> Result<bool, StoreError> {
+        let json = serde_json::to_string(usage)?;
+        let rows = self.conn.execute(
+            "UPDATE threads
+             SET usage_metrics_json = ?1
+             WHERE id = ?2",
+            params![json, thread_id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Updates only `context_window_tokens` without modifying `updated_at_ms` so asynchronous
+    /// native context-window discovery on historical threads never reorders the sidebar (R-007 round-2).
+    pub fn update_thread_context_window_without_touching_recency(
+        &mut self,
+        thread_id: &str,
+        context_window_tokens: u64,
+    ) -> Result<bool, StoreError> {
+        let rows = self.conn.execute(
+            "UPDATE threads
+             SET context_window_tokens = ?1
+             WHERE id = ?2",
+            params![context_window_tokens as i64, thread_id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Loads a thread's persisted rich usage snapshot from SQLite (`Schema v15`).
+    pub fn load_thread_usage_metrics(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<crate::model::SessionUsageSnapshot>, StoreError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT usage_metrics_json FROM threads WHERE id = ?1",
+                params![thread_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(raw
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| serde_json::from_str::<crate::model::SessionUsageSnapshot>(s).ok()))
+    }
+
     /// Appends one transcript item to `thread_id`, assigning the next monotonic per-thread
     /// `item_seq`. Oversized tool outputs/Diffs are automatically offloaded to `payload_blobs`.
     pub fn append_transcript_item(

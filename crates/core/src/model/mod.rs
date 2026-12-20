@@ -13,6 +13,7 @@ pub mod mention;
 pub mod search;
 pub mod slash;
 pub mod transcript;
+pub mod usage;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -117,6 +118,10 @@ pub use transcript::{
     TranscriptSelection, WORKBENCH_WATCH_WAKE_PREFIX, find_interaction_item_index,
     is_watch_wake_user_message, merge_highlight_spans, parse_inline_spans, parse_markdown_blocks,
     snap_to_char_boundary, word_range_at,
+};
+pub use usage::{
+    AgyQuotaSnapshot, CostSource, QuotaBucket, QuotaPeriodKind, SessionUsageSnapshot,
+    format_cost_micros, format_duration_ms, format_permille_percent, format_speed_x10,
 };
 
 /// Supported local agent harnesses.
@@ -1951,6 +1956,14 @@ pub struct WorkbenchStore {
     /// Cached full real-user prompt anchors keyed by `thread_id` (populated from SQLite via
     /// `CoreEvent::ThreadPromptAnchorsLoaded`; pure in-memory mode derives live from `thread`, `WO-028`).
     pub prompt_anchors: HashMap<String, Vec<ThreadPromptAnchor>>,
+    /// Per-thread truthful usage, performance, cache, and cost telemetry snapshot (`WO-007`).
+    pub thread_usage: HashMap<String, SessionUsageSnapshot>,
+    /// Cached `agy` account quota snapshot queried from `agy --print=/usage` (`WO-007`).
+    pub agy_quota: Option<AgyQuotaSnapshot>,
+    /// Whether an `agy` quota refresh is currently in flight (`WO-007`).
+    pub agy_quota_refreshing: bool,
+    /// Last `agy` quota fetch error message when unavailable or stale (`WO-007`).
+    pub agy_quota_error: Option<String>,
     drafts: BTreeMap<Option<String>, DraftPayload>,
     next_thread_seq: u64,
     next_workspace_seq: u64,
@@ -2026,6 +2039,10 @@ impl WorkbenchStore {
             archived_threads: Vec::new(),
             viewing_archived_thread: None,
             prompt_anchors: HashMap::new(),
+            thread_usage: HashMap::new(),
+            agy_quota: None,
+            agy_quota_refreshing: false,
+            agy_quota_error: None,
             workspaces,
             threads: Vec::new(),
             drafts: BTreeMap::new(),
@@ -2094,6 +2111,10 @@ impl WorkbenchStore {
             archived_threads: Vec::new(),
             viewing_archived_thread: None,
             prompt_anchors: HashMap::new(),
+            thread_usage: HashMap::new(),
+            agy_quota: None,
+            agy_quota_refreshing: false,
+            agy_quota_error: None,
             workspaces: Vec::new(),
             threads: Vec::new(),
             drafts: BTreeMap::new(),
@@ -2771,6 +2792,10 @@ impl WorkbenchStore {
             archived_threads: Vec::new(),
             viewing_archived_thread: None,
             prompt_anchors: HashMap::new(),
+            thread_usage: HashMap::new(),
+            agy_quota: None,
+            agy_quota_refreshing: false,
+            agy_quota_error: None,
             workspaces,
             threads,
             drafts: BTreeMap::new(),
@@ -6313,6 +6338,31 @@ impl WorkbenchStore {
         if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
             thread.turn_metrics = turn_metrics;
         }
+    }
+
+    /// Returns the active local thread's rich usage snapshot, if recorded.
+    pub fn active_thread_usage(&self) -> Option<&SessionUsageSnapshot> {
+        let tid = self.active_thread_id.as_deref()?;
+        self.thread_usage.get(tid)
+    }
+
+    /// Updates a thread's rich usage/performance/cache/cost snapshot (`WO-007`).
+    pub fn apply_thread_usage_updated(&mut self, thread_id: &str, usage: SessionUsageSnapshot) {
+        self.thread_usage.insert(thread_id.to_string(), usage);
+    }
+
+    /// Updates the cached `agy` account quota state (`WO-007`).
+    pub fn apply_agy_quota_updated(
+        &mut self,
+        quota: Option<AgyQuotaSnapshot>,
+        refreshing: bool,
+        error: Option<String>,
+    ) {
+        if quota.is_some() {
+            self.agy_quota = quota;
+        }
+        self.agy_quota_refreshing = refreshing;
+        self.agy_quota_error = error;
     }
 
     /// Inserts or updates a finalized/started transcript item from `CoreRuntime` by `item.id()`.

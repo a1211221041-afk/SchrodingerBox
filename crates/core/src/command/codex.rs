@@ -415,6 +415,7 @@ impl CoreWorker {
                 model_id: effective_model.clone(),
                 thinking_level: effective_thinking,
                 started_at: Instant::now(),
+                first_output_at: None,
                 last_elapsed_secs: 0,
                 last_action_summary: initial_summary,
                 turn_metrics: metrics,

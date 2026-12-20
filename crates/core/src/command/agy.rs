@@ -69,6 +69,235 @@ impl CoreWorker {
         }
     }
 
+    pub(super) fn trigger_agy_quota_refresh(&mut self, force: bool) {
+        const QUOTA_COOLDOWN_MS: u64 = 300_000;
+        const QUOTA_MAX_BACKOFF_MS: u64 = 3_600_000;
+
+        if self.agy_quota_in_flight {
+            return;
+        }
+        let target: Option<(Option<PathBuf>, Vec<(String, String)>)> = match &self.agy_quota_mode {
+            CoreAgyMode::Disabled => None,
+            CoreAgyMode::AutoDiscover { override_path } => Some((override_path.clone(), Vec::new())),
+            CoreAgyMode::CustomLaunch(cfg) => Some((Some(cfg.program.clone()), cfg.env.clone())),
+        };
+        let Some((override_or_program, extra_env)) = target else {
+            if force {
+                self.emit(CoreEvent::AgyQuotaUpdated {
+                    quota: self.agy_quota.clone(),
+                    refreshing: false,
+                    error: Some("agy 适配器未启用".to_string()),
+                });
+            }
+            return;
+        };
+
+        if !force
+            && let Some(last) = self.agy_quota_last_fetched_at
+        {
+            let shift = self.agy_quota_failure_count.min(4);
+            let cooldown_ms = QUOTA_COOLDOWN_MS
+                .saturating_mul(1u64 << shift)
+                .min(QUOTA_MAX_BACKOFF_MS);
+            if last.elapsed() < Duration::from_millis(cooldown_ms) {
+                return;
+            }
+        }
+
+        let is_custom = matches!(self.agy_quota_mode, CoreAgyMode::CustomLaunch(_));
+        let cwd = self
+            .db
+            .list_projects(unix_epoch_ms())
+            .ok()
+            .and_then(|projects| {
+                projects
+                    .into_iter()
+                    .map(|p| PathBuf::from(p.path))
+                    .find(|p| p.is_dir())
+            })
+            .or_else(|| std::env::current_dir().ok());
+
+        self.agy_quota_in_flight = true;
+        self.emit(CoreEvent::AgyQuotaUpdated {
+            quota: self.agy_quota.clone(),
+            refreshing: true,
+            error: None,
+        });
+
+        let tx = self.async_result_tx.clone();
+        let shared_cancel = Arc::clone(&self.shared);
+        let (done_tx, done_rx) = flume::bounded::<()>(1);
+        let spawn_res = thread::Builder::new()
+            .name("agy-quota-fetch".to_string())
+            .spawn(move || {
+                struct QuotaInFlightGuard {
+                    tx: Sender<WorkerAsyncResult>,
+                    done_tx: Sender<()>,
+                    force: bool,
+                    sent: bool,
+                }
+                impl Drop for QuotaInFlightGuard {
+                    fn drop(&mut self) {
+                        if !self.sent {
+                            let _ = self.tx.send(WorkerAsyncResult::AgyQuotaFetched {
+                                result: Err(AgyQuotaFetchError::from_kind(
+                                    AgyQuotaErrorKind::ProcessFailed,
+                                    None,
+                                )),
+                                force: self.force,
+                            });
+                        }
+                        let _ = self.done_tx.try_send(());
+                    }
+                }
+                let mut guard = QuotaInFlightGuard {
+                    tx: tx.clone(),
+                    done_tx,
+                    force,
+                    sent: false,
+                };
+                let program = if is_custom {
+                    override_or_program
+                } else {
+                    crate::process::discover_agy_binary(override_or_program.as_deref())
+                };
+                let result = match program {
+                    Some(bin) => fetch_agy_quota_cancellable(
+                        &bin,
+                        cwd.as_deref(),
+                        &extra_env,
+                        DEFAULT_AGY_QUOTA_TIMEOUT,
+                        &shared_cancel.shutdown_requested,
+                    ),
+                    None => Err(AgyQuotaFetchError::from_kind(
+                        AgyQuotaErrorKind::BinaryNotFound,
+                        None,
+                    )),
+                };
+                guard.sent = true;
+                let _ = tx.send(WorkerAsyncResult::AgyQuotaFetched { result, force });
+            });
+        match spawn_res {
+            Ok(handle) => {
+                self.agy_quota_worker = Some(handle);
+                self.agy_quota_done_rx = Some(done_rx);
+            }
+            Err(_) => {
+                self.agy_quota_in_flight = false;
+                self.emit(CoreEvent::AgyQuotaUpdated {
+                    quota: self.agy_quota.clone(),
+                    refreshing: false,
+                    error: Some("无法启动 agy 额度查询后台线程".to_string()),
+                });
+            }
+        }
+    }
+
+    pub(super) fn schedule_agy_usage_collect(
+        &mut self,
+        local_tid: &str,
+        observation: AgyTurnObservation,
+        now: i64,
+    ) {
+        let native_sid = self
+            .agy_session_ids
+            .get(local_tid)
+            .cloned()
+            .or_else(|| {
+                self.db
+                    .get_thread_metadata(local_tid, now)
+                    .ok()
+                    .flatten()
+                    .and_then(|m| m.native_session_id)
+            });
+        let entry = self
+            .agy_usage_generations
+            .entry(local_tid.to_string())
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+        let generation = *entry;
+        if self.agy_usage_in_flight.contains(local_tid) {
+            if let Some(existing) = self.agy_usage_queued.get_mut(local_tid) {
+                existing.generation = generation;
+                if native_sid.is_some() {
+                    existing.native_sid = native_sid;
+                }
+                existing.observation.merge_newer(observation);
+            } else {
+                self.agy_usage_queued.insert(
+                    local_tid.to_string(),
+                    PendingAgyUsageCollect {
+                        generation,
+                        native_sid,
+                        observation,
+                    },
+                );
+            }
+            return;
+        }
+        let job = PendingAgyUsageCollect {
+            generation,
+            native_sid,
+            observation,
+        };
+        self.dispatch_agy_usage_collect_job(local_tid.to_string(), job);
+    }
+
+    pub(super) fn dispatch_agy_usage_collect_job(
+        &mut self,
+        thread_id: String,
+        job: PendingAgyUsageCollect,
+    ) {
+        self.agy_usage_in_flight.insert(thread_id.clone());
+        let tx = self.async_result_tx.clone();
+        let agy_native_home = self.agy_native_home.clone();
+        let pricing = Arc::clone(&self.price_catalog);
+        let tid_bg = thread_id.clone();
+        let generation = job.generation;
+        let spawn_res = thread::Builder::new()
+            .name("agy-usage-collect".to_string())
+            .spawn(move || {
+                struct UsageInFlightGuard {
+                    tx: Sender<WorkerAsyncResult>,
+                    thread_id: String,
+                    generation: u64,
+                    sent: bool,
+                }
+                impl Drop for UsageInFlightGuard {
+                    fn drop(&mut self) {
+                        if !self.sent {
+                            let _ = self.tx.send(WorkerAsyncResult::AgyUsageCollected {
+                                thread_id: self.thread_id.clone(),
+                                generation: self.generation,
+                                usage: crate::model::SessionUsageSnapshot::empty(),
+                            });
+                        }
+                    }
+                }
+                let mut guard = UsageInFlightGuard {
+                    tx: tx.clone(),
+                    thread_id: tid_bg.clone(),
+                    generation,
+                    sent: false,
+                };
+                let usage = collect_agy_session_usage(
+                    job.native_sid.as_deref(),
+                    agy_native_home.as_deref(),
+                    &job.observation,
+                    &pricing,
+                );
+                guard.sent = true;
+                let _ = tx.send(WorkerAsyncResult::AgyUsageCollected {
+                    thread_id: tid_bg,
+                    generation,
+                    usage,
+                });
+            });
+        if spawn_res.is_err() {
+            self.agy_usage_in_flight.remove(&thread_id);
+        }
+    }
+
     pub(super) fn touch_agy_activity(&mut self, local_tid: &str) {
         if self.agy_clients.contains_key(local_tid) {
             self.agy_last_activity_at
@@ -186,6 +415,17 @@ impl CoreWorker {
     }
 
     pub(super) fn shutdown_all_agy(&mut self) {
+        self.shared
+            .shutdown_requested
+            .store(true, Ordering::Release);
+        if let Some(done_rx) = self.agy_quota_done_rx.take()
+            && done_rx.recv_timeout(Duration::from_secs(2)).is_ok()
+            && let Some(handle) = self.agy_quota_worker.take()
+        {
+            let _ = handle.join();
+        }
+        self.agy_quota_worker = None;
+        self.agy_quota_in_flight = false;
         self.session_credentials
             .revoke_for_harness(HarnessKind::Agy);
         let rxs = std::mem::take(&mut self.agy_reclaim_done_rxs);
@@ -954,7 +1194,7 @@ impl CoreWorker {
             return;
         }
 
-        let setup_res: Result<(String, i64), (HarnessError, bool)> = (|| {
+        let setup_res: Result<(String, i64, Option<String>), (HarnessError, bool)> = (|| {
             let ensure = self
                 .ensure_agy_client_for_thread(
                     &thread.id,
@@ -1028,14 +1268,21 @@ impl CoreWorker {
             if let Some(wake) = self.in_flight_watch_wakes.get_mut(&thread.id) {
                 wake.dispatch_attempted = true;
             }
+            let executed_model_id = effective_model.clone().or_else(|| {
+                self.db
+                    .get_thread_metadata(&thread.id, now)
+                    .ok()
+                    .flatten()
+                    .and_then(|m| m.model_id)
+            });
             let req_id = client
                 .session_prompt_with_images_async(&sid, &effective_content, &agy_images)
                 .map_err(|err| (err, true))?;
-            Ok((sid, req_id))
+            Ok((sid, req_id, executed_model_id))
         })();
 
         match setup_res {
-            Ok((sid, req_id)) => {
+            Ok((sid, req_id, executed_model_id)) => {
                 let mut in_flight_prompt_ids = HashSet::new();
                 in_flight_prompt_ids.insert(req_id);
                 let metrics = TurnMetrics {
@@ -1048,7 +1295,9 @@ impl CoreWorker {
                     thread.id.clone(),
                     ActiveAgyTurn {
                         in_flight_prompt_ids,
+                        executed_model_id,
                         started_at: Instant::now(),
+                        first_output_at: None,
                         last_elapsed_secs: 0,
                         last_action_summary: initial_summary.clone(),
                         turn_metrics: metrics.clone(),
@@ -1479,6 +1728,9 @@ impl CoreWorker {
                     };
                     let (item_id, latest_summary) =
                         if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
+                            if turn.first_output_at.is_none() && !text.is_empty() {
+                                turn.first_output_at = Some(Instant::now());
+                            }
                             let id = match turn.active_thought_item_id {
                                 Some(ref id) => id.clone(),
                                 None => {
@@ -1550,6 +1802,9 @@ impl CoreWorker {
                         None
                     };
                     let item_id = if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
+                        if turn.first_output_at.is_none() && !text.is_empty() {
+                            turn.first_output_at = Some(Instant::now());
+                        }
                         let id = match turn.active_text_item_id {
                             Some(ref id) => id.clone(),
                             None => {
@@ -1890,31 +2145,58 @@ impl CoreWorker {
                     }
                 }
                 AgySessionUpdate::UsageContext { used, size } => {
-                    let metrics = if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
-                        turn.turn_metrics.context_used_tokens = Some(used);
-                        if size > 0 {
-                            turn.turn_metrics.context_window_tokens = Some(size);
-                        }
-                        turn.turn_metrics.clone()
-                    } else {
-                        let mut existing = self
-                            .db
-                            .get_thread_metadata(&local_tid, now)
-                            .ok()
-                            .flatten()
-                            .map(|t| t.turn_metrics)
-                            .unwrap_or_else(TurnMetrics::empty);
-                        existing.context_used_tokens = Some(used);
-                        if size > 0 {
-                            existing.context_window_tokens = Some(size);
-                        }
-                        existing
+                    let (metrics, host_ttft_ms) =
+                        if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
+                            turn.turn_metrics.context_used_tokens = Some(used);
+                            if size > 0 {
+                                turn.turn_metrics.context_window_tokens = Some(size);
+                            }
+                            let ttft = turn.first_output_at.map(|t| {
+                                t.saturating_duration_since(turn.started_at).as_millis() as u64
+                            });
+                            (turn.turn_metrics.clone(), ttft)
+                        } else {
+                            let mut existing = self
+                                .db
+                                .get_thread_metadata(&local_tid, now)
+                                .ok()
+                                .flatten()
+                                .map(|t| t.turn_metrics)
+                                .unwrap_or_else(TurnMetrics::empty);
+                            existing.context_used_tokens = Some(used);
+                            if size > 0 {
+                                existing.context_window_tokens = Some(size);
+                            }
+                            (existing, None)
+                        };
+                    let active_model_id = self
+                        .db
+                        .get_thread_metadata(&local_tid, now)
+                        .ok()
+                        .flatten()
+                        .and_then(|t| t.model_id);
+                    let previous_usage = self
+                        .db
+                        .load_thread_usage_metrics(&local_tid)
+                        .ok()
+                        .flatten();
+                    let obs = AgyTurnObservation {
+                        active_model_id,
+                        acp_context_used: Some(used),
+                        acp_context_window: (size > 0).then_some(size),
+                        prompt_usage: None,
+                        host_ttft_ms,
+                        host_stream_duration_ms: None,
+                        turn_duration_ms: None,
+                        previous_usage,
+                        is_turn_completion: false,
                     };
                     let _ = self.db.update_thread_turn_metrics(&local_tid, &metrics, now);
                     self.emit(CoreEvent::TurnMetricsUpdated {
-                        thread_id: local_tid,
+                        thread_id: local_tid.clone(),
                         turn_metrics: metrics,
                     });
+                    self.schedule_agy_usage_collect(&local_tid, obs, now);
                 }
                 AgySessionUpdate::ConfigUpdate { config_options } => {
                     if !config_options.is_empty() {
@@ -2273,6 +2555,47 @@ impl CoreWorker {
                         turn.turn_metrics.context_used_tokens = Some(tokens);
                     }
                     if !turn.in_flight_prompt_ids.is_empty() {
+                        // Even on intermediate steered prompt completions, commit any reported
+                        // ACP usage immediately so per-turn fees are never lost (R-007 final).
+                        if let Some(ref u) = usage {
+                            let active_model_id = turn.executed_model_id.clone().or_else(|| {
+                                self.db
+                                    .get_thread_metadata(&local_tid, now)
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|t| t.model_id)
+                            });
+                            let previous_usage = self
+                                .db
+                                .load_thread_usage_metrics(&local_tid)
+                                .ok()
+                                .flatten();
+                            let committed = apply_agy_acp_turn_completion(
+                                previous_usage,
+                                active_model_id.as_deref(),
+                                turn.turn_metrics.context_used_tokens,
+                                turn.turn_metrics.context_window_tokens,
+                                Some(u),
+                                None,
+                                None,
+                                None,
+                                &self.price_catalog,
+                            );
+                            if !committed.is_empty() {
+                                let gen_entry = self
+                                    .agy_usage_generations
+                                    .entry(local_tid.clone())
+                                    .or_insert(0);
+                                *gen_entry = gen_entry.saturating_add(1);
+                                let _ = self
+                                    .db
+                                    .update_thread_usage_metrics(&local_tid, &committed);
+                                self.emit(CoreEvent::ThreadUsageUpdated {
+                                    thread_id: local_tid.clone(),
+                                    usage: committed,
+                                });
+                            }
+                        }
                         return;
                     }
                 }
@@ -2306,6 +2629,78 @@ impl CoreWorker {
                 if let Some(ref turn) = finished_turn {
                     metrics.elapsed_secs = Some(turn.started_at.elapsed().as_secs());
                 }
+
+                // Collect & persist complete agy usage, performance, cache, and cost metrics.
+                let completed_instant = Instant::now();
+                let active_model_id = finished_turn
+                    .as_ref()
+                    .and_then(|t| t.executed_model_id.clone())
+                    .or_else(|| {
+                        self.db
+                            .get_thread_metadata(&local_tid, now)
+                            .ok()
+                            .flatten()
+                            .and_then(|t| t.model_id)
+                    });
+                let previous_usage = self
+                    .db
+                    .load_thread_usage_metrics(&local_tid)
+                    .ok()
+                    .flatten();
+                let (host_ttft_ms, host_stream_duration_ms, turn_duration_ms) =
+                    if let Some(ref turn) = finished_turn {
+                        let total_ms = completed_instant
+                            .saturating_duration_since(turn.started_at)
+                            .as_millis() as u64;
+                        let ttft = turn.first_output_at.map(|t| {
+                            t.saturating_duration_since(turn.started_at).as_millis() as u64
+                        });
+                        let stream_ms = turn.first_output_at.map(|t| {
+                            completed_instant
+                                .saturating_duration_since(t)
+                                .as_millis() as u64
+                        });
+                        (ttft, stream_ms, Some(total_ms))
+                    } else {
+                        (None, None, None)
+                    };
+                // R-007 final: synchronously commit THIS turn's deterministic ACP tokens, cost
+                // (priced under THIS turn's model), TTFT, and duration to SQLite before scheduling
+                // background native transcript/DB enrichment, so no completed turn is ever lost or
+                // summed across models if superseded by a subsequent SelectThread/UsageContext.
+                let committed_usage = apply_agy_acp_turn_completion(
+                    previous_usage,
+                    active_model_id.as_deref(),
+                    metrics.context_used_tokens,
+                    metrics.context_window_tokens,
+                    usage.as_ref(),
+                    host_ttft_ms,
+                    host_stream_duration_ms,
+                    turn_duration_ms,
+                    &self.price_catalog,
+                );
+                if !committed_usage.is_empty() {
+                    let _ = self
+                        .db
+                        .update_thread_usage_metrics(&local_tid, &committed_usage);
+                    self.emit(CoreEvent::ThreadUsageUpdated {
+                        thread_id: local_tid.clone(),
+                        usage: committed_usage.clone(),
+                    });
+                }
+                let obs = AgyTurnObservation {
+                    active_model_id,
+                    acp_context_used: metrics.context_used_tokens,
+                    acp_context_window: metrics.context_window_tokens,
+                    prompt_usage: None,
+                    host_ttft_ms,
+                    host_stream_duration_ms,
+                    turn_duration_ms,
+                    previous_usage: (!committed_usage.is_empty()).then_some(committed_usage),
+                    is_turn_completion: false,
+                };
+                self.schedule_agy_usage_collect(&local_tid, obs, now);
+                self.trigger_agy_quota_refresh(false);
 
                 let is_cancelled = stop_reason == "cancelled";
                 let had_error = error.is_some();
