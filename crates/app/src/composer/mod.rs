@@ -161,6 +161,12 @@ pub const COMPOSER_PRIMARY_BTN_WIDTH: f32 = 32.0;
 /// truncate cleanly instead of wrapping the thinking / agy-mode capsules onto a second row (`WO-016`).
 pub const COMPOSER_MODEL_CAPSULE_MAX_WIDTH: f32 = 240.0;
 
+/// Leading Harness SVG icon size and icon-to-label gap (DIP) inside the model picker button (`WO-016`).
+pub const COMPOSER_MODEL_ICON_SIZE: f32 = 15.0;
+pub const COMPOSER_MODEL_ICON_GAP: f32 = 6.0;
+/// Extra horizontal width (DIP) reserved for the leading Harness icon + gap in `toolbar_layout`.
+pub const COMPOSER_MODEL_ICON_EXTRA_WIDTH: f32 = COMPOSER_MODEL_ICON_SIZE + COMPOSER_MODEL_ICON_GAP;
+
 /// Preferred & maximum widths and scrollable list max-heights (DIP) for composer floating popovers (`WO-016`).
 pub const COMPOSER_MODEL_POPOVER_WIDTH: f32 = 380.0;
 pub const COMPOSER_MODEL_POPOVER_MAX_WIDTH: f32 = 420.0;
@@ -770,6 +776,7 @@ pub fn format_composer_status_strip(
 const TOOLBAR_CARD_INSETS: f32 = 32.0;
 const TOOLBAR_GAP: f32 = 4.0;
 const TOOLBAR_COMPACT_CONFIG_WIDTH: f32 = 62.0;
+const TOOLBAR_MODEL_MIN_WIDTH: f32 = 80.0 + COMPOSER_MODEL_ICON_EXTRA_WIDTH;
 const TOOLBAR_HINT_MIN_HOST_WIDTH: f32 = 420.0;
 const TOOLBAR_HINT_SAFETY_MARGIN: f32 = 12.0;
 
@@ -872,10 +879,11 @@ fn toolbar_layout(
         layout.enter_hint = 0.0;
     }
 
-    // 2. Shrink model capsule down to its compact minimum before dropping thinking.
+    // 2. Shrink model capsule down to its compact minimum (preserving icon + readable label)
+    //    before dropping thinking.
     if layout.used_width(fixed_chrome) > host && layout.model > 0.0 {
         let excess = layout.used_width(fixed_chrome) - host;
-        layout.model = (layout.model - excess).max(model.min(80.0));
+        layout.model = (layout.model - excess).max(model.min(TOOLBAR_MODEL_MIN_WIDTH));
     }
 
     // 3. Collapse thinking into the `⋯` overflow menu; reclaim freed width for model if helpful.
@@ -952,6 +960,23 @@ fn measure_control(theme: &GpuiTheme, window: &Window, label: &str, cap: f32) ->
         .min(cap)
 }
 
+fn model_control_width_from_text_width(text_width: f32, cap: f32) -> f32 {
+    (text_width + 16.0 + COMPOSER_MODEL_ICON_EXTRA_WIDTH).min(cap)
+}
+
+fn measure_model_control(theme: &GpuiTheme, window: &Window, label: &str, cap: f32) -> f32 {
+    model_control_width_from_text_width(
+        measure_text_width(
+            theme,
+            window,
+            label,
+            px(theme.typo.caption_size),
+            gpui::FontWeight::NORMAL,
+        ),
+        cap,
+    )
+}
+
 fn measure_enter_hint(theme: &GpuiTheme, window: &Window, label: &str) -> f32 {
     if label.is_empty() {
         return 0.0;
@@ -1003,6 +1028,51 @@ fn menu_button(
             div()
                 .min_w(px(0.))
                 .px(px(6.))
+                .text_size(px(theme.typo.caption_size))
+                .text_color(theme.text_muted)
+                .truncate()
+                .child(label.to_string()),
+        )
+}
+
+fn model_menu_button(
+    theme: &GpuiTheme,
+    id: &'static str,
+    harness_icon: crate::sidebar::SidebarHarnessIcon,
+    label: &str,
+    width: f32,
+    active: bool,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement + use<> {
+    let tip = format!("{} · {}", harness_icon.label(), label);
+    div()
+        .id(id)
+        .h(px(32.))
+        .w(px(width))
+        .px(px(6.))
+        .flex_shrink_0()
+        .overflow_hidden()
+        .rounded(theme.r_control)
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(COMPOSER_MODEL_ICON_GAP))
+        .when(active, |el| el.bg(theme.active))
+        .hover(|s| s.bg(theme.hover))
+        .active(|s| s.bg(theme.active))
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.toggle_composer_menu(ComposerPopupMenu::Model, cx)
+        }))
+        .child(crate::sidebar::render_harness_icon(
+            theme,
+            harness_icon,
+            COMPOSER_MODEL_ICON_SIZE,
+        ))
+        .child(
+            div()
+                .min_w(px(0.))
                 .text_size(px(theme.typo.caption_size))
                 .text_color(theme.text_muted)
                 .truncate()
@@ -1104,6 +1174,10 @@ pub fn render_composer_card(
         .selected_model
         .map(|m| m.label.as_str())
         .unwrap_or_else(|| props.active_harness.label());
+    let model_harness_icon = crate::sidebar::SidebarHarnessIcon::from_harness_and_model(
+        props.active_harness,
+        props.selected_model.map(|m| m.id.as_str()),
+    );
     let plus_open = props.open_menu == Some(ComposerPopupMenu::Plus);
     let harness_open = is_empty_placement && props.open_menu == Some(ComposerPopupMenu::Harness);
     let model_open = props.open_menu == Some(ComposerPopupMenu::Model);
@@ -1244,7 +1318,7 @@ pub fn render_composer_card(
         host_width,
         fixed_chrome,
         harness_w,
-        measure_control(theme, window, model_label, COMPOSER_MODEL_CAPSULE_MAX_WIDTH),
+        measure_model_control(theme, window, model_label, COMPOSER_MODEL_CAPSULE_MAX_WIDTH),
         measure_control(theme, window, &thinking, 128.),
         mode.as_ref()
             .map_or(0., |label| measure_control(theme, window, label, 168.)),
@@ -1435,12 +1509,12 @@ pub fn render_composer_card(
                             .child(status.clone()),
                     )
                     .when(layout.model == 0., |el| {
-                        el.child(menu_button(
+                        el.child(model_menu_button(
                             theme,
                             model_btn_id,
+                            model_harness_icon,
                             model_label,
                             width - 14.,
-                            ComposerPopupMenu::Model,
                             false,
                             cx,
                         ))
@@ -2062,12 +2136,12 @@ pub fn render_composer_card(
                                                     .max_w(px(COMPOSER_MODEL_CAPSULE_MAX_WIDTH))
                                                     .flex_shrink_0()
                                                     .overflow_hidden()
-                                                    .child(menu_button(
+                                                    .child(model_menu_button(
                                                         theme,
                                                         model_btn_id,
+                                                        model_harness_icon,
                                                         model_label,
                                                         layout.model,
-                                                        ComposerPopupMenu::Model,
                                                         model_open,
                                                         cx,
                                                     )),
@@ -5329,5 +5403,78 @@ mod tests {
         assert!(!prod_src.contains(".child(\"排队\")"));
         assert!(!prod_src.contains(".child(\"停止\")"));
         assert!(!prod_src.contains(".child(\"发送中…\")"));
+    }
+
+    #[test]
+    fn wo_016_model_button_reuses_sidebar_harness_icon_and_budgets_icon_width() {
+        use crate::sidebar::SidebarHarnessIcon;
+
+        // Width budgeting must include both leading Harness icon size and icon-to-label gap,
+        // while still capping cleanly at `COMPOSER_MODEL_CAPSULE_MAX_WIDTH`.
+        assert_eq!(
+            COMPOSER_MODEL_ICON_EXTRA_WIDTH,
+            COMPOSER_MODEL_ICON_SIZE + COMPOSER_MODEL_ICON_GAP
+        );
+        assert_eq!(TOOLBAR_MODEL_MIN_WIDTH, 80.0 + COMPOSER_MODEL_ICON_EXTRA_WIDTH);
+        assert_eq!(
+            model_control_width_from_text_width(100.0, COMPOSER_MODEL_CAPSULE_MAX_WIDTH),
+            100.0 + 16.0 + COMPOSER_MODEL_ICON_EXTRA_WIDTH
+        );
+        assert_eq!(
+            model_control_width_from_text_width(300.0, COMPOSER_MODEL_CAPSULE_MAX_WIDTH),
+            COMPOSER_MODEL_CAPSULE_MAX_WIDTH
+        );
+
+        // Verify `toolbar_layout` preserves the icon-inclusive minimum width before dropping
+        // thinking, and keeps zero overflow across the full width sweep.
+        let default_chrome = toolbar_fixed_chrome(false, false, true, 0.0);
+        let model_w = model_control_width_from_text_width(120.0, COMPOSER_MODEL_CAPSULE_MAX_WIDTH);
+        let before_drop_thinking =
+            toolbar_layout(450.0, default_chrome, 0.0, model_w, 82.0, 106.0, 130.0);
+        assert_eq!(before_drop_thinking.enter_hint, 0.0);
+        assert_eq!(before_drop_thinking.thinking, 82.0);
+        assert!(before_drop_thinking.model >= TOOLBAR_MODEL_MIN_WIDTH);
+        assert!(before_drop_thinking.used_width(default_chrome) <= 450.0);
+
+        // Dropping below the icon-inclusive minimum collapses thinking first and restores model width.
+        let after_drop_thinking =
+            toolbar_layout(430.0, default_chrome, 0.0, model_w, 82.0, 106.0, 130.0);
+        assert_eq!(after_drop_thinking.thinking, 0.0);
+        assert_eq!(after_drop_thinking.model, model_w);
+        assert_eq!(after_drop_thinking.mode, 106.0);
+        assert!(after_drop_thinking.used_width(default_chrome) <= 430.0);
+
+        // All 4 engine/model variants resolve to the shared sidebar icon identities.
+        assert_eq!(
+            SidebarHarnessIcon::from_harness_and_model(HarnessKind::Codex, Some("gpt-5.3")),
+            SidebarHarnessIcon::Codex
+        );
+        assert_eq!(
+            SidebarHarnessIcon::from_harness_and_model(
+                HarnessKind::Agy,
+                Some("gemini-4-neon-high")
+            ),
+            SidebarHarnessIcon::AgyGemini
+        );
+        assert_eq!(
+            SidebarHarnessIcon::from_harness_and_model(HarnessKind::Pi, Some("claude-sonnet-4")),
+            SidebarHarnessIcon::Claude
+        );
+        assert_eq!(
+            SidebarHarnessIcon::from_harness_and_model(HarnessKind::Pi, Some("gpt-5.3")),
+            SidebarHarnessIcon::Pi
+        );
+
+        // Production source must reuse sidebar's `SidebarHarnessIcon` + `render_harness_icon`
+        // (no duplicated inline SVG paths) and measure model button with `measure_model_control`.
+        let prod_src = include_str!("mod.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("composer production source before #[cfg(test)]");
+        assert!(prod_src.contains("SidebarHarnessIcon::from_harness_and_model("));
+        assert!(prod_src.contains("crate::sidebar::render_harness_icon("));
+        assert!(prod_src.contains("fn model_menu_button("));
+        assert!(prod_src.contains("measure_model_control("));
+        assert!(!prod_src.contains("HARNESS_SVG_"));
     }
 }
