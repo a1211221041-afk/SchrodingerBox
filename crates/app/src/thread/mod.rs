@@ -5,6 +5,7 @@
 
 pub mod annotations;
 pub mod prompt_rail;
+pub mod table;
 pub mod watch_notice;
 
 use std::cell::RefCell;
@@ -5886,6 +5887,18 @@ fn render_user_message(
                     ))
                 })
                 .when_some(text_view_state, |bubble, tv_state| {
+                    let mut tv = TextView::new(&tv_state)
+                        .selectable(true)
+                        .scrollable(false)
+                        .style(theme.markdown_text_view_style())
+                        .inline_code_style(theme.inline_code_text_view_style());
+                    if table::text_may_contain_table(content) {
+                        tv = tv.markdown_extensions(table::transcript_table_markdown_extensions(
+                            item_id.to_string(),
+                            false,
+                            shell.clone(),
+                        ));
+                    }
                     bubble.child(
                         div()
                             .w_full()
@@ -5893,13 +5906,7 @@ fn render_user_message(
                             .text_size(px(theme.typo.prose_size))
                             .line_height(px(theme.typo.prose_size * 1.65))
                             .text_color(theme.text)
-                            .child(
-                                TextView::new(&tv_state)
-                                    .selectable(true)
-                                    .scrollable(false)
-                                    .style(theme.markdown_text_view_style())
-                                    .inline_code_style(theme.inline_code_text_view_style()),
-                            ),
+                            .child(tv),
                     )
                 }),
         )
@@ -6613,107 +6620,113 @@ fn render_assistant_message(
         // Continuous frameless Markdown rendered via `gpui-component` `TextView` (`V3-11`):
         // supports arbitrary cross-paragraph, cross-list, cross-code-block, and cross-message selection.
         .when_some(text_view_state, |col, tv_state| {
+            let table_shell = shell.clone();
+            let mut tv = TextView::new(&tv_state)
+                .selectable(true)
+                .scrollable(false)
+                .style(theme.markdown_text_view_style())
+                .inline_code_style(theme.inline_code_text_view_style())
+                .code_block_actions(move |block, _window, cx| {
+                    let theme = cx.global::<GpuiTheme>();
+                    let code_text = block.code().to_string();
+                    let fb_key = format!("code:{code_item_id}:{}", code_text.len());
+                    let is_copied = code_shell.upgrade().is_some_and(|sh| {
+                        sh.read(cx).copied_feedback_key() == Some(fb_key.as_str())
+                    });
+                    let click_shell = code_shell.clone();
+                    div()
+                        .id("btn-tv-copy-code")
+                        .h(px(26.))
+                        .px(px(7.))
+                        .rounded(theme.r_control)
+                        .bg(if is_copied {
+                            theme.signal_success.opacity(0.12)
+                        } else {
+                            theme.panel.opacity(0.92)
+                        })
+                        .border_1()
+                        .border_color(if is_copied {
+                            theme.signal_success.opacity(0.42)
+                        } else {
+                            theme.line
+                        })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            GlobalState::suppress_text_selection(cx);
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            let _ = click_shell.update(cx, |this, cx| {
+                                this.copy_text_to_clipboard(
+                                    fb_key.clone(),
+                                    code_text.clone(),
+                                    cx,
+                                );
+                            });
+                        })
+                        .child(
+                            svg()
+                                .path(if is_copied {
+                                    IconName::Check.path()
+                                } else {
+                                    IconName::Copy.path()
+                                })
+                                .size(px(11.))
+                                .text_color(if is_copied {
+                                    theme.good_ink
+                                } else {
+                                    theme.text_muted
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme.fonts.caption())
+                                .text_color(if is_copied {
+                                    theme.good_ink
+                                } else {
+                                    theme.text_muted
+                                })
+                                .child(if is_copied {
+                                    "已复制"
+                                } else {
+                                    "复制代码"
+                                }),
+                        )
+                })
+                .on_link_click(move |url, _event, _window, cx| {
+                    if let Some((assistant_id, anchor_idx)) =
+                        parse_workbench_anchor_url(url.as_ref())
+                    {
+                        let aid = assistant_id.to_string();
+                        let _ = link_shell.update(cx, |this, cx| {
+                            this.jump_to_message_annotation_anchor(&aid, anchor_idx, cx);
+                        });
+                    } else {
+                        cx.open_url(url.as_ref());
+                    }
+                });
+            if table::text_may_contain_table(raw_content) {
+                tv = tv.markdown_extensions(table::transcript_table_markdown_extensions(
+                    item_id.to_string(),
+                    true,
+                    table_shell,
+                ));
+            }
             col.child(
                 div()
                     .w_full()
+                    .min_w(px(0.))
                     .text_size(px(theme.typo.prose_size))
                     .line_height(px(theme.typo.prose_line_height_dip()))
                     .text_color(theme.text)
-                    .child(
-                        TextView::new(&tv_state)
-                            .selectable(true)
-                            .scrollable(false)
-                            .style(theme.markdown_text_view_style())
-                            .inline_code_style(theme.inline_code_text_view_style())
-                            .code_block_actions(move |block, _window, cx| {
-                                let theme = cx.global::<GpuiTheme>();
-                                let code_text = block.code().to_string();
-                                let fb_key = format!("code:{code_item_id}:{}", code_text.len());
-                                let is_copied = code_shell.upgrade().is_some_and(|sh| {
-                                    sh.read(cx).copied_feedback_key() == Some(fb_key.as_str())
-                                });
-                                let click_shell = code_shell.clone();
-                                div()
-                                    .id("btn-tv-copy-code")
-                                    .h(px(26.))
-                                    .px(px(7.))
-                                    .rounded(theme.r_control)
-                                    .bg(if is_copied {
-                                        theme.signal_success.opacity(0.12)
-                                    } else {
-                                        theme.panel.opacity(0.92)
-                                    })
-                                    .border_1()
-                                    .border_color(if is_copied {
-                                        theme.signal_success.opacity(0.42)
-                                    } else {
-                                        theme.line
-                                    })
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme.hover))
-                                    .active(|s| s.bg(theme.active))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        GlobalState::suppress_text_selection(cx);
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        let _ = click_shell.update(cx, |this, cx| {
-                                            this.copy_text_to_clipboard(
-                                                fb_key.clone(),
-                                                code_text.clone(),
-                                                cx,
-                                            );
-                                        });
-                                    })
-                                    .child(
-                                        svg()
-                                            .path(if is_copied {
-                                                IconName::Check.path()
-                                            } else {
-                                                IconName::Copy.path()
-                                            })
-                                            .size(px(11.))
-                                            .text_color(if is_copied {
-                                                theme.good_ink
-                                            } else {
-                                                theme.text_muted
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(theme.fonts.caption())
-                                            .text_color(if is_copied {
-                                                theme.good_ink
-                                            } else {
-                                                theme.text_muted
-                                            })
-                                            .child(if is_copied {
-                                                "已复制"
-                                            } else {
-                                                "复制代码"
-                                            }),
-                                    )
-                            })
-                            .on_link_click(move |url, _event, _window, cx| {
-                                if let Some((assistant_id, anchor_idx)) =
-                                    parse_workbench_anchor_url(url.as_ref())
-                                {
-                                    let aid = assistant_id.to_string();
-                                    let _ = link_shell.update(cx, |this, cx| {
-                                        this.jump_to_message_annotation_anchor(
-                                            &aid, anchor_idx, cx,
-                                        );
-                                    });
-                                } else {
-                                    cx.open_url(url.as_ref());
-                                }
-                            }),
-                    ),
+                    .child(tv),
             )
         })
         .when(
@@ -6822,33 +6835,39 @@ fn render_process_assistant_note(
                 )),
         )
         .when_some(text_view_state, |col, tv_state| {
+            let table_shell = shell.clone();
+            let mut tv = TextView::new(&tv_state)
+                .selectable(true)
+                .scrollable(false)
+                .style(theme.markdown_text_view_style())
+                .inline_code_style(theme.inline_code_text_view_style())
+                .on_link_click(move |url, _event, _window, cx| {
+                    if let Some((assistant_id, anchor_idx)) =
+                        parse_workbench_anchor_url(url.as_ref())
+                    {
+                        let aid = assistant_id.to_string();
+                        let _ = link_shell.update(cx, |this, cx| {
+                            this.jump_to_message_annotation_anchor(&aid, anchor_idx, cx);
+                        });
+                    } else {
+                        cx.open_url(url.as_ref());
+                    }
+                });
+            if table::text_may_contain_table(raw_content) {
+                tv = tv.markdown_extensions(table::transcript_table_markdown_extensions(
+                    item_id.to_string(),
+                    true,
+                    table_shell,
+                ));
+            }
             col.child(
                 div()
                     .w_full()
+                    .min_w(px(0.))
                     .text_size(px(theme.typo.ui_size))
                     .line_height(px(theme.typo.ui_line_height))
                     .text_color(theme.text_muted)
-                    .child(
-                        TextView::new(&tv_state)
-                            .selectable(true)
-                            .scrollable(false)
-                            .style(theme.markdown_text_view_style())
-                            .inline_code_style(theme.inline_code_text_view_style())
-                            .on_link_click(move |url, _event, _window, cx| {
-                                if let Some((assistant_id, anchor_idx)) =
-                                    parse_workbench_anchor_url(url.as_ref())
-                                {
-                                    let aid = assistant_id.to_string();
-                                    let _ = link_shell.update(cx, |this, cx| {
-                                        this.jump_to_message_annotation_anchor(
-                                            &aid, anchor_idx, cx,
-                                        );
-                                    });
-                                } else {
-                                    cx.open_url(url.as_ref());
-                                }
-                            }),
-                    ),
+                    .child(tv),
             )
         })
         .when(

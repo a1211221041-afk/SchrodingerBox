@@ -445,7 +445,25 @@ impl WorkbenchShell {
     }
 
     pub(super) fn is_lightbox_open(&self, cx: &gpui::App) -> bool {
-        self.right_files.lightbox.read(cx).is_open()
+        self.right_files.lightbox.read(cx).is_open() || self.table_lightbox.read(cx).is_open()
+    }
+
+    pub(super) fn is_table_lightbox_open(&self, cx: &gpui::App) -> bool {
+        self.table_lightbox.read(cx).is_open()
+    }
+
+    pub fn open_table_lightbox(
+        &mut self,
+        table: super::ParsedTableBlock,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.right_files.lightbox.read(cx).is_open() {
+            self.right_files.lightbox.update(cx, |lb, cx| lb.close(cx));
+        }
+        self.table_lightbox
+            .update(cx, |lb, cx| lb.open_table(table, window, cx));
+        cx.notify();
     }
 
     pub(super) fn close_lightbox_with_focus_restore(
@@ -453,10 +471,18 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let restored = self
-            .right_files
-            .lightbox
-            .update(cx, |lb, cx| lb.close_and_restore_focus(window, cx));
+        let mut restored = false;
+        if self.table_lightbox.read(cx).is_open() {
+            restored |= self
+                .table_lightbox
+                .update(cx, |lb, cx| lb.close_and_restore_focus(window, cx));
+        }
+        if self.right_files.lightbox.read(cx).is_open() {
+            restored |= self
+                .right_files
+                .lightbox
+                .update(cx, |lb, cx| lb.close_and_restore_focus(window, cx));
+        }
         if !restored {
             self.restore_overlay_focus_or_preferred(window, cx);
         }
@@ -3960,6 +3986,8 @@ impl Render for WorkbenchShell {
             // Root-level full-window darkroom image Lightbox (`005` / D5):
             // Mounted at shell root so composer attachment previews work even when the right panel is closed.
             .child(self.right_files.lightbox.clone())
+            // Root-level full-window Markdown Table Lightbox (`WO-013`):
+            .child(self.table_lightbox.clone())
             // Frosted-glass Runtime Monitor modal opened from topbar memory pill (`WO-048 AC-2`)
             .when_some(runtime_monitor_modal, |root, modal| root.child(modal))
             // F3: Persistent contextual error banner (never overwritten by ordinary copy Toasts)
