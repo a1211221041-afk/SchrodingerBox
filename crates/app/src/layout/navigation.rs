@@ -2937,6 +2937,14 @@ pub(crate) struct PendingLibraryAssetJump {
     pub item_id: Option<String>,
 }
 
+pub(crate) fn parse_remote_thread_error_scope(operation: &str) -> Option<(&str, &str)> {
+    let inner = operation
+        .strip_prefix("OpenRemoteThread(")
+        .or_else(|| operation.strip_prefix("RemoteThreadStream("))?
+        .strip_suffix(')')?;
+    inner.split_once('/')
+}
+
 impl PendingLibraryAssetJump {
     pub fn matches_local(&self, thread_id: &str) -> bool {
         self.host_id.is_none() && self.thread_id == thread_id
@@ -2944,6 +2952,19 @@ impl PendingLibraryAssetJump {
 
     pub fn matches_remote(&self, host_id: &str, thread_id: &str) -> bool {
         self.host_id.as_deref() == Some(host_id) && self.thread_id == thread_id
+    }
+
+    pub fn should_clear_on_rejected_operation(&self, operation: &str) -> bool {
+        if operation == "LoadTranscriptUntilSeq" {
+            return self.host_id.is_none();
+        }
+        if operation == "OpenRemoteThread" {
+            return self.host_id.is_some();
+        }
+        if let Some((host_id, thread_id)) = parse_remote_thread_error_scope(operation) {
+            return self.matches_remote(host_id, thread_id);
+        }
+        false
     }
 }
 

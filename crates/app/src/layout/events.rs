@@ -1194,21 +1194,28 @@ impl WorkbenchShell {
                     .pending_remote_focus_interaction
                     .take()
                     .and_then(|(h, t, iid)| (h == host_id && t == opened_tid).then_some(iid));
-                let pending_jump_matches = self
+                let matched_pending_jump = self
                     .pending_library_asset_jump
                     .take()
-                    .is_some_and(|p| p.matches_remote(&host_id, &opened_tid));
+                    .filter(|p| p.matches_remote(&host_id, &opened_tid));
+                let should_reveal_jump = matched_pending_jump.as_ref().is_some_and(|p| {
+                    p.item_id.as_deref().is_some_and(|expected_iid| {
+                        self.store.active_search_jump.as_ref().is_some_and(|j| {
+                            j.thread_id == opened_tid && j.item_id == expected_iid
+                        })
+                    })
+                });
                 self.store
                     .apply_remote_thread_opened(host_id, thread, snapshot, subscription_id);
                 self.composer_menu = None;
                 self.store.focused_interaction_id = focus_id.clone();
-                if !pending_jump_matches {
+                if !should_reveal_jump {
                     self.store.set_active_search_jump(None);
                 }
                 self.question_inputs.clear();
                 self.question_textareas.clear();
                 self.reset_transcript_for_thread_switch(focus_id.as_deref(), window, cx);
-                if pending_jump_matches {
+                if should_reveal_jump {
                     let _ = self.reveal_active_search_jump_target(cx);
                 }
                 self.ensure_question_inputs_for_active_thread(window, cx);
@@ -1350,9 +1357,27 @@ impl WorkbenchShell {
                 true
             }
             CoreEvent::RemoteThreadClosed { host_id, thread_id } => {
+                // Only clear `pending_library_asset_jump` when the closed remote thread matches it;
+                // switching Remote A -> Remote B closes A first and must preserve B's pending jump.
+                let had_pending = self.pending_library_asset_jump.is_some();
+                let preserved_pending = self
+                    .pending_library_asset_jump
+                    .take()
+                    .filter(|p| !p.matches_remote(&host_id, &thread_id));
+                let closed_matched_pending = had_pending && preserved_pending.is_none();
                 if self.store.apply_remote_thread_closed(&host_id, &thread_id) {
                     self.reset_transcript_for_thread_switch(None, window, cx);
                     self.sync_composer_from_store_draft(window, cx);
+                }
+                self.pending_library_asset_jump = preserved_pending;
+                if closed_matched_pending
+                    && self
+                        .store
+                        .active_search_jump
+                        .as_ref()
+                        .is_some_and(|j| j.thread_id == thread_id)
+                {
+                    self.store.set_active_search_jump(None);
                 }
                 true
             }
@@ -1687,10 +1712,21 @@ impl WorkbenchShell {
                 }
                 if operation == "LoadTranscriptUntilSeq" {
                     self.pending_prompt_anchor_jump = None;
-                    self.pending_library_asset_jump = None;
                 }
-                if operation == "OpenRemoteThread" || operation.starts_with("OpenRemoteThread(") {
-                    if self.pending_library_asset_jump.take().is_some() {
+                if self
+                    .pending_library_asset_jump
+                    .as_ref()
+                    .is_some_and(|p| p.should_clear_on_rejected_operation(&operation))
+                {
+                    let cleared = self.pending_library_asset_jump.take();
+                    if let Some(cleared) = cleared
+                        && cleared.host_id.is_some()
+                        && self
+                            .store
+                            .active_search_jump
+                            .as_ref()
+                            .is_some_and(|j| j.thread_id == cleared.thread_id)
+                    {
                         self.store.set_active_search_jump(None);
                     }
                 }

@@ -210,8 +210,8 @@ impl TranscriptDisplayProjection {
     }
 }
 
-const INTRA_ROW_HEADER_PX: f32 = 28.0;
-const INTRA_ROW_COLLAPSED_TOOL_PX: f32 = 32.0;
+const INTRA_ROW_HEADER_PX: f32 = crate::cards::CARD_RAIL_ROW_MIN_HEIGHT + 2.0; // 26px min-h + 2px gap = 28px
+const INTRA_ROW_COLLAPSED_TOOL_PX: f32 = crate::cards::CARD_RAIL_ROW_MIN_HEIGHT + 2.0; // 28px per collapsed tool row
 const INTRA_ROW_EXPANDED_TOOL_PX: f32 = 120.0;
 const INTRA_ROW_CONTEXT_MARGIN_PX: f32 = 56.0;
 
@@ -8088,7 +8088,8 @@ mod tests {
         assert_eq!(live_list.logical_scroll_top().item_ix, 1);
         assert_eq!(live_list.logical_scroll_top().offset_in_item, px(0.));
 
-        // Jumping to tool #14 near tail of the 16-tool group (raw index 15) sets positive intra-row offset.
+        // Jumping to tool #14 near tail of the 16-tool group (raw index 15) sets positive intra-row offset
+        // calibrated against `CARD_RAIL_ROW_MIN_HEIGHT + 2px` (28px/row): target top Y = 28 + 14*28 = 420px.
         assert_eq!(
             live_state.scroll_to_transcript_item_in_thread(
                 &live_list,
@@ -8100,10 +8101,13 @@ mod tests {
             Some(1)
         );
         let tail_offset = live_list.logical_scroll_top();
+        let expected_live_target_y = px(28.0 + 14.0 * 28.0);
         assert_eq!(tail_offset.item_ix, 1);
         assert!(
-            tail_offset.offset_in_item > px(300.),
-            "expected positive intra-row offset for tail tool in 16-item group, got {:?}",
+            tail_offset.offset_in_item > px(0.)
+                && tail_offset.offset_in_item < expected_live_target_y
+                && expected_live_target_y - tail_offset.offset_in_item <= px(80.),
+            "expected intra-row offset strictly above target Y ({expected_live_target_y:?}) and within 80px, got {:?}",
             tail_offset.offset_in_item
         );
 
@@ -8153,11 +8157,15 @@ mod tests {
         );
         assert!(folded_state.is_turn_process_expanded("thr-long-folded", "turn:u-fold"));
         assert!(folded_state.is_tool_group_expanded("thr-long-folded", "ft-0"));
-        assert_eq!(folded_list.logical_scroll_top().item_ix, 1);
+        let folded_offset = folded_list.logical_scroll_top();
+        let expected_folded_target_y = px(32.0 + 28.0 + 14.0 * 28.0);
+        assert_eq!(folded_offset.item_ix, 1);
         assert!(
-            folded_list.logical_scroll_top().offset_in_item > px(350.),
-            "expected positive intra-row offset inside folded TurnProcess, got {:?}",
-            folded_list.logical_scroll_top().offset_in_item
+            folded_offset.offset_in_item > px(0.)
+                && folded_offset.offset_in_item < expected_folded_target_y
+                && expected_folded_target_y - folded_offset.offset_in_item <= px(80.),
+            "expected intra-row offset inside folded TurnProcess strictly above target Y ({expected_folded_target_y:?}) and within 80px, got {:?}",
+            folded_offset.offset_in_item
         );
 
         // Jump to final reply (Single row index 2): offset resets to 0.

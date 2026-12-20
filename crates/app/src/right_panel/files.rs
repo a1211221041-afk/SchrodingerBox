@@ -497,6 +497,26 @@ impl AssetSourceLocation {
             .is_some_and(|s| !s.is_empty())
     }
 
+    /// Returns `true` when the Library jump button should be displayed for this asset (`WO-030`):
+    /// - Always shown when an explicit reply/item anchor (`target_item_id`) exists;
+    /// - For thread-only provenance (`target_item_id == None`), only shown when targeting a
+    ///   different conversation than the currently active thread (cross-thread switch), hiding
+    ///   it on the already-active thread so it never produces a dead/no-op click.
+    pub fn should_show_jump_button(
+        &self,
+        active_thread_id: Option<&str>,
+        active_remote_host_id: Option<&str>,
+    ) -> bool {
+        if !self.is_valid() {
+            return false;
+        }
+        if self.has_item_anchor() {
+            return true;
+        }
+        self.source_host_id.as_deref() != active_remote_host_id
+            || active_thread_id != Some(self.source_thread_id.as_str())
+    }
+
     pub fn tooltip_text(&self) -> String {
         let base = if self.has_item_anchor() {
             "跳转到对应会话与最新回复"
@@ -3230,6 +3250,15 @@ pub fn render_library_tab(
             .collect()
     };
 
+    let active_jump_scope = (
+        props.store.active_display_thread().map(|t| t.id.as_str()),
+        props
+            .store
+            .active_remote_thread
+            .as_ref()
+            .map(|r| r.host_id.as_str()),
+    );
+
     let body_content: gpui::AnyElement = if layout.is_empty() {
         render_library_empty_state(
             theme,
@@ -3261,6 +3290,7 @@ pub fn render_library_tab(
                     &library_entity,
                     &lightbox_entity,
                     props.is_remote,
+                    active_jump_scope,
                     props.shell.clone(),
                     cx,
                 );
@@ -3281,6 +3311,7 @@ pub fn render_library_tab(
                         &library_entity,
                         &lightbox_entity,
                         props.is_remote,
+                        active_jump_scope,
                         props.shell.clone(),
                         cx,
                     )
@@ -3367,6 +3398,7 @@ pub fn render_library_tab(
                                     &library_entity,
                                     &lightbox_entity,
                                     props.is_remote,
+                                    active_jump_scope,
                                     cx,
                                 )
                             })),
@@ -3483,6 +3515,7 @@ fn render_media_grid_card(
     library_entity: &Entity<LibraryPanelState>,
     lightbox_entity: &Entity<LibraryLightbox>,
     is_remote: bool,
+    active_jump_scope: (Option<&str>, Option<&str>),
     shell: WeakEntity<WorkbenchShell>,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement + use<> {
@@ -3582,6 +3615,7 @@ fn render_media_grid_card(
                             ix,
                             "grid",
                             is_remote,
+                            active_jump_scope,
                             cx,
                         )),
                 ),
@@ -3598,6 +3632,7 @@ fn render_file_list_row(
     library_entity: &Entity<LibraryPanelState>,
     lightbox_entity: &Entity<LibraryLightbox>,
     is_remote: bool,
+    active_jump_scope: (Option<&str>, Option<&str>),
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement + use<> {
     let origin = asset.display_origin(active_filter);
@@ -3726,7 +3761,13 @@ fn render_file_list_row(
                 ),
         )
         .child(render_asset_quick_actions(
-            theme, asset, ix, "list", is_remote, cx,
+            theme,
+            asset,
+            ix,
+            "list",
+            is_remote,
+            active_jump_scope,
+            cx,
         ))
 }
 
@@ -3852,9 +3893,14 @@ fn render_asset_quick_actions(
     ix: usize,
     scope: &'static str,
     is_remote: bool,
+    active_jump_scope: (Option<&str>, Option<&str>),
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement + use<> {
-    let jump_source = asset.source.clone().filter(AssetSourceLocation::is_valid);
+    let (active_thread_id, active_remote_host_id) = active_jump_scope;
+    let jump_source = asset
+        .source
+        .clone()
+        .filter(|src| src.should_show_jump_button(active_thread_id, active_remote_host_id));
     let open_path = asset.resolved_path.clone();
     let reveal_path = asset.resolved_path.clone();
     let open_rel = asset
@@ -5676,6 +5722,10 @@ mod tests {
         assert_eq!(snap_src.target_item_seq, None);
         assert!(snap_src.is_valid());
         assert!(!snap_src.has_item_anchor());
+        // On the already-active thread, thread-only provenance hides the jump button (no dead click).
+        assert!(!snap_src.should_show_jump_button(Some(&tid_a), None));
+        // On a different thread, thread-only provenance shows the jump button (switches threads).
+        assert!(snap_src.should_show_jump_button(Some(&tid_b), None));
         assert!(snap_src.tooltip_text().starts_with("跳转到对应会话"));
 
         // Same active thread -> FocusActiveThread (no false Unavailable error).
@@ -5855,6 +5905,13 @@ mod tests {
         assert!(!pending_remote.matches_remote("peer-mac", "remote-tid-2"));
         assert!(!pending_remote.matches_remote("peer-other", "remote-tid-1"));
         assert!(!pending_remote.matches_local("remote-tid-1"));
+        // Closing or stream-erroring an unrelated remote A must NOT clear pending jump for remote B.
+        assert!(!pending_remote.should_clear_on_rejected_operation("OpenRemoteThread(peer-other/remote-tid-9)"));
+        assert!(!pending_remote.should_clear_on_rejected_operation("RemoteThreadStream(peer-mac/remote-tid-2)"));
+        assert!(pending_remote.should_clear_on_rejected_operation("OpenRemoteThread(peer-mac/remote-tid-1)"));
+        assert!(pending_remote.should_clear_on_rejected_operation("RemoteThreadStream(peer-mac/remote-tid-1)"));
+        assert!(pending_remote.should_clear_on_rejected_operation("OpenRemoteThread"));
+        assert!(!pending_remote.should_clear_on_rejected_operation("LoadTranscriptUntilSeq"));
 
         // 7. Missing thread in pure in-memory mode & empty thread_id -> Unavailable.
         let missing_local = AssetSourceLocation {

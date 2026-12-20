@@ -442,18 +442,25 @@ impl WorkbenchShell {
                 has_more: false,
                 payload_blobs: Vec::new(),
             };
-            let pending_jump_matches = self
+            let matched_pending_jump = self
                 .pending_library_asset_jump
                 .take()
-                .is_some_and(|p| p.matches_remote(&host_id, &thread_id));
+                .filter(|p| p.matches_remote(&host_id, &thread_id));
+            let should_reveal_jump = matched_pending_jump.as_ref().is_some_and(|p| {
+                p.item_id.as_deref().is_some_and(|expected_iid| {
+                    self.store.active_search_jump.as_ref().is_some_and(|j| {
+                        j.thread_id == thread_id && j.item_id == expected_iid
+                    })
+                })
+            });
             self.store
                 .apply_remote_thread_opened(host_id, summary, empty_page, 1);
             self.store.focused_interaction_id = focus_interaction_id.clone();
-            if !pending_jump_matches {
+            if !should_reveal_jump {
                 self.store.set_active_search_jump(None);
             }
             self.reset_transcript_for_thread_switch(focus_interaction_id.as_deref(), window, cx);
-            if pending_jump_matches {
+            if should_reveal_jump {
                 let _ = self.reveal_active_search_jump_target(cx);
             }
             self.ensure_question_inputs_for_active_thread(window, cx);
