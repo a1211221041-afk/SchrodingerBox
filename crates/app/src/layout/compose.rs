@@ -25,7 +25,7 @@ use crate::composer::slash::{
     ConfirmedSlashCommand, ConfirmedSlashKind, SlashMenuOverlayState, strip_slash_trigger_for_chip,
 };
 use crate::composer::{
-    ComposerExecutionPlanState, ComposerPlanExpansionState, ComposerPopupMenu,
+    ComposerExecutionPlanState, ComposerPlanExpansionState, ComposerPopupMenu, UsagePopoverKind,
     ComposerQueuedMessagesState, QueuedMessagePreview, build_composer_placeholder,
     format_queued_message_preview,
 };
@@ -935,6 +935,21 @@ impl WorkbenchShell {
         }
     }
 
+    /// Closes `ComposerPopupMenu::Usage(UsagePopoverKind::Quota)` if the active session no longer
+    /// supports `agy` account quota (e.g. switched to Codex/Pi or a remote thread).
+    pub(super) fn close_unsupported_usage_quota_popover_if_needed(&mut self) -> bool {
+        let supports_agy_quota =
+            self.store.active_harness() == HarnessKind::Agy && self.store.active_remote_thread.is_none();
+        if self.composer_menu == Some(ComposerPopupMenu::Usage(UsagePopoverKind::Quota))
+            && !supports_agy_quota
+        {
+            self.composer_menu = None;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn preview_draft_image(
         &mut self,
         att: ImageAttachment,
@@ -1436,6 +1451,10 @@ impl WorkbenchShell {
     }
 
     pub fn toggle_composer_menu(&mut self, menu: ComposerPopupMenu, cx: &mut Context<Self>) {
+        if let ComposerPopupMenu::Usage(kind) = menu {
+            self.toggle_usage_popover(kind, cx);
+            return;
+        }
         self.cold_start_ignition.interrupt();
         self.slash_menu_manual_open = false;
         self.mention_menu_manual_open = false;
@@ -1451,15 +1470,46 @@ impl WorkbenchShell {
             let active_harness = self.store.active_harness();
             let _ = self.auto_sync_new_session_harness_models(active_harness, cx);
         }
-        if self.composer_menu == Some(ComposerPopupMenu::UsageMetrics)
-            && self.store.active_harness() == HarnessKind::Agy
-            && self.store.active_remote_thread.is_none()
+        cx.notify();
+    }
+
+    /// Toggles or mutually switches between the independent `Quota` and `Context` usage popovers.
+    pub fn toggle_usage_popover(&mut self, kind: UsagePopoverKind, cx: &mut Context<Self>) {
+        self.cold_start_ignition.interrupt();
+        self.slash_menu_manual_open = false;
+        self.mention_menu_manual_open = false;
+        self.workspace_quick_menu = None;
+        self.header_more_menu_open = false;
+        let supports_agy_quota = self.store.active_harness() == HarnessKind::Agy
+            && self.store.active_remote_thread.is_none();
+        let next = crate::composer::usage_bar::next_menu_after_usage_trigger(
+            self.composer_menu,
+            kind,
+            supports_agy_quota,
+        );
+        if next.is_some() && next != self.composer_menu {
+            self.composer_menu_gen = self.composer_menu_gen.saturating_add(1);
+        }
+        self.composer_menu = next;
+        if self.composer_menu == Some(ComposerPopupMenu::Usage(UsagePopoverKind::Quota))
+            && supports_agy_quota
             && self.store.agy_quota.is_none()
             && !self.store.agy_quota_refreshing
         {
             self.refresh_agy_quota(false, cx);
         }
         cx.notify();
+    }
+
+    /// Closes any currently open usage detail popover when clicking outside the popover card.
+    pub fn dismiss_usage_popover(&mut self, cx: &mut Context<Self>) {
+        let next = crate::composer::usage_bar::next_menu_after_usage_popover_mouse_down_out(
+            self.composer_menu,
+        );
+        if next != self.composer_menu {
+            self.composer_menu = next;
+            cx.notify();
+        }
     }
 
     /// Dispatches an asynchronous, non-blocking `agy --print=/usage` quota query to `CoreRuntime`.
@@ -3588,6 +3638,7 @@ impl WorkbenchShell {
         // F1/D3/D5: Self-clear an empty Tray menu first so deleting the last chip never traps Enter;
         // while any visible Composer picker popover is open, Enter must never submit the draft.
         self.close_empty_tray_menu_if_needed();
+        self.close_unsupported_usage_quota_popover_if_needed();
         if self.composer_menu.is_some() && !self.is_any_input_composing(cx) {
             cx.stop_propagation();
             return;
@@ -3835,6 +3886,7 @@ impl WorkbenchShell {
         // F1/D3/D5: Self-clear an empty Tray popover before checking `composer_menu`, so an empty
         // tray never swallows Enter; while any visible picker is open, block Enter and let Esc close.
         self.close_empty_tray_menu_if_needed();
+        self.close_unsupported_usage_quota_popover_if_needed();
         if self.composer_menu.is_some() {
             if event.keystroke.key.eq_ignore_ascii_case("escape") {
                 self.composer_menu = None;
