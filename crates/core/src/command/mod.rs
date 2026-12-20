@@ -1067,6 +1067,7 @@ struct ActiveAgyToolState {
 
 struct ActiveAgyTurn {
     in_flight_prompt_ids: HashSet<i64>,
+    executed_model_id: Option<String>,
     started_at: Instant,
     first_output_at: Option<Instant>,
     last_elapsed_secs: u64,

@@ -1170,20 +1170,23 @@ impl AgyTurnObservation {
                 self.turn_duration_ms = incoming.turn_duration_ms;
             }
         } else {
-            // Non-completion event (UsageContext / SelectThread): preserve any pending completion's
-            // prompt_usage and turn timing; only fill missing fields.
+            // Non-completion event (UsageContext / SelectThread / post-commit enrichment):
+            // newer observations with explicit timing overwrite older queued timing, while `None`
+            // fields preserve any previously queued timing.
             if self.prompt_usage.is_none() && incoming.prompt_usage.is_some() {
                 self.prompt_usage = incoming.prompt_usage;
             }
-            if self.host_ttft_ms.is_none() && incoming.host_ttft_ms.is_some() {
-                self.host_ttft_ms = incoming.host_ttft_ms;
-            }
-            if self.host_stream_duration_ms.is_none() && incoming.host_stream_duration_ms.is_some()
-            {
-                self.host_stream_duration_ms = incoming.host_stream_duration_ms;
-            }
-            if self.turn_duration_ms.is_none() && incoming.turn_duration_ms.is_some() {
+            if incoming.turn_duration_ms.is_some() {
                 self.turn_duration_ms = incoming.turn_duration_ms;
+                self.host_ttft_ms = incoming.host_ttft_ms;
+                self.host_stream_duration_ms = incoming.host_stream_duration_ms;
+            } else {
+                if incoming.host_ttft_ms.is_some() {
+                    self.host_ttft_ms = incoming.host_ttft_ms;
+                }
+                if incoming.host_stream_duration_ms.is_some() {
+                    self.host_stream_duration_ms = incoming.host_stream_duration_ms;
+                }
             }
         }
         if incoming.previous_usage.is_some() {
@@ -1500,55 +1503,67 @@ pub fn collect_agy_session_usage(
                 .unwrap_or(0)
                 .saturating_add(cached_write_opt.unwrap_or(0)),
         );
+        let native_total_tokens = total_input.saturating_add(total_output);
+        let native_request_count = native_steps.len().min(u32::MAX as usize) as u32;
+        let native_is_lagging = native_request_count < snap.request_count
+            || snap
+                .total_tokens
+                .is_some_and(|prev_total| native_total_tokens < prev_total);
 
-        snap.input_tokens = Some(total_input);
-        snap.uncached_input_tokens = Some(uncached_input);
-        snap.cached_read_tokens = cached_read_opt;
-        snap.cached_write_tokens = cached_write_opt;
-        snap.output_tokens = Some(total_output);
-        snap.reasoning_output_tokens = any_reasoning.then_some(total_reasoning);
-        snap.total_tokens = Some(total_input.saturating_add(total_output));
-        snap.request_count = native_steps.len().min(u32::MAX as usize) as u32;
-        if let Some(m) = last_model {
-            snap.last_model_id = Some(m);
-        }
+        if !native_is_lagging {
+            snap.input_tokens = Some(total_input);
+            snap.uncached_input_tokens = Some(uncached_input);
+            snap.cached_read_tokens = cached_read_opt;
+            snap.cached_write_tokens = cached_write_opt;
+            snap.output_tokens = Some(total_output);
+            snap.reasoning_output_tokens = any_reasoning.then_some(total_reasoning);
+            snap.total_tokens = Some(native_total_tokens);
+            snap.request_count = native_request_count;
+            if let Some(m) = last_model {
+                snap.last_model_id = Some(m);
+            }
 
-        // P1-5: Latest-request fields derive STRICTLY from the latest step, never an older step.
-        if let Some((&latest_idx, latest)) = native_steps.iter().next_back() {
-            snap.latest_cache_hit_permille = latest
-                .cached_read_tokens
-                .filter(|_| latest.input_tokens > 0)
-                .and_then(|cr| SessionUsageSnapshot::ratio_permille(cr, latest.input_tokens));
-            let latest_facts = native_facts.get(&latest_idx);
-            snap.latest_request_ttft_ms = latest_facts.and_then(|f| f.ttft_ms);
-            snap.output_tokens_per_sec_x10 = latest_facts.and_then(|f| {
-                let (start, end) = (f.stream_started_at_ms?, f.stream_completed_at_ms?);
-                if end <= start
-                    || latest.has_tool_calls
-                    || latest.output_tokens <= f.reasoning_output_tokens
-                {
-                    return None;
+            // P1-5: Latest-request fields derive STRICTLY from the latest step, never an older step.
+            // When native DB lacks streaming timestamps, preserve any confirmed current-turn host
+            // `tok/s` already recorded in `snap` (cleared on `is_turn_completion` / new turn commit).
+            if let Some((&latest_idx, latest)) = native_steps.iter().next_back() {
+                snap.latest_cache_hit_permille = latest
+                    .cached_read_tokens
+                    .filter(|_| latest.input_tokens > 0)
+                    .and_then(|cr| SessionUsageSnapshot::ratio_permille(cr, latest.input_tokens));
+                let latest_facts = native_facts.get(&latest_idx);
+                snap.latest_request_ttft_ms = latest_facts.and_then(|f| f.ttft_ms);
+                if let Some(speed) = latest_facts.and_then(|f| {
+                    let (start, end) = (f.stream_started_at_ms?, f.stream_completed_at_ms?);
+                    if end <= start
+                        || latest.has_tool_calls
+                        || latest.output_tokens <= f.reasoning_output_tokens
+                    {
+                        return None;
+                    }
+                    let non_thought = latest.output_tokens.saturating_sub(f.reasoning_output_tokens);
+                    SessionUsageSnapshot::speed_x10(non_thought, end - start)
+                }) {
+                    snap.output_tokens_per_sec_x10 = Some(speed);
                 }
-                let non_thought = latest.output_tokens.saturating_sub(f.reasoning_output_tokens);
-                SessionUsageSnapshot::speed_x10(non_thought, end - start)
+            }
+            snap.session_cache_hit_permille = cached_read_opt
+                .filter(|_| total_input > 0)
+                .and_then(|cr| SessionUsageSnapshot::ratio_permille(cr, total_input));
+            snap.session_output_tokens_per_sec_x10 = if timed_tokens > 0 && timed_ms > 0 {
+                SessionUsageSnapshot::speed_x10(timed_tokens, timed_ms)
+            } else {
+                None
+            };
+
+            let cost = pricing.estimate_requests(&priced_requests);
+            apply_cost_estimate(&mut snap, cost);
+            snap.data_source = Some(if native_facts.is_empty() {
+                "agy ACP + 原生轨迹".to_string()
+            } else {
+                "agy ACP + 原生轨迹/DB".to_string()
             });
         }
-        snap.session_cache_hit_permille = cached_read_opt
-            .filter(|_| total_input > 0)
-            .and_then(|cr| SessionUsageSnapshot::ratio_permille(cr, total_input));
-        snap.session_output_tokens_per_sec_x10 = if timed_tokens > 0 && timed_ms > 0 {
-            SessionUsageSnapshot::speed_x10(timed_tokens, timed_ms)
-        } else {
-            None
-        };
-
-        let cost = pricing.estimate_requests(&priced_requests);
-        apply_cost_estimate(&mut snap, cost);
-        snap.data_source = Some(if native_facts.is_empty() {
-            "agy ACP + 原生轨迹".to_string()
-        } else {
-            "agy ACP + 原生轨迹/DB".to_string()
-        });
     } else {
         // Either native transcript is absent OR oversized/truncated (read from tail).
         // When truncated: extract ONLY latest-request metrics from the tail, honestly withhold
@@ -2482,5 +2497,141 @@ mod tests {
         assert_eq!(t2.context_window_tokens, Some(200_000));
         assert_eq!(t2.ttft_ms, Some(600));
         assert_eq!(t2.turn_duration_ms, Some(1_600));
+    }
+
+    #[test]
+    fn lagging_native_transcript_never_regresses_committed_totals_and_preserves_host_speed() {
+        let tmp = std::env::temp_dir().join(format!("wb-agy-lag-{}", now_unix_ms()));
+        let sid = "conv-lag-007";
+        let logs_dir = tmp
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join(sid)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+
+        let catalog_json = r#"{
+            "fetchedAtMs": 1797661156400,
+            "providers": {
+                "google": {
+                    "gemini-4-neon": [2.0, 12.0, 0.2, null, true]
+                },
+                "anthropic": {
+                    "claude-sonnet-5-5": [3.0, 15.0, 0.3, 3.75, true]
+                }
+            }
+        }"#;
+        let pricing = ModelPriceCatalog::from_models_dev_json(catalog_json, "test.json").unwrap();
+
+        // Synchronously committed 2 turns ($0.320 + $0.450 = $0.770, 220k total tokens, 100.0 tok/s host speed)
+        let t1 = apply_agy_acp_turn_completion(
+            None,
+            Some("gemini-4-neon-high"),
+            Some(110_000),
+            Some(1_048_576),
+            Some(&AgyPromptUsage {
+                input_tokens: Some(100_000),
+                output_tokens: Some(10_000),
+                cached_read_tokens: Some(0),
+                cached_write_tokens: Some(0),
+                thought_tokens: None,
+                total_tokens: Some(110_000),
+            }),
+            Some(800),
+            Some(2_000),
+            Some(2_800),
+            &pricing,
+        );
+        let t2 = apply_agy_acp_turn_completion(
+            Some(t1),
+            Some("claude-sonnet-5-5"),
+            Some(120_000),
+            Some(200_000),
+            Some(&AgyPromptUsage {
+                input_tokens: Some(100_000),
+                output_tokens: Some(10_000),
+                cached_read_tokens: Some(0),
+                cached_write_tokens: Some(0),
+                thought_tokens: None,
+                total_tokens: Some(110_000),
+            }),
+            Some(400),
+            Some(1_000),
+            Some(1_400),
+            &pricing,
+        );
+        assert_eq!(t2.output_tokens_per_sec_x10, Some(100_000)); // 10,000 tok / 1.0s = 10,000.0 tok/s
+
+        // Case A: Disk transcript lags behind (only step 1 flushed so far).
+        let step1 = r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":100000,"cache_read_tokens":0,"output_tokens":10000}"#;
+        std::fs::write(logs_dir.join("transcript.jsonl"), format!("{step1}\n")).unwrap();
+
+        let obs = AgyTurnObservation {
+            active_model_id: Some("claude-sonnet-5-5".into()),
+            acp_context_used: Some(120_000),
+            acp_context_window: Some(200_000),
+            prompt_usage: None,
+            host_ttft_ms: Some(400),
+            host_stream_duration_ms: Some(1_000),
+            turn_duration_ms: Some(1_400),
+            previous_usage: Some(t2.clone()),
+            is_turn_completion: false,
+        };
+        let after_lag = collect_agy_session_usage(Some(sid), Some(&tmp), &obs, &pricing);
+        // Must NEVER regress request_count, total_tokens, cost, or host speed!
+        assert_eq!(after_lag.request_count, 2);
+        assert_eq!(after_lag.total_tokens, Some(220_000));
+        assert_eq!(after_lag.estimated_cost_micros, Some(770_000));
+        assert_eq!(after_lag.output_tokens_per_sec_x10, Some(100_000));
+
+        // Case B: Disk transcript catches up with both steps, but native DB has NO streaming speed.
+        let step2 = r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","model":"claude-sonnet-5-5","input_tokens":100000,"cache_read_tokens":0,"output_tokens":10000}"#;
+        std::fs::write(
+            logs_dir.join("transcript.jsonl"),
+            format!("{step1}\n{step2}\n"),
+        )
+        .unwrap();
+        let after_caught_up = collect_agy_session_usage(Some(sid), Some(&tmp), &obs, &pricing);
+        assert_eq!(after_caught_up.request_count, 2);
+        assert_eq!(after_caught_up.total_tokens, Some(220_000));
+        assert_eq!(after_caught_up.estimated_cost_micros, Some(770_000));
+        assert_eq!(
+            after_caught_up.output_tokens_per_sec_x10,
+            Some(100_000),
+            "must preserve confirmed host tok/s when native DB lacks streaming timestamps"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn merge_newer_overwrites_stale_queued_timing_with_newer_turn_timing() {
+        let mut queued = AgyTurnObservation {
+            active_model_id: Some("gemini-4-neon-high".into()),
+            host_ttft_ms: Some(900),
+            host_stream_duration_ms: Some(5_000),
+            turn_duration_ms: Some(5_900),
+            is_turn_completion: false,
+            ..Default::default()
+        };
+        let newer_turn_enrichment = AgyTurnObservation {
+            active_model_id: Some("claude-sonnet-5-5".into()),
+            host_ttft_ms: Some(300),
+            host_stream_duration_ms: Some(1_200),
+            turn_duration_ms: Some(1_500),
+            is_turn_completion: false,
+            ..Default::default()
+        };
+        queued.merge_newer(newer_turn_enrichment);
+        assert_eq!(queued.host_ttft_ms, Some(300));
+        assert_eq!(queued.host_stream_duration_ms, Some(1_200));
+        assert_eq!(queued.turn_duration_ms, Some(1_500));
+
+        // Subsequent SelectThread (all timing None) still preserves the newer turn's timing.
+        queued.merge_newer(AgyTurnObservation::default());
+        assert_eq!(queued.host_ttft_ms, Some(300));
+        assert_eq!(queued.turn_duration_ms, Some(1_500));
     }
 }

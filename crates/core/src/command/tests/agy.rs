@@ -7248,8 +7248,38 @@ fn wo_007_r007_final_prompt_completed_commits_immediately_and_survives_select_th
     worker.agy_usage_in_flight.insert(thread.id.clone());
     worker.agy_usage_generations.insert(thread.id.clone(), 1);
 
-    // Turn 1 completes on `gemini-4-neon-high`:
-    // 100k uncached input ($0.200) + 10k output ($0.120) = $0.320 (320_000 micros).
+    // Latch Turn 1's executed model (`gemini-4-neon-high`) in `ActiveAgyTurn`, then mutate the
+    // DB thread config mid-turn to `claude-sonnet-5-5` BEFORE Turn 1 completes: Turn 1 MUST still
+    // be billed at its latched `executed_model_id` (`gemini-4-neon-high`), NOT the mutated DB model!
+    let mut t1_prompts = HashSet::new();
+    t1_prompts.insert(1);
+    worker.active_agy_turns.insert(
+        thread.id.clone(),
+        ActiveAgyTurn {
+            in_flight_prompt_ids: t1_prompts,
+            executed_model_id: Some("gemini-4-neon-high".into()),
+            started_at: Instant::now() - Duration::from_secs(2),
+            first_output_at: Some(Instant::now() - Duration::from_secs(1)),
+            last_elapsed_secs: 2,
+            last_action_summary: String::new(),
+            turn_metrics: TurnMetrics::empty(),
+            active_text_item_id: None,
+            active_text_message_id: None,
+            last_persisted_text_item_id: None,
+            in_flight_text: String::new(),
+            active_thought_item_id: None,
+            in_flight_thought: String::new(),
+            tools_by_wire_id: HashMap::new(),
+            confirmed_file_changes: Vec::new(),
+        },
+    );
+    worker
+        .db
+        .update_thread_config(&thread.id, Some("claude-sonnet-5-5"), None, now + 200)
+        .unwrap();
+
+    // Turn 1 completes: billed at latched `gemini-4-neon-high`:
+    // 100k uncached input ($0.200) + 10k output ($0.120) = $0.320 (320_000 micros), NOT $0.450!
     worker.handle_agy_event(
         thread.id.clone(),
         AgyEvent::PromptCompleted {

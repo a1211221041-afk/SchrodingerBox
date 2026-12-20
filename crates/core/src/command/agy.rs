@@ -1194,7 +1194,7 @@ impl CoreWorker {
             return;
         }
 
-        let setup_res: Result<(String, i64), (HarnessError, bool)> = (|| {
+        let setup_res: Result<(String, i64, Option<String>), (HarnessError, bool)> = (|| {
             let ensure = self
                 .ensure_agy_client_for_thread(
                     &thread.id,
@@ -1268,14 +1268,21 @@ impl CoreWorker {
             if let Some(wake) = self.in_flight_watch_wakes.get_mut(&thread.id) {
                 wake.dispatch_attempted = true;
             }
+            let executed_model_id = effective_model.clone().or_else(|| {
+                self.db
+                    .get_thread_metadata(&thread.id, now)
+                    .ok()
+                    .flatten()
+                    .and_then(|m| m.model_id)
+            });
             let req_id = client
                 .session_prompt_with_images_async(&sid, &effective_content, &agy_images)
                 .map_err(|err| (err, true))?;
-            Ok((sid, req_id))
+            Ok((sid, req_id, executed_model_id))
         })();
 
         match setup_res {
-            Ok((sid, req_id)) => {
+            Ok((sid, req_id, executed_model_id)) => {
                 let mut in_flight_prompt_ids = HashSet::new();
                 in_flight_prompt_ids.insert(req_id);
                 let metrics = TurnMetrics {
@@ -1288,6 +1295,7 @@ impl CoreWorker {
                     thread.id.clone(),
                     ActiveAgyTurn {
                         in_flight_prompt_ids,
+                        executed_model_id,
                         started_at: Instant::now(),
                         first_output_at: None,
                         last_elapsed_secs: 0,
@@ -2550,12 +2558,13 @@ impl CoreWorker {
                         // Even on intermediate steered prompt completions, commit any reported
                         // ACP usage immediately so per-turn fees are never lost (R-007 final).
                         if let Some(ref u) = usage {
-                            let active_model_id = self
-                                .db
-                                .get_thread_metadata(&local_tid, now)
-                                .ok()
-                                .flatten()
-                                .and_then(|t| t.model_id);
+                            let active_model_id = turn.executed_model_id.clone().or_else(|| {
+                                self.db
+                                    .get_thread_metadata(&local_tid, now)
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|t| t.model_id)
+                            });
                             let previous_usage = self
                                 .db
                                 .load_thread_usage_metrics(&local_tid)
@@ -2623,12 +2632,16 @@ impl CoreWorker {
 
                 // Collect & persist complete agy usage, performance, cache, and cost metrics.
                 let completed_instant = Instant::now();
-                let active_model_id = self
-                    .db
-                    .get_thread_metadata(&local_tid, now)
-                    .ok()
-                    .flatten()
-                    .and_then(|t| t.model_id);
+                let active_model_id = finished_turn
+                    .as_ref()
+                    .and_then(|t| t.executed_model_id.clone())
+                    .or_else(|| {
+                        self.db
+                            .get_thread_metadata(&local_tid, now)
+                            .ok()
+                            .flatten()
+                            .and_then(|t| t.model_id)
+                    });
                 let previous_usage = self
                     .db
                     .load_thread_usage_metrics(&local_tid)
