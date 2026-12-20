@@ -597,6 +597,55 @@ impl CoreWorker {
                     }
                 }
             }
+            WorkerAsyncResult::AgyUsageCollected {
+                thread_id,
+                generation,
+                usage,
+            } => {
+                self.agy_usage_in_flight.remove(&thread_id);
+                if let Some(next_job) = self.agy_usage_queued.remove(&thread_id) {
+                    self.dispatch_agy_usage_collect_job(thread_id.clone(), next_job);
+                }
+                let latest_gen = self
+                    .agy_usage_generations
+                    .get(&thread_id)
+                    .copied()
+                    .unwrap_or(0);
+                if generation < latest_gen || usage.is_empty() {
+                    return;
+                }
+                let _ = self.db.update_thread_usage_metrics(&thread_id, &usage);
+                if let Some(native_win) = usage.context_window_tokens.filter(|&w| w > 0) {
+                    let updated_turn_metrics =
+                        if let Some(turn) = self.active_agy_turns.get_mut(&thread_id) {
+                            if turn.turn_metrics.context_window_tokens != Some(native_win) {
+                                turn.turn_metrics.context_window_tokens = Some(native_win);
+                                Some(turn.turn_metrics.clone())
+                            } else {
+                                None
+                            }
+                        } else if let Ok(Some(mut meta)) =
+                            self.db.get_thread_metadata(&thread_id, now)
+                        {
+                            if meta.turn_metrics.context_window_tokens != Some(native_win) {
+                                meta.turn_metrics.context_window_tokens = Some(native_win);
+                                Some(meta.turn_metrics)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                    if let Some(metrics) = updated_turn_metrics {
+                        let _ = self.db.update_thread_turn_metrics(&thread_id, &metrics, now);
+                        self.emit(CoreEvent::TurnMetricsUpdated {
+                            thread_id: thread_id.clone(),
+                            turn_metrics: metrics,
+                        });
+                    }
+                }
+                self.emit(CoreEvent::ThreadUsageUpdated { thread_id, usage });
+            }
         }
     }
 }
@@ -710,7 +759,11 @@ pub(super) fn run_worker_loop(
         agy_quota_in_flight: false,
         agy_quota_last_fetched_at: None,
         agy_quota_failure_count: 0,
-        price_catalog: ModelPriceCatalog::load_default(),
+        price_catalog: Arc::new(ModelPriceCatalog::load_default()),
+        agy_usage_generations: HashMap::new(),
+        agy_usage_in_flight: HashSet::new(),
+        agy_usage_queued: HashMap::new(),
+        codex_last_billed_totals: HashMap::new(),
         agy_native_reader,
         agy_idle_reclaim_timeout,
         agy_wake_poll_interval,

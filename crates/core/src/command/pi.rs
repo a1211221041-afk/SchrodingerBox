@@ -1665,7 +1665,7 @@ impl CoreWorker {
                         snap.turn_duration_ms = Some(dur);
                     }
                     snap.data_source = Some("Pi contextUsage".to_string());
-                    let _ = self.db.update_thread_usage_metrics(&local_tid, &snap, now);
+                    let _ = self.db.update_thread_usage_metrics(&local_tid, &snap);
                     self.emit(CoreEvent::ThreadUsageUpdated {
                         thread_id: local_tid.clone(),
                         usage: snap,

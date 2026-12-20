@@ -2097,10 +2097,10 @@ impl CoreWorker {
                     .load_thread_usage_metrics(&thread_id)
                     .ok()
                     .flatten();
-                let mut post_select_usage: Option<crate::model::SessionUsageSnapshot> = None;
+                let mut pending_agy_usage_obs: Option<AgyTurnObservation> = None;
                 let mut should_refresh_agy_quota = false;
                 if thread.harness == HarnessKind::Agy {
-                    let obs = AgyTurnObservation {
+                    pending_agy_usage_obs = Some(AgyTurnObservation {
                         active_model_id: thread.model_id.clone(),
                         acp_context_used: thread.turn_metrics.context_used_tokens,
                         acp_context_window: thread.turn_metrics.context_window_tokens,
@@ -2108,33 +2108,10 @@ impl CoreWorker {
                         host_ttft_ms: None,
                         host_stream_duration_ms: None,
                         turn_duration_ms: None,
-                        previous_usage: persisted_usage,
-                    };
-                    let native_sid = self
-                        .agy_session_ids
-                        .get(&thread_id)
-                        .cloned()
-                        .or_else(|| thread.native_session_id.clone());
-                    let usage_snap = collect_agy_session_usage(
-                        native_sid.as_deref(),
-                        self.agy_native_home.as_deref(),
-                        &obs,
-                        &self.price_catalog,
-                    );
-                    if let Some(native_win) = usage_snap.context_window_tokens.filter(|&w| w > 0)
-                        && thread.turn_metrics.context_window_tokens != Some(native_win)
-                    {
-                        thread.turn_metrics.context_window_tokens = Some(native_win);
-                    }
-                    if !usage_snap.is_empty() {
-                        let _ = self
-                            .db
-                            .update_thread_usage_metrics(&thread_id, &usage_snap, now);
-                        post_select_usage = Some(usage_snap);
-                    }
+                        previous_usage: persisted_usage.clone(),
+                        is_turn_completion: false,
+                    });
                     should_refresh_agy_quota = true;
-                } else if let Some(usage) = persisted_usage {
-                    post_select_usage = Some(usage);
                 }
                 let page_res = match target_seq {
                     Some(seq) => self
@@ -2150,8 +2127,11 @@ impl CoreWorker {
                             thread,
                             tail_page,
                             draft,
-                            usage: post_select_usage,
+                            usage: persisted_usage,
                         });
+                        if let Some(obs) = pending_agy_usage_obs {
+                            self.schedule_agy_usage_collect(&thread_id, obs, now);
+                        }
                         if should_refresh_agy_quota {
                             self.trigger_agy_quota_refresh(false);
                         }

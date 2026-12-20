@@ -125,26 +125,52 @@ impl CoreWorker {
         });
 
         let tx = self.async_result_tx.clone();
+        let shared_cancel = Arc::clone(&self.shared);
         let spawn_res = thread::Builder::new()
             .name("agy-quota-fetch".to_string())
             .spawn(move || {
+                struct QuotaInFlightGuard {
+                    tx: Sender<WorkerAsyncResult>,
+                    force: bool,
+                    sent: bool,
+                }
+                impl Drop for QuotaInFlightGuard {
+                    fn drop(&mut self) {
+                        if !self.sent {
+                            let _ = self.tx.send(WorkerAsyncResult::AgyQuotaFetched {
+                                result: Err(AgyQuotaFetchError::from_kind(
+                                    AgyQuotaErrorKind::ProcessFailed,
+                                    None,
+                                )),
+                                force: self.force,
+                            });
+                        }
+                    }
+                }
+                let mut guard = QuotaInFlightGuard {
+                    tx: tx.clone(),
+                    force,
+                    sent: false,
+                };
                 let program = if is_custom {
                     override_or_program
                 } else {
                     crate::process::discover_agy_binary(override_or_program.as_deref())
                 };
                 let result = match program {
-                    Some(bin) => fetch_agy_quota(
+                    Some(bin) => fetch_agy_quota_cancellable(
                         &bin,
                         cwd.as_deref(),
                         &extra_env,
                         DEFAULT_AGY_QUOTA_TIMEOUT,
+                        &shared_cancel.shutdown_requested,
                     ),
-                    None => Err(AgyQuotaFetchError {
-                        message: "未在本机找到 agy 可执行文件".to_string(),
-                        severe: false,
-                    }),
+                    None => Err(AgyQuotaFetchError::from_kind(
+                        AgyQuotaErrorKind::BinaryNotFound,
+                        None,
+                    )),
                 };
+                guard.sent = true;
                 let _ = tx.send(WorkerAsyncResult::AgyQuotaFetched { result, force });
             });
         if spawn_res.is_err() {
@@ -157,12 +183,12 @@ impl CoreWorker {
         }
     }
 
-    pub(super) fn refresh_and_emit_agy_usage(
+    pub(super) fn schedule_agy_usage_collect(
         &mut self,
         local_tid: &str,
         observation: AgyTurnObservation,
         now: i64,
-    ) -> crate::model::SessionUsageSnapshot {
+    ) {
         let native_sid = self
             .agy_session_ids
             .get(local_tid)
@@ -174,20 +200,77 @@ impl CoreWorker {
                     .flatten()
                     .and_then(|m| m.native_session_id)
             });
-        let usage = collect_agy_session_usage(
-            native_sid.as_deref(),
-            self.agy_native_home.as_deref(),
-            &observation,
-            &self.price_catalog,
-        );
-        if !usage.is_empty() {
-            let _ = self.db.update_thread_usage_metrics(local_tid, &usage, now);
-            self.emit(CoreEvent::ThreadUsageUpdated {
-                thread_id: local_tid.to_string(),
-                usage: usage.clone(),
-            });
+        let entry = self
+            .agy_usage_generations
+            .entry(local_tid.to_string())
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+        let generation = *entry;
+        let job = PendingAgyUsageCollect {
+            generation,
+            native_sid,
+            observation,
+        };
+        if self.agy_usage_in_flight.contains(local_tid) {
+            self.agy_usage_queued.insert(local_tid.to_string(), job);
+            return;
         }
-        usage
+        self.dispatch_agy_usage_collect_job(local_tid.to_string(), job);
+    }
+
+    pub(super) fn dispatch_agy_usage_collect_job(
+        &mut self,
+        thread_id: String,
+        job: PendingAgyUsageCollect,
+    ) {
+        self.agy_usage_in_flight.insert(thread_id.clone());
+        let tx = self.async_result_tx.clone();
+        let agy_native_home = self.agy_native_home.clone();
+        let pricing = Arc::clone(&self.price_catalog);
+        let tid_bg = thread_id.clone();
+        let generation = job.generation;
+        let spawn_res = thread::Builder::new()
+            .name("agy-usage-collect".to_string())
+            .spawn(move || {
+                struct UsageInFlightGuard {
+                    tx: Sender<WorkerAsyncResult>,
+                    thread_id: String,
+                    generation: u64,
+                    sent: bool,
+                }
+                impl Drop for UsageInFlightGuard {
+                    fn drop(&mut self) {
+                        if !self.sent {
+                            let _ = self.tx.send(WorkerAsyncResult::AgyUsageCollected {
+                                thread_id: self.thread_id.clone(),
+                                generation: self.generation,
+                                usage: crate::model::SessionUsageSnapshot::empty(),
+                            });
+                        }
+                    }
+                }
+                let mut guard = UsageInFlightGuard {
+                    tx: tx.clone(),
+                    thread_id: tid_bg.clone(),
+                    generation,
+                    sent: false,
+                };
+                let usage = collect_agy_session_usage(
+                    job.native_sid.as_deref(),
+                    agy_native_home.as_deref(),
+                    &job.observation,
+                    &pricing,
+                );
+                guard.sent = true;
+                let _ = tx.send(WorkerAsyncResult::AgyUsageCollected {
+                    thread_id: tid_bg,
+                    generation,
+                    usage,
+                });
+            });
+        if spawn_res.is_err() {
+            self.agy_usage_in_flight.remove(&thread_id);
+        }
     }
 
     pub(super) fn touch_agy_activity(&mut self, local_tid: &str) {
@@ -2062,22 +2145,14 @@ impl CoreWorker {
                         host_stream_duration_ms: None,
                         turn_duration_ms: None,
                         previous_usage,
+                        is_turn_completion: false,
                     };
-                    let usage_snap = self.refresh_and_emit_agy_usage(&local_tid, obs, now);
-                    let mut final_metrics = metrics;
-                    if let Some(native_win) = usage_snap.context_window_tokens.filter(|&w| w > 0) {
-                        final_metrics.context_window_tokens = Some(native_win);
-                        if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
-                            turn.turn_metrics.context_window_tokens = Some(native_win);
-                        }
-                    }
-                    let _ = self
-                        .db
-                        .update_thread_turn_metrics(&local_tid, &final_metrics, now);
+                    let _ = self.db.update_thread_turn_metrics(&local_tid, &metrics, now);
                     self.emit(CoreEvent::TurnMetricsUpdated {
-                        thread_id: local_tid,
-                        turn_metrics: final_metrics,
+                        thread_id: local_tid.clone(),
+                        turn_metrics: metrics,
                     });
+                    self.schedule_agy_usage_collect(&local_tid, obs, now);
                 }
                 AgySessionUpdate::ConfigUpdate { config_options } => {
                     if !config_options.is_empty() {
@@ -2509,11 +2584,9 @@ impl CoreWorker {
                     host_stream_duration_ms,
                     turn_duration_ms,
                     previous_usage,
+                    is_turn_completion: true,
                 };
-                let usage_snap = self.refresh_and_emit_agy_usage(&local_tid, obs, now);
-                if let Some(native_win) = usage_snap.context_window_tokens.filter(|&w| w > 0) {
-                    metrics.context_window_tokens = Some(native_win);
-                }
+                self.schedule_agy_usage_collect(&local_tid, obs, now);
                 self.trigger_agy_quota_refresh(false);
 
                 let is_cancelled = stop_reason == "cancelled";

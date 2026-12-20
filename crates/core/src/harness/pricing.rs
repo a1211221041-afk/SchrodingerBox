@@ -5,9 +5,13 @@
 //! models so cost estimation remains functional offline and in isolated test environments.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+
+/// Maximum `models-dev.json` file size accepted before reading into memory (8 MiB, R-007 P1-3).
+const MAX_PRICING_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Per-million-token USD pricing for one model.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -84,9 +88,20 @@ impl ModelPriceCatalog {
         Self::builtin()
     }
 
-    /// Parses a CodexHost compact `models-dev.json` file read-only.
+    /// Parses a CodexHost compact `models-dev.json` file read-only with a strict pre-read size cap.
     pub fn from_models_dev_file(path: &Path) -> Result<Self, String> {
-        let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+        if meta.len() > MAX_PRICING_FILE_BYTES {
+            return Err("models-dev catalog exceeds maximum allowed size".to_string());
+        }
+        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let mut raw = String::new();
+        file.take(MAX_PRICING_FILE_BYTES + 1)
+            .read_to_string(&mut raw)
+            .map_err(|e| e.to_string())?;
+        if (raw.len() as u64) > MAX_PRICING_FILE_BYTES {
+            return Err("models-dev catalog exceeds maximum allowed size".to_string());
+        }
         Self::from_models_dev_json(&raw, "models-dev.json")
     }
 
@@ -182,22 +197,48 @@ impl ModelPriceCatalog {
         }
     }
 
-    /// Resolves the price of `raw_model` (optionally scoped to `provider`), mirroring CodexHost's
-    /// normalization: strips provider prefix, reasoning effort suffixes, date suffixes, and tries
-    /// both dot and dash version spellings (`4.6` <-> `4-6`).
+    /// Resolves the price of `raw_model` (optionally scoped to `provider`).
+    ///
+    /// Lookup precedence (R-007 P1-6):
+    /// 1. Exact full model ID match FIRST (preserving genuine model names like `qwen-max`),
+    ///    scoped to explicit/inferred provider then unscoped.
+    /// 2. Only when exact full ID misses, strip effort/thinking/date suffixes and try version
+    ///    dot/dash spellings (`4.6` <-> `4-6`).
     pub fn find(&self, raw_model: &str, provider: Option<&str>) -> Option<ModelPrice> {
-        let (norm_model, inferred_provider) = normalize_usage_model(raw_model);
+        let trimmed = raw_model.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let (explicit_provider, raw_model_part) = match trimmed.split_once('/') {
+            Some((prov, rest)) if !prov.trim().is_empty() && !rest.trim().is_empty() => {
+                (Some(prov.trim().to_ascii_lowercase()), rest.trim())
+            }
+            _ => (None, trimmed),
+        };
+        let (norm_model, inferred_provider) = normalize_usage_model(trimmed);
         let effective_provider = provider
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .or(explicit_provider.as_deref())
             .or(inferred_provider.as_deref());
+
+        // 1. Exact full model ID match first (before stripping `-max` / effort / date suffixes).
+        if let Some(price) = self.find_spelled(raw_model_part, effective_provider) {
+            return Some(price);
+        }
+        if effective_provider.is_some()
+            && let Some(price) = self.find_spelled(raw_model_part, None)
+        {
+            return Some(price);
+        }
+
+        // 2. Normalized & suffix-stripped fallback candidates.
         let candidates = price_name_candidates(&norm_model);
         for name in &candidates {
             if let Some(price) = self.find_spelled(name, effective_provider) {
                 return Some(price);
             }
         }
-        // Fallback without provider constraint if the model is listed under another official provider.
         if effective_provider.is_some() {
             for name in &candidates {
                 if let Some(price) = self.find_spelled(name, None) {
@@ -913,5 +954,25 @@ mod tests {
         let alias = catalog.find("test-alias", Some("reseller")).expect("alias");
         assert_eq!(alias.input, 2.0);
         assert_eq!(alias.output, 10.0);
+    }
+
+    #[test]
+    fn exact_full_model_id_takes_precedence_over_effort_suffix_stripping() {
+        let json = r#"{
+            "fetchedAtMs": 1797661156400,
+            "providers": {
+                "qwen": {
+                    "qwen": [0.5, 1.5, null, null, true],
+                    "qwen-max": [4.0, 12.0, null, null, true]
+                }
+            }
+        }"#;
+        let catalog = ModelPriceCatalog::from_models_dev_json(json, "test.json").expect("parse");
+        let max_price = catalog.find("qwen-max", Some("qwen")).expect("qwen-max");
+        assert_eq!(max_price.input, 4.0);
+        assert_eq!(max_price.output, 12.0);
+
+        let base_price = catalog.find("qwen", Some("qwen")).expect("qwen");
+        assert_eq!(base_price.input, 0.5);
     }
 }

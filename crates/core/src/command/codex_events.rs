@@ -651,6 +651,15 @@ impl CoreWorker {
                     .ok()
                     .flatten()
                     .unwrap_or_default();
+                let prev_totals = self
+                    .codex_last_billed_totals
+                    .get(&local_tid)
+                    .copied()
+                    .unwrap_or_else(|| CodexBilledTotals {
+                        input_tokens: snap.input_tokens.unwrap_or(0),
+                        cached_input_tokens: snap.cached_read_tokens.unwrap_or(0),
+                        output_tokens: snap.output_tokens.unwrap_or(0),
+                    });
                 let model_id = turn_model.or_else(|| {
                     self.db
                         .get_thread_metadata(&local_tid, now)
@@ -696,20 +705,85 @@ impl CoreWorker {
                 if let Some(ref mid) = model_id {
                     snap.last_model_id = Some(mid.clone());
                 }
-                if let (Some(inp), Some(out)) = (snap.input_tokens, snap.output_tokens) {
-                    let cost = self.price_catalog.estimate_requests(&[PricedUsageRequest {
-                        model: model_id.clone(),
-                        provider: Some("openai".to_string()),
-                        input_tokens: inp,
-                        cached_read_tokens: snap.cached_read_tokens,
-                        cached_write_tokens: Some(0),
-                        output_tokens: out,
-                    }]);
-                    apply_cost_estimate(&mut snap, cost);
+
+                // P1-6: Bill strictly on incremental token deltas using the active model so
+                // switching models mid-session never reprices earlier historical tokens.
+                if let (Some(cur_in), Some(cur_out)) = (total_input_tokens, total_output_tokens) {
+                    let cur_cached = total_cached_input_tokens.unwrap_or(0);
+                    let (delta_in, delta_cached, delta_out) =
+                        if cur_in >= prev_totals.input_tokens && cur_out >= prev_totals.output_tokens
+                        {
+                            let d_in = cur_in - prev_totals.input_tokens;
+                            let d_out = cur_out - prev_totals.output_tokens;
+                            let d_cached = cur_cached
+                                .saturating_sub(prev_totals.cached_input_tokens)
+                                .min(d_in);
+                            (d_in, d_cached, d_out)
+                        } else {
+                            let d_in = last_input_tokens.unwrap_or(cur_in);
+                            let d_out = last_output_tokens.unwrap_or(cur_out);
+                            let d_cached = last_cached_input_tokens
+                                .unwrap_or(cur_cached)
+                                .min(d_in);
+                            (d_in, d_cached, d_out)
+                        };
+                    self.codex_last_billed_totals.insert(
+                        local_tid.clone(),
+                        CodexBilledTotals {
+                            input_tokens: cur_in,
+                            cached_input_tokens: cur_cached,
+                            output_tokens: cur_out,
+                        },
+                    );
+                    if delta_in > 0 || delta_out > 0 {
+                        snap.request_count = snap.request_count.saturating_add(1);
+                        let delta_cost = self.price_catalog.estimate_requests(&[PricedUsageRequest {
+                            model: model_id.clone(),
+                            provider: Some("openai".to_string()),
+                            input_tokens: delta_in,
+                            cached_read_tokens: total_cached_input_tokens.map(|_| delta_cached),
+                            cached_write_tokens: Some(0),
+                            output_tokens: delta_out,
+                        }]);
+                        if let Some(add_total) = delta_cost.total_cost_micros {
+                            snap.estimated_cost_micros = Some(
+                                snap.estimated_cost_micros
+                                    .unwrap_or(0)
+                                    .saturating_add(add_total),
+                            );
+                            snap.input_cost_micros = Some(
+                                snap.input_cost_micros
+                                    .unwrap_or(0)
+                                    .saturating_add(delta_cost.input_cost_micros.unwrap_or(0)),
+                            );
+                            snap.cache_read_cost_micros = Some(
+                                snap.cache_read_cost_micros
+                                    .unwrap_or(0)
+                                    .saturating_add(delta_cost.cache_read_cost_micros.unwrap_or(0)),
+                            );
+                            snap.cache_write_cost_micros = Some(
+                                snap.cache_write_cost_micros
+                                    .unwrap_or(0)
+                                    .saturating_add(delta_cost.cache_write_cost_micros.unwrap_or(0)),
+                            );
+                            snap.output_cost_micros = Some(
+                                snap.output_cost_micros
+                                    .unwrap_or(0)
+                                    .saturating_add(delta_cost.output_cost_micros.unwrap_or(0)),
+                            );
+                            snap.cost_source = Some(crate::model::CostSource::PublicPrice);
+                            snap.pricing_table_source = Some(delta_cost.table_source);
+                        }
+                        for unpriced in delta_cost.unpriced_models {
+                            if !snap.unpriced_models.contains(&unpriced) {
+                                snap.unpriced_models.push(unpriced);
+                            }
+                        }
+                    }
                 }
                 snap.data_source = Some("Codex tokenUsage".to_string());
                 if !snap.is_empty() {
-                    let _ = self.db.update_thread_usage_metrics(&local_tid, &snap, now);
+                    let _ = self.db.update_thread_usage_metrics(&local_tid, &snap);
                     self.emit(CoreEvent::ThreadUsageUpdated {
                         thread_id: local_tid,
                         usage: snap,
@@ -865,7 +939,7 @@ impl CoreWorker {
                     if snap.data_source.is_none() {
                         snap.data_source = Some("Codex".to_string());
                     }
-                    let _ = self.db.update_thread_usage_metrics(&local_tid, &snap, now);
+                    let _ = self.db.update_thread_usage_metrics(&local_tid, &snap);
                     self.emit(CoreEvent::ThreadUsageUpdated {
                         thread_id: local_tid.clone(),
                         usage: snap,

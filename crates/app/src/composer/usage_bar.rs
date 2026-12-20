@@ -66,21 +66,34 @@ pub struct UsageStripSummary {
     pub tooltip_text: String,
 }
 
+/// Vertical height (DIP) reserved by the single-row session-bottom usage metrics bar
+/// (`pt(5) + py(3)*2 + ~19 DIP caption line`), incorporated into `ComposerGeometry` (R-007 P1-7).
+pub const COMPOSER_USAGE_BAR_HEIGHT: f32 = 30.0;
+
+/// Computes bounded `(width, max_height)` for the usage detail popover without ever overflowing
+/// narrow or short viewports (R-007 P1-7).
+pub fn compute_usage_popover_bounds(host_width: f32, max_height: f32) -> (f32, f32) {
+    let w = host_width.min(440.0).max(0.0);
+    let h = max_height.max(0.0);
+    (w, h)
+}
+
 /// Formats an ISO-8601 UTC timestamp like `2026-12-20T04:41:26Z` into compact readable text
 /// (`12-20 04:41 UTC`), falling back to raw text or `"未知"` when absent.
+/// Uses ASCII + `.get(...)` slicing exclusively so non-ASCII strings never panic (R-007 P1-4).
 pub fn format_reset_time_display(raw_iso: Option<&str>) -> String {
     let Some(raw) = raw_iso.map(str::trim).filter(|s| !s.is_empty()) else {
         return "未知".to_string();
     };
     if let Some((date_part, time_part)) = raw.split_once('T') {
-        let short_date = if date_part.len() >= 10 {
-            &date_part[5..10]
+        let short_date = if date_part.is_ascii() {
+            date_part.get(5..10).unwrap_or(date_part)
         } else {
             date_part
         };
         let clean_time = time_part.trim_end_matches('Z');
-        let short_time = if clean_time.len() >= 5 {
-            &clean_time[..5]
+        let short_time = if clean_time.is_ascii() {
+            clean_time.get(..5).unwrap_or(clean_time)
         } else {
             clean_time
         };
@@ -502,7 +515,7 @@ pub fn render_usage_metrics_popover(
     _window: &Window,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
-    let popover_w = host_width.clamp(300.0, 440.0);
+    let (popover_w, popover_max_h) = compute_usage_popover_bounds(host_width, max_height);
     let usage = state.usage.as_ref();
 
     // Context metrics
@@ -676,7 +689,7 @@ pub fn render_usage_metrics_popover(
         .mb(px(6.))
         .occlude()
         .w(px(popover_w))
-        .max_h(px(max_height.max(240.0)))
+        .max_h(px(popover_max_h))
         .overflow_y_scroll()
         .p(px(12.))
         .rounded(theme.r_shell)
@@ -963,5 +976,17 @@ mod tests {
             "12-20 04:41 UTC"
         );
         assert_eq!(format_reset_time_display(None), "未知");
+        // P1-4: Non-ASCII reset_time must never panic on UTF-8 boundaries.
+        assert_eq!(
+            format_reset_time_display(Some("2026年12月20日T上午04时")),
+            "2026年12月20日 上午04时"
+        );
+        // P1-7: Narrow / short viewport popover bounds must strictly honor viewport limits.
+        let (nw, nh) = compute_usage_popover_bounds(240.0, 160.0);
+        assert_eq!(nw, 240.0);
+        assert_eq!(nh, 160.0);
+        let (ww, wh) = compute_usage_popover_bounds(720.0, 320.0);
+        assert_eq!(ww, 440.0);
+        assert_eq!(wh, 320.0);
     }
 }

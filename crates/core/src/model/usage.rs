@@ -402,29 +402,32 @@ pub fn format_permille_percent(permille: u16) -> String {
     }
 }
 
-/// Formats latency in milliseconds (`420ms`, `1.4s`, `1m 12s`).
+/// Formats latency in milliseconds (`420ms`, `1.4s`, `1m 12s`) using widened `u128` rounding
+/// so extreme `u64::MAX` inputs never overflow.
 pub fn format_duration_ms(ms: u64) -> String {
     if ms < 1_000 {
         format!("{ms}ms")
     } else if ms < 60_000 {
-        let tenths = (ms + 50) / 100;
+        let tenths = (u128::from(ms) + 50) / 100;
         if tenths % 10 == 0 {
             format!("{}s", tenths / 10)
         } else {
             format!("{}.{}s", tenths / 10, tenths % 10)
         }
     } else {
-        let total_secs = (ms + 500) / 1_000;
+        let total_secs = (u128::from(ms) + 500) / 1_000;
         let mins = total_secs / 60;
         let rem = total_secs % 60;
         format!("{mins}m {rem:02}s")
     }
 }
 
-/// Formats speed from tenths of tok/s (`64.2 tok/s`, `128 tok/s`).
+/// Formats speed from tenths of tok/s (`64.2 tok/s`, `128 tok/s`) using widened `u64` rounding
+/// so `u32::MAX` inputs never overflow.
 pub fn format_speed_x10(speed_x10: u32) -> String {
     if speed_x10 >= 1000 {
-        format!("{} tok/s", (speed_x10 + 5) / 10)
+        let rounded = (u64::from(speed_x10) + 5) / 10;
+        format!("{rounded} tok/s")
     } else if speed_x10 % 10 == 0 {
         format!("{} tok/s", speed_x10 / 10)
     } else {
@@ -568,5 +571,8 @@ mod tests {
         assert_eq!(format_cost_micros(42_000, true), "≥$0.042");
         assert_eq!(format_cost_micros(1_250_000, false), "$1.25");
         assert_eq!(format_cost_micros(400, false), "$0.0004");
+        // Overflow boundary checks (P1-4)
+        assert!(format_duration_ms(u64::MAX).ends_with('s'));
+        assert!(format_speed_x10(u32::MAX).ends_with(" tok/s"));
     }
 }

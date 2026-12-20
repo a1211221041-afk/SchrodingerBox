@@ -2398,19 +2398,20 @@ impl WorkbenchDb {
     }
 
     /// Persists a thread's rich usage/performance/cache/cost snapshot in SQLite (`Schema v15`).
+    ///
+    /// Intentionally does NOT modify `updated_at_ms` so viewing or refreshing telemetry on an
+    /// older thread never alters sidebar recency ordering (R-007 P2).
     pub fn update_thread_usage_metrics(
         &mut self,
         thread_id: &str,
         usage: &crate::model::SessionUsageSnapshot,
-        now_ms: i64,
     ) -> Result<bool, StoreError> {
         let json = serde_json::to_string(usage)?;
         let rows = self.conn.execute(
             "UPDATE threads
-             SET usage_metrics_json = ?1,
-                 updated_at_ms = ?2
-             WHERE id = ?3",
-            params![json, now_ms, thread_id],
+             SET usage_metrics_json = ?1
+             WHERE id = ?2",
+            params![json, thread_id],
         )?;
         Ok(rows > 0)
     }

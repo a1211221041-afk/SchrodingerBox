@@ -58,8 +58,8 @@ use crate::harness::agy_rollback::{
     agy_conversations_dir, clone_and_truncate_agy_native_db, remove_derived_agy_db,
 };
 use crate::harness::agy_usage::{
-    AgyQuotaFetchError, AgyTurnObservation, DEFAULT_AGY_QUOTA_TIMEOUT, apply_cost_estimate,
-    collect_agy_session_usage, fetch_agy_quota,
+    AgyQuotaErrorKind, AgyQuotaFetchError, AgyTurnObservation, DEFAULT_AGY_QUOTA_TIMEOUT,
+    collect_agy_session_usage, fetch_agy_quota_cancellable,
 };
 use crate::harness::pricing::{ModelPriceCatalog, PricedUsageRequest};
 use crate::harness::codex::{
@@ -1207,6 +1207,25 @@ enum WorkerAsyncResult {
         result: Result<crate::model::AgyQuotaSnapshot, AgyQuotaFetchError>,
         force: bool,
     },
+    /// Completed background `agy` native usage/timing/cost collection (R-007 P1-3).
+    AgyUsageCollected {
+        thread_id: String,
+        generation: u64,
+        usage: crate::model::SessionUsageSnapshot,
+    },
+}
+
+struct PendingAgyUsageCollect {
+    generation: u64,
+    native_sid: Option<String>,
+    observation: AgyTurnObservation,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct CodexBilledTotals {
+    input_tokens: u64,
+    cached_input_tokens: u64,
+    output_tokens: u64,
 }
 
 enum RemoteToolReplyTarget {
@@ -1279,7 +1298,11 @@ struct CoreWorker {
     agy_quota_in_flight: bool,
     agy_quota_last_fetched_at: Option<Instant>,
     agy_quota_failure_count: u32,
-    price_catalog: ModelPriceCatalog,
+    price_catalog: Arc<ModelPriceCatalog>,
+    agy_usage_generations: HashMap<String, u64>,
+    agy_usage_in_flight: HashSet<String>,
+    agy_usage_queued: HashMap<String, PendingAgyUsageCollect>,
+    codex_last_billed_totals: HashMap<String, CodexBilledTotals>,
     agy_native_reader: Arc<dyn AgyNativeStateReader>,
     agy_idle_reclaim_timeout: Option<Duration>,
     agy_wake_poll_interval: Duration,

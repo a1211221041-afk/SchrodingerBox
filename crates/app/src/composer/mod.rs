@@ -6,7 +6,10 @@ pub mod mention;
 pub mod slash;
 pub mod usage_bar;
 
-pub use usage_bar::ComposerUsageMetricsState;
+pub use usage_bar::{COMPOSER_USAGE_BAR_HEIGHT, ComposerUsageMetricsState};
+
+/// Fixed vertical chrome height (DIP) of the composer toolbar + padding + session-bottom usage bar.
+pub const COMPOSER_FIXED_CHROME_HEIGHT: f32 = 64.0 + COMPOSER_USAGE_BAR_HEIGHT;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -385,7 +388,7 @@ impl ComposerGeometry {
 
 impl Default for ComposerGeometry {
     fn default() -> Self {
-        compute_composer_geometry(804.0, 24.0, 64.0, 0.0, false)
+        compute_composer_geometry(804.0, 24.0, COMPOSER_FIXED_CHROME_HEIGHT, 0.0, false)
     }
 }
 
@@ -1714,7 +1717,7 @@ pub fn render_composer_card(
                                     compute_composer_geometry(
                                         popover_viewport.viewport_height - 96.0,
                                         (theme.typo.ui_size * 1.5).max(24.0),
-                                        64.0,
+                                        COMPOSER_FIXED_CHROME_HEIGHT,
                                         actual_tray_h,
                                         is_empty_placement,
                                     )

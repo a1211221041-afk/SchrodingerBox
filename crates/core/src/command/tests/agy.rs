@@ -6681,6 +6681,7 @@ echo '{"event":"command_result","command":{"name":"usage","data":{"groups":[{"na
 
     let mut thread_id = String::new();
     let mut latest_usage = None;
+    let mut turn_completed = false;
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         match wait_event(&handle, &mut guard).event {
@@ -6688,16 +6689,30 @@ echo '{"event":"command_result","command":{"name":"usage","data":{"groups":[{"na
                 thread_id = thread.id;
             }
             CoreEvent::ThreadUsageUpdated { usage, .. } => {
+                let has_cost = usage.estimated_cost_micros.is_some();
                 latest_usage = Some(usage);
+                if turn_completed && has_cost {
+                    break;
+                }
             }
             CoreEvent::ThreadStateUpdated {
                 state: ThreadRunState::Completed,
                 ..
-            } => break,
+            } => {
+                turn_completed = true;
+                if latest_usage
+                    .as_ref()
+                    .and_then(|u| u.estimated_cost_micros)
+                    .is_some()
+                {
+                    break;
+                }
+            }
             _ => {}
         }
     }
-    let usage = latest_usage.expect("expected ThreadUsageUpdated");
+    assert!(turn_completed);
+    let usage = latest_usage.expect("expected async ThreadUsageUpdated");
     assert_eq!(usage.context_used_tokens, Some(100_000));
     assert_eq!(usage.context_window_tokens, Some(1_000_000));
     assert_eq!(usage.context_usage_permille, Some(100));
@@ -6744,6 +6759,277 @@ echo '{"event":"command_result","command":{"name":"usage","data":{"groups":[{"na
     assert_eq!(restored.latest_cache_hit_permille, Some(800));
     handle2.shutdown();
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[test]
+fn wo_007_r007_p0_quota_error_event_never_leaks_bearer_secret() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "wb-wo007-p0-secret-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mock_agy = tmp.join("secret-err-agy.sh");
+    std::fs::write(
+        &mock_agy,
+        "#!/bin/sh\necho 'Authorization: Bearer secret_tok_99999 failed 401' >&2\nexit 1\n",
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&mock_agy).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&mock_agy, perms).unwrap();
+
+    let handle = CoreRuntime::spawn_in_memory(
+        CoreRuntimeConfig::default()
+            .with_agy_launch(AgyLaunchConfig::for_binary(mock_agy))
+            .with_control_pipe(false),
+    );
+    let mut guard = EventSeqGuard::new();
+    let mut store = WorkbenchStore::empty_for_persistence();
+
+    handle
+        .try_send(UiCommand::RefreshAgyQuota { force: true })
+        .unwrap();
+    let mut final_error: Option<String> = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let CoreEvent::AgyQuotaUpdated {
+            quota,
+            refreshing,
+            error,
+        } = wait_event(&handle, &mut guard).event
+        {
+            store.apply_agy_quota_updated(quota, refreshing, error.clone());
+            if !refreshing {
+                final_error = error;
+                break;
+            }
+        }
+    }
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    let err_msg = final_error.expect("expected safe error message");
+    assert!(!err_msg.contains("Bearer"), "event leaked Bearer: {err_msg}");
+    assert!(
+        !err_msg.contains("secret_tok"),
+        "event leaked secret_tok: {err_msg}"
+    );
+    let ui_err = store.agy_quota_error.as_deref().unwrap_or_default();
+    assert!(!ui_err.contains("Bearer"));
+    assert!(!ui_err.contains("secret_tok"));
+}
+
+#[test]
+fn wo_007_r007_p1_6_codex_model_switch_bills_incrementally() {
+    use crate::harness::codex::CodexEvent;
+
+    let mut db = WorkbenchDb::open_in_memory().unwrap();
+    let now = 1_700_000_000_000i64;
+    let proj = db.open_or_create_project("/tmp/wo007-codex", now).unwrap();
+    let thread = db
+        .create_thread(
+            &proj.id,
+            "codex incremental",
+            HarnessKind::Codex,
+            Some("gpt-5.3-codex"),
+            None,
+            Some("native-codex-inc"),
+            now,
+        )
+        .unwrap();
+
+    let (async_tx, async_rx) = flume::bounded(8);
+    let (ctrl_tx, _ctrl_rx) = flume::bounded(8);
+    let mut worker = CoreWorker {
+        db,
+        seq_gen: SeqGenerator::new(),
+        subscriptions: EventSubscriptionRegistry::new(),
+        shared: Arc::new(SharedChannelState::default()),
+        async_result_tx: async_tx,
+        async_result_rx: async_rx,
+        pending_turn_launches: PendingTurnLaunchGuard::new(),
+        codex_dispatch_workers: Vec::new(),
+        codex_factory: None,
+        codex_client: None,
+        codex_catalog: Vec::new(),
+        pi_factory: None,
+        agy_factory: None,
+        agy_native_home: None,
+        agy_quota_mode: CoreAgyMode::Disabled,
+        agy_quota: None,
+        agy_quota_in_flight: false,
+        agy_quota_last_fetched_at: None,
+        agy_quota_failure_count: 0,
+        price_catalog: Arc::new(ModelPriceCatalog::builtin()),
+        agy_usage_generations: HashMap::new(),
+        agy_usage_in_flight: HashSet::new(),
+        agy_usage_queued: HashMap::new(),
+        codex_last_billed_totals: HashMap::new(),
+        agy_native_reader: Arc::new(FsAgyNativeStateReader::new(None)),
+        agy_idle_reclaim_timeout: None,
+        agy_wake_poll_interval: crate::harness::agy_background::DEFAULT_AGY_WAKE_POLL_INTERVAL,
+        agy_wake_expect_timeout: crate::harness::agy_background::DEFAULT_AGY_WAKE_EXPECT_TIMEOUT,
+        agy_clients: HashMap::new(),
+        agy_session_ids: HashMap::new(),
+        agy_config_options: HashMap::new(),
+        agy_available_models: HashMap::new(),
+        agy_prompt_image_support: HashMap::new(),
+        agy_current_modes: HashMap::new(),
+        agy_pending_mode_restore: HashMap::new(),
+        active_agy_turns: HashMap::new(),
+        agy_aborted_prompt_ids: HashMap::new(),
+        pending_agy_interactions: HashMap::new(),
+        agy_lifecycles: HashMap::new(),
+        agy_last_activity_at: HashMap::new(),
+        agy_auto_reclaim_blocked_kinds: HashMap::new(),
+        agy_reclaim_done_rxs: HashMap::new(),
+        agy_reclaim_workers: HashMap::new(),
+        last_agy_resume_latency_ms: None,
+        last_agy_resumed_session_id: None,
+        agy_background_trackers: HashMap::new(),
+        agy_wake_observers: HashMap::new(),
+        agy_last_emitted_bg_status: HashMap::new(),
+        pi_idle_reclaim_timeout: None,
+        pi_clients: HashMap::new(),
+        pi_catalog: Vec::new(),
+        pi_thinking_levels: Vec::new(),
+        active_pi_turns: HashMap::new(),
+        next_pi_turn_token: 0,
+        pi_aborted_turn_tokens: HashMap::new(),
+        pi_compacting_threads: HashSet::new(),
+        pi_lifecycles: HashMap::new(),
+        pi_last_activity_at: HashMap::new(),
+        pi_auto_reclaim_blocked_kinds: HashMap::new(),
+        pi_reclaim_done_rxs: HashMap::new(),
+        pi_reclaim_workers: HashMap::new(),
+        last_pi_resume_latency_ms: None,
+        last_pi_resumed_session_id: None,
+        pending_pi_interactions: HashMap::new(),
+        codex_lifecycle: ProcessLifecycleQueue::new(),
+        codex_hosted_threads: HashSet::new(),
+        compacting_threads: HashSet::new(),
+        interrupting_turns: HashMap::new(),
+        active_background_tasks: HashMap::new(),
+        reclaim_done_rx: None,
+        reclaim_worker: None,
+        last_resume_latency_ms: None,
+        last_resumed_session_id: None,
+        native_to_local_thread: HashMap::from([(
+            "native-codex-inc".to_string(),
+            thread.id.clone(),
+        )]),
+        attached_native_threads: HashSet::new(),
+        active_turns: HashMap::new(),
+        cancelled_codex_turns: HashMap::new(),
+        codex_cancelled_unconfirmed_launches: HashMap::new(),
+        pending_server_requests: HashMap::new(),
+        pending_disconnect_checks: HashMap::new(),
+        pending_disconnect_retries: HashMap::new(),
+        last_completed_turn_ids: HashMap::new(),
+        memory_sampler: ProcessTreeSampler::new(),
+        last_memory_sample_at: Instant::now(),
+        notice_seq: 0,
+        control_pipe_name: None,
+        session_credentials: SessionCredentialRegistry::new(),
+        active_delegations_by_child: HashMap::new(),
+        in_flight_watch_wakes: HashMap::new(),
+        host_identity: HostIdentity::generate_ephemeral().unwrap(),
+        pairing_nonces: PairingNonceRegistry::new(),
+        peer_trust_store: LivePeerTrustStore::new(),
+        peer_shared: Arc::new(PeerRuntimeShared::new()),
+        peer_net: Arc::new(PeerNetworkRuntime::new()),
+        peer_control_client: ControlClient::new(ctrl_tx),
+        remote_views: RemoteHostViewManager::new(),
+        active_remote_stream: None,
+        remote_stream_gen: 0,
+        remote_watch_subscribers: HashMap::new(),
+        peer_relay_url: None,
+        peer_relay_tls: RelayTlsConfig::SystemRoots,
+        peer_disable_direct_for_test: false,
+    };
+
+    // Turn 1 on gpt-5.3-codex ($1.75/M input, $0.175/M cache_read, $14/M output):
+    // 100k input (0 cached) + 10k output -> $0.175 + $0.140 = $0.315 (315_000 micros)
+    worker.handle_codex_event(CodexEvent::TokenUsageUpdated {
+        thread_id: "native-codex-inc".into(),
+        turn_id: "t1".into(),
+        context_used_tokens: Some(110_000),
+        total_tokens: Some(110_000),
+        context_window_tokens: Some(200_000),
+        total_input_tokens: Some(100_000),
+        total_cached_input_tokens: Some(0),
+        total_output_tokens: Some(10_000),
+        total_reasoning_output_tokens: Some(0),
+        last_input_tokens: Some(100_000),
+        last_cached_input_tokens: Some(0),
+        last_output_tokens: Some(10_000),
+    });
+    let after_t1 = worker
+        .db
+        .load_thread_usage_metrics(&thread.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_t1.estimated_cost_micros, Some(315_000));
+
+    // Switch thread model to gpt-5.4 ($2.5/M input, $0.25/M cache_read, $15/M output)
+    worker
+        .db
+        .update_thread_config(&thread.id, Some("gpt-5.4"), None, now + 1000)
+        .unwrap();
+
+    // Turn 2 delta: +100k input (0 cached) + +10k output -> $0.250 + $0.150 = $0.400 (400_000 micros)
+    // Cumulative total MUST be $0.315 + $0.400 = $0.715 (715_000 micros), NOT 200k/20k @ gpt-5.4 ($0.800)!
+    worker.handle_codex_event(CodexEvent::TokenUsageUpdated {
+        thread_id: "native-codex-inc".into(),
+        turn_id: "t2".into(),
+        context_used_tokens: Some(220_000),
+        total_tokens: Some(220_000),
+        context_window_tokens: Some(200_000),
+        total_input_tokens: Some(200_000),
+        total_cached_input_tokens: Some(0),
+        total_output_tokens: Some(20_000),
+        total_reasoning_output_tokens: Some(0),
+        last_input_tokens: Some(100_000),
+        last_cached_input_tokens: Some(0),
+        last_output_tokens: Some(10_000),
+    });
+    let after_t2 = worker
+        .db
+        .load_thread_usage_metrics(&thread.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_t2.estimated_cost_micros, Some(715_000));
+}
+
+#[test]
+fn wo_007_r007_p2_update_thread_usage_metrics_preserves_updated_at_ms() {
+    let mut db = WorkbenchDb::open_in_memory().unwrap();
+    let proj = db.open_or_create_project("/tmp/wo007-p2", 1_000).unwrap();
+    let older = db
+        .create_thread(&proj.id, "older", HarnessKind::Agy, None, None, None, 1_000)
+        .unwrap();
+    let newer = db
+        .create_thread(&proj.id, "newer", HarnessKind::Agy, None, None, None, 5_000)
+        .unwrap();
+
+    let usage = crate::model::SessionUsageSnapshot {
+        input_tokens: Some(1_000),
+        output_tokens: Some(100),
+        ..Default::default()
+    };
+    assert!(db.update_thread_usage_metrics(&older.id, &usage).unwrap());
+
+    // Sidebar ordering MUST still list `newer` before `older`!
+    let listed = db.search_threads("", false, 0, 10, 10_000).unwrap();
+    assert_eq!(listed.threads.len(), 2);
+    assert_eq!(listed.threads[0].id, newer.id);
+    assert_eq!(listed.threads[1].id, older.id);
 }
 
 #[test]

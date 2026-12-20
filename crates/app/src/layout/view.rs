@@ -3231,7 +3231,7 @@ impl Render for WorkbenchShell {
         let shared_composer_geom = crate::composer::compute_composer_geometry(
             vh - 96.0,
             (theme.typo.ui_size * 1.5).max(24.0),
-            64.0,
+            crate::composer::COMPOSER_FIXED_CHROME_HEIGHT,
             actual_tray_h,
             is_empty_state,
         );

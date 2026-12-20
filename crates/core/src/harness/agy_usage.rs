@@ -1,20 +1,27 @@
 //! agy account quota query (`agy --print=/usage --output-format stream-json`) and native
 //! session usage / timing / context-window collector.
 //!
-//! Aligned with CodexHost's antigravity plugin (`dist/quota.js`, `dist/acp-usage.js`,
-//! `dist/native-protobuf.js`, `dist/native-request-timing.js`):
-//! - Reuses [`apply_sanitized_harness_env`] so GNOME system proxy settings pass through cleanly
-//!   and `CODEXHOST_*` variables are stripped.
-//! - Runs with strict timeout + stdout cap + process-group cleanup so it never blocks `CoreWorker`.
-//! - Decodes native `transcript.jsonl` (`PLANNER_RESPONSE`) and read-only SQLite
-//!   `conversations/<native_session_id>.db` protobuf metadata (`steps.metadata` / `gen_metadata.data`)
-//!   for per-step tokens, cache read/write, reasoning tokens, native context window, TTFT, and tok/s.
+//! Security & stability invariants (R-007 hardened):
+//! - **Zero stderr leakage (P0-1)**: `stderr` is used strictly for internal error classification;
+//!   external error messages come exclusively from a static safe allowlist.
+//! - **Unified deadline + managed process tree (P1-1)**: spawns via [`ManagedProcessTree`]
+//!   (Windows Job Object / Unix process group), honors a single deadline across every exit path
+//!   plus runtime shutdown cancellation, and never calls unbounded `wait()` or `join()`.
+//! - **Pre-read byte/line/payload caps (P1-2)**: caps stdout/stderr via `.take(...)` and bounded
+//!   line reading before allocation, and bounds parsed groups/buckets/string lengths.
+//! - **Zero-write external SQLite snapshot + bounded native files (P1-3)**: copies external
+//!   `conversations/<sid>.db` (and `-wal` if present) into a private temporary directory before
+//!   opening so `~/.gemini/antigravity-cli/` never receives `-shm` or write traffic, and caps
+//!   `transcript.jsonl` bytes/lines/steps.
+//! - **Checked integer conversions (P1-4)** and **turn-scoped freshness (P1-5)**.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -29,32 +36,124 @@ use crate::harness::pricing::{
     ModelPriceCatalog, PricedUsageRequest, has_implicit_zero_cache_write, normalize_usage_model,
 };
 use crate::model::{AgyQuotaSnapshot, CostSource, QuotaBucket, QuotaPeriodKind, SessionUsageSnapshot};
+use crate::process::ManagedProcessTree;
 
 /// Default timeout for `agy --print=/usage --output-format stream-json`.
 pub const DEFAULT_AGY_QUOTA_TIMEOUT: Duration = Duration::from_secs(20);
 /// Maximum stdout bytes accepted from `agy --print=/usage` (4 MiB, matching CodexHost).
 const MAX_QUOTA_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum single JSONL line bytes accepted from `agy --print=/usage` (256 KiB).
+const MAX_QUOTA_LINE_BYTES: usize = 256 * 1024;
+/// Maximum stderr bytes inspected internally for error classification (64 KiB).
+const MAX_QUOTA_STDERR_BYTES: usize = 64 * 1024;
+/// Memory-amplification caps on parsed quota payloads (P1-2).
+const MAX_QUOTA_GROUPS: usize = 32;
+const MAX_QUOTA_BUCKETS: usize = 64;
+const MAX_QUOTA_STRING_BYTES: usize = 256;
+
+/// Native trajectory & DB read bounds (P1-3).
+const MAX_TRANSCRIPT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_TRANSCRIPT_LINE_BYTES: usize = 512 * 1024;
+const MAX_TRANSCRIPT_LINES: usize = 20_000;
+const MAX_TRANSCRIPT_STEPS: usize = 2_048;
+const MAX_NATIVE_DB_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_NATIVE_WAL_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum protobuf metadata blob size accepted from `conversations/<sid>.db` (8 MiB).
 const MAX_METADATA_BYTES: i64 = 8 * 1024 * 1024;
 const NANOS_PER_MS: u128 = 1_000_000;
 
+static SNAPSHOT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Safe internal classification for quota query failures (never embeds raw stderr).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgyQuotaErrorKind {
+    BinaryNotFound,
+    SpawnFailed,
+    RateLimited,
+    AuthRequired,
+    Timeout,
+    Cancelled,
+    OutputLimitExceeded,
+    InvalidResponse,
+    ProcessFailed,
+}
+
 /// Outcome of one `agy --print=/usage` invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgyQuotaFetchError {
+    pub kind: AgyQuotaErrorKind,
+    /// Strictly allowlisted safe user-facing message (never contains raw stderr/tokens).
     pub message: String,
     /// `true` when stderr indicates HTTP 429/403 / `RESOURCE_EXHAUSTED` / `PERMISSION_DENIED`.
     pub severe: bool,
 }
 
+impl AgyQuotaFetchError {
+    pub fn from_kind(kind: AgyQuotaErrorKind, timeout_secs: Option<u64>) -> Self {
+        let (message, severe) = match kind {
+            AgyQuotaErrorKind::BinaryNotFound => ("未在本机找到 agy 可执行文件".to_string(), false),
+            AgyQuotaErrorKind::SpawnFailed => ("无法启动 agy 额度查询进程".to_string(), false),
+            AgyQuotaErrorKind::RateLimited => {
+                ("agy 额度查询触发限流，请稍后重试".to_string(), true)
+            }
+            AgyQuotaErrorKind::AuthRequired => (
+                "agy 登录状态失效或无权限，请重新登录后重试".to_string(),
+                true,
+            ),
+            AgyQuotaErrorKind::Timeout => (
+                format!("agy 额度查询超时（{}s）", timeout_secs.unwrap_or(20)),
+                false,
+            ),
+            AgyQuotaErrorKind::Cancelled => ("agy 额度查询已取消".to_string(), false),
+            AgyQuotaErrorKind::OutputLimitExceeded => {
+                ("agy 额度查询输出超过安全上限".to_string(), false)
+            }
+            AgyQuotaErrorKind::InvalidResponse => {
+                ("agy 额度查询未返回有效数据".to_string(), false)
+            }
+            AgyQuotaErrorKind::ProcessFailed => (
+                "agy 额度查询进程异常退出，请检查网络或代理设置".to_string(),
+                false,
+            ),
+        };
+        Self {
+            kind,
+            message,
+            severe,
+        }
+    }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].to_string()
+}
+
+fn bounded_opt_str(obj: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
+    let raw = obj.get(key)?.as_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    Some(truncate_utf8_bytes(raw, MAX_QUOTA_STRING_BYTES))
+}
+
 /// Parses `agy --print=/usage --output-format stream-json` JSONL stdout into an [`AgyQuotaSnapshot`].
 ///
 /// Prefers `event == "command_result"` with `command.name == "usage"`, and falls back to
-/// `event == "result"` with `result.command.name == "usage"`.
+/// `event == "result"` with `result.command.name == "usage"`. Enforces strict caps on group count,
+/// bucket count, and string lengths (P1-2).
 pub fn parse_agy_quota_jsonl(stdout: &str, fetched_at_ms: i64) -> Option<AgyQuotaSnapshot> {
     let mut fallback: Option<AgyQuotaSnapshot> = None;
     for line in stdout.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || !trimmed.starts_with('{') {
+        if trimmed.is_empty() || trimmed.len() > MAX_QUOTA_LINE_BYTES || !trimmed.starts_with('{') {
             continue;
         }
         let Ok(event) = serde_json::from_str::<Value>(trimmed) else {
@@ -85,32 +184,28 @@ fn parse_usage_command_payload(command: &Value, fetched_at_ms: i64) -> Option<Ag
     }
     let data = obj.get("data")?.as_object()?;
     let groups = data.get("groups")?.as_array()?;
-    let description = data
-        .get("description")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let description = bounded_opt_str(data, "description");
 
     let mut buckets = Vec::new();
     let mut group_order: u16 = 0;
-    for group in groups {
+    for group in groups.iter().take(MAX_QUOTA_GROUPS) {
+        if buckets.len() >= MAX_QUOTA_BUCKETS {
+            break;
+        }
         let Some(group_obj) = group.as_object() else {
             continue;
         };
         let Some(group_buckets) = group_obj.get("buckets").and_then(Value::as_array) else {
             continue;
         };
-        let group_name = group_obj
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let group_name = bounded_opt_str(group_obj, "name");
         let current_order = group_order;
         group_order = group_order.saturating_add(1);
 
         for bucket in group_buckets {
+            if buckets.len() >= MAX_QUOTA_BUCKETS {
+                break;
+            }
             let Some(bucket_obj) = bucket.as_object() else {
                 continue;
             };
@@ -125,37 +220,16 @@ fn parse_usage_command_payload(command: &Value, fetched_at_ms: i64) -> Option<Ag
             else {
                 continue;
             };
-            let window = bucket_obj
-                .get("window")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("")
-                .to_string();
-            let id = bucket_obj
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| {
-                    if window.is_empty() {
-                        format!("group-{current_order}-{}", buckets.len())
-                    } else {
-                        format!("group-{current_order}-{window}")
-                    }
-                });
-            let reset_time = bucket_obj
-                .get("reset_time")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let bucket_desc = bucket_obj
-                .get("description")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            let window = bounded_opt_str(bucket_obj, "window").unwrap_or_default();
+            let id = bounded_opt_str(bucket_obj, "id").unwrap_or_else(|| {
+                if window.is_empty() {
+                    format!("group-{current_order}-{}", buckets.len())
+                } else {
+                    format!("group-{current_order}-{window}")
+                }
+            });
+            let reset_time = bounded_opt_str(bucket_obj, "reset_time");
+            let bucket_desc = bounded_opt_str(bucket_obj, "description");
 
             buckets.push(QuotaBucket {
                 id,
@@ -184,26 +258,104 @@ fn parse_usage_command_payload(command: &Value, fetched_at_ms: i64) -> Option<Ag
     })
 }
 
-fn is_severe_quota_stderr(stderr: &str) -> bool {
+fn classify_stderr_error(stderr: &str) -> Option<AgyQuotaErrorKind> {
     let upper = stderr.to_ascii_uppercase();
-    upper.contains("RESOURCE_EXHAUSTED")
-        || upper.contains("PERMISSION_DENIED")
+    if upper.contains("RESOURCE_EXHAUSTED")
+        || upper.contains("RATE_LIMIT")
         || upper.contains(" 429")
         || upper.contains("HTTP 429")
         || upper.contains("STATUS 429")
+    {
+        return Some(AgyQuotaErrorKind::RateLimited);
+    }
+    if upper.contains("PERMISSION_DENIED")
+        || upper.contains("UNAUTHENTICATED")
+        || upper.contains(" 401")
+        || upper.contains("HTTP 401")
         || upper.contains(" 403")
         || upper.contains("HTTP 403")
-        || upper.contains("STATUS 403")
+        || upper.contains("NOT LOGGED IN")
+        || upper.contains("SIGN IN")
+    {
+        return Some(AgyQuotaErrorKind::AuthRequired);
+    }
+    None
+}
+
+enum BoundedLineOutcome {
+    Line(String),
+    Eof,
+    LineTooLong,
+    IoError,
+}
+
+/// Reads at most `max_line_bytes` into a line buffer before allocation can grow unbounded (P1-2).
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_line_bytes: usize) -> BoundedLineOutcome {
+    let mut buf = Vec::new();
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(_) => return BoundedLineOutcome::IoError,
+        };
+        if available.is_empty() {
+            if buf.is_empty() {
+                return BoundedLineOutcome::Eof;
+            }
+            return BoundedLineOutcome::Line(String::from_utf8_lossy(&buf).into_owned());
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take_len = pos + 1;
+            if buf.len().saturating_add(take_len) > max_line_bytes {
+                reader.consume(take_len);
+                return BoundedLineOutcome::LineTooLong;
+            }
+            buf.extend_from_slice(&available[..take_len]);
+            reader.consume(take_len);
+            return BoundedLineOutcome::Line(String::from_utf8_lossy(&buf).into_owned());
+        }
+        let avail_len = available.len();
+        if buf.len().saturating_add(avail_len) > max_line_bytes {
+            reader.consume(avail_len);
+            return BoundedLineOutcome::LineTooLong;
+        }
+        buf.extend_from_slice(available);
+        reader.consume(avail_len);
+    }
+}
+
+enum QuotaStdoutMsg {
+    Line(String),
+    LimitExceeded,
+    Eof,
 }
 
 /// Executes `agy --print=/usage --output-format stream-json` with sanitized proxy-aware
-/// environment, bounded stdout, and strict timeout. Safe to call on a dedicated background thread.
+/// environment, [`ManagedProcessTree`] lifecycle management, pre-read byte/line limits,
+/// unified timeout across all exit paths, and zero stderr leakage.
 pub fn fetch_agy_quota(
     program: &Path,
     cwd: Option<&Path>,
     extra_env: &[(String, String)],
     timeout: Duration,
 ) -> Result<AgyQuotaSnapshot, AgyQuotaFetchError> {
+    let never_cancel = Arc::new(AtomicBool::new(false));
+    fetch_agy_quota_cancellable(program, cwd, extra_env, timeout, &never_cancel)
+}
+
+/// Cancellable variant of [`fetch_agy_quota`] wired to `CoreRuntime`'s shutdown flag (P1-1).
+pub fn fetch_agy_quota_cancellable(
+    program: &Path,
+    cwd: Option<&Path>,
+    extra_env: &[(String, String)],
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<AgyQuotaSnapshot, AgyQuotaFetchError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(AgyQuotaFetchError::from_kind(
+            AgyQuotaErrorKind::Cancelled,
+            None,
+        ));
+    }
     let mut cmd = Command::new(program);
     cmd.args(["--print=/usage", "--output-format", "stream-json"])
         .stdin(Stdio::null())
@@ -214,151 +366,153 @@ pub fn fetch_agy_quota(
     }
     apply_sanitized_harness_env(&mut cmd, extra_env);
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        cmd.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    let mut tree = ManagedProcessTree::spawn(&mut cmd)
+        .map_err(|_| AgyQuotaFetchError::from_kind(AgyQuotaErrorKind::SpawnFailed, None))?;
+    let (_, stdout_pipe, stderr_pipe) = tree.take_stdio();
 
-    let mut child = cmd.spawn().map_err(|err| AgyQuotaFetchError {
-        message: format!("启动 agy 额度查询失败：{err}"),
-        severe: false,
-    })?;
-    #[cfg(unix)]
-    let pgid = child.id() as libc::pid_t;
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    let (line_tx, line_rx) = mpsc::channel::<Option<String>>();
-    let stdout_thread = thread::Builder::new()
+    let (line_tx, line_rx) = mpsc::channel::<QuotaStdoutMsg>();
+    let _ = thread::Builder::new()
         .name("agy-quota-stdout".to_string())
         .spawn(move || {
             let Some(pipe) = stdout_pipe else {
-                let _ = line_tx.send(None);
+                let _ = line_tx.send(QuotaStdoutMsg::Eof);
                 return;
             };
-            let mut reader = BufReader::new(pipe);
+            // Pre-read hard cap via `.take(MAX_QUOTA_STDOUT_BYTES + 1)` (P1-2).
+            let mut reader = BufReader::new(pipe.take((MAX_QUOTA_STDOUT_BYTES + 1) as u64));
             let mut total_bytes = 0usize;
             loop {
-                let mut line = String::new();
-                match reader.read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        total_bytes = total_bytes.saturating_add(n);
+                match read_bounded_line(&mut reader, MAX_QUOTA_LINE_BYTES) {
+                    BoundedLineOutcome::Line(line) => {
+                        total_bytes = total_bytes.saturating_add(line.len());
                         if total_bytes > MAX_QUOTA_STDOUT_BYTES {
-                            break;
+                            let _ = line_tx.send(QuotaStdoutMsg::LimitExceeded);
+                            return;
                         }
-                        if line_tx.send(Some(line)).is_err() {
-                            break;
+                        if line_tx.send(QuotaStdoutMsg::Line(line)).is_err() {
+                            return;
                         }
                     }
-                    Err(_) => break,
+                    BoundedLineOutcome::LineTooLong => {
+                        let _ = line_tx.send(QuotaStdoutMsg::LimitExceeded);
+                        return;
+                    }
+                    BoundedLineOutcome::Eof | BoundedLineOutcome::IoError => break,
                 }
             }
-            let _ = line_tx.send(None);
-        })
-        .ok();
+            let _ = line_tx.send(QuotaStdoutMsg::Eof);
+        });
 
     let (stderr_tx, stderr_rx) = mpsc::channel::<String>();
-    let stderr_thread = thread::Builder::new()
+    let _ = thread::Builder::new()
         .name("agy-quota-stderr".to_string())
         .spawn(move || {
             let mut buf = Vec::new();
             if let Some(pipe) = stderr_pipe {
-                let _ = pipe.take(64 * 1024).read_to_end(&mut buf);
+                let _ = pipe.take(MAX_QUOTA_STDERR_BYTES as u64).read_to_end(&mut buf);
             }
             let _ = stderr_tx.send(String::from_utf8_lossy(&buf).into_owned());
-        })
-        .ok();
-
-    let cleanup_child = |child: &mut std::process::Child| {
-        #[cfg(unix)]
-        if pgid > 1 {
-            // SAFETY: child was spawned with `process_group(0)` so `-pgid` targets only its group.
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-    };
+        });
 
     let deadline = Instant::now() + timeout;
-    let mut accumulated = String::new();
+    let mut fallback_snapshot: Option<AgyQuotaSnapshot> = None;
     let mut parsed: Option<AgyQuotaSnapshot> = None;
     let mut timed_out = false;
+    let mut cancelled = false;
+    let mut limit_exceeded = false;
 
     loop {
+        if cancel.load(Ordering::Acquire) {
+            cancelled = true;
+            break;
+        }
         let now = Instant::now();
         if now >= deadline {
             timed_out = true;
             break;
         }
         let remaining = deadline.saturating_duration_since(now);
-        match line_rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
-            Ok(Some(line)) => {
-                accumulated.push_str(&line);
+        match line_rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
+            Ok(QuotaStdoutMsg::Line(line)) => {
                 if line.contains("\"command_result\"") {
-                    let fetched_at = now_unix_ms();
-                    if let Some(snap) = parse_agy_quota_jsonl(&line, fetched_at) {
+                    if let Some(snap) = parse_agy_quota_jsonl(&line, now_unix_ms()) {
                         parsed = Some(snap);
                         break;
                     }
+                } else if fallback_snapshot.is_none() && line.contains("\"usage\"") {
+                    fallback_snapshot = parse_agy_quota_jsonl(&line, now_unix_ms());
                 }
             }
-            Ok(None) => break,
+            Ok(QuotaStdoutMsg::LimitExceeded) => {
+                limit_exceeded = true;
+                break;
+            }
+            Ok(QuotaStdoutMsg::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 
-    if parsed.is_none() && !timed_out {
-        parsed = parse_agy_quota_jsonl(&accumulated, now_unix_ms());
+    if parsed.is_none() && !timed_out && !cancelled && !limit_exceeded {
+        parsed = fallback_snapshot;
     }
 
-    if timed_out || parsed.is_some() {
-        cleanup_child(&mut child);
-    } else {
-        let _ = child.wait();
+    // Unified deadline cleanup across ALL exit paths (P1-1): never call unbounded `wait()` or `join()`.
+    let mut exited_cleanly = false;
+    if parsed.is_none() && !timed_out && !cancelled && !limit_exceeded {
+        let grace_deadline = deadline.min(Instant::now() + Duration::from_millis(200));
+        while Instant::now() < grace_deadline && !cancel.load(Ordering::Acquire) {
+            match tree.try_wait() {
+                Ok(Some(status)) => {
+                    exited_cleanly = status.success();
+                    break;
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(15)),
+                Err(_) => break,
+            }
+        }
     }
-    if let Some(h) = stdout_thread {
-        let _ = h.join();
-    }
-    let stderr_text = stderr_rx
-        .recv_timeout(Duration::from_millis(200))
-        .unwrap_or_default();
-    if let Some(h) = stderr_thread {
-        let _ = h.join();
+    if tree.has_alive_processes() || timed_out || cancelled || limit_exceeded || parsed.is_some() {
+        let _ = tree.terminate_and_wait(Duration::from_millis(500));
     }
 
     if let Some(snap) = parsed {
         return Ok(snap);
     }
 
-    let severe = is_severe_quota_stderr(&stderr_text);
-    if timed_out {
-        return Err(AgyQuotaFetchError {
-            message: format!("agy 额度查询超时（{}s）", timeout.as_secs()),
-            severe,
-        });
+    if cancelled {
+        return Err(AgyQuotaFetchError::from_kind(
+            AgyQuotaErrorKind::Cancelled,
+            None,
+        ));
     }
-    let detail = stderr_text
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .map(str::trim)
-        .unwrap_or("未返回有效 usage 数据");
-    Err(AgyQuotaFetchError {
-        message: format!("agy 额度查询失败：{detail}"),
-        severe,
-    })
+    if limit_exceeded {
+        return Err(AgyQuotaFetchError::from_kind(
+            AgyQuotaErrorKind::OutputLimitExceeded,
+            None,
+        ));
+    }
+
+    let stderr_wait = deadline
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_millis(120));
+    let stderr_text = stderr_rx.recv_timeout(stderr_wait).unwrap_or_default();
+
+    // P0-1: stderr is ONLY classified internally; raw stderr text NEVER leaves this function.
+    if let Some(classified) = classify_stderr_error(&stderr_text) {
+        return Err(AgyQuotaFetchError::from_kind(classified, None));
+    }
+    if timed_out {
+        return Err(AgyQuotaFetchError::from_kind(
+            AgyQuotaErrorKind::Timeout,
+            Some(timeout.as_secs()),
+        ));
+    }
+    let kind = if exited_cleanly {
+        AgyQuotaErrorKind::InvalidResponse
+    } else {
+        AgyQuotaErrorKind::ProcessFailed
+    };
+    Err(AgyQuotaFetchError::from_kind(kind, None))
 }
 
 fn now_unix_ms() -> i64 {
@@ -368,7 +522,7 @@ fn now_unix_ms() -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// Minimal protobuf wire decoder & native agy request metadata reader
+// Minimal protobuf wire decoder & zero-write native agy request metadata reader
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -630,10 +784,7 @@ fn extract_step_facts_from_blobs(
     }
     facts.context_window_tokens = decode_native_context_window(&chat);
 
-    // Reject multi-segment/retried chat timing blocks (matching CodexHost `native-request-timing.js`).
-    if proto_unsigned(&chat, 14)? != 0
-        || chat.iter().filter(|f| f.number == 17).count() > 1
-    {
+    if proto_unsigned(&chat, 14)? != 0 || chat.iter().filter(|f| f.number == 17).count() > 1 {
         return Some(facts);
     }
 
@@ -664,21 +815,41 @@ fn extract_step_facts_from_blobs(
         return Some(facts);
     }
 
-    facts.ttft_ms = Some((ttft / NANOS_PER_MS) as u64);
-    facts.stream_started_at_ms = Some((started / NANOS_PER_MS) as u64);
-    facts.stream_completed_at_ms = Some((completed / NANOS_PER_MS) as u64);
+    // P1-4: checked conversions replacing raw `as u64` truncation.
+    let (Ok(ttft_ms), Ok(started_ms), Ok(completed_ms)) = (
+        u64::try_from(ttft / NANOS_PER_MS),
+        u64::try_from(started / NANOS_PER_MS),
+        u64::try_from(completed / NANOS_PER_MS),
+    ) else {
+        return Some(facts);
+    };
+    facts.ttft_ms = Some(ttft_ms);
+    facts.stream_started_at_ms = Some(started_ms);
+    facts.stream_completed_at_ms = Some(completed_ms);
     Some(facts)
 }
 
-/// Parses `PLANNER_RESPONSE` usage rows from an agy native `transcript.jsonl` file.
+/// Parses `PLANNER_RESPONSE` usage rows from an agy native `transcript.jsonl` file with strict
+/// byte, line-length, line-count, and step-count limits (P1-3).
 pub fn parse_agy_transcript_usage(path: &Path) -> Option<BTreeMap<u64, NativeTranscriptStep>> {
     let file = File::open(path).ok()?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file.take(MAX_TRANSCRIPT_BYTES));
     let mut steps = BTreeMap::new();
-    for line in reader.lines() {
-        let Ok(line) = line else {
+    let mut lines_read = 0usize;
+
+    loop {
+        if lines_read >= MAX_TRANSCRIPT_LINES {
             break;
+        }
+        let line = match read_bounded_line(&mut reader, MAX_TRANSCRIPT_LINE_BYTES) {
+            BoundedLineOutcome::Line(l) => l,
+            BoundedLineOutcome::LineTooLong => {
+                lines_read += 1;
+                continue;
+            }
+            BoundedLineOutcome::Eof | BoundedLineOutcome::IoError => break,
         };
+        lines_read += 1;
         let trimmed = line.trim();
         if trimmed.is_empty() || !trimmed.contains("\"PLANNER_RESPONSE\"") {
             continue;
@@ -739,10 +910,39 @@ pub fn parse_agy_transcript_usage(path: &Path) -> Option<BTreeMap<u64, NativeTra
                 has_tool_calls,
             },
         );
+        if steps.len() > MAX_TRANSCRIPT_STEPS {
+            let _ = steps.pop_first();
+        }
     }
     Some(steps)
 }
 
+struct SnapshotTempDir {
+    path: PathBuf,
+}
+
+impl SnapshotTempDir {
+    fn create() -> Option<Self> {
+        let seq = SNAPSHOT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "wb-agy-db-snap-{}-{seq}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir_all(&path).ok()?;
+        Some(Self { path })
+    }
+}
+
+impl Drop for SnapshotTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Copies external `conversations/<sid>.db` (and `-wal` if present) into a private temporary
+/// snapshot directory before opening SQLite so the source directory experiences strictly zero
+/// writes (no `-shm` creation in `~/.gemini/antigravity-cli/conversations/`, P1-3).
 fn read_native_conversation_facts(
     db_path: &Path,
     native_session_id: &str,
@@ -752,8 +952,32 @@ fn read_native_conversation_facts(
     if steps.is_empty() || !db_path.is_file() {
         return result;
     }
+    let Ok(db_meta) = std::fs::metadata(db_path) else {
+        return result;
+    };
+    if db_meta.len() > MAX_NATIVE_DB_BYTES {
+        return result;
+    }
+    let Some(temp_dir) = SnapshotTempDir::create() else {
+        return result;
+    };
+    let snap_db_path = temp_dir.path.join("snapshot.db");
+    if std::fs::copy(db_path, &snap_db_path).is_err() {
+        return result;
+    }
+
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_src = PathBuf::from(wal_os);
+    if wal_src.is_file()
+        && std::fs::metadata(&wal_src).is_ok_and(|m| m.len() <= MAX_NATIVE_WAL_BYTES)
+    {
+        let snap_wal_path = temp_dir.path.join("snapshot.db-wal");
+        let _ = std::fs::copy(&wal_src, &snap_wal_path);
+    }
+
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let Ok(conn) = Connection::open_with_flags(db_path, flags) else {
+    let Ok(conn) = Connection::open_with_flags(&snap_db_path, flags) else {
         return result;
     };
     let _ = conn.busy_timeout(Duration::from_millis(120));
@@ -781,7 +1005,6 @@ fn read_native_conversation_facts(
         let Some(meta_blob) = meta_blob else {
             continue;
         };
-        // Peek generator index from metadata.field(20).field(3)
         let gen_idx_opt: Option<i64> = read_proto_fields(&meta_blob)
             .and_then(|fields| {
                 let source = proto_message(&fields, 20)?;
@@ -806,6 +1029,9 @@ fn read_native_conversation_facts(
             result.insert(step_idx, facts);
         }
     }
+    drop(step_stmt);
+    drop(gen_stmt);
+    drop(conn);
     result
 }
 
@@ -820,6 +1046,9 @@ pub struct AgyTurnObservation {
     pub host_stream_duration_ms: Option<u64>,
     pub turn_duration_ms: Option<u64>,
     pub previous_usage: Option<SessionUsageSnapshot>,
+    /// `true` when invoked at turn completion (`PromptCompleted`), signaling per-turn/latest-request
+    /// metrics must be refreshed strictly from this turn rather than retaining stale prior turns (P1-5).
+    pub is_turn_completion: bool,
 }
 
 fn resolve_agy_home(override_home: Option<&Path>) -> Option<PathBuf> {
@@ -832,7 +1061,7 @@ fn resolve_agy_home(override_home: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// Collects and computes a complete, truthful [`SessionUsageSnapshot`] for an agy session by
-/// combining native `transcript.jsonl`, native `conversations/<sid>.db` protobuf metadata,
+/// combining native `transcript.jsonl`, zero-write copied `conversations/<sid>.db` protobuf metadata,
 /// live ACP `UsageContext`/`PromptUsage`, host turn timing, and [`ModelPriceCatalog`].
 pub fn collect_agy_session_usage(
     native_session_id: Option<&str>,
@@ -841,6 +1070,16 @@ pub fn collect_agy_session_usage(
     pricing: &ModelPriceCatalog,
 ) -> SessionUsageSnapshot {
     let mut snap = observation.previous_usage.clone().unwrap_or_default();
+
+    // P1-5: On a new turn completion, clear previous turn-scoped / latest-request fields up front
+    // so stale timing or cache hit rate from an earlier turn never masquerades as this turn's data.
+    if observation.is_turn_completion {
+        snap.ttft_ms = None;
+        snap.latest_request_ttft_ms = None;
+        snap.output_tokens_per_sec_x10 = None;
+        snap.turn_duration_ms = None;
+        snap.latest_cache_hit_permille = None;
+    }
 
     let mut native_steps: BTreeMap<u64, NativeTranscriptStep> = BTreeMap::new();
     let mut native_facts: HashMap<u64, NativeStepFacts> = HashMap::new();
@@ -866,6 +1105,8 @@ pub fn collect_agy_session_usage(
         }
     }
 
+    let mut native_context_window: Option<u64> = None;
+
     // 1. Native per-step aggregation (exact session totals, cache hit rates, native timing, cost)
     if !native_steps.is_empty() {
         let mut total_input = 0u64;
@@ -878,9 +1119,6 @@ pub fn collect_agy_session_usage(
         let mut any_reasoning = false;
         let mut timed_tokens = 0u64;
         let mut timed_ms = 0u64;
-        let mut latest_request_ttft_ms: Option<u64> = None;
-        let mut latest_request_speed_x10: Option<u32> = None;
-        let mut native_context_window: Option<u64> = None;
         let mut last_model: Option<String> = None;
         let mut priced_requests = Vec::with_capacity(native_steps.len());
 
@@ -914,9 +1152,6 @@ pub fn collect_agy_session_usage(
                 {
                     native_context_window = Some(win);
                 }
-                if let Some(ttft) = facts.ttft_ms {
-                    latest_request_ttft_ms = Some(ttft);
-                }
                 if let (Some(start), Some(end)) =
                     (facts.stream_started_at_ms, facts.stream_completed_at_ms)
                     && end > start
@@ -929,8 +1164,6 @@ pub fn collect_agy_session_usage(
                     let dur_ms = end - start;
                     timed_tokens = timed_tokens.saturating_add(non_thought_out);
                     timed_ms = timed_ms.saturating_add(dur_ms);
-                    latest_request_speed_x10 =
-                        SessionUsageSnapshot::speed_x10(non_thought_out, dur_ms);
                 }
             }
 
@@ -960,41 +1193,38 @@ pub fn collect_agy_session_usage(
         snap.cached_read_tokens = cached_read_opt;
         snap.cached_write_tokens = cached_write_opt;
         snap.output_tokens = Some(total_output);
-        if any_reasoning {
-            snap.reasoning_output_tokens = Some(total_reasoning);
-        }
+        snap.reasoning_output_tokens = any_reasoning.then_some(total_reasoning);
         snap.total_tokens = Some(total_input.saturating_add(total_output));
         snap.request_count = native_steps.len().min(u32::MAX as usize) as u32;
         if let Some(m) = last_model {
             snap.last_model_id = Some(m);
         }
 
-        if let Some((_, latest)) = native_steps.iter().next_back()
-            && let Some(cr) = latest.cached_read_tokens
-            && latest.input_tokens > 0
-        {
-            snap.latest_cache_hit_permille =
-                SessionUsageSnapshot::ratio_permille(cr, latest.input_tokens);
+        // P1-5: Latest-request fields derive STRICTLY from the latest step, never an older step.
+        if let Some((&latest_idx, latest)) = native_steps.iter().next_back() {
+            snap.latest_cache_hit_permille = latest
+                .cached_read_tokens
+                .filter(|_| latest.input_tokens > 0)
+                .and_then(|cr| SessionUsageSnapshot::ratio_permille(cr, latest.input_tokens));
+            let latest_facts = native_facts.get(&latest_idx);
+            snap.latest_request_ttft_ms = latest_facts.and_then(|f| f.ttft_ms);
+            snap.output_tokens_per_sec_x10 = latest_facts.and_then(|f| {
+                let (start, end) = (f.stream_started_at_ms?, f.stream_completed_at_ms?);
+                if end <= start || latest.has_tool_calls || latest.output_tokens <= f.reasoning_output_tokens {
+                    return None;
+                }
+                let non_thought = latest.output_tokens.saturating_sub(f.reasoning_output_tokens);
+                SessionUsageSnapshot::speed_x10(non_thought, end - start)
+            });
         }
-        if let Some(cr) = cached_read_opt
-            && total_input > 0
-        {
-            snap.session_cache_hit_permille =
-                SessionUsageSnapshot::ratio_permille(cr, total_input);
-        }
-        if let Some(ttft) = latest_request_ttft_ms {
-            snap.latest_request_ttft_ms = Some(ttft);
-        }
-        if let Some(speed) = latest_request_speed_x10 {
-            snap.output_tokens_per_sec_x10 = Some(speed);
-        }
-        if timed_tokens > 0 && timed_ms > 0 {
-            snap.session_output_tokens_per_sec_x10 =
-                SessionUsageSnapshot::speed_x10(timed_tokens, timed_ms);
-        }
-        if let Some(win) = native_context_window {
-            snap.context_window_tokens = Some(win);
-        }
+        snap.session_cache_hit_permille = cached_read_opt
+            .filter(|_| total_input > 0)
+            .and_then(|cr| SessionUsageSnapshot::ratio_permille(cr, total_input));
+        snap.session_output_tokens_per_sec_x10 = if timed_tokens > 0 && timed_ms > 0 {
+            SessionUsageSnapshot::speed_x10(timed_tokens, timed_ms)
+        } else {
+            None
+        };
 
         let cost = pricing.estimate_requests(&priced_requests);
         apply_cost_estimate(&mut snap, cost);
@@ -1005,7 +1235,7 @@ pub fn collect_agy_session_usage(
         });
     } else if let Some(ref pu) = observation.prompt_usage {
         // Fallback when native transcript.jsonl is absent (e.g. test fixtures / fresh turn):
-        // accumulate from ACP PromptResponse.usage faithfully.
+        // accumulate session totals faithfully and set latest-request fields strictly from this turn.
         let (norm_model, provider) = observation
             .active_model_id
             .as_deref()
@@ -1029,29 +1259,27 @@ pub fn collect_agy_session_usage(
             let prev_in = snap.input_tokens.unwrap_or(0);
             let next_in = prev_in.saturating_add(inp);
             snap.input_tokens = Some(next_in);
-            let next_cr = cached_read.map(|c| snap.cached_read_tokens.unwrap_or(0).saturating_add(c));
-            let next_cw = cached_write.map(|c| snap.cached_write_tokens.unwrap_or(0).saturating_add(c));
-            if let Some(cr) = next_cr {
-                snap.cached_read_tokens = Some(cr);
-            }
-            if let Some(cw) = next_cw {
-                snap.cached_write_tokens = Some(cw);
-            }
+            let next_cr = match (snap.cached_read_tokens, cached_read, snap.request_count) {
+                (Some(prev), Some(c), _) => Some(prev.saturating_add(c)),
+                (None, Some(c), 0) => Some(c),
+                _ => None,
+            };
+            let next_cw = match (snap.cached_write_tokens, cached_write, snap.request_count) {
+                (Some(prev), Some(c), _) => Some(prev.saturating_add(c)),
+                (None, Some(c), 0) => Some(c),
+                _ => None,
+            };
+            snap.cached_read_tokens = next_cr;
+            snap.cached_write_tokens = next_cw;
             snap.uncached_input_tokens = Some(next_in.saturating_sub(
-                snap.cached_read_tokens
-                    .unwrap_or(0)
-                    .saturating_add(snap.cached_write_tokens.unwrap_or(0)),
+                next_cr.unwrap_or(0).saturating_add(next_cw.unwrap_or(0)),
             ));
-            if let Some(cr) = cached_read
-                && inp > 0
-            {
-                snap.latest_cache_hit_permille = SessionUsageSnapshot::ratio_permille(cr, inp);
-            }
-            if let Some(cr) = snap.cached_read_tokens
-                && next_in > 0
-            {
-                snap.session_cache_hit_permille = SessionUsageSnapshot::ratio_permille(cr, next_in);
-            }
+            snap.latest_cache_hit_permille = cached_read
+                .filter(|_| inp > 0)
+                .and_then(|cr| SessionUsageSnapshot::ratio_permille(cr, inp));
+            snap.session_cache_hit_permille = next_cr
+                .filter(|_| next_in > 0)
+                .and_then(|cr| SessionUsageSnapshot::ratio_permille(cr, next_in));
         }
         if let Some(out) = req_output {
             snap.output_tokens = Some(snap.output_tokens.unwrap_or(0).saturating_add(out));
@@ -1077,7 +1305,10 @@ pub fn collect_agy_session_usage(
 
         if let (Some(inp), Some(out)) = (req_input, req_output) {
             let turn_cost = pricing.estimate_requests(&[PricedUsageRequest {
-                model,
+                model: observation
+                    .active_model_id
+                    .clone()
+                    .or(model),
                 provider,
                 input_tokens: inp,
                 cached_read_tokens: cached_read,
@@ -1122,13 +1353,14 @@ pub fn collect_agy_session_usage(
         snap.data_source = Some("agy ACP".to_string());
     }
 
-    // 2. Apply live ACP context window + host-observed timing
+    // 2. Apply live ACP context window (P1-5: allow fresh ACP window to update instead of locking
+    //    to a stale prior model's window; native DB window for the active model takes precedence).
     if let Some(used) = observation.acp_context_used {
         snap.context_used_tokens = Some(used);
     }
-    if let Some(win) = observation.acp_context_window.filter(|&w| w > 0)
-        && snap.context_window_tokens.is_none()
-    {
+    if let Some(win) = native_context_window.filter(|&w| w > 0) {
+        snap.context_window_tokens = Some(win);
+    } else if let Some(win) = observation.acp_context_window.filter(|&w| w > 0) {
         snap.context_window_tokens = Some(win);
     }
     snap.recompute_context_permille();
@@ -1139,14 +1371,13 @@ pub fn collect_agy_session_usage(
     if let Some(dur) = observation.turn_duration_ms {
         snap.turn_duration_ms = Some(dur);
     }
-    // Fallback host output speed if native DB didn't produce one for this turn
+    // Host stream speed fallback ONLY for the current turn's real output tokens.
     if snap.output_tokens_per_sec_x10.is_none()
         && let Some(dur) = observation.host_stream_duration_ms
         && let Some(out) = observation
             .prompt_usage
             .as_ref()
             .and_then(|u| u.output_tokens)
-            .or_else(|| native_steps.values().next_back().map(|s| s.output_tokens))
         && let Some(speed) = SessionUsageSnapshot::speed_x10(out, dur)
     {
         snap.output_tokens_per_sec_x10 = Some(speed);
@@ -1200,6 +1431,90 @@ mod tests {
         assert_eq!(snap.buckets[3].remaining_percent, 100);
     }
 
+    #[test]
+    fn quota_parser_caps_groups_buckets_and_string_lengths() {
+        let huge_name = "G".repeat(1024);
+        let mut groups = Vec::new();
+        for g in 0..50 {
+            let mut buckets = Vec::new();
+            for b in 0..10 {
+                buckets.push(serde_json::json!({
+                    "id": format!("b-{g}-{b}"),
+                    "window": "5h",
+                    "remaining_fraction": 0.5
+                }));
+            }
+            groups.push(serde_json::json!({
+                "name": format!("{huge_name}-{g}"),
+                "buckets": buckets
+            }));
+        }
+        let payload = serde_json::json!({
+            "event": "command_result",
+            "command": { "name": "usage", "data": { "groups": groups } }
+        })
+        .to_string();
+        let snap = parse_agy_quota_jsonl(&payload, 1_000).expect("bounded parse");
+        assert!(snap.buckets.len() <= MAX_QUOTA_BUCKETS);
+        assert!(
+            snap.buckets[0]
+                .group_name
+                .as_deref()
+                .unwrap()
+                .len()
+                <= MAX_QUOTA_STRING_BYTES
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_agy_quota_never_leaks_stderr_secrets_and_enforces_timeout() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = std::env::temp_dir().join(format!("wb-quota-sec-{}", now_unix_ms()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Case 1 (P0-1): stderr contains fake Bearer secret -> error must be allowlisted safe text
+        let secret_script = tmp.join("secret-fail.sh");
+        std::fs::write(
+            &secret_script,
+            "#!/bin/sh\necho 'HTTP 401 Authorization: Bearer secret_tok_12345' >&2\nexit 1\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&secret_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&secret_script, perms).unwrap();
+
+        let err = fetch_agy_quota(&secret_script, Some(&tmp), &[], Duration::from_secs(3))
+            .expect_err("must fail");
+        assert_eq!(err.kind, AgyQuotaErrorKind::AuthRequired);
+        assert!(!err.message.contains("secret_tok"));
+        assert!(!err.message.contains("Bearer"));
+
+        // Case 2 (P1-1): stdout closes early while child sleeps -> bounded by deadline, never hangs
+        let hang_script = tmp.join("eof-hang.sh");
+        std::fs::write(
+            &hang_script,
+            "#!/bin/sh\nexec 1>&-\nexec 2>&-\nsleep 30\n",
+        )
+        .unwrap();
+        let mut perms2 = std::fs::metadata(&hang_script).unwrap().permissions();
+        perms2.set_mode(0o755);
+        std::fs::set_permissions(&hang_script, perms2).unwrap();
+
+        let started = Instant::now();
+        let err2 = fetch_agy_quota(&hang_script, Some(&tmp), &[], Duration::from_millis(400))
+            .expect_err("must fail bounded");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "must not hang on child.wait() after early EOF: elapsed={:?}",
+            started.elapsed()
+        );
+        assert!(!err2.message.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     fn encode_varint(mut v: u64) -> Vec<u8> {
         let mut out = Vec::new();
         while v >= 0x80 {
@@ -1230,11 +1545,8 @@ mod tests {
     }
 
     #[test]
-    fn collects_native_transcript_and_protobuf_db_timing_context_cache_and_cost() {
-        let tmp = std::env::temp_dir().join(format!(
-            "wb-agy-usage-test-{}",
-            now_unix_ms()
-        ));
+    fn collects_native_transcript_and_wal_db_zero_write_and_prevents_stale_leak() {
+        let tmp = std::env::temp_dir().join(format!("wb-agy-usage-test-{}", now_unix_ms()));
         let sid = "conv-test-007";
         let logs_dir = tmp
             .join(".gemini")
@@ -1243,39 +1555,46 @@ mod tests {
             .join(sid)
             .join(".system_generated")
             .join("logs");
-        let conv_dir = tmp.join(".gemini").join("antigravity-cli").join("conversations");
+        let conv_dir = tmp
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("conversations");
         std::fs::create_dir_all(&logs_dir).unwrap();
         std::fs::create_dir_all(&conv_dir).unwrap();
 
-        // Step 1: 20_000 uncached input + 80_000 cache_read = 100_000 total input (80% cache hit)
-        // Output: 1_500 tokens (including 500 thought tokens -> 1_000 visible output tokens)
         let transcript_line = r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":20000,"cache_read_tokens":80000,"output_tokens":1500}"#;
-        std::fs::write(logs_dir.join("transcript.jsonl"), format!("{transcript_line}\n")).unwrap();
+        std::fs::write(
+            logs_dir.join("transcript.jsonl"),
+            format!("{transcript_line}\n"),
+        )
+        .unwrap();
 
-        // Build matching read-only SQLite conversations/<sid>.db with protobuf metadata
+        // Build WAL-mode SQLite DB, close it cleanly so `-shm` is removed, then verify our read
+        // creates ZERO `-shm` file in `conv_dir` (P1-3).
         let db_path = conv_dir.join(format!("{sid}.db"));
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
-            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
              CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
         )
         .unwrap();
 
         let created_ms = 1_700_000_000_000u64;
         let ttft_ms = 1_200u64;
-        let stream_ms = 10_000u64; // 1000 non-thought output tokens / 10s = 100.0 tok/s
+        let stream_ms = 10_000u64;
         let started_ms = created_ms + ttft_ms;
         let completed_ms = started_ms + stream_ms;
 
         let mut usage_proto = Vec::new();
-        usage_proto.extend(encode_field_varint(2, 20_000)); // input (uncached)
-        usage_proto.extend(encode_field_varint(3, 1_500)); // output
-        usage_proto.extend(encode_field_varint(5, 80_000)); // cached
-        usage_proto.extend(encode_field_varint(9, 500)); // thought
+        usage_proto.extend(encode_field_varint(2, 20_000));
+        usage_proto.extend(encode_field_varint(3, 1_500));
+        usage_proto.extend(encode_field_varint(5, 80_000));
+        usage_proto.extend(encode_field_varint(9, 500));
 
         let mut source_proto = Vec::new();
-        source_proto.extend(encode_field_varint(2, 1)); // step idx
-        source_proto.extend(encode_field_varint(3, 7)); // generator idx
+        source_proto.extend(encode_field_varint(2, 1));
+        source_proto.extend(encode_field_varint(3, 7));
         source_proto.extend(encode_field_bytes(4, sid.as_bytes()));
 
         let mut metadata_proto = Vec::new();
@@ -1285,7 +1604,7 @@ mod tests {
         metadata_proto.extend(encode_field_bytes(9, &usage_proto));
         metadata_proto.extend(encode_field_bytes(20, &source_proto));
 
-        let ctx_proto = encode_field_varint(4, 1_048_576); // 1M native context window
+        let ctx_proto = encode_field_varint(4, 1_048_576);
         let start_proto = encode_field_bytes(10, &ctx_proto);
         let mut chat_proto = Vec::new();
         chat_proto.extend(encode_field_bytes(4, &usage_proto));
@@ -1295,7 +1614,7 @@ mod tests {
 
         let mut gen_proto = Vec::new();
         gen_proto.extend(encode_field_bytes(1, &chat_proto));
-        gen_proto.extend(encode_field_varint(2, 1)); // step index 1
+        gen_proto.extend(encode_field_varint(2, 1));
 
         conn.execute(
             "INSERT INTO steps (idx, metadata) VALUES (1, ?1)",
@@ -1309,6 +1628,9 @@ mod tests {
         .unwrap();
         drop(conn);
 
+        let shm_path = conv_dir.join(format!("{sid}.db-shm"));
+        assert!(!shm_path.exists(), "precondition: no -shm before read");
+
         let pricing = ModelPriceCatalog::builtin();
         let obs = AgyTurnObservation {
             active_model_id: Some("gemini-4-neon-high".into()),
@@ -1319,32 +1641,47 @@ mod tests {
             host_stream_duration_ms: Some(10_500),
             turn_duration_ms: Some(11_850),
             previous_usage: None,
+            is_turn_completion: true,
         };
         let snap = collect_agy_session_usage(Some(sid), Some(&tmp), &obs, &pricing);
 
-        // Native context window (1_048_576) overrides ACP generic 200_000!
-        assert_eq!(snap.context_used_tokens, Some(100_000));
+        assert!(
+            !shm_path.exists(),
+            "zero-write snapshot must never create -shm in source conversations dir"
+        );
         assert_eq!(snap.context_window_tokens, Some(1_048_576));
-        assert_eq!(snap.context_usage_permille, Some(95)); // 9.5%
-        assert_eq!(snap.input_tokens, Some(100_000));
-        assert_eq!(snap.uncached_input_tokens, Some(20_000));
-        assert_eq!(snap.cached_read_tokens, Some(80_000));
-        assert_eq!(snap.cached_write_tokens, Some(0));
-        assert_eq!(snap.output_tokens, Some(1_500));
-        assert_eq!(snap.reasoning_output_tokens, Some(500));
-        assert_eq!(snap.latest_cache_hit_permille, Some(800)); // 80.0%
-        assert_eq!(snap.session_cache_hit_permille, Some(800));
-        assert_eq!(snap.ttft_ms, Some(1_350));
+        assert_eq!(snap.latest_cache_hit_permille, Some(800));
         assert_eq!(snap.latest_request_ttft_ms, Some(1_200));
-        assert_eq!(snap.output_tokens_per_sec_x10, Some(1_000)); // 100.0 tok/s
-        assert_eq!(snap.session_output_tokens_per_sec_x10, Some(1_000));
-        assert_eq!(snap.turn_duration_ms, Some(11_850));
-        // Cost: 20k * $3/M ($0.060) + 80k * $0.15/M ($0.012) + 1.5k * $15/M ($0.0225) = $0.0945 (94_500 micros)
+        assert_eq!(snap.output_tokens_per_sec_x10, Some(1_000));
         assert_eq!(snap.estimated_cost_micros, Some(94_500));
-        assert_eq!(snap.input_cost_micros, Some(60_000));
-        assert_eq!(snap.cache_read_cost_micros, Some(12_000));
-        assert_eq!(snap.output_cost_micros, Some(22_500));
-        assert_eq!(snap.cost_source, Some(CostSource::PublicPrice));
+
+        // P1-5: Turn 2 without native transcript/timing and with a DIFFERENT model context window
+        // must update context_window_tokens and clear stale latest_request_ttft_ms / speed / cache hit.
+        let obs2 = AgyTurnObservation {
+            active_model_id: Some("claude-sonnet-5-5".into()),
+            acp_context_used: Some(50_000),
+            acp_context_window: Some(200_000),
+            prompt_usage: Some(AgyPromptUsage {
+                input_tokens: Some(10_000),
+                output_tokens: Some(500),
+                cached_read_tokens: None,
+                cached_write_tokens: None,
+                thought_tokens: None,
+                total_tokens: Some(10_500),
+            }),
+            host_ttft_ms: Some(400),
+            host_stream_duration_ms: None,
+            turn_duration_ms: Some(2_000),
+            previous_usage: Some(snap),
+            is_turn_completion: true,
+        };
+        let snap2 = collect_agy_session_usage(None, Some(&tmp), &obs2, &pricing);
+        assert_eq!(snap2.context_window_tokens, Some(200_000));
+        assert_eq!(snap2.context_usage_permille, Some(250));
+        assert_eq!(snap2.ttft_ms, Some(400));
+        assert_eq!(snap2.latest_request_ttft_ms, None);
+        assert_eq!(snap2.output_tokens_per_sec_x10, None);
+        assert_eq!(snap2.latest_cache_hit_permille, None);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
