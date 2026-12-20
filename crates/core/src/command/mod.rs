@@ -59,7 +59,7 @@ use crate::harness::agy_rollback::{
 };
 use crate::harness::agy_usage::{
     AgyQuotaErrorKind, AgyQuotaFetchError, AgyTurnObservation, DEFAULT_AGY_QUOTA_TIMEOUT,
-    collect_agy_session_usage, fetch_agy_quota_cancellable,
+    apply_agy_acp_turn_completion, collect_agy_session_usage, fetch_agy_quota_cancellable,
 };
 use crate::harness::pricing::{ModelPriceCatalog, PricedUsageRequest};
 use crate::harness::codex::{

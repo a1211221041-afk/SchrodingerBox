@@ -7100,6 +7100,254 @@ fn wo_007_r007_round2_shutdown_cancels_inflight_quota_query_promptly() {
 }
 
 #[test]
+fn wo_007_r007_final_prompt_completed_commits_immediately_and_survives_select_thread_supersede() {
+    use crate::harness::agy::{AgyEvent, AgyPromptUsage};
+    use crate::harness::pricing::ModelPriceCatalog;
+
+    let mut db = WorkbenchDb::open_in_memory().unwrap();
+    let now = 1_700_000_000_000i64;
+    let proj = db
+        .open_or_create_project("/tmp/wo007-final-agy", now)
+        .unwrap();
+    let thread = db
+        .create_thread(
+            &proj.id,
+            "agy multi-model lossless",
+            HarnessKind::Agy,
+            Some("gemini-4-neon-high"),
+            None,
+            Some("native-agy-final"),
+            now,
+        )
+        .unwrap();
+
+    let catalog_json = r#"{
+        "fetchedAtMs": 1797661156400,
+        "providers": {
+            "google": {
+                "gemini-4-neon": [2.0, 12.0, 0.2, null, true]
+            },
+            "anthropic": {
+                "claude-sonnet-5-5": [3.0, 15.0, 0.3, 3.75, true]
+            }
+        }
+    }"#;
+    let price_catalog =
+        Arc::new(ModelPriceCatalog::from_models_dev_json(catalog_json, "test.json").unwrap());
+
+    let (async_tx, async_rx) = flume::bounded(16);
+    let (ctrl_tx, _ctrl_rx) = flume::bounded(8);
+    let mut worker = CoreWorker {
+        db,
+        seq_gen: SeqGenerator::new(),
+        subscriptions: EventSubscriptionRegistry::new(),
+        shared: Arc::new(SharedChannelState::default()),
+        async_result_tx: async_tx,
+        async_result_rx: async_rx,
+        pending_turn_launches: PendingTurnLaunchGuard::new(),
+        codex_dispatch_workers: Vec::new(),
+        codex_factory: None,
+        codex_client: None,
+        codex_catalog: Vec::new(),
+        pi_factory: None,
+        agy_factory: None,
+        agy_native_home: Some(std::env::temp_dir().join("nonexistent-agy-home-wo007-final")),
+        agy_quota_mode: CoreAgyMode::Disabled,
+        agy_quota: None,
+        agy_quota_in_flight: false,
+        agy_quota_worker: None,
+        agy_quota_done_rx: None,
+        agy_quota_last_fetched_at: None,
+        agy_quota_failure_count: 0,
+        price_catalog,
+        agy_usage_generations: HashMap::new(),
+        agy_usage_in_flight: HashSet::new(),
+        agy_usage_queued: HashMap::new(),
+        codex_last_billed_totals: HashMap::new(),
+        agy_native_reader: Arc::new(FsAgyNativeStateReader::new(None)),
+        agy_idle_reclaim_timeout: None,
+        agy_wake_poll_interval: crate::harness::agy_background::DEFAULT_AGY_WAKE_POLL_INTERVAL,
+        agy_wake_expect_timeout: crate::harness::agy_background::DEFAULT_AGY_WAKE_EXPECT_TIMEOUT,
+        agy_clients: HashMap::new(),
+        agy_session_ids: HashMap::from([(thread.id.clone(), "native-agy-final".to_string())]),
+        agy_config_options: HashMap::new(),
+        agy_available_models: HashMap::new(),
+        agy_prompt_image_support: HashMap::new(),
+        agy_current_modes: HashMap::new(),
+        agy_pending_mode_restore: HashMap::new(),
+        active_agy_turns: HashMap::new(),
+        agy_aborted_prompt_ids: HashMap::new(),
+        pending_agy_interactions: HashMap::new(),
+        agy_lifecycles: HashMap::new(),
+        agy_last_activity_at: HashMap::new(),
+        agy_auto_reclaim_blocked_kinds: HashMap::new(),
+        agy_reclaim_done_rxs: HashMap::new(),
+        agy_reclaim_workers: HashMap::new(),
+        last_agy_resume_latency_ms: None,
+        last_agy_resumed_session_id: None,
+        agy_background_trackers: HashMap::new(),
+        agy_wake_observers: HashMap::new(),
+        agy_last_emitted_bg_status: HashMap::new(),
+        pi_idle_reclaim_timeout: None,
+        pi_clients: HashMap::new(),
+        pi_catalog: Vec::new(),
+        pi_thinking_levels: Vec::new(),
+        active_pi_turns: HashMap::new(),
+        next_pi_turn_token: 0,
+        pi_aborted_turn_tokens: HashMap::new(),
+        pi_compacting_threads: HashSet::new(),
+        pi_lifecycles: HashMap::new(),
+        pi_last_activity_at: HashMap::new(),
+        pi_auto_reclaim_blocked_kinds: HashMap::new(),
+        pi_reclaim_done_rxs: HashMap::new(),
+        pi_reclaim_workers: HashMap::new(),
+        last_pi_resume_latency_ms: None,
+        last_pi_resumed_session_id: None,
+        pending_pi_interactions: HashMap::new(),
+        codex_lifecycle: ProcessLifecycleQueue::new(),
+        codex_hosted_threads: HashSet::new(),
+        compacting_threads: HashSet::new(),
+        interrupting_turns: HashMap::new(),
+        active_background_tasks: HashMap::new(),
+        reclaim_done_rx: None,
+        reclaim_worker: None,
+        last_resume_latency_ms: None,
+        last_resumed_session_id: None,
+        native_to_local_thread: HashMap::new(),
+        attached_native_threads: HashSet::new(),
+        active_turns: HashMap::new(),
+        cancelled_codex_turns: HashMap::new(),
+        codex_cancelled_unconfirmed_launches: HashMap::new(),
+        pending_server_requests: HashMap::new(),
+        pending_disconnect_checks: HashMap::new(),
+        pending_disconnect_retries: HashMap::new(),
+        last_completed_turn_ids: HashMap::new(),
+        memory_sampler: ProcessTreeSampler::new(),
+        last_memory_sample_at: Instant::now(),
+        notice_seq: 0,
+        control_pipe_name: None,
+        session_credentials: SessionCredentialRegistry::new(),
+        active_delegations_by_child: HashMap::new(),
+        in_flight_watch_wakes: HashMap::new(),
+        host_identity: HostIdentity::generate_ephemeral().unwrap(),
+        pairing_nonces: PairingNonceRegistry::new(),
+        peer_trust_store: LivePeerTrustStore::new(),
+        peer_shared: Arc::new(PeerRuntimeShared::new()),
+        peer_net: Arc::new(PeerNetworkRuntime::new()),
+        peer_control_client: ControlClient::new(ctrl_tx),
+        remote_views: RemoteHostViewManager::new(),
+        active_remote_stream: None,
+        remote_stream_gen: 0,
+        remote_watch_subscribers: HashMap::new(),
+        peer_relay_url: None,
+        peer_relay_tls: RelayTlsConfig::SystemRoots,
+        peer_disable_direct_for_test: false,
+    };
+
+    // Simulate an older background native job already in flight (gen=1).
+    worker.agy_usage_in_flight.insert(thread.id.clone());
+    worker.agy_usage_generations.insert(thread.id.clone(), 1);
+
+    // Turn 1 completes on `gemini-4-neon-high`:
+    // 100k uncached input ($0.200) + 10k output ($0.120) = $0.320 (320_000 micros).
+    worker.handle_agy_event(
+        thread.id.clone(),
+        AgyEvent::PromptCompleted {
+            request_id: 1,
+            session_id: "native-agy-final".into(),
+            stop_reason: "end_turn".into(),
+            message_id: None,
+            usage: Some(AgyPromptUsage {
+                input_tokens: Some(100_000),
+                output_tokens: Some(10_000),
+                cached_read_tokens: Some(0),
+                cached_write_tokens: Some(0),
+                thought_tokens: None,
+                total_tokens: Some(110_000),
+            }),
+            error: None,
+        },
+    );
+
+    // IMMEDIATELY persisted to SQLite before any background enrichment completes!
+    let after_t1 = worker
+        .db
+        .load_thread_usage_metrics(&thread.id)
+        .unwrap()
+        .expect("turn 1 committed synchronously");
+    assert_eq!(after_t1.estimated_cost_micros, Some(320_000));
+    assert_eq!(after_t1.request_count, 1);
+
+    // Interleave a SelectThread refresh that bumps generation while the queued enrichment waits!
+    worker.handle_command(UiCommand::SelectThread {
+        thread_id: thread.id.clone(),
+        tail_limit: 50,
+    });
+
+    // Switch thread model to `claude-sonnet-5-5` ($3/M input, $15/M output) for Turn 2.
+    worker
+        .db
+        .update_thread_config(&thread.id, Some("claude-sonnet-5-5"), None, now + 1_000)
+        .unwrap();
+
+    // Turn 2 completes: 100k uncached input ($0.300) + 10k output ($0.150) = $0.450 (450_000 micros).
+    // Cumulative cost MUST be $0.320 + $0.450 = $0.770 (770_000 micros), NEVER lost and NEVER
+    // cross-model token-summed ($0.900)!
+    worker.handle_agy_event(
+        thread.id.clone(),
+        AgyEvent::PromptCompleted {
+            request_id: 2,
+            session_id: "native-agy-final".into(),
+            stop_reason: "end_turn".into(),
+            message_id: None,
+            usage: Some(AgyPromptUsage {
+                input_tokens: Some(100_000),
+                output_tokens: Some(10_000),
+                cached_read_tokens: Some(0),
+                cached_write_tokens: Some(0),
+                thought_tokens: None,
+                total_tokens: Some(110_000),
+            }),
+            error: None,
+        },
+    );
+
+    let after_t2 = worker
+        .db
+        .load_thread_usage_metrics(&thread.id)
+        .unwrap()
+        .expect("turn 2 committed synchronously");
+    assert_eq!(after_t2.estimated_cost_micros, Some(770_000));
+    assert_eq!(after_t2.request_count, 2);
+
+    // Deliver the stale gen=1 background result -> MUST be discarded, dequeue the follow-up
+    // enrichment job refreshed from SQLite, and still preserve $0.770!
+    worker.handle_worker_async_result(
+        WorkerAsyncResult::AgyUsageCollected {
+            thread_id: thread.id.clone(),
+            generation: 1,
+            usage: crate::model::SessionUsageSnapshot {
+                input_tokens: Some(1),
+                estimated_cost_micros: Some(1),
+                ..Default::default()
+            },
+        },
+        now + 2_000,
+    );
+    if let Ok(follow_up) = worker.async_result_rx.recv_timeout(Duration::from_secs(3)) {
+        worker.handle_worker_async_result(follow_up, now + 2_500);
+    }
+
+    let final_usage = worker
+        .db
+        .load_thread_usage_metrics(&thread.id)
+        .unwrap()
+        .expect("final usage preserved after enrichment");
+    assert_eq!(final_usage.estimated_cost_micros, Some(770_000));
+    assert_eq!(final_usage.request_count, 2);
+}
+
+#[test]
 #[ignore = "live real-machine agy --print=/usage and models-dev.json probe"]
 fn wo_007_live_agy_quota_and_models_dev_probe() {
     let pricing = crate::harness::pricing::ModelPriceCatalog::load_default();

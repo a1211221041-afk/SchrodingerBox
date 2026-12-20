@@ -2547,6 +2547,46 @@ impl CoreWorker {
                         turn.turn_metrics.context_used_tokens = Some(tokens);
                     }
                     if !turn.in_flight_prompt_ids.is_empty() {
+                        // Even on intermediate steered prompt completions, commit any reported
+                        // ACP usage immediately so per-turn fees are never lost (R-007 final).
+                        if let Some(ref u) = usage {
+                            let active_model_id = self
+                                .db
+                                .get_thread_metadata(&local_tid, now)
+                                .ok()
+                                .flatten()
+                                .and_then(|t| t.model_id);
+                            let previous_usage = self
+                                .db
+                                .load_thread_usage_metrics(&local_tid)
+                                .ok()
+                                .flatten();
+                            let committed = apply_agy_acp_turn_completion(
+                                previous_usage,
+                                active_model_id.as_deref(),
+                                turn.turn_metrics.context_used_tokens,
+                                turn.turn_metrics.context_window_tokens,
+                                Some(u),
+                                None,
+                                None,
+                                None,
+                                &self.price_catalog,
+                            );
+                            if !committed.is_empty() {
+                                let gen_entry = self
+                                    .agy_usage_generations
+                                    .entry(local_tid.clone())
+                                    .or_insert(0);
+                                *gen_entry = gen_entry.saturating_add(1);
+                                let _ = self
+                                    .db
+                                    .update_thread_usage_metrics(&local_tid, &committed);
+                                self.emit(CoreEvent::ThreadUsageUpdated {
+                                    thread_id: local_tid.clone(),
+                                    usage: committed,
+                                });
+                            }
+                        }
                         return;
                     }
                 }
@@ -2611,16 +2651,40 @@ impl CoreWorker {
                     } else {
                         (None, None, None)
                     };
+                // R-007 final: synchronously commit THIS turn's deterministic ACP tokens, cost
+                // (priced under THIS turn's model), TTFT, and duration to SQLite before scheduling
+                // background native transcript/DB enrichment, so no completed turn is ever lost or
+                // summed across models if superseded by a subsequent SelectThread/UsageContext.
+                let committed_usage = apply_agy_acp_turn_completion(
+                    previous_usage,
+                    active_model_id.as_deref(),
+                    metrics.context_used_tokens,
+                    metrics.context_window_tokens,
+                    usage.as_ref(),
+                    host_ttft_ms,
+                    host_stream_duration_ms,
+                    turn_duration_ms,
+                    &self.price_catalog,
+                );
+                if !committed_usage.is_empty() {
+                    let _ = self
+                        .db
+                        .update_thread_usage_metrics(&local_tid, &committed_usage);
+                    self.emit(CoreEvent::ThreadUsageUpdated {
+                        thread_id: local_tid.clone(),
+                        usage: committed_usage.clone(),
+                    });
+                }
                 let obs = AgyTurnObservation {
                     active_model_id,
                     acp_context_used: metrics.context_used_tokens,
                     acp_context_window: metrics.context_window_tokens,
-                    prompt_usage: usage.clone(),
+                    prompt_usage: None,
                     host_ttft_ms,
                     host_stream_duration_ms,
                     turn_duration_ms,
-                    previous_usage,
-                    is_turn_completion: true,
+                    previous_usage: (!committed_usage.is_empty()).then_some(committed_usage),
+                    is_turn_completion: false,
                 };
                 self.schedule_agy_usage_collect(&local_tid, obs, now);
                 self.trigger_agy_quota_refresh(false);
