@@ -421,6 +421,7 @@ impl CoreWorker {
                 shared_workspace_id,
                 search,
                 is_append,
+                shared_workspaces,
                 result,
             } => match result {
                 Ok(resp) => {
@@ -432,6 +433,7 @@ impl CoreWorker {
                         next_cursor: resp.next_cursor,
                         has_more: resp.has_more,
                         is_append,
+                        shared_workspaces,
                     };
                     self.remote_views.record_host_threads_page(page.clone());
                     self.emit(CoreEvent::RemoteHostThreadsLoaded(page));

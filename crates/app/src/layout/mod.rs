@@ -1078,14 +1078,22 @@ impl WorkbenchShell {
                     std::process::id()
                 ))
             });
-        let initial_harness_defaults = if cx.has_global::<crate::theme::UiPreferencesState>() {
-            crate::theme::current_ui_preferences(cx).to_core_harness_defaults()
-        } else {
-            BTreeMap::new()
-        };
+        let (initial_harness_defaults, initial_pinned_local_ids, initial_pinned_remote_keys) =
+            if cx.has_global::<crate::theme::UiPreferencesState>() {
+                let prefs = crate::theme::current_ui_preferences(cx);
+                (
+                    prefs.to_core_harness_defaults(),
+                    prefs.pinned_local_thread_ids(),
+                    prefs.pinned_remote_thread_keys(),
+                )
+            } else {
+                (BTreeMap::new(), Vec::new(), BTreeSet::new())
+            };
         let (mut store, core_handle) = if let Some(handle) = shared_core_handle {
             let mut st = WorkbenchStore::empty_for_persistence();
             st.set_background_host_mode(initial_background_host_mode);
+            st.set_pinned_sidebar_thread_ids(initial_pinned_local_ids.iter().cloned().collect());
+            st.set_pinned_remote_thread_keys(initial_pinned_remote_keys);
             if !initial_harness_defaults.is_empty() {
                 let _ = handle.try_send(UiCommand::SyncAllHarnessDefaults {
                     defaults: initial_harness_defaults,
@@ -1094,6 +1102,11 @@ impl WorkbenchShell {
             let _ = handle.try_send(UiCommand::LoadInitialState {
                 thread_page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
             });
+            if !initial_pinned_local_ids.is_empty() {
+                let _ = handle.try_send(UiCommand::HydratePinnedThreads {
+                    thread_ids: initial_pinned_local_ids,
+                });
+            }
             let _ = handle.try_send(UiCommand::ListArchivedThreads);
             if let Some(ref tid) = initial_active_thread_id {
                 st.active_thread_id = Some(tid.clone());
@@ -1107,6 +1120,8 @@ impl WorkbenchShell {
         } else {
             let mut st = automation.scenario.build_store();
             st.set_background_host_mode(initial_background_host_mode);
+            st.set_pinned_sidebar_thread_ids(initial_pinned_local_ids.iter().cloned().collect());
+            st.set_pinned_remote_thread_keys(initial_pinned_remote_keys);
             (st, None)
         };
         // Sample real Windows/Linux Private Working Set on startup (zero subprocesses).
@@ -1714,16 +1729,26 @@ impl WorkbenchShell {
                         if !batch.is_empty() {
                             this.apply_sequenced_event_batch(batch, window, cx);
                         }
-                        if needs_resync && let Some(ref handle) = this.core_handle {
-                            let _ = handle.try_send(UiCommand::LoadInitialState {
-                                thread_page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
-                            });
-                            // R-018: also resynchronize the currently open thread's transcript stream.
-                            if let Some(active_tid) = this.store.active_thread_id.clone() {
-                                let _ = handle.try_send(UiCommand::SelectThread {
-                                    thread_id: active_tid,
-                                    tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                        if needs_resync {
+                            this.sync_pinned_threads_to_store(cx);
+                            if let Some(ref handle) = this.core_handle {
+                                let _ = handle.try_send(UiCommand::LoadInitialState {
+                                    thread_page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
                                 });
+                                let pinned_ids = crate::theme::current_ui_preferences(cx)
+                                    .pinned_local_thread_ids();
+                                if !pinned_ids.is_empty() {
+                                    let _ = handle.try_send(UiCommand::HydratePinnedThreads {
+                                        thread_ids: pinned_ids,
+                                    });
+                                }
+                                // R-018: also resynchronize the currently open thread's transcript stream.
+                                if let Some(active_tid) = this.store.active_thread_id.clone() {
+                                    let _ = handle.try_send(UiCommand::SelectThread {
+                                        thread_id: active_tid,
+                                        tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                                    });
+                                }
                             }
                         }
                     });

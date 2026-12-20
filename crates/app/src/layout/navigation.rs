@@ -1070,7 +1070,7 @@ impl WorkbenchShell {
         cx.notify();
     }
 
-    /// Opens the lightweight sidebar right-click context menu for `reference` (`M4-07`).
+    /// Opens the lightweight sidebar right-click context menu for `reference` (`M4-07`, `WO-018`).
     pub fn open_thread_context_menu(
         &mut self,
         reference: ThreadReference,
@@ -1080,8 +1080,45 @@ impl WorkbenchShell {
         self.composer_menu = None;
         self.new_thread_menu_open = false;
         self.workspace_context_menu = None;
+        let has_parent_thread = if reference.is_remote() {
+            reference
+                .host_id
+                .as_deref()
+                .and_then(|hid| {
+                    self.store
+                        .remote_host_states
+                        .get(hid)
+                        .and_then(|st| {
+                            st.threads
+                                .iter()
+                                .find(|t| t.thread_id == reference.thread_id)
+                        })
+                        .or_else(|| {
+                            self.store
+                                .active_remote_thread
+                                .as_ref()
+                                .filter(|ar| {
+                                    ar.host_id == hid
+                                        && ar.summary.thread_id == reference.thread_id
+                                })
+                                .map(|ar| &ar.summary)
+                        })
+                })
+                .and_then(|rt| rt.parent_thread_id.as_deref())
+                .map(str::trim)
+                .is_some_and(|pid| !pid.is_empty() && pid != reference.thread_id.as_str())
+        } else {
+            self.store
+                .threads
+                .iter()
+                .find(|t| t.id == reference.thread_id)
+                .and_then(|t| t.parent_thread_id.as_deref())
+                .map(str::trim)
+                .is_some_and(|pid| !pid.is_empty() && pid != reference.thread_id.as_str())
+        };
         self.thread_context_menu = Some(ThreadContextMenuState {
             reference,
+            has_parent_thread,
             x: f32::from(position.x),
             y: f32::from(position.y),
         });
@@ -1092,6 +1129,91 @@ impl WorkbenchShell {
         if self.thread_context_menu.take().is_some() {
             cx.notify();
         }
+    }
+
+    /// Mirrors persisted pinned thread keys from `UiPreferences` into `WorkbenchStore` so
+    /// pagination and search refreshes never evict pinned sessions (`WO-018`).
+    pub(super) fn sync_pinned_threads_to_store(&mut self, cx: &gpui::App) {
+        let prefs = crate::theme::current_ui_preferences(cx);
+        let local_ids: BTreeSet<String> = prefs.pinned_local_thread_ids().into_iter().collect();
+        let remote_keys = prefs.pinned_remote_thread_keys();
+        self.store.set_pinned_sidebar_thread_ids(local_ids);
+        self.store.set_pinned_remote_thread_keys(remote_keys);
+    }
+
+    /// Toggles sidebar pinned state for a local or remote thread key and persists immediately (`WO-018`).
+    pub fn toggle_thread_pinned(&mut self, pref_key: String, cx: &mut Context<Self>) {
+        self.thread_context_menu = None;
+        let now_pinned = crate::theme::toggle_pinned_thread_preference(pref_key.clone(), cx);
+        self.sync_pinned_threads_to_store(cx);
+        if now_pinned
+            && let Some(local_tid) = pref_key.strip_prefix("local:")
+            && self.core_handle.is_some()
+            && !self.store.threads.iter().any(|t| t.id == local_tid)
+        {
+            self.dispatch_core_command(UiCommand::HydratePinnedThreads {
+                thread_ids: vec![local_tid.to_string()],
+            });
+        }
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            if now_pinned {
+                "已置顶会话"
+            } else {
+                "已取消置顶"
+            },
+            cx,
+        );
+    }
+
+    /// Toggles sidebar detached state for a child thread key (local or remote) and persists immediately (`WO-018`).
+    ///
+    /// Never mutates underlying `delegation_requests` or `parent_thread_id` audit records.
+    pub fn toggle_thread_detached(&mut self, pref_key: String, cx: &mut Context<Self>) {
+        self.thread_context_menu = None;
+        let now_detached = crate::theme::toggle_detached_thread_preference(pref_key, cx);
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            if now_detached {
+                "已独立为顶级会话"
+            } else {
+                "已恢复归属父会话"
+            },
+            cx,
+        );
+    }
+
+    /// Removes (hides) a local workspace from the sidebar workspace list without deleting SQLite history (`WO-018`).
+    pub fn hide_workspace_from_sidebar(&mut self, workspace_id: String, cx: &mut Context<Self>) {
+        self.workspace_context_menu = None;
+        let ws_name = self
+            .store
+            .workspace_by_id(&workspace_id)
+            .map(|w| w.name.clone())
+            .unwrap_or_else(|| workspace_id.clone());
+        crate::theme::set_hidden_workspace_preference(workspace_id.clone(), true, cx);
+        if self.store.active_workspace_id == workspace_id {
+            let prefs = crate::theme::current_ui_preferences(cx);
+            if let Some(next_ws) = self
+                .store
+                .workspaces
+                .iter()
+                .find(|w| !prefs.is_workspace_hidden(&w.id))
+            {
+                self.store.active_workspace_id = next_ws.id.clone();
+            }
+        }
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            format!("已从侧栏移除「{ws_name}」（历史会话已保留，可重新添加目录恢复）"),
+            cx,
+        );
+    }
+
+    /// Ensures a newly added or selected local workspace is unhidden and expanded in the sidebar (`WO-018`).
+    pub fn unhide_workspace_in_sidebar(&mut self, workspace_id: &str, cx: &mut Context<Self>) {
+        crate::theme::set_hidden_workspace_preference(workspace_id.to_string(), false, cx);
+        self.collapsed_workspaces.remove(workspace_id);
     }
 
     /// Opens the centered rename modal pre-filled with the target local thread's current title (`WO-007`).
@@ -1996,6 +2118,7 @@ impl WorkbenchShell {
             self.flush_pending_draft_save();
         }
         if self.store.select_workspace(&workspace_id) {
+            self.unhide_workspace_in_sidebar(&workspace_id, cx);
             let draft_swapped = self.empty_drafts.switch_empty_workspace(
                 &mut self.store,
                 &mut self.confirmed_slash_commands,
@@ -2080,6 +2203,7 @@ impl WorkbenchShell {
         }
         let prev_ws_id = self.store.active_workspace_id.clone();
         if let Some(new_ws_id) = self.store.open_local_workspace(&raw) {
+            self.unhide_workspace_in_sidebar(&new_ws_id, cx);
             if self.empty_drafts.switch_empty_workspace(
                 &mut self.store,
                 &mut self.confirmed_slash_commands,

@@ -279,6 +279,11 @@ pub enum UiCommand {
     LoadInitialState {
         thread_page_size: usize,
     },
+    /// Hydrates lightweight summaries for user-pinned local threads (and their active descendants)
+    /// that may fall outside page 0 of sidebar pagination (`WO-018`).
+    HydratePinnedThreads {
+        thread_ids: Vec<String>,
+    },
     OpenWorkspace {
         path: String,
     },
@@ -671,6 +676,7 @@ impl UiCommand {
     pub const fn kind_name(&self) -> &'static str {
         match self {
             Self::LoadInitialState { .. } => "LoadInitialState",
+            Self::HydratePinnedThreads { .. } => "HydratePinnedThreads",
             Self::OpenWorkspace { .. } => "OpenWorkspace",
             Self::SetProjectWorktreePolicy { .. } => "SetProjectWorktreePolicy",
             Self::CreateThread { .. } => "CreateThread",
@@ -751,6 +757,10 @@ impl UiCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreEvent {
     InitialStateLoaded(InitialStoreSnapshot),
+    /// Lightweight summaries hydrated for pinned local threads residing outside page 0 (`WO-018`).
+    PinnedThreadsHydrated {
+        threads: Vec<ThreadSummary>,
+    },
     WorkspaceOpened {
         project: WorkspaceProject,
         projects: Vec<WorkspaceProject>,

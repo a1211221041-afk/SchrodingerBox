@@ -462,6 +462,7 @@ fn wo_033_remote_host_silent_sync_focus_gating_single_flight_and_head_merge() {
         next_cursor: Some("cursor-2".into()),
         has_more: true,
         is_append: false,
+        shared_workspaces: None,
     });
     store.apply_remote_host_threads_loaded(RemoteHostThreadsPage {
         host_id: "wb-office-01".into(),
@@ -476,6 +477,7 @@ fn wo_033_remote_host_silent_sync_focus_gating_single_flight_and_head_merge() {
         next_cursor: None,
         has_more: false,
         is_append: true,
+        shared_workspaces: None,
     });
     assert_eq!(store.remote_host_states["wb-office-01"].threads.len(), 3);
     assert!(!store.remote_host_states["wb-office-01"].loading);
@@ -509,6 +511,7 @@ fn wo_033_remote_host_silent_sync_focus_gating_single_flight_and_head_merge() {
         next_cursor: Some("cursor-head-4".into()),
         has_more: true,
         is_append: false,
+        shared_workspaces: None,
     });
 
     let host_state = &store.remote_host_states["wb-office-01"];
@@ -991,6 +994,7 @@ fn v3_06_remote_inbox_sync_at_host_and_inline_card_resolution() {
         next_cursor: None,
         has_more: false,
         is_append: false,
+        shared_workspaces: None,
     });
     store.apply_remote_host_pending_interactions_synced(
         "wb-office-09",
@@ -1732,6 +1736,7 @@ fn v3_15_mention_overlay_workspace_scan_history_chip_pinned_seq_and_ime_guard() 
         next_cursor: None,
         has_more: false,
         is_append: false,
+        shared_workspaces: None,
     });
 
     // Trigger `@src/main` -> inserts ONLY relative path `@crates/core/src/main.rs `.
@@ -3152,6 +3157,7 @@ fn v4_18_global_needs_you_pinned_section_visibility_cap_isolation_and_truthful_p
         next_cursor: None,
         has_more: false,
         is_append: false,
+        shared_workspaces: None,
     });
     store
         .remote_host_states
@@ -5119,6 +5125,7 @@ fn wo_048_memory_history_ring_storage_summary_and_runtime_monitor_diagnostics() 
             loading: false,
             last_error: None,
             threads: Vec::new(),
+            shared_workspaces: Vec::new(),
             pending_interactions: Vec::new(),
             search: String::new(),
             next_cursor: None,

@@ -2547,3 +2547,221 @@ fn wo014_select_thread_reopen_after_eviction_backfills_parent_prompt_and_paginat
 
     handle.shutdown_sync();
 }
+
+#[test]
+fn wo_018_r018_hydrate_pinned_threads_restores_paged_out_local_pinned_family_and_skips_archived() {
+    let now = unix_epoch_ms();
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-wb-wo018-pinned-hydrate-{}-{now}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("workbench.db");
+    let ws_dir = dir.join("ws-main");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    // Seed 18 active threads + 1 active child under an old pinned root + 1 archived old thread.
+    let (pinned_root_id, pinned_child_id, archived_pinned_id) = {
+        let mut db = WorkbenchDb::open(&db_path).unwrap();
+        let proj = crate::model::WorkspaceProject::from_local_path(
+            "ws-main",
+            ws_dir.to_string_lossy().as_ref(),
+        );
+        db.upsert_project(&proj, now - 100_000).unwrap();
+
+        let mut old_root_id = String::new();
+        for idx in 0..18 {
+            let ts = now - (20 - idx as i64) * 1_000;
+            let thr = db
+                .create_thread(
+                    &proj.id,
+                    &format!("历史会话 #{idx:02}"),
+                    HarnessKind::Codex,
+                    None,
+                    None,
+                    None,
+                    ts,
+                )
+                .unwrap();
+            if idx == 1 {
+                old_root_id = thr.id;
+            }
+        }
+
+        let child = db
+            .create_thread(
+                &proj.id,
+                "旧置顶会话的活跃子会话",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                now - 18_500,
+            )
+            .unwrap();
+        db.set_thread_lineage(
+            &child.id,
+            Some(&old_root_id),
+            Some("dlg-old-child"),
+            now - 18_500,
+        )
+        .unwrap();
+        // Attach a transcript row to verify hydration remains lightweight (loads 0 transcript rows).
+        db.append_transcript_item(
+            &old_root_id,
+            &TranscriptItem::assistant("old-msg-1", "历史正文不应在侧栏补载时全量读入", "刚刚", false),
+            now - 18_900,
+        )
+        .unwrap();
+
+        let archived = db
+            .create_thread(
+                &proj.id,
+                "已归档旧置顶会话",
+                HarnessKind::Pi,
+                None,
+                None,
+                None,
+                now - 19_500,
+            )
+            .unwrap();
+        db.archive_thread_cascade(&archived.id, now - 100).unwrap();
+
+        (old_root_id, child.id, archived.id)
+    };
+
+    // Cold start with small page size (10) so old pinned root + child fall outside page 0!
+    let handle = CoreRuntime::spawn_file(db_path, CoreRuntimeConfig::default());
+    let mut guard = EventSeqGuard::new();
+    let mut store = WorkbenchStore::empty_state();
+    let mut pinned_set = std::collections::BTreeSet::new();
+    pinned_set.insert(pinned_root_id.clone());
+    pinned_set.insert(archived_pinned_id.clone());
+    store.set_pinned_sidebar_thread_ids(pinned_set);
+
+    handle
+        .try_send(UiCommand::LoadInitialState {
+            thread_page_size: 10,
+        })
+        .unwrap();
+    handle
+        .try_send(UiCommand::HydratePinnedThreads {
+            thread_ids: vec![pinned_root_id.clone(), archived_pinned_id.clone()],
+        })
+        .unwrap();
+
+    match wait_event(&handle, &mut guard).event {
+        CoreEvent::InitialStateLoaded(snap) => {
+            assert_eq!(snap.threads_page.threads.len(), 10);
+            assert!(snap.threads_page.has_more);
+            assert!(
+                !snap.threads_page.threads.iter().any(|t| t.id == pinned_root_id),
+                "old pinned root must start outside page 0"
+            );
+            store.apply_initial_snapshot(snap);
+        }
+        other => panic!("expected InitialStateLoaded, got {other:?}"),
+    }
+
+    match wait_event(&handle, &mut guard).event {
+        CoreEvent::PinnedThreadsHydrated { threads } => {
+            let ids: std::collections::BTreeSet<&str> =
+                threads.iter().map(|t| t.id.as_str()).collect();
+            assert!(ids.contains(pinned_root_id.as_str()));
+            assert!(ids.contains(pinned_child_id.as_str()));
+            assert!(
+                !ids.contains(archived_pinned_id.as_str()),
+                "archived pinned thread must never be resurrected"
+            );
+            for t in &threads {
+                assert!(t.transcript.is_empty(), "hydration must not load transcript rows");
+                assert!(!t.transcript_loaded);
+            }
+            store.apply_hydrated_pinned_threads(threads);
+        }
+        other => panic!("expected PinnedThreadsHydrated, got {other:?}"),
+    }
+
+    assert!(store.threads.iter().any(|t| t.id == pinned_root_id));
+    assert!(store.threads.iter().any(|t| t.id == pinned_child_id));
+    assert!(!store.threads.iter().any(|t| t.id == archived_pinned_id));
+    let ids_after_hydrate = store.sqlite_search_result_ids.as_ref().unwrap();
+    assert!(ids_after_hydrate.contains(&pinned_root_id));
+    assert!(ids_after_hydrate.contains(&pinned_child_id));
+
+    // Search with non-matching query hides pinned root from results, then clearing search restores it!
+    store.filter.search_query = "zz-never-matches".into();
+    handle
+        .try_send(UiCommand::SearchThreads {
+            query: "zz-never-matches".into(),
+            inbox_only: false,
+            page: 0,
+            page_size: 10,
+        })
+        .unwrap();
+    match wait_event(&handle, &mut guard).event {
+        CoreEvent::SearchResults(page) => {
+            store.apply_search_page(page, false);
+        }
+        other => panic!("expected SearchResults, got {other:?}"),
+    }
+    assert!(store.sqlite_search_result_ids.as_ref().unwrap().is_empty());
+    assert!(
+        store.threads.iter().any(|t| t.id == pinned_root_id),
+        "pinned root summary stays resident in store across search"
+    );
+
+    store.filter.search_query.clear();
+    handle
+        .try_send(UiCommand::SearchThreads {
+            query: String::new(),
+            inbox_only: false,
+            page: 0,
+            page_size: 10,
+        })
+        .unwrap();
+    match wait_event(&handle, &mut guard).event {
+        CoreEvent::SearchResults(page) => {
+            store.apply_search_page(page, false);
+        }
+        other => panic!("expected SearchResults on clear, got {other:?}"),
+    }
+    let ids_after_reset = store.sqlite_search_result_ids.as_ref().unwrap();
+    assert!(ids_after_reset.contains(&pinned_root_id));
+    assert!(ids_after_reset.contains(&pinned_child_id));
+
+    // Archiving the pinned root removes both root & child from active sidebar and hydration.
+    handle
+        .try_send(UiCommand::ArchiveThread {
+            thread_id: pinned_root_id.clone(),
+        })
+        .unwrap();
+    match wait_event(&handle, &mut guard).event {
+        CoreEvent::ThreadArchived {
+            archived_thread_ids,
+            archived_threads,
+            ..
+        } => {
+            store.apply_threads_archived(&archived_thread_ids, archived_threads);
+        }
+        other => panic!("expected ThreadArchived, got {other:?}"),
+    }
+    assert!(!store.threads.iter().any(|t| t.id == pinned_root_id));
+    assert!(!store.threads.iter().any(|t| t.id == pinned_child_id));
+    assert!(!store.hydrated_pinned_thread_ids.contains(&pinned_root_id));
+
+    handle
+        .try_send(UiCommand::HydratePinnedThreads {
+            thread_ids: vec![pinned_root_id.clone()],
+        })
+        .unwrap();
+    match wait_event(&handle, &mut guard).event {
+        CoreEvent::PinnedThreadsHydrated { threads } => {
+            assert!(threads.is_empty(), "newly archived pinned root must not hydrate");
+        }
+        other => panic!("expected empty PinnedThreadsHydrated, got {other:?}"),
+    }
+
+    handle.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}

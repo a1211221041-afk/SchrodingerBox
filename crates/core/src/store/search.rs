@@ -556,6 +556,107 @@ impl WorkbenchDb {
         })
     }
 
+    /// Hydrates lightweight [`ThreadSummary`] rows for explicitly requested active (non-archived)
+    /// local thread IDs — e.g. user-pinned threads residing beyond page 0 of sidebar pagination —
+    /// along with a bounded set of their active descendants so pinned parent families stay intact
+    /// across restarts and search resets (zero transcript rows loaded, `WO-018`).
+    pub fn load_active_thread_summaries_by_ids(
+        &self,
+        thread_ids: &[String],
+        now_ms: i64,
+    ) -> Result<Vec<ThreadSummary>, StoreError> {
+        const MAX_PINNED_ROOT_IDS: usize = 256;
+        const MAX_HYDRATED_DESCENDANTS: usize = 64;
+
+        let mut clean_ids: Vec<String> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for raw in thread_ids {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                clean_ids.push(trimmed.to_string());
+                if clean_ids.len() >= MAX_PINNED_ROOT_IDS {
+                    break;
+                }
+            }
+        }
+        if clean_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut out: Vec<ThreadSummary> = Vec::new();
+        let mut loaded_ids: BTreeSet<String> = BTreeSet::new();
+        let mut frontier: Vec<String> = Vec::new();
+
+        {
+            let mut params_vec: Vec<Value> = Vec::with_capacity(clean_ids.len());
+            let mut placeholders = Vec::with_capacity(clean_ids.len());
+            for (i, tid) in clean_ids.iter().enumerate() {
+                params_vec.push(Value::Text(tid.clone()));
+                placeholders.push(format!("?{}", i + 1));
+            }
+            let sql = format!(
+                "SELECT {THREAD_SUMMARY_SELECT_COLUMNS}
+                 FROM threads t
+                 WHERE t.archived_at_ms IS NULL AND t.id IN ({})
+                 ORDER BY t.updated_at_ms DESC, t.id ASC",
+                placeholders.join(", ")
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(params_vec.iter()), |row| {
+                parse_thread_summary_row(row, now_ms)
+            })?;
+            for row in rows {
+                let summary = row?;
+                if loaded_ids.insert(summary.id.clone()) {
+                    frontier.push(summary.id.clone());
+                    out.push(summary);
+                }
+            }
+        }
+
+        // Bounded BFS for active descendants of hydrated pinned threads so pinned parents keep
+        // their children visible even when descendants also fall outside page 0.
+        let mut hydrated_descendants = 0usize;
+        while !frontier.is_empty() && hydrated_descendants < MAX_HYDRATED_DESCENDANTS {
+            let mut params_vec: Vec<Value> = Vec::with_capacity(frontier.len());
+            let mut placeholders = Vec::with_capacity(frontier.len());
+            for (i, pid) in frontier.iter().enumerate() {
+                params_vec.push(Value::Text(pid.clone()));
+                placeholders.push(format!("?{}", i + 1));
+            }
+            let remaining = (MAX_HYDRATED_DESCENDANTS - hydrated_descendants) as i64;
+            params_vec.push(Value::Integer(remaining));
+            let limit_param = params_vec.len();
+            let sql = format!(
+                "SELECT {THREAD_SUMMARY_SELECT_COLUMNS}
+                 FROM threads t
+                 WHERE t.archived_at_ms IS NULL AND t.parent_thread_id IN ({})
+                 ORDER BY t.updated_at_ms DESC, t.id ASC
+                 LIMIT ?{limit_param}",
+                placeholders.join(", ")
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(params_vec.iter()), |row| {
+                parse_thread_summary_row(row, now_ms)
+            })?;
+            let mut next_frontier = Vec::new();
+            for row in rows {
+                let summary = row?;
+                if loaded_ids.insert(summary.id.clone()) {
+                    next_frontier.push(summary.id.clone());
+                    out.push(summary);
+                    hydrated_descendants += 1;
+                    if hydrated_descendants >= MAX_HYDRATED_DESCENDANTS {
+                        break;
+                    }
+                }
+            }
+            frontier = next_frontier;
+        }
+
+        Ok(out)
+    }
+
     fn load_thread_summaries_by_ids(
         &self,
         thread_ids: &[&str],
