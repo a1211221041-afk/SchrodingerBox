@@ -341,6 +341,13 @@ impl WorkbenchShell {
                     {
                         self.pending_prompt_anchor_jump = None;
                     }
+                    if self
+                        .pending_library_asset_jump
+                        .as_ref()
+                        .is_some_and(|(tid, _)| tid == &page.thread_id)
+                    {
+                        self.pending_library_asset_jump = None;
+                    }
                     return false;
                 }
                 let page_thread_id = page.thread_id.clone();
@@ -377,6 +384,22 @@ impl WorkbenchShell {
                         .is_none_or(|t| !t.has_more_history())
                     {
                         self.pending_prompt_anchor_jump = None;
+                    }
+                }
+                let pending_asset = self
+                    .pending_library_asset_jump
+                    .as_ref()
+                    .filter(|(tid, _)| tid == &page_thread_id)
+                    .is_some();
+                if pending_asset {
+                    if self.reveal_active_search_jump_target(cx) {
+                        self.pending_library_asset_jump = None;
+                    } else if self
+                        .store
+                        .active_display_thread()
+                        .is_none_or(|t| !t.has_more_history())
+                    {
+                        self.pending_library_asset_jump = None;
                     }
                 }
                 true
@@ -1179,6 +1202,7 @@ impl WorkbenchShell {
                 self.question_inputs.clear();
                 self.question_textareas.clear();
                 self.reset_transcript_for_thread_switch(focus_id.as_deref(), window, cx);
+                let _ = self.reveal_active_search_jump_target(cx);
                 self.ensure_question_inputs_for_active_thread(window, cx);
                 self.sync_composer_from_store_draft(window, cx);
                 true
@@ -1655,6 +1679,7 @@ impl WorkbenchShell {
                 }
                 if operation == "LoadTranscriptUntilSeq" {
                     self.pending_prompt_anchor_jump = None;
+                    self.pending_library_asset_jump = None;
                 }
                 if operation == "ScanLocalSessions" {
                     self.import_sessions.scanning = false;

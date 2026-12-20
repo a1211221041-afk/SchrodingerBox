@@ -17,7 +17,7 @@ use crate::sidebar::{
 
 use super::WorkbenchShell;
 
-use crate::right_panel::files::{GitRow, git_snapshot};
+use crate::right_panel::files::{AssetSourceLocation, GitRow, git_snapshot};
 use crate::right_panel::{self, ChangeSource, InspectorPage, Request, Target};
 use crate::thread::annotations::DiffAnchor;
 use gpui_component::input::TextareaState;
@@ -1967,6 +1967,192 @@ impl WorkbenchShell {
         }
     }
 
+    /// Navigates from a Library file row or media card to the source thread and latest reply/item
+    /// that generated or referenced the asset (`WO-030`).
+    ///
+    /// Handles both same-thread immediate scroll/highlight (with automatic tool-group expansion and
+    /// on-demand older history loading) and cross-thread local/remote thread switching.
+    pub fn jump_to_library_asset_source(
+        &mut self,
+        source: AssetSourceLocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cold_start_ignition.interrupt();
+        self.composer_menu = None;
+        self.thread_context_menu = None;
+
+        match resolve_library_asset_jump_plan(&self.store, self.core_handle.is_some(), &source) {
+            LibraryAssetJumpPlan::RevealInActiveThread {
+                thread_id,
+                item_id,
+                item_seq,
+                ..
+            } => {
+                let prev_row_ix = self.store.resolve_active_search_jump_index();
+                self.pending_library_asset_jump = None;
+                self.store.set_active_search_jump(Some(SearchJumpTarget {
+                    thread_id,
+                    item_seq: item_seq.unwrap_or(0),
+                    item_id,
+                    query: String::new(),
+                    source_highlight: None,
+                }));
+                if let (Some(prev_ix), Some(thread)) =
+                    (prev_row_ix, self.store.active_display_thread())
+                {
+                    self.transcript
+                        .remeasure_transcript_item_in_thread(thread, prev_ix);
+                }
+                let _ = self.reveal_active_search_jump_target(cx);
+                cx.notify();
+            }
+            LibraryAssetJumpPlan::LoadEarlierInActiveLocalThread {
+                thread_id,
+                item_id,
+                target_seq,
+                before_seq,
+            } => {
+                self.pending_history_anchor = None;
+                self.pending_library_asset_jump = Some((thread_id.clone(), item_id.clone()));
+                self.store.set_active_search_jump(Some(SearchJumpTarget {
+                    thread_id: thread_id.clone(),
+                    item_seq: target_seq,
+                    item_id,
+                    query: String::new(),
+                    source_highlight: None,
+                }));
+                self.dispatch_core_command(UiCommand::LoadTranscriptUntilSeq {
+                    thread_id,
+                    target_seq,
+                    before_seq,
+                });
+                cx.notify();
+            }
+            LibraryAssetJumpPlan::LoadInMemoryHistoryInActiveThread {
+                thread_id,
+                item_id,
+                item_seq,
+            } => {
+                self.pending_library_asset_jump = None;
+                let prepended = self
+                    .store
+                    .load_earlier_history_until_item(&thread_id, &item_id);
+                if prepended > 0
+                    && let Some(thread) = self.store.active_display_thread()
+                {
+                    self.transcript
+                        .apply_history_prepend(thread, prepended, None);
+                }
+                self.store.set_active_search_jump(Some(SearchJumpTarget {
+                    thread_id,
+                    item_seq: item_seq.unwrap_or(0),
+                    item_id,
+                    query: String::new(),
+                    source_highlight: None,
+                }));
+                if !self.reveal_active_search_jump_target(cx) {
+                    self.show_toast(
+                        crate::theme::ToastTone::Warning,
+                        "当前会话中未找到该文件对应的回复位置",
+                        cx,
+                    );
+                }
+                cx.notify();
+            }
+            LibraryAssetJumpPlan::SwitchLocalThread {
+                thread_id,
+                item_id,
+                item_seq,
+            } => {
+                self.flush_pending_draft_save();
+                let was_remote = self.store.active_remote_thread.is_some();
+                if was_remote && self.core_handle.is_some() {
+                    self.dispatch_core_command(UiCommand::CloseRemoteThread);
+                }
+                let switched = self.store.select_thread(&thread_id, None);
+                if !switched {
+                    if self.core_handle.is_some() {
+                        self.store.active_remote_thread = None;
+                        self.store.active_thread_id = Some(thread_id.clone());
+                    } else {
+                        self.show_toast(
+                            crate::theme::ToastTone::Warning,
+                            "对应会话已不存在",
+                            cx,
+                        );
+                        return;
+                    }
+                }
+                self.pending_history_anchor = None;
+                self.question_inputs.clear();
+                self.question_textareas.clear();
+                self.store.set_active_search_jump(Some(SearchJumpTarget {
+                    thread_id: thread_id.clone(),
+                    item_seq: item_seq.unwrap_or(0),
+                    item_id: item_id.clone(),
+                    query: String::new(),
+                    source_highlight: None,
+                }));
+                self.reset_transcript_for_thread_switch(None, window, cx);
+                if self.core_handle.is_some() {
+                    if !WorkbenchStore::is_optimistic_thread_id(&thread_id) {
+                        if let Some(seq) = item_seq.filter(|&s| s > 0) {
+                            self.dispatch_core_command(UiCommand::SelectThreadAtSeq {
+                                thread_id,
+                                target_seq: seq,
+                                tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                            });
+                        } else {
+                            self.dispatch_core_command(UiCommand::SelectThread {
+                                thread_id,
+                                tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                            });
+                        }
+                    }
+                } else {
+                    self.ensure_question_inputs_for_active_thread(window, cx);
+                    if !self.reveal_active_search_jump_target(cx) {
+                        let prepended = self
+                            .store
+                            .load_earlier_history_until_item(&thread_id, &item_id);
+                        if prepended > 0
+                            && let Some(thread) = self.store.active_display_thread()
+                        {
+                            self.transcript
+                                .apply_history_prepend(thread, prepended, None);
+                        }
+                        let _ = self.reveal_active_search_jump_target(cx);
+                    }
+                }
+                self.sync_composer_from_store_draft(window, cx);
+                self.layout
+                    .close_drawer_if_narrow(f32::from(window.viewport_size().width));
+                crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
+                cx.notify();
+            }
+            LibraryAssetJumpPlan::OpenRemoteThread {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+                item_id,
+                item_seq,
+            } => {
+                self.store.set_active_search_jump(Some(SearchJumpTarget {
+                    thread_id: thread_id.clone(),
+                    item_seq: item_seq.unwrap_or(0),
+                    item_id,
+                    query: String::new(),
+                    source_highlight: None,
+                }));
+                self.open_remote_thread(host_id, thread_id, shared_workspace_id, window, cx);
+            }
+            LibraryAssetJumpPlan::Unavailable(message) => {
+                self.show_toast(crate::theme::ToastTone::Warning, message, cx);
+            }
+        }
+    }
+
     pub fn select_workspace_with_window(
         &mut self,
         workspace_id: String,
@@ -2710,4 +2896,143 @@ pub(crate) fn launch_system_terminal(raw_path: &str) -> Result<&'static str, Str
 pub(crate) fn launch_system_folder(raw_path: &str) -> Result<&'static str, String> {
     let dir = resolve_existing_dir(raw_path)?;
     spawn_first_available_command(&dir, folder_command_candidates(&dir), false)
+}
+
+/// Pure navigation plan resolved when clicking a Library asset's "jump to source" button (`WO-030`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LibraryAssetJumpPlan {
+    /// Target item is already resident in the currently active (local or remote) thread.
+    RevealInActiveThread {
+        thread_id: String,
+        item_id: String,
+        item_seq: Option<i64>,
+        #[allow(dead_code)]
+        row_index: usize,
+    },
+    /// Target item belongs to the active local thread, but lies before `earliest_loaded_seq`.
+    LoadEarlierInActiveLocalThread {
+        thread_id: String,
+        item_id: String,
+        target_seq: i64,
+        before_seq: i64,
+    },
+    /// Target item belongs to the active local thread's in-memory `archived_history_pages`.
+    LoadInMemoryHistoryInActiveThread {
+        thread_id: String,
+        item_id: String,
+        item_seq: Option<i64>,
+    },
+    /// Target item belongs to a different local thread -> switch & pend jump target.
+    SwitchLocalThread {
+        thread_id: String,
+        item_id: String,
+        item_seq: Option<i64>,
+    },
+    /// Target item belongs to a different remote thread -> open remote thread & pend jump target.
+    OpenRemoteThread {
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: Option<String>,
+        item_id: String,
+        item_seq: Option<i64>,
+    },
+    /// Target thread or item cannot be located.
+    Unavailable(&'static str),
+}
+
+pub(crate) fn resolve_library_asset_jump_plan(
+    store: &WorkbenchStore,
+    has_core_handle: bool,
+    source: &AssetSourceLocation,
+) -> LibraryAssetJumpPlan {
+    if !source.is_valid() {
+        return LibraryAssetJumpPlan::Unavailable("该文件暂无可跳转的回复定位");
+    }
+
+    let thread_id = source.source_thread_id.clone();
+    let item_id = source.target_item_id.clone();
+    let item_seq = source.target_item_seq;
+
+    if let Some(ref host_id) = source.source_host_id {
+        if let Some(remote) = store
+            .active_remote_thread
+            .as_ref()
+            .filter(|r| &r.host_id == host_id && r.summary.thread_id == thread_id)
+        {
+            if let Some(row_index) = remote.thread.find_transcript_item_index(&item_id) {
+                return LibraryAssetJumpPlan::RevealInActiveThread {
+                    thread_id,
+                    item_id,
+                    item_seq,
+                    row_index,
+                };
+            }
+            return LibraryAssetJumpPlan::Unavailable("当前远端会话视图中未找到对应回复");
+        }
+        return LibraryAssetJumpPlan::OpenRemoteThread {
+            host_id: host_id.clone(),
+            thread_id,
+            shared_workspace_id: source.source_shared_workspace_id.clone(),
+            item_id,
+            item_seq,
+        };
+    }
+
+    if store.active_remote_thread.is_none()
+        && let Some(active) = store
+            .active_display_thread()
+            .filter(|t| t.id == thread_id)
+    {
+        let row_index = active
+            .find_transcript_item_index(&item_id)
+            .or_else(|| {
+                let target_seq = item_seq?;
+                store
+                    .active_thread_item_seqs
+                    .iter()
+                    .find_map(|(id, seq)| (*seq == target_seq).then_some(id.as_str()))
+                    .and_then(|id| active.find_transcript_item_index(id))
+            });
+        if let Some(row_index) = row_index {
+            return LibraryAssetJumpPlan::RevealInActiveThread {
+                thread_id,
+                item_id,
+                item_seq,
+                row_index,
+            };
+        }
+        if has_core_handle {
+            if let (Some(target_seq), Some(before_seq)) = (
+                item_seq.filter(|&s| s > 0),
+                active.earliest_loaded_seq,
+            ) && target_seq < before_seq
+            {
+                return LibraryAssetJumpPlan::LoadEarlierInActiveLocalThread {
+                    thread_id,
+                    item_id,
+                    target_seq,
+                    before_seq,
+                };
+            }
+            return LibraryAssetJumpPlan::Unavailable("当前会话中未找到该文件对应的回复位置");
+        }
+        if active.has_more_history() {
+            return LibraryAssetJumpPlan::LoadInMemoryHistoryInActiveThread {
+                thread_id,
+                item_id,
+                item_seq,
+            };
+        }
+        return LibraryAssetJumpPlan::Unavailable("当前会话中未找到该文件对应的回复位置");
+    }
+
+    if has_core_handle || store.threads.iter().any(|t| t.id == thread_id) {
+        LibraryAssetJumpPlan::SwitchLocalThread {
+            thread_id,
+            item_id,
+            item_seq,
+        }
+    } else {
+        LibraryAssetJumpPlan::Unavailable("对应会话已不存在")
+    }
 }

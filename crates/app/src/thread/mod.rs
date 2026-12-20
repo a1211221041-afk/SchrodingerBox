@@ -5423,7 +5423,18 @@ fn render_transcript_item(
         )
         .into_any_element(),
         TranscriptItem::ToolCall(record) => {
-            render_tool_call_card(theme, thread_id, record, shell).into_any_element()
+            let card = render_tool_call_card(theme, thread_id, record, shell);
+            if is_search_target {
+                div()
+                    .w_full()
+                    .rounded(theme.r_shell)
+                    .border_1()
+                    .border_color(theme.search_match_border())
+                    .child(card)
+                    .into_any_element()
+            } else {
+                card.into_any_element()
+            }
         }
         TranscriptItem::Interaction { card, .. } => {
             let is_focused = focused_interaction_id == Some(card.id.as_str());

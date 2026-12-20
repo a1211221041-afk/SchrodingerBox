@@ -9,6 +9,8 @@ mod events;
 mod files;
 pub mod import_sessions;
 mod navigation;
+#[cfg(test)]
+pub(crate) use navigation::{LibraryAssetJumpPlan, resolve_library_asset_jump_plan};
 mod palette;
 #[allow(dead_code)] // `open_peer_manager_modal` left unreferenced after wo-070/071 moved peer config to Settings
 mod peers;
@@ -888,6 +890,7 @@ pub struct WorkbenchShell {
     prompt_rail_scroll: ScrollHandle,
     hovered_prompt_anchor_index: Option<usize>,
     pending_prompt_anchor_jump: Option<(String, String, i64)>,
+    pending_library_asset_jump: Option<(String, String)>,
     anchor_jump_highlight: Option<(String, String)>,
     anchor_jump_highlight_task: Option<Task<()>>,
     last_core_error: Option<String>,
@@ -1834,6 +1837,7 @@ impl WorkbenchShell {
             prompt_rail_scroll: ScrollHandle::new(),
             hovered_prompt_anchor_index: None,
             pending_prompt_anchor_jump: None,
+            pending_library_asset_jump: None,
             anchor_jump_highlight: None,
             anchor_jump_highlight_task: None,
             last_core_error: None,
