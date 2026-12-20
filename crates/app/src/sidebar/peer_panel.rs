@@ -13,11 +13,199 @@ use gpui_kit_assets::IconName;
 use workbench_core::model::{
     PeerConnectionStatus, PeerTransportKind, WorkbenchStore,
 };
-use workbench_core::peer::{IssuedPairingCode, RemoteThreadSummary};
-use workbench_core::theme::SignalPriority;
+use workbench_core::peer::{IssuedPairingCode, PairedPeerRecord, RemoteThreadSummary};
+use workbench_core::theme::{SignalPriority, ThemeMode};
 
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
+
+/// Active host filter tab in the left sidebar (`WO-015`).
+///
+/// Defaults to `Local` so boot stays zero-prefetch and local-first. When a selected remote host
+/// is removed or no remote hosts remain, callers reconcile back to `Local`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum SidebarHostFilter {
+    #[default]
+    Local,
+    Remote(String),
+    All,
+}
+
+impl SidebarHostFilter {
+    pub fn is_all(&self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    pub fn remote_host_id(&self) -> Option<&str> {
+        match self {
+            Self::Remote(host_id) => Some(host_id.as_str()),
+            Self::Local | Self::All => None,
+        }
+    }
+}
+
+/// Resolves `filter` against the current `paired_peers` list, automatically falling back to
+/// `SidebarHostFilter::Local` if no paired peers exist or if the selected remote host was removed.
+pub fn resolve_sidebar_host_filter(
+    filter: &SidebarHostFilter,
+    paired_peers: &[PairedPeerRecord],
+) -> SidebarHostFilter {
+    if paired_peers.is_empty() {
+        return SidebarHostFilter::Local;
+    }
+    match filter {
+        SidebarHostFilter::Local => SidebarHostFilter::Local,
+        SidebarHostFilter::All => SidebarHostFilter::All,
+        SidebarHostFilter::Remote(host_id) => {
+            if paired_peers.iter().any(|peer| peer.host_id == *host_id) {
+                SidebarHostFilter::Remote(host_id.clone())
+            } else {
+                SidebarHostFilter::Local
+            }
+        }
+    }
+}
+
+/// Number of distinct remote host accent slots in [`REMOTE_HOST_PALETTE_DARK`].
+pub const REMOTE_HOST_PALETTE_LEN: usize = 6;
+
+/// Distinct, readable dark-mode accent colors for paired remote hosts (Blue, Violet, Cyan,
+/// Amber, Rose, Emerald).
+const REMOTE_HOST_PALETTE_DARK: [u32; REMOTE_HOST_PALETTE_LEN] = [
+    0x6cb6ff, // Blue
+    0xb392f0, // Violet
+    0x56d4dd, // Cyan
+    0xf2b866, // Amber
+    0xf48fb1, // Rose
+    0x6ee7b7, // Emerald
+];
+
+/// Matching light-mode accent colors calibrated for contrast on light stone surfaces.
+const REMOTE_HOST_PALETTE_LIGHT: [u32; REMOTE_HOST_PALETTE_LEN] = [
+    0x2563eb, // Blue
+    0x7c3aed, // Violet
+    0x0891b2, // Cyan
+    0xb45309, // Amber
+    0xbe185d, // Rose
+    0x059669, // Emerald
+];
+
+/// Deterministic FNV-1a base palette slot for a remote `host_id`.
+pub fn remote_host_color_index(host_id: &str) -> usize {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in host_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    (hash as usize) % REMOTE_HOST_PALETTE_LEN
+}
+
+/// Resolves a stable, collision-avoiding palette slot for `host_id` within `paired_peers`.
+///
+/// Guarantees that up to [`REMOTE_HOST_PALETTE_LEN`] paired remote hosts receive mutually distinct
+/// colors while staying deterministic for the same host set and identical across top tabs,
+/// workspace headers, and thread rows.
+pub fn remote_host_color_index_for_peers(
+    host_id: &str,
+    paired_peers: &[PairedPeerRecord],
+) -> usize {
+    let mut used = [false; REMOTE_HOST_PALETTE_LEN];
+    for peer in paired_peers {
+        let base = remote_host_color_index(&peer.host_id);
+        let slot = (0..REMOTE_HOST_PALETTE_LEN)
+            .map(|offset| (base + offset) % REMOTE_HOST_PALETTE_LEN)
+            .find(|&candidate| !used[candidate])
+            .unwrap_or(base);
+        used[slot] = true;
+        if peer.host_id == host_id {
+            return slot;
+        }
+    }
+    remote_host_color_index(host_id)
+}
+
+/// Returns the theme-calibrated accent color for a remote host dot & badge.
+pub fn remote_host_accent_color(
+    host_id: &str,
+    paired_peers: &[PairedPeerRecord],
+    mode: ThemeMode,
+) -> gpui::Hsla {
+    let slot = remote_host_color_index_for_peers(host_id, paired_peers);
+    let hex = match mode {
+        ThemeMode::Dark => REMOTE_HOST_PALETTE_DARK[slot],
+        ThemeMode::Light => REMOTE_HOST_PALETTE_LIGHT[slot],
+    };
+    gpui::Hsla::from(gpui::rgb(hex))
+}
+
+/// One tab entry in the sidebar top host switcher bar (`WO-015`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarHostTabItem {
+    pub filter: SidebarHostFilter,
+    pub label: String,
+    pub full_label: String,
+    pub selected: bool,
+    pub color_index: Option<usize>,
+    pub peer_status: Option<PeerConnectionStatus>,
+    pub transport: Option<PeerTransportKind>,
+    pub revoked: bool,
+}
+
+/// Builds the ordered top host switcher tabs when paired remote hosts exist (`WO-015`).
+///
+/// - Returns an empty `Vec` when `store.paired_peers` is empty (bar stays hidden).
+/// - Otherwise strictly orders tabs as: **`本机`** -> **`远程1` .. `远程N`** -> **`全部`**.
+pub fn build_sidebar_host_tabs(
+    store: &WorkbenchStore,
+    active_filter: &SidebarHostFilter,
+) -> Vec<SidebarHostTabItem> {
+    if store.paired_peers.is_empty() {
+        return Vec::new();
+    }
+    let resolved = resolve_sidebar_host_filter(active_filter, &store.paired_peers);
+    let mut tabs = Vec::with_capacity(store.paired_peers.len() + 2);
+
+    tabs.push(SidebarHostTabItem {
+        filter: SidebarHostFilter::Local,
+        label: "本机".to_string(),
+        full_label: "本机".to_string(),
+        selected: resolved == SidebarHostFilter::Local,
+        color_index: None,
+        peer_status: None,
+        transport: None,
+        revoked: false,
+    });
+
+    for peer in &store.paired_peers {
+        let filter = SidebarHostFilter::Remote(peer.host_id.clone());
+        let status = store.peer_connection_status(peer);
+        let transport = store.peer_transport_kind(peer);
+        let color_index = remote_host_color_index_for_peers(&peer.host_id, &store.paired_peers);
+        tabs.push(SidebarHostTabItem {
+            selected: resolved == filter,
+            filter,
+            label: format_short_host_tag(&peer.display_name),
+            full_label: peer.display_name.clone(),
+            color_index: Some(color_index),
+            peer_status: Some(status),
+            transport: Some(transport),
+            revoked: peer.revoked,
+        });
+    }
+
+    tabs.push(SidebarHostTabItem {
+        filter: SidebarHostFilter::All,
+        label: "全部".to_string(),
+        full_label: "全部主机".to_string(),
+        selected: resolved == SidebarHostFilter::All,
+        color_index: None,
+        peer_status: None,
+        transport: None,
+        revoked: false,
+    });
+
+    tabs
+}
 
 /// Deterministic left-sidebar host-group expand/collapse state (`M6-06`).
 ///
@@ -69,6 +257,11 @@ impl PeerHostGroupState {
             self.expanded_remote_hosts.insert(host_id.to_string());
             true
         }
+    }
+
+    /// Marks remote `host_id` as expanded/active without toggling it off. Returns `true` if newly inserted.
+    pub fn mark_remote_expanded(&mut self, host_id: &str) -> bool {
+        self.expanded_remote_hosts.insert(host_id.to_string())
     }
 
     pub fn remove_remote_host(&mut self, host_id: &str) {

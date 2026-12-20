@@ -23,8 +23,13 @@ use workbench_core::peer::RemoteThreadSummary;
 use workbench_core::theme::{SignalPriority, ThemeMode};
 
 pub use peer_panel::{
-    PeerHostGroupState, PeerManagerModalProps, PeerModalFeedback, filter_remote_threads,
-    format_short_host_tag, render_peer_manager_modal, render_peer_status_dot,
+    PeerHostGroupState, PeerManagerModalProps, PeerModalFeedback, SidebarHostFilter,
+    build_sidebar_host_tabs, filter_remote_threads, format_short_host_tag,
+    remote_host_accent_color, render_peer_manager_modal, resolve_sidebar_host_filter,
+};
+#[cfg(test)]
+pub use peer_panel::{
+    REMOTE_HOST_PALETTE_LEN, remote_host_color_index, remote_host_color_index_for_peers,
 };
 
 use crate::composer::{DraggedThreadRef, ThreadDragPreview};
@@ -1518,8 +1523,55 @@ impl<'a> SidebarActiveEntry<'a> {
     }
 }
 
+/// One non-active/recent remote root family shown inside the unified「最近」section (`WO-015`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarRemoteRecentEntry<'a> {
+    pub host_id: &'a str,
+    pub host_display_name: String,
+    pub peer_status: PeerConnectionStatus,
+    pub transport: PeerTransportKind,
+    pub shared_workspace_id: &'a str,
+    pub family: SidebarRemoteThreadFamily<'a>,
+}
+
+/// Unified entry inside the「最近」section combining local and remote families (`WO-015`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebarRecentEntry<'a> {
+    Local(SidebarLocalFamilyEntry<'a>),
+    Remote(SidebarRemoteRecentEntry<'a>),
+}
+
+impl<'a> SidebarRecentEntry<'a> {
+    pub fn sort_timestamp_ms(&self) -> i64 {
+        match self {
+            Self::Local(entry) => entry.latest_activity_ms,
+            Self::Remote(entry) => entry.family.latest_activity_ms,
+        }
+    }
+
+    fn sort_tiebreak_key(&self) -> (&str, &str) {
+        match self {
+            Self::Local(entry) => ("", entry.family.root.thread.id.as_str()),
+            Self::Remote(entry) => (entry.host_id, entry.family.root.remote.thread_id.as_str()),
+        }
+    }
+}
+
+/// Complete unified host-filtered sidebar projection across Local / Single Remote / All (`WO-015`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarUnifiedProjection<'a> {
+    pub effective_filter: SidebarHostFilter,
+    pub active_entries: Vec<SidebarActiveEntry<'a>>,
+    pub recent_entries: Vec<SidebarRecentEntry<'a>>,
+    pub empty_workspaces: Vec<&'a WorkspaceProject>,
+    /// `(host_id, thread_id)` keys promoted into `active_entries` so they are never duplicated in
+    /// `recent_entries`.
+    pub promoted_remote_keys: BTreeSet<(String, String)>,
+}
+
 /// Complete v7.2 left-sidebar section projection splitting active parallel families (local + remote)
-/// into「进行中 · N」and idle/historical families into「最近」(`WO-049`).
+/// into「进行中 · N」and idle/historical local families into「最近」(`WO-049`).
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidebarSectionsProjection<'a> {
     pub active_entries: Vec<SidebarActiveEntry<'a>>,
@@ -1593,73 +1645,94 @@ fn collect_remote_subtree_activity(
     (best, latest_ms, ids)
 }
 
-/// Projects all visible local & remote sessions into「进行中 · N」and「最近」(`WO-049` AC-1 & AC-2).
+/// Projects visible local and/or remote sessions into unified「进行中 · N」and「最近」sections
+/// scoped by `host_filter` (`WO-015`).
 ///
-/// Guarantees:
-/// - Multiple parallel active parent sessions (running, pending approval/question, unread completed,
-///   or owning any active descendant even when collapsed) are pinned in「进行中 · N」.
-/// - Active remote sessions on non-revoked paired peers merge naturally into「进行中 · N」with
-///   their host status & transport metadata, without violating zero-prefetch on unexpanded peers.
-/// - Idle/completed local sessions without unread changes appear cleanly in「最近」.
-pub fn build_sidebar_sections_projection<'a>(
+/// - `SidebarHostFilter::Local`: projects only local workspaces and local threads.
+/// - `SidebarHostFilter::Remote(host_id)`: projects only the selected remote host's active &
+///   recent thread families (preserving multi-level parent-child trees and independent folding).
+/// - `SidebarHostFilter::All`: merges local and all non-revoked remote hosts into one unified
+///   active & recent timeline sorted consistently.
+/// - If `host_filter` targets a removed peer or no peers exist, automatically falls back to `Local`.
+pub fn build_sidebar_unified_projection<'a>(
     store: &'a WorkbenchStore,
     collapsed_parents: &BTreeSet<String>,
-) -> SidebarSectionsProjection<'a> {
-    let groups = sidebar_workspace_groups(store);
+    host_filter: &SidebarHostFilter,
+) -> SidebarUnifiedProjection<'a> {
+    let effective_filter = resolve_sidebar_host_filter(host_filter, &store.paired_peers);
+    let include_local = matches!(
+        effective_filter,
+        SidebarHostFilter::Local | SidebarHostFilter::All
+    );
     let mut active_entries: Vec<SidebarActiveEntry<'a>> = Vec::new();
-    let mut recent_entries: Vec<SidebarLocalFamilyEntry<'a>> = Vec::new();
+    let mut recent_entries: Vec<SidebarRecentEntry<'a>> = Vec::new();
     let mut empty_workspaces: Vec<&'a WorkspaceProject> = Vec::new();
     let mut promoted_remote_keys: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut emitted_remote_keys: BTreeSet<(String, String)> = BTreeSet::new();
 
-    for group in groups {
-        if group.threads.is_empty() {
-            empty_workspaces.push(group.workspace);
-            continue;
-        }
-        let present_ids: BTreeSet<&str> = group.threads.iter().map(|t| t.id.as_str()).collect();
-        let mut children_by_parent: BTreeMap<&str, Vec<&ThreadSummary>> = BTreeMap::new();
-        for &thread in &group.threads {
-            if let Some(pid) = thread
-                .parent_thread_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|pid| !pid.is_empty() && *pid != thread.id.as_str() && present_ids.contains(pid))
-            {
-                children_by_parent.entry(pid).or_default().push(thread);
+    if include_local {
+        let groups = sidebar_workspace_groups(store);
+        for group in groups {
+            if group.threads.is_empty() {
+                empty_workspaces.push(group.workspace);
+                continue;
             }
-        }
+            let present_ids: BTreeSet<&str> =
+                group.threads.iter().map(|t| t.id.as_str()).collect();
+            let mut children_by_parent: BTreeMap<&str, Vec<&ThreadSummary>> = BTreeMap::new();
+            for &thread in &group.threads {
+                if let Some(pid) = thread
+                    .parent_thread_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|pid| {
+                        !pid.is_empty() && *pid != thread.id.as_str() && present_ids.contains(pid)
+                    })
+                {
+                    children_by_parent.entry(pid).or_default().push(thread);
+                }
+            }
 
-        let tree_nodes = build_sidebar_thread_tree(&group.threads, collapsed_parents);
-        let families = group_sidebar_thread_families(tree_nodes);
-        for family in families {
-            let (mut activity, latest_activity_ms) =
-                collect_local_subtree_activity(family.root.thread, &children_by_parent, store);
-            if family.root.pending_descendant_count > 0 {
-                activity = Some(ActiveSessionBadge::PendingApproval);
-            } else if family.root.running_descendant_count > 0 {
-                activity = Some(match activity {
-                    Some(cur) => cur.min(ActiveSessionBadge::Running),
-                    None => ActiveSessionBadge::Running,
-                });
-            }
-            let entry = SidebarLocalFamilyEntry {
-                workspace_id: group.workspace.id.as_str(),
-                workspace_name: group.workspace.name.as_str(),
-                family,
-                activity,
-                latest_activity_ms,
-            };
-            if entry.activity.is_some() {
-                active_entries.push(SidebarActiveEntry::Local(entry));
-            } else {
-                recent_entries.push(entry);
+            let tree_nodes = build_sidebar_thread_tree(&group.threads, collapsed_parents);
+            let families = group_sidebar_thread_families(tree_nodes);
+            for family in families {
+                let (mut activity, latest_activity_ms) =
+                    collect_local_subtree_activity(family.root.thread, &children_by_parent, store);
+                if family.root.pending_descendant_count > 0 {
+                    activity = Some(ActiveSessionBadge::PendingApproval);
+                } else if family.root.running_descendant_count > 0 {
+                    activity = Some(match activity {
+                        Some(cur) => cur.min(ActiveSessionBadge::Running),
+                        None => ActiveSessionBadge::Running,
+                    });
+                }
+                let entry = SidebarLocalFamilyEntry {
+                    workspace_id: group.workspace.id.as_str(),
+                    workspace_name: group.workspace.name.as_str(),
+                    family,
+                    activity,
+                    latest_activity_ms,
+                };
+                if entry.activity.is_some() {
+                    active_entries.push(SidebarActiveEntry::Local(entry));
+                } else {
+                    recent_entries.push(SidebarRecentEntry::Local(entry));
+                }
             }
         }
     }
 
     let search_needle = store.filter.search_query.trim().to_lowercase();
+    let include_remote_host = |host_id: &str| -> bool {
+        match &effective_filter {
+            SidebarHostFilter::Local => false,
+            SidebarHostFilter::All => true,
+            SidebarHostFilter::Remote(target) => target == host_id,
+        }
+    };
+
     for peer in &store.paired_peers {
-        if peer.revoked {
+        if peer.revoked || !include_remote_host(&peer.host_id) {
             continue;
         }
         let peer_status = store.peer_connection_status(peer);
@@ -1715,7 +1788,8 @@ pub fn build_sidebar_sections_projection<'a>(
                     }
                     if let Some(badge) = activity {
                         for tid in subtree_ids {
-                            promoted_remote_keys.insert((peer.host_id.clone(), tid));
+                            promoted_remote_keys.insert((peer.host_id.clone(), tid.clone()));
+                            emitted_remote_keys.insert((peer.host_id.clone(), tid));
                         }
                         active_entries.push(SidebarActiveEntry::Remote(SidebarRemoteFamilyEntry {
                             host_id: peer.host_id.as_str(),
@@ -1728,6 +1802,35 @@ pub fn build_sidebar_sections_projection<'a>(
                             latest_activity_ms,
                         }));
                     }
+                }
+
+                // Non-promoted remote threads build multi-level parent-child families in unified「最近」.
+                let remaining_remote: Vec<&RemoteThreadSummary> = filtered_threads
+                    .iter()
+                    .copied()
+                    .filter(|rt| {
+                        !promoted_remote_keys
+                            .iter()
+                            .any(|(h, t)| h == &peer.host_id && t == &rt.thread_id)
+                    })
+                    .collect();
+                for rt in &remaining_remote {
+                    emitted_remote_keys.insert((peer.host_id.clone(), rt.thread_id.clone()));
+                }
+                for family in build_sidebar_remote_host_families(
+                    &remaining_remote,
+                    &peer.host_id,
+                    collapsed_parents,
+                ) {
+                    let shared_workspace_id = family.root.remote.shared_workspace_id.as_str();
+                    recent_entries.push(SidebarRecentEntry::Remote(SidebarRemoteRecentEntry {
+                        host_id: peer.host_id.as_str(),
+                        host_display_name: host_display_name.clone(),
+                        peer_status,
+                        transport,
+                        shared_workspace_id,
+                        family,
+                    }));
                 }
             }
 
@@ -1778,22 +1881,24 @@ pub fn build_sidebar_sections_projection<'a>(
             }
             for entry in pending_by_thread.into_values() {
                 promoted_remote_keys.insert((entry.host_id.clone(), entry.thread_id.clone()));
+                emitted_remote_keys.insert((entry.host_id.clone(), entry.thread_id.clone()));
                 active_entries.push(SidebarActiveEntry::RemotePending(entry));
             }
         }
     }
 
-    // If the currently opened remote thread is active and not yet promoted from host_state.threads,
-    // surface it in「进行中」so the active remote session always stays visible at the top.
+    // If the currently opened remote thread belongs to the active filter and is not yet emitted
+    // from `host_state.threads`, surface it in「进行中」or「最近」so the selected remote session
+    // always stays visible in its host tab / All view.
     if let Some(active_remote) = store.active_remote_thread.as_ref()
+        && include_remote_host(&active_remote.host_id)
         && let Some(peer) = store
             .paired_peers
             .iter()
             .find(|p| p.host_id == active_remote.host_id && !p.revoked)
-        && !promoted_remote_keys.iter().any(|(h, t)| {
+        && !emitted_remote_keys.iter().any(|(h, t)| {
             h == &active_remote.host_id && t == &active_remote.summary.thread_id
         })
-        && let Some(badge) = classify_remote_thread_activity(&active_remote.summary)
     {
         let matches_inbox =
             !store.filter.inbox_only || active_remote.summary.pending_interaction_count > 0;
@@ -1813,32 +1918,48 @@ pub fn build_sidebar_sections_projection<'a>(
                 .to_lowercase()
                 .contains(&search_needle);
         if matches_inbox && matches_search {
-            promoted_remote_keys.insert((
-                active_remote.host_id.clone(),
-                active_remote.summary.thread_id.clone(),
-            ));
-            active_entries.push(SidebarActiveEntry::Remote(SidebarRemoteFamilyEntry {
-                host_id: active_remote.host_id.as_str(),
-                host_display_name: store.peer_display_name(&active_remote.host_id),
-                peer_status: store.peer_connection_status(peer),
-                transport: store.peer_transport_kind(peer),
-                root: SidebarRemoteTreeNode {
-                    remote: &active_remote.summary,
-                    depth: 0,
-                    sibling_ordinal: 0,
-                    child_count: 0,
-                    descendant_count: 0,
-                    completed_descendant_count: 0,
-                    running_descendant_count: 0,
-                    pending_descendant_count: 0,
-                    collapsed: false,
-                    is_last_sibling: true,
-                    ancestor_continuations: Vec::new(),
-                },
-                descendants: Vec::new(),
-                activity: badge,
-                latest_activity_ms: active_remote.summary.updated_at_ms,
-            }));
+            let root = SidebarRemoteTreeNode {
+                remote: &active_remote.summary,
+                depth: 0,
+                sibling_ordinal: 0,
+                child_count: 0,
+                descendant_count: 0,
+                completed_descendant_count: 0,
+                running_descendant_count: 0,
+                pending_descendant_count: 0,
+                collapsed: false,
+                is_last_sibling: true,
+                ancestor_continuations: Vec::new(),
+            };
+            if let Some(badge) = classify_remote_thread_activity(&active_remote.summary) {
+                promoted_remote_keys.insert((
+                    active_remote.host_id.clone(),
+                    active_remote.summary.thread_id.clone(),
+                ));
+                active_entries.push(SidebarActiveEntry::Remote(SidebarRemoteFamilyEntry {
+                    host_id: active_remote.host_id.as_str(),
+                    host_display_name: store.peer_display_name(&active_remote.host_id),
+                    peer_status: store.peer_connection_status(peer),
+                    transport: store.peer_transport_kind(peer),
+                    root,
+                    descendants: Vec::new(),
+                    activity: badge,
+                    latest_activity_ms: active_remote.summary.updated_at_ms,
+                }));
+            } else {
+                recent_entries.push(SidebarRecentEntry::Remote(SidebarRemoteRecentEntry {
+                    host_id: active_remote.host_id.as_str(),
+                    host_display_name: store.peer_display_name(&active_remote.host_id),
+                    peer_status: store.peer_connection_status(peer),
+                    transport: store.peer_transport_kind(peer),
+                    shared_workspace_id: active_remote.summary.shared_workspace_id.as_str(),
+                    family: SidebarRemoteThreadFamily {
+                        root,
+                        descendants: Vec::new(),
+                        latest_activity_ms: active_remote.summary.updated_at_ms,
+                    },
+                }));
+            }
         }
     }
 
@@ -1850,16 +1971,44 @@ pub fn build_sidebar_sections_projection<'a>(
     });
 
     recent_entries.sort_by(|a, b| {
-        b.latest_activity_ms
-            .cmp(&a.latest_activity_ms)
-            .then_with(|| a.family.root.thread.id.cmp(&b.family.root.thread.id))
+        b.sort_timestamp_ms()
+            .cmp(&a.sort_timestamp_ms())
+            .then_with(|| a.sort_tiebreak_key().cmp(&b.sort_tiebreak_key()))
     });
 
-    SidebarSectionsProjection {
+    SidebarUnifiedProjection {
+        effective_filter,
         active_entries,
         recent_entries,
         empty_workspaces,
         promoted_remote_keys,
+    }
+}
+
+/// Projects all visible local & remote sessions into「进行中 · N」and「最近」(`WO-049` AC-1 & AC-2).
+///
+/// Preserved for compatibility with existing callers/tests; delegates directly to
+/// [`build_sidebar_unified_projection`] with [`SidebarHostFilter::All`].
+#[allow(dead_code)]
+pub fn build_sidebar_sections_projection<'a>(
+    store: &'a WorkbenchStore,
+    collapsed_parents: &BTreeSet<String>,
+) -> SidebarSectionsProjection<'a> {
+    let unified =
+        build_sidebar_unified_projection(store, collapsed_parents, &SidebarHostFilter::All);
+    let recent_entries = unified
+        .recent_entries
+        .into_iter()
+        .filter_map(|entry| match entry {
+            SidebarRecentEntry::Local(local) => Some(local),
+            SidebarRecentEntry::Remote(_) => None,
+        })
+        .collect();
+    SidebarSectionsProjection {
+        active_entries: unified.active_entries,
+        recent_entries,
+        empty_workspaces: unified.empty_workspaces,
+        promoted_remote_keys: unified.promoted_remote_keys,
     }
 }
 
@@ -1875,6 +2024,7 @@ pub struct SidebarRenderProps<'a> {
     pub stashed_empty_draft_workspaces: &'a BTreeSet<String>,
     pub collapsed_parent_threads: &'a BTreeSet<String>,
     pub peer_host_groups: &'a PeerHostGroupState,
+    pub host_filter: &'a SidebarHostFilter,
     pub workspace_path_input: &'a Entity<InputState>,
     pub sidebar_scroll: &'a gpui::ScrollHandle,
     pub focus_rings: &'a crate::theme::FocusRingRegistry,
@@ -2425,6 +2575,17 @@ pub fn render_sidebar(
                     theme,
                 )),
         )
+        // WO-015: Top host switcher tab bar (strict order: 本机 · ● 远程1 · ● 远程2 · ... · 全部).
+        // Hidden cleanly when no remote hosts are paired.
+        .when(!props.store.paired_peers.is_empty(), |col| {
+            col.child(render_sidebar_host_tabs(
+                theme,
+                props.store,
+                props.peer_host_groups,
+                props.host_filter,
+                cx,
+            ))
+        })
         // B1: Inline tree filter box (32 DIP) + All / Pending toggle, isolated from Ctrl+K palette.
         .when(props.filter_open || !props.store.filter.search_query.trim().is_empty(), |col| {
             let has_text = !props.store.filter.search_query.trim().is_empty();
@@ -2561,8 +2722,13 @@ pub fn render_sidebar(
                 .gap(px(2.))
                 .child(
                     div()
+                        .id("btn-sidebar-footer-host-status")
                         .flex_1()
                         .min_w(px(0.))
+                        .h(px(28.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.ghost_hover()).text_color(theme.text))
                         .flex()
                         .items_center()
                         .px(px(6.))
@@ -2570,6 +2736,12 @@ pub fn render_sidebar(
                         .text_size(theme.fonts.meta())
                         .line_height(px(16.))
                         .text_color(theme.text_muted)
+                        .tooltip(|window, cx| {
+                            Tooltip::new("管理远程主机与配对").build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_peer_manager_modal(window, cx);
+                        }))
                         .child(
                             div()
                                 .size(px(6.))
@@ -2596,6 +2768,690 @@ pub fn render_sidebar(
         )
 }
 
+fn render_remote_host_dot(
+    theme: &GpuiTheme,
+    accent: gpui::Hsla,
+    status: PeerConnectionStatus,
+    revoked: bool,
+) -> AnyElement {
+    if revoked || status == PeerConnectionStatus::Offline {
+        div()
+            .size(px(7.))
+            .rounded_full()
+            .border(px(1.5))
+            .border_color(accent.opacity(0.75))
+            .flex_shrink_0()
+            .into_any_element()
+    } else if status == PeerConnectionStatus::Reconnecting {
+        div()
+            .size(px(8.))
+            .rounded_full()
+            .border(px(1.5))
+            .border_color(theme.signal_pending)
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .child(div().size(px(4.)).rounded_full().bg(accent))
+            .into_any_element()
+    } else {
+        div()
+            .size(px(6.5))
+            .rounded_full()
+            .bg(accent)
+            .flex_shrink_0()
+            .into_any_element()
+    }
+}
+
+/// Compact remote host pill (`● HostName`) tinted with the host's stable accent color (`WO-015`).
+fn render_remote_host_chip(
+    theme: &GpuiTheme,
+    store: &WorkbenchStore,
+    host_id: &str,
+    host_display_name: &str,
+    peer_status: PeerConnectionStatus,
+) -> impl IntoElement {
+    let accent = remote_host_accent_color(host_id, &store.paired_peers, theme.mode);
+    let revoked = store
+        .paired_peers
+        .iter()
+        .find(|p| p.host_id == host_id)
+        .is_some_and(|p| p.revoked);
+    let short_name = format_short_host_tag(host_display_name);
+    div()
+        .px(px(5.))
+        .h(px(20.))
+        .max_w(px(96.))
+        .rounded(px(5.))
+        .bg(accent.opacity(0.13))
+        .border_1()
+        .border_color(accent.opacity(0.32))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.))
+        .flex_shrink_0()
+        .child(render_remote_host_dot(theme, accent, peer_status, revoked))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .text_size(theme.fonts.micro_label())
+                .line_height(px(14.))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(accent)
+                .truncate()
+                .child(short_name),
+        )
+}
+
+/// Renders the top host switcher tab bar when paired remote hosts exist (`WO-015`).
+///
+/// Order is strictly: `本机` · `● 远程1` · `● 远程2` · ... · `全部`.
+fn render_sidebar_host_tabs(
+    theme: &GpuiTheme,
+    store: &WorkbenchStore,
+    peer_host_groups: &PeerHostGroupState,
+    host_filter: &SidebarHostFilter,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let tabs = build_sidebar_host_tabs(store, host_filter);
+    if tabs.is_empty() {
+        return div().into_any_element();
+    }
+
+    div()
+        .id("sidebar-host-tab-bar")
+        .mb(px(8.))
+        .flex_shrink_0()
+        .border_b_1()
+        .border_color(theme.line)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.))
+        .child(
+            div()
+                .id("sidebar-host-tabs-scroll")
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_x_scroll()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(2.))
+                .children(tabs.into_iter().enumerate().map(|(idx, tab)| {
+                    let filter_click = tab.filter.clone();
+                    let remote_accent = tab.filter.remote_host_id().map(|hid| {
+                        remote_host_accent_color(hid, &store.paired_peers, theme.mode)
+                    });
+                    let underline_color = remote_accent.unwrap_or(theme.brand);
+                    let tip = match &tab.filter {
+                        SidebarHostFilter::Local => "仅显示本机会话".to_string(),
+                        SidebarHostFilter::All => "统一显示本机与全部远程主机会话".to_string(),
+                        SidebarHostFilter::Remote(hid) => {
+                            let status_label = if tab.revoked {
+                                "已吊销"
+                            } else {
+                                tab.peer_status.map_or("待同步", PeerConnectionStatus::label)
+                            };
+                            let transport_label =
+                                tab.transport.map_or("直连", PeerTransportKind::label);
+                            match peer_host_groups.last_success_label(hid) {
+                                Some(ts) => format!(
+                                    "{} · {} ({}) · 同步 {}",
+                                    tab.full_label, status_label, transport_label, ts
+                                ),
+                                None => format!(
+                                    "{} · {} ({})",
+                                    tab.full_label, status_label, transport_label
+                                ),
+                            }
+                        }
+                    };
+                    let status_suffix = if tab.revoked {
+                        Some("已吊销")
+                    } else if tab.peer_status == Some(PeerConnectionStatus::Offline) {
+                        Some("离线")
+                    } else if tab.peer_status == Some(PeerConnectionStatus::Reconnecting) {
+                        Some("重连")
+                    } else {
+                        None
+                    };
+
+                    div()
+                        .id(SharedString::from(format!("sidebar-host-tab-{idx}")))
+                        .relative()
+                        .h(px(32.))
+                        .px(px(8.))
+                        .flex_shrink_0()
+                        .rounded_t(px(6.))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_size(theme.fonts.meta())
+                        .line_height(px(18.))
+                        .text_color(if tab.selected {
+                            theme.text
+                        } else {
+                            theme.text_muted
+                        })
+                        .when(tab.selected, |el| {
+                            el.font_weight(gpui::FontWeight::SEMIBOLD)
+                        })
+                        .when(!tab.selected, |el| {
+                            el.hover(|s| s.bg(theme.ghost_hover()).text_color(theme.text))
+                        })
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_sidebar_host_filter(filter_click.clone(), cx);
+                        }))
+                        .when_some(
+                            remote_accent.zip(tab.peer_status),
+                            |el, (accent, peer_status)| {
+                                el.child(render_remote_host_dot(
+                                    theme,
+                                    accent,
+                                    peer_status,
+                                    tab.revoked,
+                                ))
+                            },
+                        )
+                        .child(tab.label)
+                        .when_some(status_suffix, |el, suffix| {
+                            el.child(
+                                div()
+                                    .text_size(theme.fonts.micro_label())
+                                    .text_color(if tab.revoked {
+                                        theme.signal_error_ink
+                                    } else if tab.peer_status
+                                        == Some(PeerConnectionStatus::Reconnecting)
+                                    {
+                                        theme.signal_pending_ink
+                                    } else {
+                                        theme.text_faint
+                                    })
+                                    .child(suffix),
+                            )
+                        })
+                        .when(tab.selected, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .left(px(4.))
+                                    .right(px(4.))
+                                    .bottom(px(0.))
+                                    .h(px(2.))
+                                    .rounded_full()
+                                    .bg(underline_color),
+                            )
+                        })
+                })),
+        )
+        .child(
+            div()
+                .id("btn-sidebar-host-tabs-manage")
+                .size(px(26.))
+                .mb(px(2.))
+                .flex_shrink_0()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(theme.ghost_hover()))
+                .active(|s| s.bg(theme.active))
+                .tooltip(|window, cx| Tooltip::new("管理远程主机与配对").build(window, cx))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_peer_manager_modal(window, cx);
+                }))
+                .child(
+                    svg()
+                        .path(IconName::Globe.path())
+                        .size(px(13.5))
+                        .text_color(theme.text_muted),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Renders the restrained remote host status header & offline/error/loading cards when a single
+/// remote host tab is selected (`WO-015`).
+fn render_remote_host_status_banner(
+    theme: &GpuiTheme,
+    store: &WorkbenchStore,
+    peer: &workbench_core::peer::PairedPeerRecord,
+    peer_host_groups: &PeerHostGroupState,
+    has_visible_threads: bool,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let host_id = peer.host_id.clone();
+    let host_refresh = host_id.clone();
+    let host_retry = host_id.clone();
+    let status = store.peer_connection_status(peer);
+    let accent = remote_host_accent_color(&host_id, &store.paired_peers, theme.mode);
+    let host_state = store.remote_host_states.get(&host_id);
+    let loading = host_state.is_some_and(|s| s.loading);
+    let last_error = host_state.and_then(|s| s.last_error.clone());
+    let last_sync = peer_host_groups.last_success_label(&host_id);
+    let transport_label = store
+        .remote_host_states
+        .get(&host_id)
+        .and_then(|s| s.active_transport.map(|t| t.label()))
+        .unwrap_or_else(|| workbench_core::model::infer_peer_transport_kind(peer).label());
+    let shared_ws_count = host_state
+        .map(|s| {
+            s.threads
+                .iter()
+                .map(|t| t.shared_workspace_id.as_str())
+                .collect::<BTreeSet<_>>()
+                .len()
+        })
+        .unwrap_or(0);
+    let pending_truth = remote_host_pending_truth_label(store, peer);
+    let status_text = if peer.revoked {
+        "已吊销".to_string()
+    } else {
+        let mut parts = vec![status.label().to_string(), transport_label.to_string()];
+        if shared_ws_count > 0 {
+            parts.push(format!("{shared_ws_count}工作区"));
+        }
+        if let Some(pending) = pending_truth
+            && status == PeerConnectionStatus::Online
+        {
+            parts.push(pending);
+        }
+        if let Some(ts) = last_sync {
+            parts.push(format!("同步 {ts}"));
+        }
+        parts.join(" · ")
+    };
+    let show_state_notice = !peer.revoked
+        && last_error.is_none()
+        && !loading
+        && matches!(
+            status,
+            PeerConnectionStatus::Offline
+                | PeerConnectionStatus::Reconnecting
+                | PeerConnectionStatus::Idle
+        );
+
+    div()
+        .id("sidebar-remote-host-banner")
+        .flex()
+        .flex_col()
+        .gap(px(5.))
+        .mb(px(2.))
+        .child(
+            div()
+                .px(px(8.))
+                .py(px(5.))
+                .rounded(theme.r_control)
+                .bg(theme.inset)
+                .border_1()
+                .border_color(theme.line)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(render_remote_host_dot(theme, accent, status, peer.revoked))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.))
+                        .child(
+                            div()
+                                .text_size(theme.fonts.meta())
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .truncate()
+                                .child(peer.display_name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme.fonts.micro_label())
+                                .text_color(theme.text_faint)
+                                .truncate()
+                                .child(status_text),
+                        ),
+                )
+                .when(!peer.revoked && !loading, |row| {
+                    row.child(
+                        div()
+                            .id("btn-remote-banner-refresh")
+                            .size(px(24.))
+                            .rounded(theme.r_chip)
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("刷新该远程主机会话列表").build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.refresh_remote_host_threads(host_refresh.clone(), cx);
+                            }))
+                            .child(
+                                svg()
+                                    .path(IconName::RotateCcw.path())
+                                    .size(px(12.))
+                                    .text_color(theme.text_muted),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .id("btn-remote-banner-manage")
+                        .size(px(24.))
+                        .rounded(theme.r_chip)
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
+                        .tooltip(|window, cx| {
+                            Tooltip::new("管理远程主机与配对").build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_peer_manager_modal(window, cx);
+                        }))
+                        .child(
+                            svg()
+                                .path(IconName::Settings.path())
+                                .size(px(12.))
+                                .text_color(theme.text_muted),
+                        ),
+                ),
+        )
+        .when(peer.revoked, |col| {
+            col.child(
+                div()
+                    .px(px(8.))
+                    .py(px(7.))
+                    .rounded(theme.r_control)
+                    .bg(theme.signal_error.opacity(0.08))
+                    .border_1()
+                    .border_color(theme.signal_error.opacity(0.35))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.signal_error_ink)
+                            .child("该远程主机已吊销，不展示历史缓存。"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-manage-revoked-host-banner")
+                            .h(px(26.))
+                            .px(px(8.))
+                            .rounded(theme.r_chip)
+                            .bg(theme.panel)
+                            .border_1()
+                            .border_color(theme.line)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(theme.fonts.meta())
+                            .text_color(theme.text)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_settings(
+                                    Some(crate::settings::SettingsSection::Peers),
+                                    cx,
+                                );
+                            }))
+                            .child("打开多主机管理"),
+                    ),
+            )
+        })
+        .when(!peer.revoked && loading && !has_visible_threads, |col| {
+            col.child(
+                div()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .h(px(24.))
+                            .w_full()
+                            .rounded(theme.r_chip)
+                            .bg(theme.inset),
+                    )
+                    .child(
+                        div()
+                            .h(px(24.))
+                            .w(gpui::relative(0.76))
+                            .rounded(theme.r_chip)
+                            .bg(theme.inset),
+                    ),
+            )
+        })
+        .when_some(last_error.filter(|_| !peer.revoked), |col, err| {
+            let retry_id = host_retry.clone();
+            col.child(
+                div()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(theme.r_control)
+                    .bg(theme.signal_error.opacity(0.09))
+                    .border_1()
+                    .border_color(theme.signal_error.opacity(0.35))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.signal_error_ink)
+                            .truncate()
+                            .child(if has_visible_threads {
+                                format!("旧缓存 · {err}")
+                            } else {
+                                err
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("btn-retry-remote-banner")
+                            .px(px(7.))
+                            .h(px(24.))
+                            .rounded(theme.r_chip)
+                            .bg(theme.panel)
+                            .border_1()
+                            .border_color(theme.line)
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.refresh_remote_host_threads(retry_id.clone(), cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .text_color(theme.text)
+                                    .child("重连"),
+                            ),
+                    ),
+            )
+        })
+        .when(show_state_notice, |col| {
+            let (notice_text, action_label) = match status {
+                PeerConnectionStatus::Reconnecting => ("正在尝试重新连接该远程主机…", "立即重试"),
+                PeerConnectionStatus::Offline => ("该远程主机当前离线，点击重连以拉取最新会话。", "重连"),
+                _ => ("尚未同步该远程主机会话，点击拉取远端工作区与会话。", "拉取"),
+            };
+            let retry_id = host_retry.clone();
+            col.child(
+                div()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(theme.r_control)
+                    .bg(theme.inset)
+                    .border_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(theme.typo.caption_size))
+                            .text_color(theme.text_muted)
+                            .child(notice_text),
+                    )
+                    .child(
+                        div()
+                            .id("btn-sync-remote-banner")
+                            .px(px(7.))
+                            .h(px(24.))
+                            .rounded(theme.r_chip)
+                            .bg(theme.panel)
+                            .border_1()
+                            .border_color(theme.line)
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.refresh_remote_host_threads(retry_id.clone(), cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .text_color(theme.text)
+                                    .child(action_label),
+                            ),
+                    ),
+            )
+        })
+        .into_any_element()
+}
+
+/// Renders a compact notice in the「全部」view when one or more non-revoked remote hosts are
+/// offline, reconnecting, or have sync errors (`WO-015`).
+fn render_all_hosts_status_strip(
+    theme: &GpuiTheme,
+    store: &WorkbenchStore,
+    cx: &mut Context<WorkbenchShell>,
+) -> Option<AnyElement> {
+    let troubled: Vec<(&workbench_core::peer::PairedPeerRecord, PeerConnectionStatus)> = store
+        .paired_peers
+        .iter()
+        .filter(|peer| !peer.revoked)
+        .filter_map(|peer| {
+            let status = store.peer_connection_status(peer);
+            let host_state = store.remote_host_states.get(&peer.host_id);
+            let loading = host_state.is_some_and(|s| s.loading);
+            let has_error = host_state.is_some_and(|s| s.last_error.is_some());
+            if !loading && (status != PeerConnectionStatus::Online || has_error) {
+                Some((peer, status))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if troubled.is_empty() {
+        return None;
+    }
+
+    let retry_hosts: Vec<String> = troubled.iter().map(|(p, _)| p.host_id.clone()).collect();
+    let summary = if troubled.len() == 1 {
+        let (peer, status) = troubled[0];
+        format!("{} · {}", format_short_host_tag(&peer.display_name), status.label())
+    } else {
+        format!("{} 台远程主机未就绪", troubled.len())
+    };
+    let first_accent =
+        remote_host_accent_color(&troubled[0].0.host_id, &store.paired_peers, theme.mode);
+    let first_status = troubled[0].1;
+
+    Some(
+        div()
+            .id("sidebar-all-hosts-status-strip")
+            .px(px(8.))
+            .py(px(5.))
+            .mb(px(2.))
+            .rounded(theme.r_control)
+            .bg(theme.inset)
+            .border_1()
+            .border_color(theme.line)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .child(render_remote_host_dot(
+                theme,
+                first_accent,
+                first_status,
+                false,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_size(theme.fonts.micro_label())
+                    .text_color(theme.text_muted)
+                    .truncate()
+                    .child(summary),
+            )
+            .child(
+                div()
+                    .id("btn-all-hosts-retry-sync")
+                    .px(px(6.))
+                    .h(px(22.))
+                    .rounded(theme.r_chip)
+                    .bg(theme.panel)
+                    .border_1()
+                    .border_color(theme.line)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .hover(|s| s.bg(theme.hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        for hid in &retry_hosts {
+                            this.refresh_remote_host_threads(hid.clone(), cx);
+                        }
+                    }))
+                    .child(
+                        div()
+                            .text_size(theme.fonts.micro_label())
+                            .text_color(theme.text)
+                            .child("重试"),
+                    ),
+            )
+            .into_any_element(),
+    )
+}
+
 fn render_threads_body(
     theme: &GpuiTheme,
     props: &SidebarRenderProps<'_>,
@@ -2609,17 +3465,67 @@ fn render_threads_body(
     let peer_host_groups = props.peer_host_groups;
     let inline_workspace_path_open = props.inline_workspace_path_open;
     let workspace_path_input = props.workspace_path_input;
-    let SidebarSectionsProjection {
+    let SidebarUnifiedProjection {
+        effective_filter,
         active_entries,
         recent_entries,
         empty_workspaces,
-        promoted_remote_keys,
-    } = build_sidebar_sections_projection(store, collapsed_parents);
+        promoted_remote_keys: _,
+    } = build_sidebar_unified_projection(store, collapsed_parents, props.host_filter);
     let active_count = active_entries.len();
     let has_active = !active_entries.is_empty();
     let has_recent = !recent_entries.is_empty();
     let has_empty_workspaces = !empty_workspaces.is_empty();
-    let show_empty_notice = !has_active && !has_recent && !has_empty_workspaces;
+    let has_visible_threads = has_active || has_recent;
+
+    let selected_remote_peer = effective_filter
+        .remote_host_id()
+        .and_then(|hid| store.paired_peers.iter().find(|p| p.host_id == hid));
+    let selected_remote_suppresses_empty_notice = selected_remote_peer.is_some_and(|peer| {
+        if peer.revoked {
+            return true;
+        }
+        let status = store.peer_connection_status(peer);
+        let host_state = store.remote_host_states.get(&peer.host_id);
+        let loading = host_state.is_some_and(|s| s.loading);
+        let has_error = host_state.is_some_and(|s| s.last_error.is_some());
+        loading || has_error || status != PeerConnectionStatus::Online
+    });
+    let show_empty_notice = !has_visible_threads
+        && !has_empty_workspaces
+        && !selected_remote_suppresses_empty_notice;
+
+    let show_local_load_more = store.search_has_more
+        && matches!(
+            effective_filter,
+            SidebarHostFilter::Local | SidebarHostFilter::All
+        );
+    let remote_load_more_hosts: Vec<(String, String, Option<String>, bool)> = store
+        .paired_peers
+        .iter()
+        .filter(|peer| !peer.revoked)
+        .filter(|peer| match &effective_filter {
+            SidebarHostFilter::Local => false,
+            SidebarHostFilter::All => true,
+            SidebarHostFilter::Remote(target) => target == &peer.host_id,
+        })
+        .filter_map(|peer| {
+            let st = store.remote_host_states.get(&peer.host_id)?;
+            st.has_more.then(|| {
+                (
+                    peer.host_id.clone(),
+                    peer.display_name.clone(),
+                    st.next_cursor.clone(),
+                    st.loading,
+                )
+            })
+        })
+        .collect();
+    let all_hosts_status_strip = if effective_filter.is_all() {
+        render_all_hosts_status_strip(theme, store, cx)
+    } else {
+        None
+    };
 
     div()
         .flex()
@@ -2716,6 +3622,19 @@ fn render_threads_body(
                     ),
             )
         })
+        // Single remote host status header / offline & reconnect card (`WO-015`)
+        .when_some(selected_remote_peer, |col, peer| {
+            col.child(render_remote_host_status_banner(
+                theme,
+                store,
+                peer,
+                peer_host_groups,
+                has_visible_threads,
+                cx,
+            ))
+        })
+        // All-hosts offline/error summary strip (`WO-015`)
+        .when_some(all_hosts_status_strip, |col, strip| col.child(strip))
         .when(store.filter.inbox_only, |col| {
             col.child(
                 div()
@@ -2731,9 +3650,94 @@ fn render_threads_body(
             )
         })
         .when(show_empty_notice, |inner| {
-            inner.child(render_empty_filter_notice(theme, store, cx))
+            if let Some(peer) = selected_remote_peer {
+                let host_refresh = peer.host_id.clone();
+                inner.child(
+                    div()
+                        .px(px(12.))
+                        .py(px(18.))
+                        .rounded(theme.r_shell)
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .text_color(theme.text_muted)
+                                .child(if store.filter.is_active() {
+                                    "该远程主机没有匹配当前筛选条件的会话"
+                                } else {
+                                    "该远程主机共享工作区暂无会话"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .when(store.filter.is_active(), |row| {
+                                    row.child(
+                                        div()
+                                            .id("btn-clear-remote-empty-filters")
+                                            .px(px(10.))
+                                            .h(px(26.))
+                                            .rounded(theme.r_control)
+                                            .bg(theme.panel)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .hover(|s| s.bg(theme.hover))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.clear_sidebar_filters(window, cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(theme.typo.caption_size))
+                                                    .text_color(theme.text)
+                                                    .child("清除筛选"),
+                                            ),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("btn-refresh-remote-empty")
+                                        .px(px(10.))
+                                        .h(px(26.))
+                                        .rounded(theme.r_control)
+                                        .bg(theme.panel)
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .hover(|s| s.bg(theme.hover))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.refresh_remote_host_threads(
+                                                host_refresh.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(theme.typo.caption_size))
+                                                .text_color(theme.text)
+                                                .child("刷新列表"),
+                                        ),
+                                ),
+                        ),
+                )
+            } else {
+                inner.child(render_empty_filter_notice(theme, store, cx))
+            }
         })
-        // AC-1 & AC-2: Pinned「进行中 · N」multi-active parallel sessions (local + remote)
+        // AC-1 & AC-2: Pinned「进行中 · N」multi-active parallel sessions (unified across local & remote)
         .when(has_active, |col| {
             col.child(
                 div()
@@ -2794,7 +3798,7 @@ fn render_threads_body(
         .when(has_active && has_recent, |col| {
             col.child(div().h(px(1.)).mx(px(6.)).my(px(8.)).bg(theme.line))
         })
-        // AC-1:「最近」historical sessions section
+        // Unified「最近」section: identical layout for local, single remote, and all hosts (`WO-015`)
         .when(has_recent, |col| {
             col.child(
                 div()
@@ -2813,12 +3817,34 @@ fn render_threads_body(
                             .text_color(theme.text_faint)
                             .child("最近"),
                     )
-                    .children(recent_entries.into_iter().map(|entry| {
-                        render_recent_local_family(theme, store, entry, cx)
+                    .children(recent_entries.into_iter().enumerate().map(|(idx, entry)| {
+                        match entry {
+                            SidebarRecentEntry::Local(local) => {
+                                render_recent_local_family(theme, store, local, cx)
+                            }
+                            SidebarRecentEntry::Remote(remote) => {
+                                let host_idx = store
+                                    .paired_peers
+                                    .iter()
+                                    .position(|p| p.host_id == remote.host_id)
+                                    .unwrap_or(0);
+                                render_remote_host_family(
+                                    theme,
+                                    store,
+                                    remote.host_id,
+                                    &remote.host_display_name,
+                                    remote.peer_status,
+                                    host_idx,
+                                    idx,
+                                    remote.family,
+                                    cx,
+                                )
+                            }
+                        }
                     })),
             )
         })
-        .when(store.search_has_more, |inner| {
+        .when(show_local_load_more, |inner| {
             let loaded = store
                 .sqlite_search_result_ids
                 .as_ref()
@@ -2853,6 +3879,48 @@ fn render_threads_body(
                     ),
             )
         })
+        .children(remote_load_more_hosts.into_iter().enumerate().map(
+            |(idx, (host_more, display_name, cursor_arg, loading))| {
+                let label = if loading {
+                    "加载中…".to_string()
+                } else if effective_filter.is_all() {
+                    format!("加载更多 {} 会话", format_short_host_tag(&display_name))
+                } else {
+                    "加载更多会话".to_string()
+                };
+                div()
+                    .id(SharedString::from(format!(
+                        "btn-load-more-remote-host-{idx}"
+                    )))
+                    .mt(px(4.))
+                    .h(px(30.))
+                    .px(px(10.))
+                    .rounded(theme.r_control)
+                    .bg(theme.inset)
+                    .border_1()
+                    .border_color(theme.line)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(theme.hover))
+                    .active(|s| s.bg(theme.active))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.load_more_remote_host_threads(
+                            host_more.clone(),
+                            cursor_arg.clone(),
+                            cx,
+                        );
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(theme.typo.caption_size))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.text_muted)
+                            .child(label),
+                    )
+            },
+        ))
         // Permanent 0-thread empty local workspaces remain visible & actionable (`V4-17`)
         .when(has_empty_workspaces, |col| {
             col.when(has_active || has_recent, |c| {
@@ -2993,401 +4061,6 @@ fn render_threads_body(
                     })
             }))
         })
-        // Paired remote host groups (default collapsed; on-demand paginated load on expand, M6-06)
-        .when(!store.paired_peers.is_empty(), |col| {
-            col.when(has_active || has_recent || has_empty_workspaces, |c| {
-                c.child(div().h(px(1.)).mx(px(6.)).my(px(8.)).bg(theme.line))
-            })
-            .children(store.paired_peers.iter().enumerate().map(|(idx, peer)| {
-                render_remote_host_group(
-                    theme,
-                    store,
-                    peer,
-                    idx,
-                    peer_host_groups,
-                    collapsed_parents,
-                    &promoted_remote_keys,
-                    cx,
-                )
-            }))
-        })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_remote_host_group(
-    theme: &GpuiTheme,
-    store: &WorkbenchStore,
-    peer: &workbench_core::peer::PairedPeerRecord,
-    idx: usize,
-    peer_host_groups: &PeerHostGroupState,
-    collapsed_parents: &BTreeSet<String>,
-    promoted_remote_keys: &BTreeSet<(String, String)>,
-    cx: &mut Context<WorkbenchShell>,
-) -> AnyElement {
-    let host_id = peer.host_id.clone();
-    let host_toggle = host_id.clone();
-    let host_refresh = host_id.clone();
-    let host_retry = host_id.clone();
-    let host_more = host_id.clone();
-    let expanded = peer_host_groups.is_remote_expanded(&host_id);
-    let status = store.peer_connection_status(peer);
-    let host_state = store.remote_host_states.get(&host_id);
-    let loading = host_state.is_some_and(|s| s.loading);
-    let last_error = host_state.and_then(|s| s.last_error.clone());
-    let has_more = host_state.is_some_and(|s| s.has_more);
-    let next_cursor = host_state.and_then(|s| s.next_cursor.clone());
-    let all_matched: Vec<&RemoteThreadSummary> = host_state
-        .map(|s| {
-            filter_remote_threads(&s.threads, &store.filter.search_query)
-                .into_iter()
-                .filter(|t| !store.filter.inbox_only || t.pending_interaction_count > 0)
-                .collect()
-        })
-        .unwrap_or_default();
-    let promoted_for_host_count = all_matched
-        .iter()
-        .filter(|rt| {
-            promoted_remote_keys
-                .iter()
-                .any(|(h, t)| h == &host_id && t == &rt.thread_id)
-        })
-        .count();
-    let filtered_threads: Vec<&RemoteThreadSummary> = all_matched
-        .into_iter()
-        .filter(|rt| {
-            !promoted_remote_keys
-                .iter()
-                .any(|(h, t)| h == &host_id && t == &rt.thread_id)
-        })
-        .collect();
-    let remote_families =
-        build_sidebar_remote_host_families(&filtered_threads, &host_id, collapsed_parents);
-    let truth_pending_label = remote_host_pending_truth_label(store, peer);
-    let last_sync = peer_host_groups.last_success_label(&host_id);
-    let transport_label = store
-        .remote_host_states
-        .get(&host_id)
-        .and_then(|s| s.active_transport.map(|t| t.label()))
-        .unwrap_or_else(|| workbench_core::model::infer_peer_transport_kind(peer).label());
-    let pending_summary = truth_pending_label
-        .clone()
-        .unwrap_or_else(|| "待处理未知".to_string());
-    let subtitle_line = match last_sync {
-        Some(ts) => format!("{transport_label} · {pending_summary} · 同步 {ts}"),
-        None => format!("{transport_label} · {pending_summary}"),
-    };
-
-    div()
-        .id(SharedString::from(format!("remote-host-group-{idx}")))
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .id(SharedString::from(format!("btn-host-group-remote-{idx}")))
-                .px(px(8.))
-                .py(px(4.))
-                .cursor_pointer()
-                .rounded(theme.r_control)
-                .hover(|s| s.bg(theme.ghost_hover()))
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.toggle_remote_host_group(host_toggle.clone(), cx);
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.))
-                        .text_size(theme.fonts.micro_label())
-                        .line_height(px(16.))
-                        .text_color(theme.text_muted)
-                        .child(
-                            svg()
-                                .path(if expanded {
-                                    IconName::ChevronDown.path()
-                                } else {
-                                    IconName::ChevronRight.path()
-                                })
-                                .size(px(11.))
-                                .flex_shrink_0()
-                                .text_color(theme.text_faint),
-                        )
-                        .child(render_peer_status_dot(theme, status))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .truncate()
-                                .child(peer.display_name.to_uppercase()),
-                        )
-                        .child(if peer.revoked {
-                            "已吊销".to_owned()
-                        } else {
-                            status.label().to_owned()
-                        })
-                        .when(expanded && !peer.revoked && !loading, |row| {
-                            row.child(
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "btn-refresh-remote-host-{idx}"
-                                    )))
-                                    .w(px(20.))
-                                    .h(px(20.))
-                                    .rounded(theme.r_chip)
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .flex_shrink_0()
-                                    .hover(|s| s.bg(theme.hover))
-                                    .active(|s| s.bg(theme.active))
-                                    .tooltip(|window, cx| {
-                                        Tooltip::new("刷新远端会话列表").build(window, cx)
-                                    })
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.refresh_remote_host_threads(host_refresh.clone(), cx);
-                                        cx.stop_propagation();
-                                    }))
-                                    .child(
-                                        svg()
-                                            .path(IconName::RotateCcw.path())
-                                            .size(px(11.))
-                                            .text_color(theme.text_muted),
-                                    ),
-                            )
-                        }),
-                )
-                .when(!peer.revoked, |header_col| {
-                    header_col.child(
-                        div()
-                            .pl(px(16.))
-                            .text_size(theme.fonts.meta())
-                            .text_color(theme.text_faint)
-                            .truncate()
-                            .child(subtitle_line),
-                    )
-                }),
-        )
-        .when(expanded, |col| {
-            col.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .when(peer.revoked, |inner| {
-                        inner.child(
-                            div()
-                                .px(px(8.))
-                                .py(px(6.))
-                                .rounded(theme.r_control)
-                                .bg(theme.signal_error.opacity(0.08))
-                                .border_1()
-                                .border_color(theme.signal_error.opacity(0.35))
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .text_size(px(theme.typo.caption_size))
-                                        .text_color(theme.signal_error_ink)
-                                        .child("该主机已吊销，不显示历史缓存。"),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "btn-manage-revoked-host-{idx}"
-                                        )))
-                                        .h(px(24.))
-                                        .px(px(8.))
-                                        .rounded(theme.r_chip)
-                                        .bg(theme.panel)
-                                        .border_1()
-                                        .border_color(theme.line)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(theme.hover))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(theme.fonts.meta())
-                                        .text_color(theme.text)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.open_settings(
-                                                Some(crate::settings::SettingsSection::Peers),
-                                                cx,
-                                            );
-                                        }))
-                                        .child("打开多主机管理"),
-                                ),
-                        )
-                    })
-                    .when(!peer.revoked && loading && filtered_threads.is_empty(), |inner| {
-                        // B3: 2-row skeleton on first load; background refresh preserves cached tree!
-                        inner.child(
-                            div()
-                                .px(px(8.))
-                                .py(px(6.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .h(px(22.))
-                                        .w_full()
-                                        .rounded(theme.r_chip)
-                                        .bg(theme.inset),
-                                )
-                                .child(
-                                    div()
-                                        .h(px(22.))
-                                        .w(gpui::relative(0.75))
-                                        .rounded(theme.r_chip)
-                                        .bg(theme.inset),
-                                ),
-                        )
-                    })
-                    .when_some(last_error.filter(|_| !peer.revoked), |inner, err| {
-                        let has_cache = !filtered_threads.is_empty();
-                        inner.child(
-                            div()
-                                .px(px(8.))
-                                .py(px(6.))
-                                .rounded(theme.r_control)
-                                .bg(theme.signal_error.opacity(0.09))
-                                .border_1()
-                                .border_color(theme.signal_error.opacity(0.35))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .text_size(px(theme.typo.caption_size))
-                                        .text_color(theme.signal_error_ink)
-                                        .truncate()
-                                        .child(if has_cache {
-                                            format!("旧数据 · {err}")
-                                        } else {
-                                            err
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "btn-retry-remote-host-{idx}"
-                                        )))
-                                        .px(px(6.))
-                                        .h(px(24.))
-                                        .rounded(theme.r_chip)
-                                        .bg(theme.panel)
-                                        .border_1()
-                                        .border_color(theme.line)
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .flex_shrink_0()
-                                        .hover(|s| s.bg(theme.hover))
-                                        .active(|s| s.bg(theme.active))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.refresh_remote_host_threads(
-                                                host_retry.clone(),
-                                                cx,
-                                            );
-                                        }))
-                                        .child(
-                                            div()
-                                                .text_size(px(theme.typo.caption_size))
-                                                .text_color(theme.text_muted)
-                                                .child(if has_cache { "重试" } else { "刷新列表" }),
-                                        ),
-                                ),
-                        )
-                    })
-                    .when(
-                        !peer.revoked
-                            && !loading
-                            && status == PeerConnectionStatus::Online
-                            && filtered_threads.is_empty(),
-                        |inner| {
-                            inner.child(
-                                div()
-                                    .px(px(8.))
-                                    .py(px(6.))
-                                    .rounded(theme.r_control)
-                                    .bg(theme.inset)
-                                    .text_size(px(theme.typo.caption_size))
-                                    .text_color(theme.text_faint)
-                                    .child(if promoted_for_host_count > 0 {
-                                        "活跃会话已置顶至「进行中」"
-                                    } else {
-                                        "该主机共享工作区暂无匹配会话"
-                                    }),
-                            )
-                        },
-                    )
-                    .children(remote_families.into_iter().enumerate().map(|(family_idx, family)| {
-                        render_remote_host_family(
-                            theme,
-                            store,
-                            &host_id,
-                            &peer.display_name,
-                            status,
-                            idx,
-                            family_idx,
-                            family,
-                            cx,
-                        )
-                    }))
-                    .when(has_more && !peer.revoked, |inner| {
-                        let cursor_arg = next_cursor.clone();
-                        inner.child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "btn-load-more-remote-host-{idx}"
-                                )))
-                                .h(px(28.))
-                                .px(px(8.))
-                                .rounded(theme.r_control)
-                                .bg(theme.inset)
-                                .border_1()
-                                .border_color(theme.line)
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .hover(|s| s.bg(theme.hover))
-                                .active(|s| s.bg(theme.active))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.load_more_remote_host_threads(
-                                        host_more.clone(),
-                                        cursor_arg.clone(),
-                                        cx,
-                                    );
-                                }))
-                                .child(
-                                    div()
-                                        .text_size(px(theme.typo.caption_size))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme.text_muted)
-                                        .child(if loading {
-                                            "加载中…"
-                                        } else {
-                                            "加载更多远程会话"
-                                        }),
-                                ),
-                        )
-                    }),
-            )
-        })
-        .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3413,6 +4086,7 @@ fn render_remote_host_family(
             store,
             host_id,
             host_display_name,
+            peer_status,
             host_idx,
             family_idx,
             &family.root,
@@ -3440,6 +4114,7 @@ fn render_remote_host_root_row(
     store: &WorkbenchStore,
     host_id_str: &str,
     host_display_name: &str,
+    peer_status: PeerConnectionStatus,
     host_idx: usize,
     family_idx: usize,
     node: &SidebarRemoteTreeNode<'_>,
@@ -3467,9 +4142,11 @@ fn render_remote_host_root_row(
     let harness_icon = SidebarHarnessIcon::from_harness_and_model(remote.harness, None);
     let has_pending = remote.pending_interaction_count > 0;
     let mut tooltip = format!(
-        "{} · {}\n{} · {}",
+        "{} · {}\n远端主机：{} ({})\n{} · {}",
         remote.title,
         harness_icon.label(),
+        host_display_name,
+        peer_status.label(),
         remote.shared_workspace_id,
         remote.updated_label
     );
@@ -3599,7 +4276,7 @@ fn render_remote_host_root_row(
                 })
                 .flex()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(6.))
                 .cursor_pointer()
                 .text_size(theme.fonts.caption())
                 .line_height(px(20.))
@@ -3623,6 +4300,13 @@ fn render_remote_host_root_row(
                         .line_clamp(1)
                         .child(remote.title.clone()),
                 )
+                .child(render_remote_host_chip(
+                    theme,
+                    store,
+                    host_id_str,
+                    host_display_name,
+                    peer_status,
+                ))
                 .when_some(status, |row, st| match st {
                     TreeStatus::Pending => row.child(
                         svg()
@@ -4127,12 +4811,19 @@ pub(crate) fn render_engine_badge(theme: &GpuiTheme, harness: HarnessKind) -> im
 
 fn render_remote_peer_micro_badge(
     theme: &GpuiTheme,
+    store: &WorkbenchStore,
+    host_id: &str,
     host_display_name: &str,
     peer_status: PeerConnectionStatus,
     transport: PeerTransportKind,
 ) -> impl IntoElement {
-    let tint = v7_blue_tint(theme.mode);
+    let accent = remote_host_accent_color(host_id, &store.paired_peers, theme.mode);
     let label = format_remote_peer_micro_label(host_display_name, peer_status, transport);
+    let revoked = store
+        .paired_peers
+        .iter()
+        .find(|p| p.host_id == host_id)
+        .is_some_and(|p| p.revoked);
     div()
         .flex()
         .flex_row()
@@ -4140,23 +4831,30 @@ fn render_remote_peer_micro_badge(
         .gap(px(5.))
         .min_w(px(0.))
         .child(
-            svg()
-                .path(IconName::Server.path())
-                .size(px(11.5))
-                .flex_shrink_0()
-                .text_color(tint),
-        )
-        .child(render_peer_status_dot(theme, peer_status))
-        .child(
             div()
-                .flex_1()
+                .px(px(5.))
+                .h(px(18.))
+                .rounded(px(4.))
+                .bg(accent.opacity(0.13))
+                .border_1()
+                .border_color(accent.opacity(0.32))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
                 .min_w(px(0.))
-                .font(theme.fonts.mono_font.clone())
-                .text_size(theme.fonts.micro_label())
-                .line_height(px(14.))
-                .text_color(tint)
-                .truncate()
-                .child(label),
+                .child(render_remote_host_dot(theme, accent, peer_status, revoked))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .font(theme.fonts.mono_font.clone())
+                        .text_size(theme.fonts.micro_label())
+                        .line_height(px(14.))
+                        .text_color(accent)
+                        .truncate()
+                        .child(label),
+                ),
         )
 }
 
@@ -5277,6 +5975,8 @@ fn render_active_remote_root_row(
                 )
                 .child(div().pl(px(23.)).child(render_remote_peer_micro_badge(
                     theme,
+                    store,
+                    &entry.host_id,
                     &entry.host_display_name,
                     entry.peer_status,
                     entry.transport,
@@ -5664,6 +6364,8 @@ fn render_active_remote_pending_row(
                 )
                 .child(div().pl(px(23.)).child(render_remote_peer_micro_badge(
                     theme,
+                    store,
+                    &entry.host_id,
                     &entry.host_display_name,
                     entry.peer_status,
                     entry.transport,
@@ -8368,5 +9070,402 @@ mod tests {
             .map(|t| t.thread_id.as_str())
             .collect();
         assert_eq!(ids_fallback, vec!["r-root"]);
+    }
+
+    #[test]
+    fn wo_015_host_tabs_strict_order_hidden_without_peers_and_removed_fallback() {
+        use workbench_core::model::RemoteHostSidebarState;
+        use workbench_core::peer::PairedPeerRecord;
+
+        let mut store = WorkbenchStore::empty_state();
+        // 1. No paired peers -> top host tab bar is completely hidden, and any remote/all filter
+        // falls back cleanly to Local.
+        assert!(build_sidebar_host_tabs(&store, &SidebarHostFilter::Local).is_empty());
+        assert_eq!(
+            resolve_sidebar_host_filter(&SidebarHostFilter::All, &store.paired_peers),
+            SidebarHostFilter::Local
+        );
+        assert_eq!(
+            resolve_sidebar_host_filter(
+                &SidebarHostFilter::Remote("chaos".into()),
+                &store.paired_peers
+            ),
+            SidebarHostFilter::Local
+        );
+
+        let make_peer = |id: &str, name: &str, revoked: bool| PairedPeerRecord {
+            host_id: id.into(),
+            display_name: name.into(),
+            cert_sha256: "a".repeat(64),
+            endpoints: vec!["100.64.0.10:7443".into()],
+            relay_url: None,
+            paired_at_ms: 1000,
+            revoked,
+            updated_at_ms: 1000,
+        };
+        store.paired_peers = vec![
+            make_peer("host-chaos", "Chaos", false),
+            make_peer("host-eva", "EVA", false),
+            make_peer("host-mac", "Mac-Mini", true),
+        ];
+        store.remote_host_states.insert(
+            "host-chaos".into(),
+            RemoteHostSidebarState {
+                status: PeerConnectionStatus::Online,
+                active_transport: Some(PeerTransportKind::TailscaleDirect),
+                ..Default::default()
+            },
+        );
+        store.remote_host_states.insert(
+            "host-eva".into(),
+            RemoteHostSidebarState {
+                status: PeerConnectionStatus::Offline,
+                ..Default::default()
+            },
+        );
+
+        // 2. Strict tab ordering: 本机 -> 远程1 -> 远程2 -> 远程3 -> 全部
+        let tabs = build_sidebar_host_tabs(&store, &SidebarHostFilter::Remote("host-eva".into()));
+        let labels: Vec<&str> = tabs.iter().map(|t| t.label.as_str()).collect();
+        assert_eq!(labels, vec!["本机", "Chaos", "EVA", "Mac-Mini", "全部"]);
+        assert_eq!(tabs[0].filter, SidebarHostFilter::Local);
+        assert_eq!(tabs[1].filter, SidebarHostFilter::Remote("host-chaos".into()));
+        assert_eq!(tabs[2].filter, SidebarHostFilter::Remote("host-eva".into()));
+        assert_eq!(tabs[3].filter, SidebarHostFilter::Remote("host-mac".into()));
+        assert_eq!(tabs[4].filter, SidebarHostFilter::All);
+
+        assert!(!tabs[0].selected);
+        assert!(!tabs[1].selected);
+        assert!(tabs[2].selected);
+        assert!(!tabs[3].selected);
+        assert!(!tabs[4].selected);
+        assert_eq!(tabs[1].peer_status, Some(PeerConnectionStatus::Online));
+        assert_eq!(tabs[2].peer_status, Some(PeerConnectionStatus::Offline));
+        assert!(tabs[3].revoked);
+        assert!(tabs[0].color_index.is_none());
+        assert!(tabs[4].color_index.is_none());
+        assert!(tabs[1].color_index.is_some());
+        assert!(tabs[2].color_index.is_some());
+
+        // 3. Removing the selected remote host reconciles filter back to Local.
+        store.paired_peers.retain(|p| p.host_id != "host-eva");
+        assert_eq!(
+            resolve_sidebar_host_filter(
+                &SidebarHostFilter::Remote("host-eva".into()),
+                &store.paired_peers
+            ),
+            SidebarHostFilter::Local
+        );
+        let tabs_after =
+            build_sidebar_host_tabs(&store, &SidebarHostFilter::Remote("host-eva".into()));
+        assert_eq!(
+            tabs_after.iter().map(|t| t.label.as_str()).collect::<Vec<_>>(),
+            vec!["本机", "Chaos", "Mac-Mini", "全部"]
+        );
+        assert!(tabs_after[0].selected);
+    }
+
+    #[test]
+    fn wo_015_remote_host_palette_is_stable_collision_free_and_theme_aware() {
+        use workbench_core::peer::PairedPeerRecord;
+
+        // Same host_id always maps to the exact same base palette slot.
+        let base_a = remote_host_color_index("host-chaos-01");
+        assert_eq!(base_a, remote_host_color_index("host-chaos-01"));
+        assert!(base_a < REMOTE_HOST_PALETTE_LEN);
+
+        // Up to REMOTE_HOST_PALETTE_LEN paired peers are guaranteed distinct color slots even when
+        // two host IDs share the same raw hash bucket.
+        let mut peers: Vec<PairedPeerRecord> = (0..REMOTE_HOST_PALETTE_LEN)
+            .map(|i| PairedPeerRecord {
+                host_id: format!("peer-node-{i}"),
+                display_name: format!("Remote-{i}"),
+                cert_sha256: "b".repeat(64),
+                endpoints: vec![],
+                relay_url: None,
+                paired_at_ms: 1000 + i as i64,
+                revoked: false,
+                updated_at_ms: 1000 + i as i64,
+            })
+            .collect();
+
+        let slots: BTreeSet<usize> = peers
+            .iter()
+            .map(|p| remote_host_color_index_for_peers(&p.host_id, &peers))
+            .collect();
+        assert_eq!(
+            slots.len(),
+            REMOTE_HOST_PALETTE_LEN,
+            "all {REMOTE_HOST_PALETTE_LEN} remote hosts must receive distinct accent slots"
+        );
+
+        // Force a raw hash collision between the first two peers to verify linear probing avoids it.
+        let target_bucket = remote_host_color_index("alpha-host");
+        let colliding_id = (0..200)
+            .map(|i| format!("beta-host-{i}"))
+            .find(|cand| remote_host_color_index(cand) == target_bucket)
+            .expect("should find a colliding host_id within 200 candidates");
+        peers[0].host_id = "alpha-host".into();
+        peers[1].host_id = colliding_id.clone();
+        let slot_0 = remote_host_color_index_for_peers("alpha-host", &peers);
+        let slot_1 = remote_host_color_index_for_peers(&colliding_id, &peers);
+        assert_ne!(slot_0, slot_1);
+
+        // Dark and Light theme polarity colors must differ for contrast balance.
+        let dark = remote_host_accent_color("alpha-host", &peers, ThemeMode::Dark);
+        let light = remote_host_accent_color("alpha-host", &peers, ThemeMode::Light);
+        assert_ne!(dark, light);
+    }
+
+    #[test]
+    fn wo_015_unified_projection_isolates_local_single_remote_and_merges_all_with_parent_child_trees()
+    {
+        use workbench_core::model::RemoteHostSidebarState;
+        use workbench_core::peer::{PairedPeerRecord, RemotePendingInteraction};
+
+        let mut store = WorkbenchStore::empty_state();
+        store.workspaces = vec![
+            WorkspaceProject::from_local_path("ws-1", r"/workspace/main"),
+            WorkspaceProject::from_local_path("ws-empty", r"/workspace/empty"),
+        ];
+
+        // Local threads: 1 active parent + child, 1 recent idle root
+        let mut local_active = make_thread("loc-active", None, None);
+        local_active.state = ThreadRunState::Running {
+            action_summary: "运行本机测试".into(),
+        };
+        local_active.updated_at_ms = 5_000;
+        let mut local_child = make_thread("loc-child", Some("loc-active"), None);
+        local_child.state = ThreadRunState::Completed;
+        local_child.updated_at_ms = 5_100;
+        let mut local_recent = make_thread("loc-recent", None, None);
+        local_recent.state = ThreadRunState::Completed;
+        local_recent.updated_at_ms = 3_000;
+        store.threads = vec![local_active, local_child, local_recent];
+
+        let make_peer = |id: &str, name: &str, revoked: bool| PairedPeerRecord {
+            host_id: id.into(),
+            display_name: name.into(),
+            cert_sha256: "c".repeat(64),
+            endpoints: vec!["100.64.0.20:7443".into()],
+            relay_url: None,
+            paired_at_ms: 1000,
+            revoked,
+            updated_at_ms: 1000,
+        };
+        store.paired_peers = vec![
+            make_peer("chaos", "Chaos", false),
+            make_peer("eva", "EVA", false),
+            make_peer("revoked-host", "OldBox", true),
+        ];
+
+        let make_remote = |host: &str,
+                           id: &str,
+                           parent: Option<&str>,
+                           state: ThreadRunState,
+                           updated_at_ms: i64| RemoteThreadSummary {
+            host_id: host.into(),
+            shared_workspace_id: format!("sws-{host}"),
+            thread_id: id.into(),
+            title: format!("{host} {id}"),
+            harness: HarnessKind::Codex,
+            state,
+            updated_label: "刚刚".into(),
+            updated_at_ms,
+            total_transcript_items: 4,
+            parent_thread_id: parent.map(str::to_string),
+            delegation_request_id: parent.map(|p| format!("dlg-{p}-{id}")),
+            delegation_phase: None,
+            pending_interaction_count: 0,
+        };
+
+        // Chaos has: 1 active parent + child, and 1 recent 2-level parent -> child family
+        store.remote_host_states.insert(
+            "chaos".into(),
+            RemoteHostSidebarState {
+                status: PeerConnectionStatus::Online,
+                active_transport: Some(PeerTransportKind::TailscaleDirect),
+                threads: vec![
+                    make_remote(
+                        "chaos",
+                        "c-active-root",
+                        None,
+                        ThreadRunState::Running {
+                            action_summary: "远端构建".into(),
+                        },
+                        6_000,
+                    ),
+                    make_remote(
+                        "chaos",
+                        "c-active-child",
+                        Some("c-active-root"),
+                        ThreadRunState::Completed,
+                        6_100,
+                    ),
+                    make_remote(
+                        "chaos",
+                        "c-recent-root",
+                        None,
+                        ThreadRunState::Completed,
+                        2_000,
+                    ),
+                    make_remote(
+                        "chaos",
+                        "c-recent-child",
+                        Some("c-recent-root"),
+                        ThreadRunState::Completed,
+                        4_000,
+                    ),
+                ],
+                ..Default::default()
+            },
+        );
+
+        // EVA has: 1 unloaded pending interaction + 1 recent thread
+        store.remote_host_states.insert(
+            "eva".into(),
+            RemoteHostSidebarState {
+                status: PeerConnectionStatus::Online,
+                active_transport: Some(PeerTransportKind::Relay),
+                threads: vec![make_remote(
+                    "eva",
+                    "e-recent",
+                    None,
+                    ThreadRunState::Idle,
+                    2_500,
+                )],
+                pending_interactions: vec![RemotePendingInteraction {
+                    host_id: "eva".into(),
+                    shared_workspace_id: "sws-eva".into(),
+                    thread_id: "e-pending".into(),
+                    thread_title: "审批 EVA 部署".into(),
+                    harness: HarnessKind::Agy,
+                    interaction_id: "eva-int-1".into(),
+                    kind: PendingInteractionKind::Approval,
+                    summary: "运行 deploy.sh".into(),
+                    updated_at_ms: 9_000,
+                }],
+                ..Default::default()
+            },
+        );
+
+        // Revoked host must never leak into any view.
+        store.remote_host_states.insert(
+            "revoked-host".into(),
+            RemoteHostSidebarState {
+                status: PeerConnectionStatus::Revoked,
+                threads: vec![make_remote(
+                    "revoked-host",
+                    "rev-1",
+                    None,
+                    ThreadRunState::Completed,
+                    9_999,
+                )],
+                ..Default::default()
+            },
+        );
+
+        // 1. Local view: strictly local threads & local empty workspace, zero remote items.
+        let local_proj = build_sidebar_unified_projection(
+            &store,
+            &BTreeSet::new(),
+            &SidebarHostFilter::Local,
+        );
+        assert_eq!(local_proj.effective_filter, SidebarHostFilter::Local);
+        assert_eq!(local_proj.active_entries.len(), 1);
+        assert!(matches!(local_proj.active_entries[0], SidebarActiveEntry::Local(_)));
+        assert_eq!(local_proj.recent_entries.len(), 1);
+        assert!(matches!(local_proj.recent_entries[0], SidebarRecentEntry::Local(_)));
+        assert_eq!(local_proj.empty_workspaces.len(), 1);
+        assert_eq!(local_proj.empty_workspaces[0].id, "ws-empty");
+
+        // 2. Single remote host view (Chaos): only Chaos active + recent parent-child trees,
+        // zero local threads, zero EVA threads, zero empty local workspaces.
+        let chaos_proj = build_sidebar_unified_projection(
+            &store,
+            &BTreeSet::new(),
+            &SidebarHostFilter::Remote("chaos".into()),
+        );
+        assert_eq!(
+            chaos_proj.effective_filter,
+            SidebarHostFilter::Remote("chaos".into())
+        );
+        assert!(chaos_proj.empty_workspaces.is_empty());
+        assert_eq!(chaos_proj.active_entries.len(), 1);
+        match &chaos_proj.active_entries[0] {
+            SidebarActiveEntry::Remote(r) => {
+                assert_eq!(r.host_id, "chaos");
+                assert_eq!(r.root.remote.thread_id, "c-active-root");
+                assert_eq!(r.descendants.len(), 1);
+                assert_eq!(r.descendants[0].remote.thread_id, "c-active-child");
+            }
+            other => panic!("expected Chaos remote active family, got {other:?}"),
+        }
+        assert_eq!(chaos_proj.recent_entries.len(), 1);
+        match &chaos_proj.recent_entries[0] {
+            SidebarRecentEntry::Remote(r) => {
+                assert_eq!(r.host_id, "chaos");
+                assert_eq!(r.family.root.remote.thread_id, "c-recent-root");
+                assert_eq!(r.family.descendants.len(), 1);
+                assert_eq!(r.family.descendants[0].remote.thread_id, "c-recent-child");
+                assert_eq!(r.family.latest_activity_ms, 4_000);
+            }
+            other => panic!("expected Chaos remote recent family, got {other:?}"),
+        }
+        // Independent collapse on remote parent works inside unified recent section too.
+        let mut collapsed = BTreeSet::new();
+        collapsed.insert(remote_parent_collapse_key("chaos", "c-recent-root"));
+        let chaos_collapsed = build_sidebar_unified_projection(
+            &store,
+            &collapsed,
+            &SidebarHostFilter::Remote("chaos".into()),
+        );
+        match &chaos_collapsed.recent_entries[0] {
+            SidebarRecentEntry::Remote(r) => {
+                assert!(r.family.root.collapsed);
+                assert!(r.family.descendants.is_empty());
+                assert_eq!(r.family.root.descendant_count, 1);
+            }
+            other => panic!("expected collapsed Chaos remote recent family, got {other:?}"),
+        }
+
+        // 3. All view: merges local + Chaos + EVA into unified「进行中」&「最近」, sorted cleanly.
+        let all_proj =
+            build_sidebar_unified_projection(&store, &BTreeSet::new(), &SidebarHostFilter::All);
+        assert_eq!(all_proj.effective_filter, SidebarHostFilter::All);
+        // Active order: EVA pending (tier 0) -> Chaos running (t=6100) -> Local running (t=5100)
+        let active_ids: Vec<&str> = all_proj
+            .active_entries
+            .iter()
+            .map(|e| match e {
+                SidebarActiveEntry::Local(l) => l.family.root.thread.id.as_str(),
+                SidebarActiveEntry::Remote(r) => r.root.remote.thread_id.as_str(),
+                SidebarActiveEntry::RemotePending(p) => p.thread_id.as_str(),
+            })
+            .collect();
+        assert_eq!(active_ids, vec!["e-pending", "c-active-root", "loc-active"]);
+
+        // Recent order (unified by subtree latest_activity_ms DESC):
+        // Chaos c-recent-root (child t=4000) -> Local loc-recent (t=3000) -> EVA e-recent (t=2500)
+        let recent_ids: Vec<&str> = all_proj
+            .recent_entries
+            .iter()
+            .map(|e| match e {
+                SidebarRecentEntry::Local(l) => l.family.root.thread.id.as_str(),
+                SidebarRecentEntry::Remote(r) => r.family.root.remote.thread_id.as_str(),
+            })
+            .collect();
+        assert_eq!(recent_ids, vec!["c-recent-root", "loc-recent", "e-recent"]);
+
+        // 4. Verify production code removed legacy split bottom remote accordion and uses unified
+        // top host tab bar + unified projection.
+        let src = include_str!("mod.rs");
+        let (prod_src, _) = src
+            .split_once("\nmod tests {")
+            .expect("sidebar/mod.rs must contain top-level `mod tests {`");
+        assert!(prod_src.contains("render_sidebar_host_tabs("));
+        assert!(prod_src.contains("build_sidebar_unified_projection("));
+        assert!(prod_src.contains("render_remote_host_chip("));
+        assert!(!prod_src.contains("fn render_remote_host_group("));
     }
 }

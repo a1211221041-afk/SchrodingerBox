@@ -1608,7 +1608,17 @@ impl WorkbenchShell {
         self.store.set_search_query(query.clone());
         if self.core_handle.is_some() {
             let inbox_only = self.store.filter.inbox_only;
-            let expanded_hosts = self.peer_host_groups.expanded_remote_host_ids();
+            let remote_hosts_to_search: Vec<String> = match &self.sidebar_host_filter {
+                crate::sidebar::SidebarHostFilter::Local => Vec::new(),
+                crate::sidebar::SidebarHostFilter::Remote(host_id) => vec![host_id.clone()],
+                crate::sidebar::SidebarHostFilter::All => self
+                    .store
+                    .paired_peers
+                    .iter()
+                    .filter(|p| !p.revoked)
+                    .map(|p| p.host_id.clone())
+                    .collect(),
+            };
             self.search_debounce_task = Some(cx.spawn(async move |weak, cx| {
                 cx.background_executor().timer(SEARCH_QUERY_DEBOUNCE).await;
                 let _ = weak.update(cx, |this, _| {
@@ -1619,10 +1629,10 @@ impl WorkbenchShell {
                         page: 0,
                         page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
                     });
-                    // Only re-query remote hosts that the user has explicitly expanded (never collapsed ones).
+                    // Re-query remote hosts visible in the active host filter tab (never in Local tab).
                     let trimmed = query.trim();
                     let remote_search = (!trimmed.is_empty()).then(|| trimmed.to_string());
-                    for host_id in expanded_hosts {
+                    for host_id in remote_hosts_to_search {
                         let is_revoked = this
                             .store
                             .paired_peers
