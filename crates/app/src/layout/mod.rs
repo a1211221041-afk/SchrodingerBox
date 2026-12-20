@@ -1015,6 +1015,9 @@ pub struct WorkbenchShell {
     resizing_right: bool,
     resize_grab_offset: f32,
     resize_start_width: f32,
+    resizing_sidebar: bool,
+    sidebar_resize_grab_offset: f32,
+    sidebar_resize_start_desired: Option<f32>,
     resizing_main_content: Option<MainContentResizeSide>,
     main_content_resize_start_x: f32,
     main_content_resize_start_width: f32,
@@ -1063,9 +1066,9 @@ impl WorkbenchShell {
         layout.right_panel_desired_width = view::DRAWER_WIDTH;
         layout.right_panel_tab = config.initial_tab;
         if cx.has_global::<crate::theme::UiPreferencesState>() {
-            layout.set_main_content_width(
-                crate::theme::current_ui_preferences(cx).main_content_width_dip(),
-            );
+            let prefs = crate::theme::current_ui_preferences(cx);
+            layout.set_main_content_width(prefs.main_content_width_dip());
+            layout.set_sidebar_width(prefs.sidebar_width_dip());
         }
 
         let resolved_db_path = automation.resolved_db_path();
@@ -1942,6 +1945,9 @@ impl WorkbenchShell {
             resizing_right: false,
             resize_grab_offset: 0.0,
             resize_start_width: view::DRAWER_WIDTH,
+            resizing_sidebar: false,
+            sidebar_resize_grab_offset: 0.0,
+            sidebar_resize_start_desired: None,
             resizing_main_content: None,
             main_content_resize_start_x: 0.0,
             main_content_resize_start_width: workbench_core::layout::MAIN_CONTENT_DEFAULT_WIDTH,

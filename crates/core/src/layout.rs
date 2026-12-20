@@ -21,6 +21,10 @@ pub const OUTER_GAP: f32 = 8.0;
 pub const SIDEBAR_WIDE_WIDTH: f32 = 288.0;
 /// Left sidebar width when viewport width < `SIDEBAR_WIDE_BREAKPOINT` (DIP).
 pub const SIDEBAR_COMPACT_WIDTH: f32 = 256.0;
+/// Minimum user-resizable left sidebar width when space permits (DIP).
+pub const SIDEBAR_MIN_WIDTH: f32 = 220.0;
+/// Maximum user-resizable left sidebar width when space permits (DIP).
+pub const SIDEBAR_MAX_WIDTH: f32 = 480.0;
 /// Viewport width threshold switching left sidebar between 256 DIP and 288 DIP.
 pub const SIDEBAR_WIDE_BREAKPOINT: f32 = 1024.0;
 /// Viewport width below which sidebars become mutually exclusive overlay drawers (`V4-15`).
@@ -221,6 +225,8 @@ pub struct LayoutInput {
     pub is_empty_state: bool,
     /// Active mutually exclusive overlay drawer in ultra-narrow mode (`< DRAWER_BREAKPOINT`).
     pub active_drawer: Option<DrawerSide>,
+    /// Optional user-preferred left sidebar width (`None` follows responsive wide/compact defaults).
+    pub sidebar_desired_width: Option<f32>,
     pub right_panel_desired_width: f32,
     /// Optional user-preferred centered conversation content width (`None` uses default `720` DIP).
     pub main_content_desired_width: Option<f32>,
@@ -239,6 +245,7 @@ pub struct LayoutMetrics {
     pub sidebar_auto_collapsed: bool,
     pub sidebar_user_open: bool,
     pub sidebar_width: f32,
+    pub sidebar_resizable: bool,
     pub main_width: f32,
     pub main_content_width: f32,
     pub main_content_resizable: bool,
@@ -252,6 +259,87 @@ pub struct LayoutMetrics {
     pub show_right_panel_close_x: bool,
 }
 
+/// Returns the responsive default left sidebar width (DIP) for `viewport_width`.
+pub fn default_sidebar_width(viewport_width: f32) -> f32 {
+    if viewport_width >= SIDEBAR_WIDE_BREAKPOINT {
+        SIDEBAR_WIDE_WIDTH
+    } else {
+        SIDEBAR_COMPACT_WIDTH
+    }
+}
+
+/// Normalizes a persisted or requested `sidebar_desired_width` (`None` = responsive default).
+pub fn normalize_sidebar_desired_width(width: Option<f32>) -> Option<f32> {
+    width
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .map(|w| w.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH).round())
+}
+
+/// Computes the maximum usable left sidebar width while protecting `MAIN_MIN_WIDTH`
+/// and any docked right panel width.
+pub fn max_sidebar_width(
+    viewport_width: f32,
+    right_panel_visible: bool,
+    right_panel_width: f32,
+) -> f32 {
+    let vw = if viewport_width.is_finite() && viewport_width > 0.0 {
+        viewport_width
+    } else {
+        1280.0
+    };
+    let inner_width = (vw - OUTER_GAP * 2.0).max(0.0);
+    let right_footprint = if right_panel_visible && right_panel_width.is_finite() {
+        right_panel_width.max(0.0) + OUTER_GAP
+    } else {
+        0.0
+    };
+    let avail = (inner_width - right_footprint - MAIN_MIN_WIDTH - OUTER_GAP)
+        .max(0.0)
+        .floor();
+    SIDEBAR_MAX_WIDTH.min(avail).round()
+}
+
+/// Computes the effective left sidebar width for the current viewport cap without mutating
+/// the user's stored `desired_width` preference.
+pub fn effective_sidebar_width(
+    desired_width: Option<f32>,
+    default_width: f32,
+    max_width: f32,
+) -> f32 {
+    let cap = if max_width.is_finite() && max_width > 0.0 {
+        max_width.min(SIDEBAR_MAX_WIDTH).floor()
+    } else {
+        SIDEBAR_MIN_WIDTH
+    };
+    let min_avail = SIDEBAR_MIN_WIDTH.min(cap);
+    let target = match desired_width {
+        Some(w) if w.is_finite() => w,
+        _ => default_width,
+    };
+    target.clamp(min_avail, cap).round()
+}
+
+/// Computes the maximum usable right-panel width for the current viewport and effective docked
+/// left sidebar width (`0.0` when sidebar is collapsed).
+pub fn max_right_panel_width_for_sidebar(viewport_width: f32, sidebar_width: f32) -> f32 {
+    let vw = if viewport_width.is_finite() && viewport_width > 0.0 {
+        viewport_width
+    } else {
+        1280.0
+    };
+    let inner_width = (vw - OUTER_GAP * 2.0).max(0.0);
+    let left_footprint = if sidebar_width.is_finite() && sidebar_width > 0.0 {
+        sidebar_width + OUTER_GAP
+    } else {
+        0.0
+    };
+    let thread_and_right_space = (inner_width - left_footprint).max(0.0);
+    let cap_70 = RIGHT_PANEL_MIN_WIDTH.max((vw * RIGHT_PANEL_MAX_VIEWPORT_RATIO).floor());
+    let max_with_main_protected = (thread_and_right_space - MAIN_MIN_WIDTH - OUTER_GAP)
+        .max(RIGHT_PANEL_FLOOR_WIDTH);
+    cap_70.min(max_with_main_protected).round()
+}
+
 /// Computes the maximum usable right-panel width for the current viewport and docked sidebar state,
 /// matching `compute_layout`'s effective cap (`min(70% viewport, remaining space after MAIN_MIN_WIDTH)`).
 pub fn max_right_panel_width(viewport_width: f32, sidebar_docked: bool) -> f32 {
@@ -262,22 +350,10 @@ pub fn max_right_panel_width(viewport_width: f32, sidebar_docked: bool) -> f32 {
     };
     let sidebar_width = if !sidebar_docked {
         0.0
-    } else if vw >= SIDEBAR_WIDE_BREAKPOINT {
-        SIDEBAR_WIDE_WIDTH
     } else {
-        SIDEBAR_COMPACT_WIDTH
+        default_sidebar_width(vw)
     };
-    let inner_width = (vw - OUTER_GAP * 2.0).max(0.0);
-    let left_footprint = if sidebar_docked {
-        sidebar_width + OUTER_GAP
-    } else {
-        0.0
-    };
-    let thread_and_right_space = (inner_width - left_footprint).max(0.0);
-    let cap_70 = RIGHT_PANEL_MIN_WIDTH.max((vw * RIGHT_PANEL_MAX_VIEWPORT_RATIO).floor());
-    let max_with_main_protected = (thread_and_right_space - MAIN_MIN_WIDTH - OUTER_GAP)
-        .max(RIGHT_PANEL_FLOOR_WIDTH);
-    cap_70.min(max_with_main_protected).round()
+    max_right_panel_width_for_sidebar(vw, sidebar_width)
 }
 
 /// Clamps the user-desired right panel width to `[360, max(360, floor(viewport * 0.70))]`.
@@ -388,7 +464,11 @@ pub fn compute_layout(input: &LayoutInput) -> LayoutMetrics {
 
         let sidebar_width = if sidebar_visible {
             let max_left_drawer = (inner_width - 48.0).max(inner_width.min(200.0)).min(inner_width);
-            SIDEBAR_COMPACT_WIDTH.min(max_left_drawer).round()
+            effective_sidebar_width(
+                input.sidebar_desired_width,
+                SIDEBAR_COMPACT_WIDTH,
+                max_left_drawer,
+            )
         } else {
             0.0
         };
@@ -424,6 +504,7 @@ pub fn compute_layout(input: &LayoutInput) -> LayoutMetrics {
             sidebar_auto_collapsed,
             sidebar_user_open: input.sidebar_user_open,
             sidebar_width,
+            sidebar_resizable: false,
             main_width: inner_width,
             main_content_width: effective_main_content_width(
                 input.main_content_desired_width,
@@ -465,12 +546,24 @@ pub fn compute_layout(input: &LayoutInput) -> LayoutMetrics {
         && (input.right_panel_narrow_suppressed
             || (!input.is_empty_state && input.right_panel_user_open != Some(false)));
 
-    let sidebar_width = if !sidebar_visible {
-        0.0
-    } else if vw >= SIDEBAR_WIDE_BREAKPOINT {
-        SIDEBAR_WIDE_WIDTH
+    let (sidebar_width, sidebar_resizable) = if !sidebar_visible {
+        (0.0, false)
     } else {
-        SIDEBAR_COMPACT_WIDTH
+        let max_side = max_sidebar_width(
+            vw,
+            right_panel_visible,
+            if right_panel_visible {
+                RIGHT_PANEL_MIN_WIDTH
+            } else {
+                0.0
+            },
+        );
+        let effective = effective_sidebar_width(
+            input.sidebar_desired_width,
+            default_sidebar_width(vw),
+            max_side,
+        );
+        (effective, max_side > SIDEBAR_MIN_WIDTH)
     };
 
     let left_footprint = if sidebar_visible {
@@ -484,7 +577,7 @@ pub fn compute_layout(input: &LayoutInput) -> LayoutMetrics {
         (0.0, false)
     } else {
         let clamped_desired = clamp_right_panel_desired_width(input.right_panel_desired_width, vw);
-        let max_avail = max_right_panel_width(vw, sidebar_visible);
+        let max_avail = max_right_panel_width_for_sidebar(vw, sidebar_width);
         let effective = clamped_desired.min(max_avail).round();
         let resizable = thread_and_right_space >= MAIN_MIN_WIDTH + OUTER_GAP + RIGHT_PANEL_MIN_WIDTH;
         (effective, resizable)
@@ -510,6 +603,7 @@ pub fn compute_layout(input: &LayoutInput) -> LayoutMetrics {
         sidebar_auto_collapsed,
         sidebar_user_open: input.sidebar_user_open,
         sidebar_width,
+        sidebar_resizable,
         main_width,
         main_content_width: effective_main_content_width(
             input.main_content_desired_width,
@@ -536,6 +630,7 @@ pub struct LayoutState {
     pub right_panel_narrow_suppressed: bool,
     pub is_empty_state: bool,
     pub active_drawer: Option<DrawerSide>,
+    pub sidebar_desired_width: Option<f32>,
     pub right_panel_desired_width: f32,
     pub main_content_desired_width: Option<f32>,
     pub right_panel_tab: RightPanelTab,
@@ -556,6 +651,7 @@ impl LayoutState {
             right_panel_narrow_suppressed: false,
             is_empty_state: false,
             active_drawer: None,
+            sidebar_desired_width: None,
             right_panel_desired_width: RIGHT_PANEL_DEFAULT_WIDTH,
             main_content_desired_width: None,
             right_panel_tab: RightPanelTab::Session,
@@ -701,7 +797,7 @@ impl LayoutState {
     /// width from `compute_layout` so dragging past the left bound never creates a retreat dead zone.
     pub fn drag_right_panel_width(&mut self, width: f32, viewport_width: f32) {
         let m = self.metrics(viewport_width, 900.0);
-        let max_avail = max_right_panel_width(viewport_width, m.sidebar_visible);
+        let max_avail = max_right_panel_width_for_sidebar(viewport_width, m.sidebar_width);
         let min_avail = RIGHT_PANEL_MIN_WIDTH.min(max_avail);
         let candidate = if width.is_finite() {
             width
@@ -709,6 +805,34 @@ impl LayoutState {
             RIGHT_PANEL_DEFAULT_WIDTH
         };
         self.right_panel_desired_width = candidate.clamp(min_avail, max_avail).round();
+    }
+
+    /// Sets or resets (`None`) the user's preferred left sidebar width (DIP).
+    pub fn set_sidebar_width(&mut self, width: Option<f32>) {
+        self.sidebar_desired_width = normalize_sidebar_desired_width(width);
+    }
+
+    /// Resets the left sidebar width back to responsive defaults (`None`).
+    pub fn reset_sidebar_width(&mut self) {
+        self.sidebar_desired_width = None;
+    }
+
+    /// Updates left sidebar width during a live right-edge drag, clamping to `[min_avail, cap]`.
+    pub fn drag_sidebar_width(&mut self, width: f32, max_width: f32) -> f32 {
+        let cap = if max_width.is_finite() && max_width > 0.0 {
+            max_width.min(SIDEBAR_MAX_WIDTH).floor()
+        } else {
+            SIDEBAR_MIN_WIDTH
+        };
+        let min_avail = SIDEBAR_MIN_WIDTH.min(cap);
+        let candidate = if width.is_finite() {
+            width
+        } else {
+            SIDEBAR_WIDE_WIDTH
+        };
+        let next = candidate.clamp(min_avail, cap).round();
+        self.sidebar_desired_width = Some(next);
+        next
     }
 
     /// Sets or resets (`None`) the user's preferred centered conversation width (DIP).
@@ -777,6 +901,7 @@ impl LayoutState {
             right_panel_narrow_suppressed: self.right_panel_narrow_suppressed,
             is_empty_state: self.is_empty_state,
             active_drawer: self.active_drawer,
+            sidebar_desired_width: self.sidebar_desired_width,
             right_panel_desired_width: self.right_panel_desired_width,
             main_content_desired_width: self.main_content_desired_width,
             right_panel_tab: self.right_panel_tab,
@@ -1224,5 +1349,63 @@ mod tests {
         state.reset_main_content_width();
         assert_eq!(state.main_content_desired_width, None);
         assert_eq!(state.metrics(1600.0, 900.0).main_content_width, 720.0);
+    }
+
+    #[test]
+    fn wo_024_sidebar_width_clamping_drag_reset_and_preference_preservation() {
+        // Normalization clamps valid requests to [220, 480] and rejects invalid inputs.
+        assert_eq!(normalize_sidebar_desired_width(None), None);
+        assert_eq!(normalize_sidebar_desired_width(Some(0.0)), None);
+        assert_eq!(normalize_sidebar_desired_width(Some(-50.0)), None);
+        assert_eq!(normalize_sidebar_desired_width(Some(f32::NAN)), None);
+        assert_eq!(normalize_sidebar_desired_width(Some(140.0)), Some(220.0));
+        assert_eq!(normalize_sidebar_desired_width(Some(359.6)), Some(360.0));
+        assert_eq!(normalize_sidebar_desired_width(Some(800.0)), Some(480.0));
+
+        let mut state = LayoutState::new(WindowChromeMode::Custom);
+        assert_eq!(state.sidebar_desired_width, None);
+
+        // Default follows responsive breakpoints (288 wide, 256 compact).
+        let wide_default = state.metrics(1440.0, 900.0);
+        assert_eq!(wide_default.sidebar_width, SIDEBAR_WIDE_WIDTH);
+        assert!(wide_default.sidebar_resizable);
+        let compact_default = state.metrics(980.0, 720.0);
+        assert_eq!(compact_default.sidebar_width, SIDEBAR_COMPACT_WIDTH);
+        assert!(compact_default.sidebar_resizable);
+
+        // User drags sidebar to 420 DIP on a wide viewport.
+        let dragged = state.drag_sidebar_width(420.0, max_sidebar_width(1440.0, true, 360.0));
+        assert_eq!(dragged, 420.0);
+        assert_eq!(state.sidebar_desired_width, Some(420.0));
+        let m_wide = state.metrics(1440.0, 900.0);
+        assert_eq!(m_wide.sidebar_width, 420.0);
+        assert!(m_wide.main_width >= MAIN_MIN_WIDTH);
+
+        // Shrinking to 760 DIP clamps effective sidebar width to protect MAIN_MIN_WIDTH
+        // WITHOUT overwriting the user's stored 420 DIP preference.
+        state.sync_viewport_width(760.0);
+        let m_narrow = state.metrics(760.0, 720.0);
+        assert!(m_narrow.sidebar_visible);
+        assert_eq!(m_narrow.sidebar_width, 376.0);
+        assert_eq!(m_narrow.main_width, MAIN_MIN_WIDTH);
+        assert_eq!(state.sidebar_desired_width, Some(420.0));
+
+        // Ultra-narrow drawer mode also clamps without mutating preference and disables resize.
+        state.sync_viewport_width(500.0);
+        state.toggle_sidebar(500.0);
+        let m_drawer = state.metrics(500.0, 480.0);
+        assert!(m_drawer.sidebar_is_drawer);
+        assert!(!m_drawer.sidebar_resizable);
+        assert_eq!(m_drawer.sidebar_width, 420.0);
+        assert_eq!(state.sidebar_desired_width, Some(420.0));
+
+        // Widening back restores the exact 420 DIP preference.
+        state.sync_viewport_width(1440.0);
+        assert_eq!(state.metrics(1440.0, 900.0).sidebar_width, 420.0);
+
+        // Reset restores None -> 288 DIP default on wide viewports.
+        state.reset_sidebar_width();
+        assert_eq!(state.sidebar_desired_width, None);
+        assert_eq!(state.metrics(1440.0, 900.0).sidebar_width, SIDEBAR_WIDE_WIDTH);
     }
 }

@@ -21,7 +21,9 @@ use gpui_base::{
 use gpui_component::highlighter::HighlightTheme;
 use gpui_component::text::{TextViewMotion, TextViewStyle};
 use gpui_kit_assets::IconName;
-use workbench_core::layout::normalize_main_content_desired_width;
+use workbench_core::layout::{
+    normalize_main_content_desired_width, normalize_sidebar_desired_width,
+};
 use workbench_core::model::{
     AGY_MODE_ACCEPT_EDITS, AGY_MODE_DEFAULT, AGY_MODE_PLAN, AgyModeOption, HarnessDefaultConfig,
     HarnessKind, ThinkingLevel, ThreadReference,
@@ -493,6 +495,8 @@ pub struct UiPreferences {
     pub last_new_session_modes: BTreeMap<HarnessKind, String>,
     /// Optional user-preferred centered main conversation width in DIP (`None` = default `720`).
     pub main_content_width: Option<u32>,
+    /// Optional user-preferred left sidebar width in DIP (`None` = responsive default).
+    pub sidebar_width: Option<u32>,
     /// Stable keys (`local:<id>` / `remote:<host_id>:<id>`) of sidebar pinned sessions (`WO-018`).
     pub pinned_threads: BTreeSet<String>,
     /// Stable keys (`local:<id>` / `remote:<host_id>:<id>`) of child sessions detached from parent trees (`WO-018`).
@@ -518,6 +522,7 @@ impl Default for UiPreferences {
             default_thinking_levels: BTreeMap::new(),
             last_new_session_modes: BTreeMap::new(),
             main_content_width: None,
+            sidebar_width: None,
             pinned_threads: BTreeSet::new(),
             detached_threads: BTreeSet::new(),
             hidden_workspaces: BTreeSet::new(),
@@ -694,6 +699,23 @@ impl UiPreferences {
         }
     }
 
+    /// Returns the normalized user-preferred left sidebar width in DIP (`None` = default).
+    pub fn sidebar_width_dip(&self) -> Option<f32> {
+        self.sidebar_width
+            .and_then(|w| normalize_sidebar_desired_width(Some(w as f32)))
+    }
+
+    /// Sets or clears (`None`) the user-preferred left sidebar width in DIP.
+    pub fn set_sidebar_width_dip(&mut self, width: Option<f32>) -> bool {
+        let normalized = normalize_sidebar_desired_width(width).map(|w| w.round() as u32);
+        if self.sidebar_width == normalized {
+            false
+        } else {
+            self.sidebar_width = normalized;
+            true
+        }
+    }
+
     /// Returns all local thread IDs currently pinned in `pinned_threads` (stripping `local:` prefix, `WO-018`).
     pub fn pinned_local_thread_ids(&self) -> Vec<String> {
         self.pinned_threads
@@ -844,7 +866,8 @@ impl UiPreferences {
                 "last_new_session_mode_codex={}\n",
                 "last_new_session_mode_pi={}\n",
                 "last_new_session_mode_agy={}\n",
-                "main_content_width={}\n"
+                "main_content_width={}\n",
+                "sidebar_width={}\n"
             ),
             self.prose_size.key(),
             self.code_size.key(),
@@ -874,6 +897,9 @@ impl UiPreferences {
             sanitize_single_line(self.last_new_session_mode(HarnessKind::Pi).unwrap_or("")),
             sanitize_single_line(self.last_new_session_mode(HarnessKind::Agy).unwrap_or("")),
             self.main_content_width
+                .map(|w| w.to_string())
+                .unwrap_or_default(),
+            self.sidebar_width
                 .map(|w| w.to_string())
                 .unwrap_or_default(),
         );
@@ -1006,6 +1032,13 @@ impl UiPreferences {
                         prefs.main_content_width = None;
                     } else if let Ok(parsed) = val.parse::<f32>() {
                         prefs.set_main_content_width_dip(Some(parsed));
+                    }
+                }
+                "sidebar_width" => {
+                    if val.is_empty() {
+                        prefs.sidebar_width = None;
+                    } else if let Ok(parsed) = val.parse::<f32>() {
+                        prefs.set_sidebar_width_dip(Some(parsed));
                     }
                 }
                 "pinned_thread" => {
@@ -2156,6 +2189,11 @@ pub fn set_main_content_width_preference(width: Option<f32>, cx: &mut App) -> bo
     update_ui_preferences_if_changed(cx, |prefs| prefs.set_main_content_width_dip(width))
 }
 
+/// Persists the user's preferred left sidebar width (`None` resets to responsive default).
+pub fn set_sidebar_width_preference(width: Option<f32>, cx: &mut App) -> bool {
+    update_ui_preferences_if_changed(cx, |prefs| prefs.set_sidebar_width_dip(width))
+}
+
 /// Toggles pinned state for `key` (`local:<id>` / `remote:<host_id>:<id>`) and persists immediately (`WO-018`).
 pub fn toggle_pinned_thread_preference(key: String, cx: &mut App) -> bool {
     let mut now_pinned = false;
@@ -3014,6 +3052,7 @@ mod tests {
                 (HarnessKind::Agy, "dangerously-skip-permissions".to_string()),
             ]),
             main_content_width: Some(920),
+            sidebar_width: Some(312),
             pinned_threads: BTreeSet::from([
                 local_thread_pref_key("thr-pin-1"),
                 remote_thread_pref_key("host-chaos", "r-pin-2"),
@@ -4203,6 +4242,62 @@ mod tests {
         assert!(reloaded_2.is_thread_detached(&local_child));
         assert!(!reloaded_2.is_thread_detached(&remote_child));
         assert!(!reloaded_2.is_workspace_hidden("ws-old"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn wo_024_sidebar_width_preference_roundtrips_clamps_and_persists() {
+        // Legacy config without `sidebar_width` defaults cleanly to None (responsive default).
+        let legacy = UiPreferences::from_conf_str("prose_size=standard\ndensity=standard\n");
+        assert_eq!(legacy.sidebar_width, None);
+        assert_eq!(legacy.sidebar_width_dip(), None);
+
+        // Setter normalizes, deduplicates no-op updates, and roundtrips through conf format.
+        let mut prefs = UiPreferences::default();
+        assert!(prefs.set_sidebar_width_dip(Some(339.6)));
+        assert_eq!(prefs.sidebar_width, Some(340));
+        assert!(!prefs.set_sidebar_width_dip(Some(340.0)));
+        let reparsed = UiPreferences::from_conf_str(&prefs.to_conf_string());
+        assert_eq!(reparsed.sidebar_width, Some(340));
+        assert_eq!(reparsed.sidebar_width_dip(), Some(340.0));
+
+        // Out-of-range or invalid persisted values clamp safely to [220, 480] or default to None.
+        assert_eq!(
+            UiPreferences::from_conf_str("sidebar_width=120\n").sidebar_width,
+            Some(220)
+        );
+        assert_eq!(
+            UiPreferences::from_conf_str("sidebar_width=900\n").sidebar_width,
+            Some(480)
+        );
+        assert_eq!(
+            UiPreferences::from_conf_str("sidebar_width=not-a-number\n").sidebar_width,
+            None
+        );
+
+        // Disk persistence roundtrip via ui-preferences.conf (set + reset to None).
+        let unique = format!(
+            "wo-024-sidebar-width-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+        let pref_path = temp_dir.join(UI_PREFERENCES_FILE);
+        persist_ui_preferences_to_path(&pref_path, &prefs).expect("persist sidebar_width");
+        let reloaded = load_persisted_ui_preferences(Some(&pref_path))
+            .expect("reload persisted sidebar_width");
+        assert_eq!(reloaded.sidebar_width_dip(), Some(340.0));
+
+        assert!(prefs.set_sidebar_width_dip(None));
+        assert_eq!(prefs.sidebar_width, None);
+        persist_ui_preferences_to_path(&pref_path, &prefs).expect("persist reset sidebar_width");
+        let reloaded_reset =
+            load_persisted_ui_preferences(Some(&pref_path)).expect("reload reset sidebar_width");
+        assert_eq!(reloaded_reset.sidebar_width_dip(), None);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

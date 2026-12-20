@@ -2936,48 +2936,6 @@ pub fn render_sidebar(
                         ))
                         .child(crate::theme::with_neutral_focus(
                             div()
-                                .id("btn-sidebar-manual-path")
-                                .size(px(28.))
-                                .flex_shrink_0()
-                                .rounded(px(7.))
-                                .border_1()
-                                .border_color(if props.inline_workspace_path_open {
-                                    theme.brand
-                                } else {
-                                    theme.line
-                                })
-                                .bg(if props.inline_workspace_path_open {
-                                    theme.accent_soft
-                                } else {
-                                    theme.subtle_fill()
-                                })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.ghost_hover()))
-                                .active(|s| s.bg(theme.active))
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("手动输入本地工作区路径").build(window, cx)
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_inline_workspace_path_input(window, cx);
-                                }))
-                                .child(
-                                    svg()
-                                        .path(IconName::FolderInput.path())
-                                        .size(px(13.5))
-                                        .text_color(if props.inline_workspace_path_open {
-                                            theme.brand
-                                        } else {
-                                            theme.text_muted
-                                        }),
-                                ),
-                            &focus.handle("btn-sidebar-manual-path", cx),
-                            theme,
-                        ))
-                        .child(crate::theme::with_neutral_focus(
-                            div()
                                 .id("btn-sidebar-search")
                                 .size(px(28.))
                                 .flex_shrink_0()
@@ -11490,5 +11448,106 @@ mod tests {
             &empty,
         );
         assert!(inbox_proj.workspaces.is_empty());
+    }
+
+    #[test]
+    fn wo_024_sidebar_icons_embedded_in_workbench_icons_and_manual_path_button_removed() {
+        use gpui::AssetSource as _;
+        use std::collections::BTreeSet;
+
+        // 1. Verify key sidebar hover/menu/toolbar icons actually load non-empty SVG bytes from WorkbenchIcons.
+        let required_icons = [
+            IconName::Pin,
+            IconName::PinOff,
+            IconName::Link,
+            IconName::Unlink,
+            IconName::Plus,
+            IconName::Folder,
+            IconName::FolderOpen,
+            IconName::FolderPlus,
+            IconName::Search,
+            IconName::ShieldCheck,
+            IconName::X,
+            IconName::ChevronDown,
+            IconName::ChevronRight,
+            IconName::GitCompare,
+            IconName::Pencil,
+            IconName::Inbox,
+            IconName::Settings,
+            IconName::Globe,
+            IconName::RotateCcw,
+            IconName::Hand,
+            IconName::Check,
+            IconName::CircleAlert,
+            IconName::CircleCheck,
+            IconName::CircleX,
+            IconName::Sun,
+            IconName::Moon,
+        ];
+        for icon in required_icons {
+            let path = icon.path();
+            let loaded = crate::WorkbenchIcons
+                .load(path.as_ref())
+                .expect("WorkbenchIcons::load should not error")
+                .unwrap_or_else(|| panic!("WorkbenchIcons missing embedded asset for {path}"));
+            let svg_str = std::str::from_utf8(loaded.as_ref())
+                .unwrap_or_else(|_| panic!("asset {path} must be valid UTF-8 SVG"));
+            assert!(
+                svg_str.contains("<svg") && svg_str.contains("</svg>"),
+                "asset {path} must contain valid SVG markup"
+            );
+        }
+
+        // 2. Static audit: every `IconName::Variant` referenced in `sidebar/mod.rs` production code
+        //    must be listed in `main.rs`'s `icon_assets!(WorkbenchIcons, [...])`.
+        let main_src = include_str!("../main.rs");
+        let allowlist_body = main_src
+            .split("icon_assets!(")
+            .nth(1)
+            .and_then(|s| s.split('[').nth(1))
+            .and_then(|s| s.split(']').next())
+            .expect("main.rs must define icon_assets!(WorkbenchIcons, [...])");
+        let embedded_variants: BTreeSet<&str> = allowlist_body
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let src = include_str!("mod.rs");
+        let (prod_src, _) = src
+            .split_once("\nmod tests {")
+            .expect("sidebar/mod.rs must contain top-level `mod tests {`");
+
+        let mut rest = prod_src;
+        let mut checked_variants = BTreeSet::new();
+        while let Some(idx) = rest.find("IconName::") {
+            let after = &rest[idx + "IconName::".len()..];
+            let end = after
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .unwrap_or(after.len());
+            let variant = &after[..end];
+            if !variant.is_empty() {
+                assert!(
+                    embedded_variants.contains(variant),
+                    "sidebar/mod.rs uses IconName::{variant} which is missing from WorkbenchIcons in main.rs"
+                );
+                checked_variants.insert(variant);
+            }
+            rest = &after[end..];
+        }
+        assert!(
+            checked_variants.contains("Pin")
+                && checked_variants.contains("PinOff")
+                && checked_variants.contains("Link")
+                && checked_variants.contains("Unlink"),
+            "expected hover action icons to be verified"
+        );
+
+        // 3. Manual workspace path button must be removed from the sidebar top toolbar.
+        assert!(!prod_src.contains("btn-sidebar-manual-path"));
+        assert!(!prod_src.contains("手动输入本地工作区路径"));
+        assert!(prod_src.contains("btn-sidebar-add-workspace"));
+        assert!(prod_src.contains("btn-sidebar-search"));
+        assert!(prod_src.contains("btn-sidebar-pending-toggle"));
     }
 }
