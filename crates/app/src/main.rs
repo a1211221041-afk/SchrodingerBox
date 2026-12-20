@@ -318,6 +318,7 @@ icon_assets!(
         Ban,
         Bot,
         Check,
+        CheckCheck,
         ChevronDown,
         ChevronRight,
         ChevronUp,

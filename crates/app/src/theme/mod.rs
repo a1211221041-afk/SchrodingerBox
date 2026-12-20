@@ -478,6 +478,29 @@ pub fn thread_reference_pref_key(reference: &ThreadReference) -> String {
     }
 }
 
+/// Outcome of the most recent completed/failed turn stored for sidebar/tab unread badges (`WO-029`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnOutcome {
+    Done,
+    Failed,
+}
+
+impl TurnOutcome {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "failed" => Self::Failed,
+            _ => Self::Done,
+        }
+    }
+}
+
 /// Shared UI & engine preferences persisted alongside `theme-preference.txt` (`V4-27`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiPreferences {
@@ -504,6 +527,8 @@ pub struct UiPreferences {
     pub detached_threads: BTreeSet<String>,
     /// Local workspace IDs removed/hidden from the sidebar workspace list without deleting SQLite history (`WO-018`).
     pub hidden_workspaces: BTreeSet<String>,
+    /// Stable keys (`local:<id>` / `remote:<host_id>:<id>`) of sessions with unread turn results (`WO-029`).
+    pub unread_threads: BTreeMap<String, TurnOutcome>,
     /// Persisted `billion-context` (`bili`) context-offload configuration (`WO-022`).
     /// Defaults to `enabled = false`, `Managed`, `Pi = true`, `Agy = false`, `Codex = false`.
     pub bili_config: BiliConfig,
@@ -530,6 +555,7 @@ impl Default for UiPreferences {
             pinned_threads: BTreeSet::new(),
             detached_threads: BTreeSet::new(),
             hidden_workspaces: BTreeSet::new(),
+            unread_threads: BTreeMap::new(),
             bili_config: BiliConfig::default(),
         }
     }
@@ -831,6 +857,48 @@ impl UiPreferences {
         }
     }
 
+    /// Returns the persisted unread turn outcome for `key`, if any (`WO-029`).
+    pub fn thread_unread(&self, key: &str) -> Option<TurnOutcome> {
+        self.unread_threads.get(key).copied()
+    }
+
+    /// Marks `key` as having an unread turn result (`WO-029`), returning `true` when modified.
+    pub fn set_thread_unread(&mut self, key: String, outcome: TurnOutcome) -> bool {
+        let cleaned = sanitize_single_line(&key);
+        if cleaned.is_empty() {
+            return false;
+        }
+        if self.unread_threads.get(&cleaned).copied() == Some(outcome) {
+            false
+        } else {
+            self.unread_threads.insert(cleaned, outcome);
+            true
+        }
+    }
+
+    /// Clears the unread mark for `key` (`WO-029`), returning `true` when modified.
+    pub fn clear_thread_unread(&mut self, key: &str) -> bool {
+        self.unread_threads.remove(key).is_some()
+    }
+
+    /// Clears unread marks for a batch of keys (`WO-029`), returning how many were removed.
+    pub fn clear_threads_unread(&mut self, keys: &[String]) -> usize {
+        let mut removed = 0;
+        for key in keys {
+            if self.unread_threads.remove(key).is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Clears all unread marks matching `prefix` (e.g. `remote:<host_id>:` on peer removal, `WO-029`).
+    pub fn clear_unread_prefix(&mut self, prefix: &str) -> usize {
+        let before = self.unread_threads.len();
+        self.unread_threads.retain(|k, _| !k.starts_with(prefix));
+        before.saturating_sub(self.unread_threads.len())
+    }
+
     /// Projects per-harness effective default model & thinking level for SQLite `app_preferences` sync (`WO-012`).
     pub fn to_core_harness_defaults(&self) -> BTreeMap<HarnessKind, HarnessDefaultConfig> {
         let mut out = BTreeMap::new();
@@ -1024,6 +1092,16 @@ impl UiPreferences {
                 out.push('\n');
             }
         }
+        for (key, outcome) in &self.unread_threads {
+            let clean = sanitize_single_line(key);
+            if !clean.is_empty() {
+                out.push_str("unread_thread=");
+                out.push_str(&clean);
+                out.push('|');
+                out.push_str(outcome.key());
+                out.push('\n');
+            }
+        }
         out
     }
 
@@ -1148,6 +1226,13 @@ impl UiPreferences {
                 }
                 "hidden_workspace" => {
                     prefs.set_workspace_hidden(val.to_string(), true);
+                }
+                "unread_thread" => {
+                    let (thread_key, outcome) = match val.rsplit_once('|') {
+                        Some((k, out)) => (k, TurnOutcome::from_key(out)),
+                        None => (val, TurnOutcome::Done),
+                    };
+                    prefs.set_thread_unread(thread_key.to_string(), outcome);
                 }
                 "bili_enabled" => {
                     if let Some(enabled) = parse_conf_bool(val) {
@@ -2402,6 +2487,36 @@ pub fn set_hidden_workspace_preference(workspace_id: String, hidden: bool, cx: &
     })
 }
 
+/// Marks a local or remote thread key as unread with `outcome` and persists immediately (`WO-029`).
+pub fn set_thread_unread_preference(key: String, outcome: TurnOutcome, cx: &mut App) -> bool {
+    update_ui_preferences_if_changed(cx, |prefs| prefs.set_thread_unread(key, outcome))
+}
+
+/// Clears the unread mark for `key` and persists immediately (`WO-029`).
+pub fn clear_thread_unread_preference(key: &str, cx: &mut App) -> bool {
+    update_ui_preferences_if_changed(cx, |prefs| prefs.clear_thread_unread(key))
+}
+
+/// Batch-clears unread marks for `keys` in a single atomic disk write (`WO-029`), returning removed count.
+pub fn clear_threads_unread_preference(keys: &[String], cx: &mut App) -> usize {
+    let mut removed = 0;
+    update_ui_preferences_if_changed(cx, |prefs| {
+        removed = prefs.clear_threads_unread(keys);
+        removed > 0
+    });
+    removed
+}
+
+/// Batch-clears all unread marks matching `prefix` in a single atomic write (`WO-029`).
+pub fn clear_unread_prefix_preference(prefix: &str, cx: &mut App) -> usize {
+    let mut removed = 0;
+    update_ui_preferences_if_changed(cx, |prefs| {
+        removed = prefs.clear_unread_prefix(prefix);
+        removed > 0
+    });
+    removed
+}
+
 /// Hydrates per-harness defaults from Core SQLite `app_preferences` only when local UI
 /// preferences have no model/thinking defaults configured yet (`WO-012`).
 pub fn hydrate_harness_defaults_if_unset(
@@ -3278,6 +3393,13 @@ mod tests {
                 remote_thread_pref_key("host-eva", "r-child-2"),
             ]),
             hidden_workspaces: BTreeSet::from(["ws-hidden-1".to_string()]),
+            unread_threads: BTreeMap::from([
+                (local_thread_pref_key("thr-unread-1"), TurnOutcome::Done),
+                (
+                    remote_thread_pref_key("host-eva", "r-unread-2"),
+                    TurnOutcome::Failed,
+                ),
+            ]),
             bili_config: BiliConfig::default(),
         };
         persist_ui_preferences_to_path(&pref_path, &custom).expect("persist ui prefs");
@@ -4649,5 +4771,52 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn wo_029_unread_threads_conf_roundtrips_and_defaults_unknown_outcome_to_done() {
+        let mut prefs = UiPreferences::default();
+        assert!(prefs.set_thread_unread(local_thread_pref_key("t-1"), TurnOutcome::Done));
+        assert!(!prefs.set_thread_unread(local_thread_pref_key("t-1"), TurnOutcome::Done));
+        assert!(prefs.set_thread_unread(
+            remote_thread_pref_key("ubuntu-lab", "r-2"),
+            TurnOutcome::Failed,
+        ));
+
+        let serialized = prefs.to_conf_string();
+        assert!(serialized.contains("unread_thread=local:t-1|done\n"));
+        assert!(serialized.contains("unread_thread=remote:ubuntu-lab:r-2|failed\n"));
+
+        let reparsed = UiPreferences::from_conf_str(&serialized);
+        assert_eq!(reparsed.unread_threads, prefs.unread_threads);
+
+        let with_unknown = UiPreferences::from_conf_str(concat!(
+            "unread_thread=local:t-unknown|weird\n",
+            "unread_thread=local:t-no-pipe\n",
+            "unread_thread=local:t-fail|FAILED\n",
+        ));
+        assert_eq!(
+            with_unknown.thread_unread("local:t-unknown"),
+            Some(TurnOutcome::Done)
+        );
+        assert_eq!(
+            with_unknown.thread_unread("local:t-no-pipe"),
+            Some(TurnOutcome::Done)
+        );
+        assert_eq!(
+            with_unknown.thread_unread("local:t-fail"),
+            Some(TurnOutcome::Failed)
+        );
+
+        let mut batch = with_unknown;
+        assert_eq!(
+            batch.clear_threads_unread(&[
+                "local:t-unknown".to_string(),
+                "local:missing".to_string(),
+                "local:t-fail".to_string(),
+            ]),
+            2
+        );
+        assert_eq!(batch.unread_threads.len(), 1);
     }
 }

@@ -1005,9 +1005,11 @@ impl WorkbenchShell {
                 .map(str::trim)
                 .is_some_and(|pid| !pid.is_empty() && pid != reference.thread_id.as_str())
         };
+        let unread_descendant_keys = self.collect_unread_descendant_keys(&reference, cx);
         self.thread_context_menu = Some(ThreadContextMenuState {
             reference,
             has_parent_thread,
+            unread_descendant_keys,
             x: f32::from(position.x),
             y: f32::from(position.y),
         });
@@ -1018,6 +1020,203 @@ impl WorkbenchShell {
         if self.thread_context_menu.take().is_some() {
             cx.notify();
         }
+    }
+
+    /// Returns the `UiPreferences` key (`local:<id>` / `remote:<host>:<id>`) of the currently
+    /// displayed session, or `None` in empty/draft state (`WO-029`).
+    pub(super) fn active_displayed_thread_pref_key(&self) -> Option<String> {
+        if let Some(remote) = self.store.active_remote_thread.as_ref() {
+            Some(crate::theme::remote_thread_pref_key(
+                &remote.host_id,
+                &remote.summary.thread_id,
+            ))
+        } else {
+            self.store
+                .active_thread_id
+                .as_deref()
+                .map(crate::theme::local_thread_pref_key)
+        }
+    }
+
+    /// Returns `true` iff the user is actively viewing `pref_key` in the foreground (`WO-029`).
+    pub(super) fn is_currently_viewing_pref_key(&self, pref_key: &str, cx: &gpui::App) -> bool {
+        workbench_core::layout::is_viewing_thread(
+            self.window_is_active,
+            self.active_displayed_thread_pref_key().as_deref() == Some(pref_key),
+            self.has_blocking_modal_overlay(cx),
+        )
+    }
+
+    /// Records the finished turn outcome for `pref_key` and marks unread if the user is not
+    /// actively viewing it in the foreground (`WO-029` T1/T2/T3/T4).
+    pub(super) fn record_turn_finished_for_unread(
+        &mut self,
+        pref_key: String,
+        outcome: crate::theme::TurnOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        self.last_turn_outcomes.insert(pref_key.clone(), outcome);
+        if !self.is_currently_viewing_pref_key(&pref_key, cx) {
+            crate::theme::set_thread_unread_preference(pref_key, outcome, cx);
+        }
+    }
+
+    /// Clears unread state when the user switches into `pref_key` while the window is active (`WO-029` T5).
+    pub(super) fn mark_thread_viewed_on_switch(&mut self, pref_key: &str, cx: &mut Context<Self>) {
+        self.manual_unread_hold = None;
+        if self.window_is_active && !self.has_blocking_modal_overlay(cx) {
+            crate::theme::clear_thread_unread_preference(pref_key, cx);
+        }
+    }
+
+    /// Auto-clears unread state on window focus regain unless held by manual「标为未读」(`WO-029` T6).
+    pub(super) fn mark_active_thread_read_on_focus_regain(&mut self, cx: &mut Context<Self>) {
+        if !self.window_is_active || self.has_blocking_modal_overlay(cx) {
+            return;
+        }
+        if let Some(key) = self.active_displayed_thread_pref_key()
+            && self.manual_unread_hold.as_deref() != Some(key.as_str())
+        {
+            crate::theme::clear_thread_unread_preference(&key, cx);
+        }
+    }
+
+    fn infer_thread_last_outcome(&self, pref_key: &str) -> crate::theme::TurnOutcome {
+        if let Some(local_id) = pref_key.strip_prefix("local:") {
+            if self.store.threads.iter().any(|t| {
+                t.id == local_id
+                    && t.delegation_phase
+                        == Some(workbench_core::delegation::DelegationPhase::Failed)
+            }) {
+                return crate::theme::TurnOutcome::Failed;
+            }
+        } else if let Some(rest) = pref_key.strip_prefix("remote:")
+            && let Some((host_id, thread_id)) = rest.split_once(':')
+            && self
+                .store
+                .remote_host_states
+                .get(host_id)
+                .is_some_and(|st| {
+                    st.threads.iter().any(|t| {
+                        t.thread_id == thread_id
+                            && t.delegation_phase
+                                == Some(workbench_core::delegation::DelegationPhase::Failed)
+                    })
+                })
+        {
+            return crate::theme::TurnOutcome::Failed;
+        }
+        crate::theme::TurnOutcome::Done
+    }
+
+    /// Collects all unread descendant pref keys beneath `reference` honoring `detached_threads` (`WO-029`).
+    pub(super) fn collect_unread_descendant_keys(
+        &self,
+        reference: &ThreadReference,
+        cx: &gpui::App,
+    ) -> Vec<String> {
+        let prefs = crate::theme::current_ui_preferences(cx);
+        if prefs.unread_threads.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if reference.is_remote() {
+            let Some(host_id) = reference.host_id.as_deref() else {
+                return out;
+            };
+            let Some(host_state) = self.store.remote_host_states.get(host_id) else {
+                return out;
+            };
+            let mut stack = vec![reference.thread_id.as_str()];
+            let mut visited = BTreeSet::new();
+            visited.insert(reference.thread_id.as_str());
+            while let Some(pid) = stack.pop() {
+                for t in &host_state.threads {
+                    if t.parent_thread_id.as_deref().map(str::trim) == Some(pid)
+                        && !prefs
+                            .detached_threads
+                            .contains(&crate::theme::remote_thread_pref_key(host_id, &t.thread_id))
+                        && visited.insert(t.thread_id.as_str())
+                    {
+                        let key = crate::theme::remote_thread_pref_key(host_id, &t.thread_id);
+                        if prefs.unread_threads.contains_key(&key) {
+                            out.push(key);
+                        }
+                        stack.push(t.thread_id.as_str());
+                    }
+                }
+            }
+        } else {
+            let mut stack = vec![reference.thread_id.as_str()];
+            let mut visited = BTreeSet::new();
+            visited.insert(reference.thread_id.as_str());
+            while let Some(pid) = stack.pop() {
+                for t in &self.store.threads {
+                    if t.parent_thread_id.as_deref().map(str::trim) == Some(pid)
+                        && !prefs
+                            .detached_threads
+                            .contains(&crate::theme::local_thread_pref_key(&t.id))
+                        && visited.insert(t.id.as_str())
+                    {
+                        let key = crate::theme::local_thread_pref_key(&t.id);
+                        if prefs.unread_threads.contains_key(&key) {
+                            out.push(key);
+                        }
+                        stack.push(t.id.as_str());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Manually toggles read / unread for a session from context menus without showing a toast (`WO-029` T7/T8).
+    pub fn toggle_thread_unread_manual(&mut self, pref_key: String, cx: &mut Context<Self>) {
+        self.thread_context_menu = None;
+        let is_currently_unread = crate::theme::current_ui_preferences(cx)
+            .thread_unread(&pref_key)
+            .is_some();
+        if is_currently_unread {
+            crate::theme::clear_thread_unread_preference(&pref_key, cx);
+            if self.manual_unread_hold.as_deref() == Some(pref_key.as_str()) {
+                self.manual_unread_hold = None;
+            }
+        } else {
+            let outcome = self
+                .last_turn_outcomes
+                .get(&pref_key)
+                .copied()
+                .unwrap_or_else(|| self.infer_thread_last_outcome(&pref_key));
+            crate::theme::set_thread_unread_preference(pref_key.clone(), outcome, cx);
+            if self.active_displayed_thread_pref_key().as_deref() == Some(pref_key.as_str()) {
+                self.manual_unread_hold = Some(pref_key);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Batch-marks `keys` as read in one atomic write (`WO-029` T9).
+    pub fn mark_threads_read(
+        &mut self,
+        keys: Vec<String>,
+        show_toast: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.thread_context_menu = None;
+        if let Some(ref held) = self.manual_unread_hold
+            && keys.iter().any(|k| k == held)
+        {
+            self.manual_unread_hold = None;
+        }
+        let removed = crate::theme::clear_threads_unread_preference(&keys, cx);
+        if show_toast && removed > 0 {
+            self.show_toast(
+                crate::theme::ToastTone::Success,
+                format!("已将 {removed} 个会话标为已读"),
+                cx,
+            );
+        }
+        cx.notify();
     }
 
     /// Mirrors persisted pinned thread keys from `UiPreferences` into `WorkbenchStore` so
@@ -1245,6 +1444,19 @@ impl WorkbenchShell {
         let now = workbench_core::store::unix_epoch_ms();
         let (archived_ids, switched) = self.store.archive_thread_local(&confirm.thread_id, now);
         self.queued_messages.clear_threads(&archived_ids);
+        let archived_keys: Vec<String> = archived_ids
+            .iter()
+            .map(|id| crate::theme::local_thread_pref_key(id))
+            .collect();
+        if let Some(ref held) = self.manual_unread_hold
+            && archived_keys.iter().any(|k| k == held)
+        {
+            self.manual_unread_hold = None;
+        }
+        for key in &archived_keys {
+            self.last_turn_outcomes.remove(key);
+        }
+        crate::theme::clear_threads_unread_preference(&archived_keys, cx);
         if switched {
             self.pending_history_anchor = None;
             self.question_inputs.clear();
@@ -1903,6 +2115,7 @@ impl WorkbenchShell {
             self.layout
                 .close_drawer_if_narrow(f32::from(window.viewport_size().width));
             crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
+            self.mark_thread_viewed_on_switch(&crate::theme::local_thread_pref_key(&thread_id), cx);
             cx.notify();
         }
     }
@@ -1947,6 +2160,10 @@ impl WorkbenchShell {
             if same_thread && self.reveal_active_search_jump_target(cx) {
                 self.sync_composer_from_store_draft(window, cx);
                 crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
+                self.mark_thread_viewed_on_switch(
+                    &crate::theme::local_thread_pref_key(&thread_id),
+                    cx,
+                );
                 cx.notify();
                 return;
             }
@@ -1958,7 +2175,7 @@ impl WorkbenchShell {
             if self.core_handle.is_some() {
                 if !WorkbenchStore::is_optimistic_thread_id(&thread_id) {
                     self.dispatch_core_command(UiCommand::SelectThreadAtSeq {
-                        thread_id,
+                        thread_id: thread_id.clone(),
                         target_seq: hit.item_seq,
                         tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
                     });
@@ -1974,6 +2191,7 @@ impl WorkbenchShell {
             self.layout
                 .close_drawer_if_narrow(f32::from(window.viewport_size().width));
             crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
+            self.mark_thread_viewed_on_switch(&crate::theme::local_thread_pref_key(&thread_id), cx);
             cx.notify();
         }
     }

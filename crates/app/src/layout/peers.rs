@@ -82,6 +82,11 @@ impl RemoteHostSyncTracker {
 impl WorkbenchShell {
     pub(super) fn on_window_activation_changed(&mut self, now_active: bool, cx: &mut Context<Self>) {
         let became_active = self.remote_sync.on_window_activation_changed(now_active);
+        if now_active {
+            // T6 (WO-029): clear unread mark on the displayed thread when returning to foreground
+            // unless held by an explicit manual「标为未读」on that same thread.
+            self.mark_active_thread_read_on_focus_regain(cx);
+        }
         if !became_active || self.core_handle.is_none() {
             return;
         }
@@ -391,6 +396,10 @@ impl WorkbenchShell {
             .as_ref()
             .is_some_and(|v| v.host_id == host_id && v.summary.thread_id == thread_id)
         {
+            self.mark_thread_viewed_on_switch(
+                &crate::theme::remote_thread_pref_key(&host_id, &thread_id),
+                cx,
+            );
             if let Some(target_id) = focus_interaction_id {
                 self.store.focused_interaction_id = Some(target_id.clone());
                 if let Some(view) = self.store.active_remote_thread() {
@@ -453,8 +462,10 @@ impl WorkbenchShell {
                     })
                 })
             });
+            let opened_key = crate::theme::remote_thread_pref_key(&host_id, &thread_id);
             self.store
                 .apply_remote_thread_opened(host_id, summary, empty_page, 1);
+            self.mark_thread_viewed_on_switch(&opened_key, cx);
             self.store.focused_interaction_id = focus_interaction_id.clone();
             if !should_reveal_jump {
                 self.store.set_active_search_jump(None);

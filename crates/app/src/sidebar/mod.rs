@@ -3,12 +3,13 @@
 pub mod peer_panel;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, Focusable as _, HighlightStyle,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, StyledText, Window, div, prelude::FluentBuilder as _, px,
-    svg,
+    AnyElement, AppContext as _, Context, Easing as SpriteEasing, Entity, Focusable as _,
+    HighlightStyle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, StyledText, TimedTransformation,
+    Transformation, Window, div, prelude::FluentBuilder as _, px, radians, svg,
 };
 use gpui_component::input::{Input, InputState};
 use gpui_component::tooltip::Tooltip;
@@ -36,7 +37,8 @@ use crate::composer::{DraggedThreadRef, ThreadDragPreview};
 use crate::layout::WorkbenchShell;
 use crate::settings::SettingsSection;
 use crate::theme::{
-    GpuiTheme, local_thread_pref_key, remote_thread_pref_key, thread_reference_pref_key,
+    GpuiTheme, TurnOutcome, local_thread_pref_key, remote_thread_pref_key,
+    thread_reference_pref_key,
 };
 
 /// Maximum number of pinned pending items shown in the collapsed "需要你" section (`V4-18`).
@@ -206,12 +208,14 @@ impl ThreadDragThresholdTracker {
     }
 }
 
-/// Active right-click context menu state anchored to a sidebar thread row (`M4-07`, `WO-018`).
+/// Active right-click context menu state anchored to a sidebar thread row (`M4-07`, `WO-018`, `WO-029`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThreadContextMenuState {
     pub reference: ThreadReference,
     /// Whether the underlying thread record has a non-empty `parent_thread_id` (enables Detach / Reattach).
     pub has_parent_thread: bool,
+    /// Unread descendant pref keys beneath this thread, enabling「子会话全部标为已读」(`WO-029`).
+    pub unread_descendant_keys: Vec<String>,
     pub x: f32,
     pub y: f32,
 }
@@ -562,6 +566,10 @@ pub struct SidebarTreeNode<'a> {
     pub running_descendant_count: usize,
     /// Number of descendant threads that have pending user interactions.
     pub pending_descendant_count: usize,
+    /// Number of descendant threads currently marked as unread (`WO-029`).
+    pub unread_descendant_count: usize,
+    /// Number of unread descendant threads whose turn outcome was `Failed` (`WO-029`).
+    pub failed_unread_descendant_count: usize,
     pub collapsed: bool,
     pub is_last_sibling: bool,
     /// One entry per ancestor level `1..depth` (`len == depth.saturating_sub(1)`).
@@ -726,6 +734,22 @@ pub fn build_sidebar_thread_tree_with_detached<'a>(
     collapsed_parents: &BTreeSet<String>,
     detached_threads: &BTreeSet<String>,
 ) -> Vec<SidebarTreeNode<'a>> {
+    build_sidebar_thread_tree_with_unread(
+        threads,
+        collapsed_parents,
+        detached_threads,
+        &BTreeMap::new(),
+    )
+}
+
+/// Builds a deterministic parent-child hierarchy honoring `detached_threads` and computing
+/// descendant unread counts from `unread_threads` (`WO-018`, `WO-029`).
+pub fn build_sidebar_thread_tree_with_unread<'a>(
+    threads: &[&'a ThreadSummary],
+    collapsed_parents: &BTreeSet<String>,
+    detached_threads: &BTreeSet<String>,
+    unread_threads: &BTreeMap<String, TurnOutcome>,
+) -> Vec<SidebarTreeNode<'a>> {
     let present_ids: BTreeSet<&str> = threads.iter().map(|t| t.id.as_str()).collect();
     let mut children_by_parent: BTreeMap<&str, Vec<&'a ThreadSummary>> = BTreeMap::new();
     let mut roots: Vec<&'a ThreadSummary> = Vec::new();
@@ -757,12 +781,15 @@ pub fn build_sidebar_thread_tree_with_detached<'a>(
         parent_id: &str,
         children_by_parent: &BTreeMap<&str, Vec<&'a ThreadSummary>>,
         already_visited: &BTreeSet<&'a str>,
+        unread_threads: &BTreeMap<String, TurnOutcome>,
         counted: &mut BTreeSet<&'a str>,
-    ) -> (usize, usize, usize, usize) {
+    ) -> (usize, usize, usize, usize, usize, usize) {
         let mut total = 0usize;
         let mut completed = 0usize;
         let mut running = 0usize;
         let mut pending = 0usize;
+        let mut unread = 0usize;
+        let mut failed_unread = 0usize;
         if let Some(children) = children_by_parent.get(parent_id) {
             for child in children {
                 let cid = child.id.as_str();
@@ -776,15 +803,35 @@ pub fn build_sidebar_thread_tree_with_detached<'a>(
                     DescendantProgressBucket::Completed => completed += 1,
                     DescendantProgressBucket::Idle => {}
                 }
-                let (sub_total, sub_completed, sub_running, sub_pending) =
-                    collect_descendant_stats(cid, children_by_parent, already_visited, counted);
+                if let Some(outcome) = unread_threads.get(&local_thread_pref_key(cid)).copied() {
+                    unread += 1;
+                    if outcome == TurnOutcome::Failed {
+                        failed_unread += 1;
+                    }
+                }
+                let (
+                    sub_total,
+                    sub_completed,
+                    sub_running,
+                    sub_pending,
+                    sub_unread,
+                    sub_failed_unread,
+                ) = collect_descendant_stats(
+                    cid,
+                    children_by_parent,
+                    already_visited,
+                    unread_threads,
+                    counted,
+                );
                 total += sub_total;
                 completed += sub_completed;
                 running += sub_running;
                 pending += sub_pending;
+                unread += sub_unread;
+                failed_unread += sub_failed_unread;
             }
         }
-        (total, completed, running, pending)
+        (total, completed, running, pending, unread, failed_unread)
     }
 
     fn mark_descendants_visited<'a>(
@@ -809,6 +856,7 @@ pub fn build_sidebar_thread_tree_with_detached<'a>(
         ancestor_continuations: &mut Vec<bool>,
         children_by_parent: &BTreeMap<&str, Vec<&'a ThreadSummary>>,
         collapsed_parents: &BTreeSet<String>,
+        unread_threads: &BTreeMap<String, TurnOutcome>,
         visited: &mut BTreeSet<&'a str>,
         out: &mut Vec<SidebarTreeNode<'a>>,
     ) {
@@ -831,10 +879,13 @@ pub fn build_sidebar_thread_tree_with_detached<'a>(
             completed_descendant_count,
             running_descendant_count,
             pending_descendant_count,
+            unread_descendant_count,
+            failed_unread_descendant_count,
         ) = collect_descendant_stats(
             thread.id.as_str(),
             children_by_parent,
             visited,
+            unread_threads,
             &mut counted,
         );
         let child_count = effective_children.len();
@@ -848,6 +899,8 @@ pub fn build_sidebar_thread_tree_with_detached<'a>(
             completed_descendant_count,
             running_descendant_count,
             pending_descendant_count,
+            unread_descendant_count,
+            failed_unread_descendant_count,
             collapsed,
             is_last_sibling,
             ancestor_continuations: ancestor_continuations.clone(),
@@ -870,6 +923,7 @@ pub fn build_sidebar_thread_tree_with_detached<'a>(
                 ancestor_continuations,
                 children_by_parent,
                 collapsed_parents,
+                unread_threads,
                 visited,
                 out,
             );
@@ -889,6 +943,7 @@ pub fn build_sidebar_thread_tree_with_detached<'a>(
             &mut ancestor_continuations,
             &children_by_parent,
             collapsed_parents,
+            unread_threads,
             &mut visited,
             &mut out,
         );
@@ -905,6 +960,7 @@ pub fn build_sidebar_thread_tree_with_detached<'a>(
                     &mut ancestor_continuations,
                     &children_by_parent,
                     collapsed_parents,
+                    unread_threads,
                     &mut visited,
                     &mut out,
                 );
@@ -999,7 +1055,7 @@ impl SidebarHarnessIcon {
 }
 
 /// Restrained remote-host & unread accent tint matching v7.2 `--blue` (`#91bce7` / `#2f5080`).
-fn v7_blue_tint(mode: ThemeMode) -> gpui::Hsla {
+pub(crate) fn v7_blue_tint(mode: ThemeMode) -> gpui::Hsla {
     let hex = match mode {
         ThemeMode::Dark => 0x91bce7,
         ThemeMode::Light => 0x2f5080,
@@ -1007,15 +1063,355 @@ fn v7_blue_tint(mode: ThemeMode) -> gpui::Hsla {
     gpui::Hsla::from(gpui::rgb(hex))
 }
 
-/// Inline urgency tier rendered directly on sidebar session rows (`WO-018`).
+/// Inline urgency tier rendered directly on sidebar session rows (`WO-018`, `WO-029`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ActiveSessionBadge {
     /// Pending approval or user question on the root or any descendant.
     PendingApproval = 0,
     /// Actively running, streaming, delegated, or agy background listening.
     Running = 1,
-    /// Completed with unread changes awaiting user review.
-    UnreadCompleted = 2,
+    /// Turn ended in failure while user was not viewing this session (`WO-029`).
+    UnreadFailed = 2,
+    /// Turn completed while user was not viewing this session (`WO-029`).
+    UnreadDone = 3,
+}
+
+/// Slender 4-point wish glint rendered for running (`doing`) sessions (`WO-029` Scheme A).
+pub(crate) const DOING_GLINT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" fill="currentColor"><path d="M6 0C6.45 4 7.95 5.55 12 6 7.95 6.45 6.45 8 6 12 5.55 8 4.05 6.45 0 6 4.05 5.55 5.55 4 6 0Z"/></svg>"#;
+
+/// Renders the GPU-composited zero-view-repaint「星芒呼吸」doing indicator (`WO-029` Scheme A).
+///
+/// Uses `Svg::with_timed_transformation` capped at 24 fps so running rows never trigger
+/// per-frame `WorkbenchShell` view repaints. Automatically paints the static `from` pose when
+/// `reduce_motion` is active or when `offline` is true.
+pub(crate) fn render_doing_glint(theme: &GpuiTheme, offline: bool) -> AnyElement {
+    let icon = if offline {
+        svg()
+            .data(DOING_GLINT_SVG)
+            .size(px(10.))
+            .text_color(theme.text_ghost)
+    } else {
+        let rest = Transformation::default();
+        let dim = Transformation::scale(gpui::size(0.62, 0.62))
+            .with_alpha(0.42)
+            .with_rotation(radians(12f32.to_radians()));
+        svg()
+            .data(DOING_GLINT_SVG)
+            .size(px(10.))
+            .text_color(theme.good)
+            .with_timed_transformation(
+                TimedTransformation::new(Duration::from_millis(1800))
+                    .from(rest)
+                    .to(dim)
+                    .alternate()
+                    .with_easing(SpriteEasing::EaseInOut)
+                    .with_max_fps(24.),
+            )
+    };
+    div()
+        .size(px(12.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(icon)
+        .into_any_element()
+}
+
+/// Mutually exclusive trailing status rendered in the unified 12×12 sidebar row slot (`WO-029` §6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SidebarRowStatus {
+    Pending { count: usize },
+    Running,
+    UnreadFailed,
+    UnreadDone,
+    ReadFailed,
+    ReadDoneChild,
+    Idle,
+}
+
+/// Resolves the highest-priority trailing status for one sidebar row (`WO-029` §6.1).
+///
+/// Priority: `Pending > Running > UnreadFailed > UnreadDone > ReadFailed > ReadDoneChild > Idle`.
+pub(crate) fn resolve_row_status(
+    has_pending: bool,
+    pending_count: usize,
+    is_running: bool,
+    unread: Option<TurnOutcome>,
+    is_failed_settled: bool,
+    is_done_settled: bool,
+    is_child: bool,
+) -> SidebarRowStatus {
+    if has_pending {
+        return SidebarRowStatus::Pending {
+            count: pending_count.max(1),
+        };
+    }
+    if is_running {
+        return SidebarRowStatus::Running;
+    }
+    match unread {
+        Some(TurnOutcome::Failed) => return SidebarRowStatus::UnreadFailed,
+        Some(TurnOutcome::Done) => return SidebarRowStatus::UnreadDone,
+        None => {}
+    }
+    if is_failed_settled {
+        return SidebarRowStatus::ReadFailed;
+    }
+    if is_child && is_done_settled {
+        return SidebarRowStatus::ReadDoneChild;
+    }
+    SidebarRowStatus::Idle
+}
+
+/// Returns `true` when the row title should render in `SEMIBOLD` + `theme.text` (`WO-029` §6.1).
+///
+/// Covers pending approval, unread done/failed, and the exception where an unread session starts
+/// another turn (trailing shows doing glint while title remains bold until viewed).
+pub(crate) const fn row_title_needs_attention(
+    status: SidebarRowStatus,
+    unread: Option<TurnOutcome>,
+) -> bool {
+    matches!(
+        status,
+        SidebarRowStatus::Pending { .. }
+            | SidebarRowStatus::UnreadFailed
+            | SidebarRowStatus::UnreadDone
+    ) || unread.is_some()
+}
+
+/// Renders the aligned 12×12 trailing status indicator for a sidebar row (`WO-029` §6.2–6.3).
+///
+/// Returns `None` for `Idle` so titles expand to the full row width when calm.
+pub(crate) fn render_status_slot(
+    theme: &GpuiTheme,
+    status: SidebarRowStatus,
+    offline: bool,
+) -> Option<AnyElement> {
+    match status {
+        SidebarRowStatus::Pending { count } => {
+            let color = if offline {
+                theme.text_ghost
+            } else {
+                theme.signal_pending_ink
+            };
+            Some(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(3.))
+                    .child(
+                        svg()
+                            .path(IconName::ShieldCheck.path())
+                            .size(px(13.))
+                            .text_color(color),
+                    )
+                    .when(count > 1, |el| {
+                        el.child(
+                            div()
+                                .font(theme.fonts.mono_font.clone())
+                                .font_features(theme.tabular_nums())
+                                .text_size(theme.fonts.micro_label())
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(color)
+                                .child(count.to_string()),
+                        )
+                    })
+                    .into_any_element(),
+            )
+        }
+        SidebarRowStatus::Running => Some(render_doing_glint(theme, offline)),
+        SidebarRowStatus::UnreadDone => {
+            let color = if offline {
+                theme.text_ghost
+            } else {
+                v7_blue_tint(theme.mode)
+            };
+            Some(
+                div()
+                    .size(px(12.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().size(px(7.)).rounded_full().bg(color))
+                    .into_any_element(),
+            )
+        }
+        SidebarRowStatus::UnreadFailed => {
+            let bg = if offline {
+                theme.text_ghost
+            } else {
+                theme.bad
+            };
+            Some(
+                div()
+                    .size(px(12.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(bg)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        svg()
+                            .path(IconName::X.path())
+                            .size(px(8.))
+                            .text_color(theme.panel),
+                    )
+                    .into_any_element(),
+            )
+        }
+        SidebarRowStatus::ReadFailed => {
+            let color = if offline {
+                theme.text_ghost
+            } else {
+                theme.bad.opacity(0.55)
+            };
+            Some(
+                div()
+                    .size(px(12.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        svg()
+                            .path(IconName::CircleX.path())
+                            .size(px(11.))
+                            .text_color(color),
+                    )
+                    .into_any_element(),
+            )
+        }
+        SidebarRowStatus::ReadDoneChild => {
+            let color = if offline {
+                theme.text_ghost
+            } else {
+                theme.text_faint.opacity(0.70)
+            };
+            Some(
+                div()
+                    .size(px(12.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        svg()
+                            .path(IconName::CircleCheck.path())
+                            .size(px(11.))
+                            .text_color(color),
+                    )
+                    .into_any_element(),
+            )
+        }
+        SidebarRowStatus::Idle => None,
+    }
+}
+
+/// Formats line 2 of the sidebar row hover tooltip carrying relocated elapsed/updated times (`WO-029` §3.1).
+pub(crate) fn format_local_sidebar_status_tooltip(
+    thread: &ThreadSummary,
+    store: &WorkbenchStore,
+    last_outcome: Option<TurnOutcome>,
+    unread: Option<TurnOutcome>,
+) -> String {
+    let elapsed = format_compact_elapsed(&thread.turn_metrics);
+    if thread.has_pending_interactions() || thread.state == ThreadRunState::NeedsAttention {
+        if let Some(summary) = thread
+            .first_pending_interaction()
+            .map(|p| p.summary.trim())
+            .filter(|s| !s.is_empty())
+        {
+            return format!("待审批 · {summary}");
+        }
+        return "待审批".to_string();
+    }
+    let agy_listening = store
+        .agy_background_statuses
+        .get(&thread.id)
+        .is_some_and(|st| st.is_listening());
+    let active_delegation = matches!(
+        thread.delegation_phase,
+        Some(
+            DelegationPhase::Registered
+                | DelegationPhase::Dispatching
+                | DelegationPhase::Accepted
+        )
+    );
+    if thread.state.is_running() || agy_listening || active_delegation {
+        let mut parts = vec!["运行中".to_string()];
+        if let ThreadRunState::Running { action_summary } = &thread.state {
+            let summary = action_summary.trim();
+            if !summary.is_empty() {
+                parts.push(summary.to_string());
+            }
+        }
+        if let Some(el) = elapsed {
+            parts.push(format!("已运行 {el}"));
+        }
+        return parts.join(" · ");
+    }
+    let is_failed = unread == Some(TurnOutcome::Failed)
+        || last_outcome == Some(TurnOutcome::Failed)
+        || thread.delegation_phase == Some(DelegationPhase::Failed);
+    if is_failed {
+        return format!("已失败 · 最近更新 {}", thread.updated_label);
+    }
+    let is_done = unread == Some(TurnOutcome::Done)
+        || thread.state == ThreadRunState::Completed
+        || thread.delegation_phase == Some(DelegationPhase::Succeeded);
+    if is_done {
+        return match elapsed {
+            Some(el) => format!("已完成 · 最近更新 {} · 上轮用时 {el}", thread.updated_label),
+            None => format!("已完成 · 最近更新 {}", thread.updated_label),
+        };
+    }
+    format!("最近更新 {}", thread.updated_label)
+}
+
+/// Formats line 2 of the remote sidebar row hover tooltip (`WO-029` §3.1).
+pub(crate) fn format_remote_sidebar_status_tooltip(
+    remote: &RemoteThreadSummary,
+    last_outcome: Option<TurnOutcome>,
+    unread: Option<TurnOutcome>,
+) -> String {
+    if remote.pending_interaction_count > 0 || remote.state == ThreadRunState::NeedsAttention {
+        return format!("待审批（{} 项）", remote.pending_interaction_count.max(1));
+    }
+    let active_delegation = matches!(
+        remote.delegation_phase,
+        Some(
+            DelegationPhase::Registered
+                | DelegationPhase::Dispatching
+                | DelegationPhase::Accepted
+        )
+    );
+    if remote.state.is_running() || active_delegation {
+        if let ThreadRunState::Running { action_summary } = &remote.state {
+            let summary = action_summary.trim();
+            if !summary.is_empty() {
+                return format!("运行中 · {summary}");
+            }
+        }
+        return "运行中".to_string();
+    }
+    let is_failed = unread == Some(TurnOutcome::Failed)
+        || last_outcome == Some(TurnOutcome::Failed)
+        || remote.delegation_phase == Some(DelegationPhase::Failed);
+    if is_failed {
+        return format!("已失败 · 最近更新 {}", remote.updated_label);
+    }
+    let is_done = unread == Some(TurnOutcome::Done)
+        || remote.state == ThreadRunState::Completed
+        || remote.delegation_phase == Some(DelegationPhase::Succeeded);
+    if is_done {
+        return format!("已完成 · 最近更新 {}", remote.updated_label);
+    }
+    format!("最近更新 {}", remote.updated_label)
 }
 
 /// Formats compact tabular elapsed duration (`42s` or `1m18s`) matching v7.2 `.timer`, returning
@@ -1075,10 +1471,11 @@ pub fn format_sidebar_footer_status(store: &WorkbenchStore, local_connected: boo
     }
 }
 
-/// Classifies direct activity of one local thread (`WO-049` AC-1).
+/// Classifies direct activity of one local thread (`WO-049` AC-1, `WO-029`).
 pub fn classify_local_thread_activity(
     thread: &ThreadSummary,
     store: &WorkbenchStore,
+    unread_threads: &BTreeMap<String, TurnOutcome>,
 ) -> Option<ActiveSessionBadge> {
     if thread.has_pending_interactions() || thread.state == ThreadRunState::NeedsAttention {
         return Some(ActiveSessionBadge::PendingApproval);
@@ -1098,14 +1495,18 @@ pub fn classify_local_thread_activity(
     if thread.state.is_running() || agy_listening || active_delegation {
         return Some(ActiveSessionBadge::Running);
     }
-    if thread.has_unread_changes {
-        return Some(ActiveSessionBadge::UnreadCompleted);
+    match unread_threads.get(&local_thread_pref_key(&thread.id)).copied() {
+        Some(TurnOutcome::Failed) => Some(ActiveSessionBadge::UnreadFailed),
+        Some(TurnOutcome::Done) => Some(ActiveSessionBadge::UnreadDone),
+        None => None,
     }
-    None
 }
 
-/// Classifies direct activity of one remote thread summary (`WO-049` AC-2).
-pub fn classify_remote_thread_activity(remote: &RemoteThreadSummary) -> Option<ActiveSessionBadge> {
+/// Classifies direct activity of one remote thread summary (`WO-049` AC-2, `WO-029`).
+pub fn classify_remote_thread_activity(
+    remote: &RemoteThreadSummary,
+    unread_threads: &BTreeMap<String, TurnOutcome>,
+) -> Option<ActiveSessionBadge> {
     if remote.pending_interaction_count > 0 || remote.state == ThreadRunState::NeedsAttention {
         return Some(ActiveSessionBadge::PendingApproval);
     }
@@ -1120,7 +1521,14 @@ pub fn classify_remote_thread_activity(remote: &RemoteThreadSummary) -> Option<A
     if remote.state.is_running() || active_delegation {
         return Some(ActiveSessionBadge::Running);
     }
-    None
+    match unread_threads
+        .get(&remote_thread_pref_key(&remote.host_id, &remote.thread_id))
+        .copied()
+    {
+        Some(TurnOutcome::Failed) => Some(ActiveSessionBadge::UnreadFailed),
+        Some(TurnOutcome::Done) => Some(ActiveSessionBadge::UnreadDone),
+        None => None,
+    }
 }
 
 fn classify_remote_descendant_progress(remote: &RemoteThreadSummary) -> DescendantProgressBucket {
@@ -1149,6 +1557,8 @@ pub struct SidebarRemoteTreeNode<'a> {
     pub completed_descendant_count: usize,
     pub running_descendant_count: usize,
     pub pending_descendant_count: usize,
+    pub unread_descendant_count: usize,
+    pub failed_unread_descendant_count: usize,
     pub collapsed: bool,
     pub is_last_sibling: bool,
     pub ancestor_continuations: Vec<bool>,
@@ -1177,6 +1587,24 @@ pub fn build_sidebar_remote_thread_tree_with_detached<'a>(
     host_id: &str,
     collapsed_parents: &BTreeSet<String>,
     detached_threads: &BTreeSet<String>,
+) -> Vec<SidebarRemoteTreeNode<'a>> {
+    build_sidebar_remote_thread_tree_with_unread(
+        threads,
+        host_id,
+        collapsed_parents,
+        detached_threads,
+        &BTreeMap::new(),
+    )
+}
+
+/// Builds a remote host's parent-child hierarchy honoring `detached_threads` and counting
+/// descendant unread markers from `unread_threads` (`WO-018`, `WO-029`).
+pub fn build_sidebar_remote_thread_tree_with_unread<'a>(
+    threads: &[&'a RemoteThreadSummary],
+    host_id: &str,
+    collapsed_parents: &BTreeSet<String>,
+    detached_threads: &BTreeSet<String>,
+    unread_threads: &BTreeMap<String, TurnOutcome>,
 ) -> Vec<SidebarRemoteTreeNode<'a>> {
     let present_ids: BTreeSet<&str> = threads.iter().map(|t| t.thread_id.as_str()).collect();
     let mut children_by_parent: BTreeMap<&str, Vec<&'a RemoteThreadSummary>> = BTreeMap::new();
@@ -1217,14 +1645,18 @@ pub fn build_sidebar_remote_thread_tree_with_detached<'a>(
 
     fn collect_stats<'a>(
         parent_id: &str,
+        host_id: &str,
         children_by_parent: &BTreeMap<&str, Vec<&'a RemoteThreadSummary>>,
         already_visited: &BTreeSet<&'a str>,
+        unread_threads: &BTreeMap<String, TurnOutcome>,
         counted: &mut BTreeSet<&'a str>,
-    ) -> (usize, usize, usize, usize) {
+    ) -> (usize, usize, usize, usize, usize, usize) {
         let mut total = 0usize;
         let mut completed = 0usize;
         let mut running = 0usize;
         let mut pending = 0usize;
+        let mut unread = 0usize;
+        let mut failed_unread = 0usize;
         if let Some(children) = children_by_parent.get(parent_id) {
             for child in children {
                 let cid = child.thread_id.as_str();
@@ -1238,15 +1670,32 @@ pub fn build_sidebar_remote_thread_tree_with_detached<'a>(
                     DescendantProgressBucket::Completed => completed += 1,
                     DescendantProgressBucket::Idle => {}
                 }
-                let (st, sc, sr, sp) =
-                    collect_stats(cid, children_by_parent, already_visited, counted);
+                if let Some(outcome) = unread_threads
+                    .get(&remote_thread_pref_key(host_id, cid))
+                    .copied()
+                {
+                    unread += 1;
+                    if outcome == TurnOutcome::Failed {
+                        failed_unread += 1;
+                    }
+                }
+                let (st, sc, sr, sp, su, sfu) = collect_stats(
+                    cid,
+                    host_id,
+                    children_by_parent,
+                    already_visited,
+                    unread_threads,
+                    counted,
+                );
                 total += st;
                 completed += sc;
                 running += sr;
                 pending += sp;
+                unread += su;
+                failed_unread += sfu;
             }
         }
-        (total, completed, running, pending)
+        (total, completed, running, pending, unread, failed_unread)
     }
 
     fn mark_visited<'a>(
@@ -1273,6 +1722,7 @@ pub fn build_sidebar_remote_thread_tree_with_detached<'a>(
         ancestor_continuations: &mut Vec<bool>,
         children_by_parent: &BTreeMap<&str, Vec<&'a RemoteThreadSummary>>,
         collapsed_parents: &BTreeSet<String>,
+        unread_threads: &BTreeMap<String, TurnOutcome>,
         visited: &mut BTreeSet<&'a str>,
         out: &mut Vec<SidebarRemoteTreeNode<'a>>,
     ) {
@@ -1295,10 +1745,14 @@ pub fn build_sidebar_remote_thread_tree_with_detached<'a>(
             completed_descendant_count,
             running_descendant_count,
             pending_descendant_count,
+            unread_descendant_count,
+            failed_unread_descendant_count,
         ) = collect_stats(
             thread.thread_id.as_str(),
+            host_id,
             children_by_parent,
             visited,
+            unread_threads,
             &mut counted,
         );
         let child_count = effective_children.len();
@@ -1314,6 +1768,8 @@ pub fn build_sidebar_remote_thread_tree_with_detached<'a>(
             completed_descendant_count,
             running_descendant_count,
             pending_descendant_count,
+            unread_descendant_count,
+            failed_unread_descendant_count,
             collapsed,
             is_last_sibling,
             ancestor_continuations: ancestor_continuations.clone(),
@@ -1338,6 +1794,7 @@ pub fn build_sidebar_remote_thread_tree_with_detached<'a>(
                 ancestor_continuations,
                 children_by_parent,
                 collapsed_parents,
+                unread_threads,
                 visited,
                 out,
             );
@@ -1359,6 +1816,7 @@ pub fn build_sidebar_remote_thread_tree_with_detached<'a>(
             &mut ancestor_continuations,
             &children_by_parent,
             collapsed_parents,
+            unread_threads,
             &mut visited,
             &mut out,
         );
@@ -1376,6 +1834,7 @@ pub fn build_sidebar_remote_thread_tree_with_detached<'a>(
                     &mut ancestor_continuations,
                     &children_by_parent,
                     collapsed_parents,
+                    unread_threads,
                     &mut visited,
                     &mut out,
                 );
@@ -1433,6 +1892,22 @@ pub fn build_sidebar_remote_host_families_with_detached<'a>(
     collapsed_parents: &BTreeSet<String>,
     detached_threads: &BTreeSet<String>,
 ) -> Vec<SidebarRemoteThreadFamily<'a>> {
+    build_sidebar_remote_host_families_with_unread(
+        threads,
+        host_id,
+        collapsed_parents,
+        detached_threads,
+        &BTreeMap::new(),
+    )
+}
+
+pub fn build_sidebar_remote_host_families_with_unread<'a>(
+    threads: &[&'a RemoteThreadSummary],
+    host_id: &str,
+    collapsed_parents: &BTreeSet<String>,
+    detached_threads: &BTreeSet<String>,
+    unread_threads: &BTreeMap<String, TurnOutcome>,
+) -> Vec<SidebarRemoteThreadFamily<'a>> {
     if threads.is_empty() {
         return Vec::new();
     }
@@ -1454,18 +1929,22 @@ pub fn build_sidebar_remote_host_families_with_detached<'a>(
         }
     }
 
-    let nodes = build_sidebar_remote_thread_tree_with_detached(
+    let nodes = build_sidebar_remote_thread_tree_with_unread(
         threads,
         host_id,
         collapsed_parents,
         detached_threads,
+        unread_threads,
     );
     let mut families: Vec<SidebarRemoteThreadFamily<'a>> =
         group_sidebar_remote_thread_families(nodes)
             .into_iter()
             .map(|(root, descendants)| {
-                let (_, latest_activity_ms, _) =
-                    collect_remote_subtree_activity(root.remote, &children_by_parent);
+                let (_, latest_activity_ms, _) = collect_remote_subtree_activity(
+                    root.remote,
+                    &children_by_parent,
+                    unread_threads,
+                );
                 SidebarRemoteThreadFamily {
                     root,
                     descendants,
@@ -1623,6 +2102,8 @@ pub struct SidebarLocalWorkspaceSection<'a> {
     pub total_thread_count: usize,
     /// Number of filtered threads from this workspace currently surfaced in「置顶」.
     pub pinned_thread_count: usize,
+    /// Pref keys of unread threads belonging to this workspace (`WO-029`).
+    pub unread_thread_keys: Vec<String>,
 }
 
 /// One visible remote shared workspace section grouped by `(host_id, shared_workspace_id)` (`WO-018`).
@@ -1641,6 +2122,8 @@ pub struct SidebarRemoteWorkspaceSection<'a> {
     pub total_thread_count: usize,
     pub pinned_thread_count: usize,
     pub latest_activity_ms: i64,
+    /// Pref keys of unread remote threads belonging to this shared workspace (`WO-029`).
+    pub unread_thread_keys: Vec<String>,
 }
 
 /// Unified workspace section in the sidebar「工作区」area (`WO-018`).
@@ -1668,8 +2151,9 @@ fn collect_local_subtree_activity(
     root: &ThreadSummary,
     children_by_parent: &BTreeMap<&str, Vec<&ThreadSummary>>,
     store: &WorkbenchStore,
+    unread_threads: &BTreeMap<String, TurnOutcome>,
 ) -> (Option<ActiveSessionBadge>, i64) {
-    let mut best = classify_local_thread_activity(root, store);
+    let mut best = classify_local_thread_activity(root, store, unread_threads);
     let mut latest_ms = root.updated_at_ms;
     let mut stack = vec![root.id.as_str()];
     let mut seen = BTreeSet::new();
@@ -1682,7 +2166,7 @@ fn collect_local_subtree_activity(
                     continue;
                 }
                 latest_ms = latest_ms.max(child.updated_at_ms);
-                if let Some(badge) = classify_local_thread_activity(child, store) {
+                if let Some(badge) = classify_local_thread_activity(child, store, unread_threads) {
                     best = Some(match best {
                         Some(cur) => cur.min(badge),
                         None => badge,
@@ -1698,8 +2182,9 @@ fn collect_local_subtree_activity(
 fn collect_remote_subtree_activity(
     root: &RemoteThreadSummary,
     children_by_parent: &BTreeMap<&str, Vec<&RemoteThreadSummary>>,
+    unread_threads: &BTreeMap<String, TurnOutcome>,
 ) -> (Option<ActiveSessionBadge>, i64, Vec<String>) {
-    let mut best = classify_remote_thread_activity(root);
+    let mut best = classify_remote_thread_activity(root, unread_threads);
     let mut latest_ms = root.updated_at_ms;
     let mut ids = vec![root.thread_id.clone()];
     let mut stack = vec![root.thread_id.as_str()];
@@ -1714,7 +2199,7 @@ fn collect_remote_subtree_activity(
                 }
                 ids.push(child.thread_id.clone());
                 latest_ms = latest_ms.max(child.updated_at_ms);
-                if let Some(badge) = classify_remote_thread_activity(child) {
+                if let Some(badge) = classify_remote_thread_activity(child, unread_threads) {
                     best = Some(match best {
                         Some(cur) => cur.min(badge),
                         None => badge,
@@ -1839,6 +2324,7 @@ fn build_local_workspace_family_entries<'a>(
     threads: &[&'a ThreadSummary],
     collapsed_parents: &BTreeSet<String>,
     detached_threads: &BTreeSet<String>,
+    unread_threads: &BTreeMap<String, TurnOutcome>,
 ) -> Vec<SidebarLocalFamilyEntry<'a>> {
     if threads.is_empty() {
         return Vec::new();
@@ -1859,13 +2345,21 @@ fn build_local_workspace_family_entries<'a>(
         }
     }
 
-    let tree_nodes =
-        build_sidebar_thread_tree_with_detached(threads, collapsed_parents, detached_threads);
+    let tree_nodes = build_sidebar_thread_tree_with_unread(
+        threads,
+        collapsed_parents,
+        detached_threads,
+        unread_threads,
+    );
     let mut entries: Vec<SidebarLocalFamilyEntry<'a>> = group_sidebar_thread_families(tree_nodes)
         .into_iter()
         .map(|family| {
-            let (mut activity, latest_activity_ms) =
-                collect_local_subtree_activity(family.root.thread, &children_by_parent, store);
+            let (mut activity, latest_activity_ms) = collect_local_subtree_activity(
+                family.root.thread,
+                &children_by_parent,
+                store,
+                unread_threads,
+            );
             if family.root.pending_descendant_count > 0 {
                 activity = Some(ActiveSessionBadge::PendingApproval);
             } else if family.root.running_descendant_count > 0 {
@@ -1901,6 +2395,7 @@ fn build_remote_workspace_family_entries<'a>(
     threads: &[&'a RemoteThreadSummary],
     collapsed_parents: &BTreeSet<String>,
     detached_threads: &BTreeSet<String>,
+    unread_threads: &BTreeMap<String, TurnOutcome>,
 ) -> Vec<SidebarRemoteWorkspaceFamilyEntry<'a>> {
     if threads.is_empty() {
         return Vec::new();
@@ -1923,16 +2418,17 @@ fn build_remote_workspace_family_entries<'a>(
         }
     }
 
-    build_sidebar_remote_host_families_with_detached(
+    build_sidebar_remote_host_families_with_unread(
         threads,
         host_id,
         collapsed_parents,
         detached_threads,
+        unread_threads,
     )
     .into_iter()
     .map(|family| {
         let (mut activity, _, _) =
-            collect_remote_subtree_activity(family.root.remote, &children_by_parent);
+            collect_remote_subtree_activity(family.root.remote, &children_by_parent, unread_threads);
         if family.root.pending_descendant_count > 0 {
             activity = Some(ActiveSessionBadge::PendingApproval);
         } else if family.root.running_descendant_count > 0 {
@@ -1964,6 +2460,27 @@ pub fn build_sidebar_projection<'a>(
     detached_threads: &BTreeSet<String>,
     hidden_workspaces: &BTreeSet<String>,
 ) -> SidebarProjection<'a> {
+    build_sidebar_projection_with_unread(
+        store,
+        collapsed_parents,
+        host_filter,
+        pinned_threads,
+        detached_threads,
+        hidden_workspaces,
+        &BTreeMap::new(),
+    )
+}
+
+/// Projects the left sidebar with independent turn unread marks (`WO-018`, `WO-029`).
+pub fn build_sidebar_projection_with_unread<'a>(
+    store: &'a WorkbenchStore,
+    collapsed_parents: &BTreeSet<String>,
+    host_filter: &SidebarHostFilter,
+    pinned_threads: &BTreeSet<String>,
+    detached_threads: &BTreeSet<String>,
+    hidden_workspaces: &BTreeSet<String>,
+    unread_threads: &BTreeMap<String, TurnOutcome>,
+) -> SidebarProjection<'a> {
     let effective_filter = resolve_sidebar_host_filter(host_filter, &store.paired_peers);
     let include_local = matches!(
         effective_filter,
@@ -1980,6 +2497,12 @@ pub fn build_sidebar_projection<'a>(
                 continue;
             }
             let total_thread_count = group.threads.len();
+            let unread_thread_keys: Vec<String> = group
+                .threads
+                .iter()
+                .map(|t| local_thread_pref_key(&t.id))
+                .filter(|k| unread_threads.contains_key(k))
+                .collect();
             let (pinned_subset, normal_subset) =
                 partition_local_pinned_threads(&group.threads, pinned_threads, detached_threads);
             let pinned_thread_count = pinned_subset.len();
@@ -1990,6 +2513,7 @@ pub fn build_sidebar_projection<'a>(
                 &pinned_subset,
                 collapsed_parents,
                 detached_threads,
+                unread_threads,
             ) {
                 pinned_entries.push(SidebarPinnedEntry::Local(entry));
             }
@@ -2000,12 +2524,14 @@ pub fn build_sidebar_projection<'a>(
                 &normal_subset,
                 collapsed_parents,
                 detached_threads,
+                unread_threads,
             );
             local_sections.push(SidebarWorkspaceSection::Local(SidebarLocalWorkspaceSection {
                 workspace: group.workspace,
                 families,
                 total_thread_count,
                 pinned_thread_count,
+                unread_thread_keys,
             }));
         }
     }
@@ -2226,6 +2752,7 @@ pub fn build_sidebar_projection<'a>(
                     &pinned_subset,
                     collapsed_parents,
                     detached_threads,
+                    unread_threads,
                 ) {
                     pinned_entries.push(SidebarPinnedEntry::Remote(entry));
                 }
@@ -2243,6 +2770,7 @@ pub fn build_sidebar_projection<'a>(
                     &normal_subset,
                     collapsed_parents,
                     detached_threads,
+                    unread_threads,
                 )
             };
 
@@ -2268,6 +2796,11 @@ pub fn build_sidebar_projection<'a>(
                 .chain(normal_pending.iter().map(|p| p.updated_at_ms))
                 .max()
                 .unwrap_or(0);
+            let unread_thread_keys: Vec<String> = ws_threads
+                .iter()
+                .map(|t| remote_thread_pref_key(&peer.host_id, &t.thread_id))
+                .filter(|k| unread_threads.contains_key(k))
+                .collect();
 
             remote_sections.push(SidebarRemoteWorkspaceSection {
                 host_id: peer.host_id.as_str(),
@@ -2281,6 +2814,7 @@ pub fn build_sidebar_projection<'a>(
                 total_thread_count,
                 pinned_thread_count,
                 latest_activity_ms,
+                unread_thread_keys,
             });
         }
     }
@@ -2323,6 +2857,8 @@ pub struct SidebarRenderProps<'a> {
     pub pinned_threads: &'a BTreeSet<String>,
     pub detached_threads: &'a BTreeSet<String>,
     pub hidden_workspaces: &'a BTreeSet<String>,
+    pub unread_threads: &'a BTreeMap<String, TurnOutcome>,
+    pub last_turn_outcomes: &'a BTreeMap<String, TurnOutcome>,
     pub peer_host_groups: &'a PeerHostGroupState,
     pub host_filter: &'a SidebarHostFilter,
     pub workspace_path_input: &'a Entity<InputState>,
@@ -3922,6 +4458,8 @@ fn render_threads_body(
     let pinned_threads = props.pinned_threads;
     let detached_threads = props.detached_threads;
     let hidden_workspaces = props.hidden_workspaces;
+    let unread_threads = props.unread_threads;
+    let last_turn_outcomes = props.last_turn_outcomes;
     let peer_host_groups = props.peer_host_groups;
     let inline_workspace_path_open = props.inline_workspace_path_open;
     let workspace_path_input = props.workspace_path_input;
@@ -3929,13 +4467,14 @@ fn render_threads_body(
         effective_filter,
         pinned_entries,
         workspaces,
-    } = build_sidebar_projection(
+    } = build_sidebar_projection_with_unread(
         store,
         collapsed_parents,
         props.host_filter,
         pinned_threads,
         detached_threads,
         hidden_workspaces,
+        unread_threads,
     );
     let pinned_count = pinned_entries.len();
     let has_pinned = !pinned_entries.is_empty();
@@ -4273,6 +4812,8 @@ fn render_threads_body(
                                 local,
                                 pinned_threads,
                                 detached_threads,
+                                unread_threads,
+                                last_turn_outcomes,
                                 true,
                                 cx,
                             ),
@@ -4295,6 +4836,8 @@ fn render_threads_body(
                                     remote.activity,
                                     pinned_threads,
                                     detached_threads,
+                                    unread_threads,
+                                    last_turn_outcomes,
                                     true,
                                     true,
                                     cx,
@@ -4391,6 +4934,8 @@ fn render_threads_body(
                                     stashed_empty_draft_workspaces,
                                     pinned_threads,
                                     detached_threads,
+                                    unread_threads,
+                                    last_turn_outcomes,
                                     cx,
                                 )
                             }
@@ -4403,6 +4948,8 @@ fn render_threads_body(
                                     collapsed_workspaces,
                                     pinned_threads,
                                     detached_threads,
+                                    unread_threads,
+                                    last_turn_outcomes,
                                     cx,
                                 )
                             }
@@ -4499,6 +5046,8 @@ fn render_local_workspace_section(
     stashed_empty_draft_workspaces: &BTreeSet<String>,
     pinned_threads: &BTreeSet<String>,
     detached_threads: &BTreeSet<String>,
+    unread_threads: &BTreeMap<String, TurnOutcome>,
+    last_turn_outcomes: &BTreeMap<String, TurnOutcome>,
     cx: &mut Context<WorkbenchShell>,
 ) -> AnyElement {
     let ws = section.workspace;
@@ -4514,6 +5063,8 @@ fn render_local_workspace_section(
     let is_ws_collapsed = collapsed_workspaces.contains(&ws.id);
     let has_stashed_draft = stashed_empty_draft_workspaces.contains(&ws.id);
     let is_active_ws = store.active_remote_thread.is_none() && store.active_workspace_id == ws.id;
+    let unread_keys = section.unread_thread_keys;
+    let unread_count = unread_keys.len();
     let group_name = SharedString::from(format!("ws-hdr-{}", ws.id));
     let folder_icon = if is_ws_collapsed {
         IconName::Folder
@@ -4600,6 +5151,30 @@ fn render_local_workspace_section(
                 .when(has_stashed_draft, |row| {
                     row.child(div().size(px(5.)).rounded_full().bg(theme.brand).flex_shrink_0())
                 })
+                .when(is_ws_collapsed && unread_count > 0, |row| {
+                    row.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(3.))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(v7_blue_tint(theme.mode)),
+                            )
+                            .child(
+                                div()
+                                    .font(theme.fonts.mono_font.clone())
+                                    .font_features(theme.tabular_nums())
+                                    .text_size(theme.fonts.micro_label())
+                                    .text_color(theme.text_faint)
+                                    .child(unread_count.to_string()),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .min_w(px(18.))
@@ -4617,7 +5192,7 @@ fn render_local_workspace_section(
                         .text_color(theme.text_faint)
                         .child(section.total_thread_count.to_string()),
                 )
-                // Hover quick action capsule (opaque raised pill: + New Thread, Open Folder, Remove)
+                // Hover quick action capsule (opaque raised pill: Mark All Read, + New Thread, Open Folder, Remove)
                 .child(
                     div()
                         .absolute()
@@ -4641,6 +5216,41 @@ fn render_local_workspace_section(
                                 .flex_row()
                                 .items_center()
                                 .gap(px(1.))
+                                .when(unread_count > 0, |pill| {
+                                    let keys = unread_keys.clone();
+                                    let tip = format!("全部标为已读（{unread_count}）");
+                                    pill.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "btn-ws-mark-read-{}",
+                                                ws.id
+                                            )))
+                                            .size(px(20.))
+                                            .rounded(px(4.))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .hover(|s| s.bg(theme.hover))
+                                            .active(|s| s.bg(theme.active))
+                                            .tooltip(move |window, cx| {
+                                                Tooltip::new(tip.clone()).build(window, cx)
+                                            })
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.mark_threads_read(keys.clone(), true, cx);
+                                                cx.stop_propagation();
+                                            }))
+                                            .child(
+                                                svg()
+                                                    .path(IconName::CheckCheck.path())
+                                                    .size(px(13.))
+                                                    .text_color(v7_blue_tint(theme.mode)),
+                                            ),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .id(SharedString::from(format!("btn-ws-new-{ws_id_new}")))
@@ -4760,6 +5370,8 @@ fn render_local_workspace_section(
                                 entry,
                                 pinned_threads,
                                 detached_threads,
+                                unread_threads,
+                                last_turn_outcomes,
                                 false,
                                 cx,
                             )
@@ -4819,16 +5431,21 @@ fn render_remote_workspace_section(
     collapsed_workspaces: &BTreeSet<String>,
     pinned_threads: &BTreeSet<String>,
     detached_threads: &BTreeSet<String>,
+    unread_threads: &BTreeMap<String, TurnOutcome>,
+    last_turn_outcomes: &BTreeMap<String, TurnOutcome>,
     cx: &mut Context<WorkbenchShell>,
 ) -> AnyElement {
     let collapse_key = remote_workspace_collapse_key(section.host_id, &section.shared_workspace_id);
     let is_ws_collapsed = collapsed_workspaces.contains(&collapse_key);
     let accent = remote_host_accent_color(section.host_id, &store.paired_peers, theme.mode);
+    let unread_keys = section.unread_thread_keys;
+    let unread_count = unread_keys.len();
     let host_idx = store
         .paired_peers
         .iter()
         .position(|p| p.host_id == section.host_id)
         .unwrap_or(0);
+    let remote_group = SharedString::from(format!("remote-ws-hdr-{host_idx}-{ws_idx}"));
     let folder_icon = if is_ws_collapsed {
         IconName::Folder
     } else {
@@ -4871,6 +5488,8 @@ fn render_remote_workspace_section(
                 .id(SharedString::from(format!(
                     "remote-ws-row-{host_idx}-{ws_idx}"
                 )))
+                .group(remote_group.clone())
+                .relative()
                 .w_full()
                 .h(px(30.))
                 .px(px(6.))
@@ -4910,6 +5529,30 @@ fn render_remote_workspace_section(
                         .truncate()
                         .child(section.workspace_name.clone()),
                 )
+                .when(is_ws_collapsed && unread_count > 0, |row| {
+                    row.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(3.))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(v7_blue_tint(theme.mode)),
+                            )
+                            .child(
+                                div()
+                                    .font(theme.fonts.mono_font.clone())
+                                    .font_features(theme.tabular_nums())
+                                    .text_size(theme.fonts.micro_label())
+                                    .text_color(theme.text_faint)
+                                    .child(unread_count.to_string()),
+                            ),
+                    )
+                })
                 .child(render_remote_host_chip(
                     theme,
                     store,
@@ -4933,7 +5576,64 @@ fn render_remote_workspace_section(
                         .text_size(theme.fonts.micro_label())
                         .text_color(theme.text_faint)
                         .child(section.total_thread_count.to_string()),
-                ),
+                )
+                .when(unread_count > 0, |row| {
+                    let keys = unread_keys.clone();
+                    let tip = format!("全部标为已读（{unread_count}）");
+                    row.child(
+                        div()
+                            .absolute()
+                            .right(px(4.))
+                            .top_0()
+                            .bottom_0()
+                            .flex()
+                            .items_center()
+                            .opacity(0.)
+                            .group_hover(remote_group, |s| s.opacity(1.))
+                            .child(
+                                div()
+                                    .h(px(24.))
+                                    .px(px(2.))
+                                    .rounded(px(6.))
+                                    .bg(theme.raised)
+                                    .border_1()
+                                    .border_color(theme.line_strong)
+                                    .shadow(theme.sh_xs.clone())
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "btn-remote-ws-mark-read-{host_idx}-{ws_idx}"
+                                            )))
+                                            .size(px(20.))
+                                            .rounded(px(4.))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .hover(|s| s.bg(theme.hover))
+                                            .active(|s| s.bg(theme.active))
+                                            .tooltip(move |window, cx| {
+                                                Tooltip::new(tip.clone()).build(window, cx)
+                                            })
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.mark_threads_read(keys.clone(), true, cx);
+                                                cx.stop_propagation();
+                                            }))
+                                            .child(
+                                                svg()
+                                                    .path(IconName::CheckCheck.path())
+                                                    .size(px(13.))
+                                                    .text_color(v7_blue_tint(theme.mode)),
+                                            ),
+                                    ),
+                            ),
+                    )
+                }),
         )
         .when(!is_ws_collapsed, |ws_col| {
             if has_rows {
@@ -4971,6 +5671,8 @@ fn render_remote_workspace_section(
                                     entry.activity,
                                     pinned_threads,
                                     detached_threads,
+                                    unread_threads,
+                                    last_turn_outcomes,
                                     false,
                                     false,
                                     cx,
@@ -5154,6 +5856,8 @@ fn render_remote_host_family(
     activity: Option<ActiveSessionBadge>,
     pinned_threads: &BTreeSet<String>,
     detached_threads: &BTreeSet<String>,
+    unread_threads: &BTreeMap<String, TurnOutcome>,
+    last_turn_outcomes: &BTreeMap<String, TurnOutcome>,
     show_host_chip: bool,
     in_pinned_section: bool,
     cx: &mut Context<WorkbenchShell>,
@@ -5181,6 +5885,8 @@ fn render_remote_host_family(
             activity,
             pinned_threads,
             detached_threads,
+            unread_threads,
+            last_turn_outcomes,
             show_host_chip,
             in_pinned_section,
             cx,
@@ -5197,6 +5903,8 @@ fn render_remote_host_family(
                 cidx,
                 pinned_threads,
                 detached_threads,
+                unread_threads,
+                last_turn_outcomes,
                 cx,
             )
         }))
@@ -5217,6 +5925,8 @@ fn render_remote_host_root_row(
     activity: Option<ActiveSessionBadge>,
     pinned_threads: &BTreeSet<String>,
     detached_threads: &BTreeSet<String>,
+    unread_threads: &BTreeMap<String, TurnOutcome>,
+    last_turn_outcomes: &BTreeMap<String, TurnOutcome>,
     show_host_chip: bool,
     in_pinned_section: bool,
     cx: &mut Context<WorkbenchShell>,
@@ -5242,6 +5952,12 @@ fn render_remote_host_root_row(
         .map(str::trim)
         .is_some_and(|p| !p.is_empty() && p != remote.thread_id.as_str());
     let is_detached = detached_threads.contains(&pref_key);
+    let own_unread = unread_threads.get(&pref_key).copied();
+    let own_last_outcome = last_turn_outcomes.get(&pref_key).copied();
+    let is_offline = matches!(
+        peer_status,
+        PeerConnectionStatus::Offline | PeerConnectionStatus::Revoked
+    );
 
     let thread_ref = remote.to_reference();
     let ctx_ref = thread_ref.clone();
@@ -5249,7 +5965,6 @@ fn render_remote_host_root_row(
     let drag_host_label = host_display_name.to_string();
     let weak_shell = cx.weak_entity();
     let harness_icon = SidebarHarnessIcon::from_harness_and_model(remote.harness, None);
-    let has_pending = remote.pending_interaction_count > 0;
     let total_pending = remote.pending_interaction_count + node.pending_descendant_count;
     let show_progress =
         activity == Some(ActiveSessionBadge::Running) && node.descendant_count > 0;
@@ -5258,26 +5973,48 @@ fn render_remote_host_root_row(
     } else {
         0.0
     };
+    let status_line =
+        format_remote_sidebar_status_tooltip(remote, own_last_outcome, own_unread);
     let mut tooltip = format!(
-        "{} · {}\n远端主机：{} ({} · {})\n{} · {}",
+        "{} · {}\n{status_line}\n远端主机：{} ({} · {}) · {}",
         remote.title,
         harness_icon.label(),
         host_display_name,
         peer_status.label(),
         transport.label(),
         remote.shared_workspace_id,
-        remote.updated_label
     );
     if node.descendant_count > 0 {
         tooltip.push_str(&format!(
             "\n子会话：{}/{} 已完成",
             node.completed_descendant_count, node.descendant_count
         ));
+        if node.unread_descendant_count > 0 {
+            if node.failed_unread_descendant_count > 0 {
+                tooltip.push_str(&format!(
+                    "\n未读 {}（失败 {}）",
+                    node.unread_descendant_count, node.failed_unread_descendant_count
+                ));
+            } else {
+                tooltip.push_str(&format!("\n未读 {}", node.unread_descendant_count));
+            }
+        }
     }
     if has_parent && is_detached {
         tooltip.push_str("\n已独立为顶级会话 · 右键或悬停可恢复归属父会话");
     }
-    let status = tree_status(&remote.state, has_pending, remote.delegation_phase);
+    let row_status = resolve_row_status(
+        activity == Some(ActiveSessionBadge::PendingApproval),
+        total_pending,
+        activity == Some(ActiveSessionBadge::Running),
+        own_unread,
+        own_last_outcome == Some(TurnOutcome::Failed)
+            || remote.delegation_phase == Some(DelegationPhase::Failed),
+        remote.state == ThreadRunState::Completed
+            || remote.delegation_phase == Some(DelegationPhase::Succeeded),
+        false,
+    );
+    let title_bold = is_selected || row_title_needs_attention(row_status, own_unread);
     let row_scope = if in_pinned_section { "pin" } else { "ws" };
     let id_suffix = format!("rem-{row_scope}-{host_idx}-{family_idx}-{}", remote.thread_id);
     let row_group = SharedString::from(format!("thr-grp-{id_suffix}"));
@@ -5294,6 +6031,19 @@ fn render_remote_host_root_row(
         } else {
             IconName::ChevronDown
         };
+        let show_collapsed_unread_badge = node.collapsed && node.unread_descendant_count > 0;
+        let badge_color = if is_offline {
+            theme.text_ghost
+        } else if node.failed_unread_descendant_count > 0 {
+            theme.bad
+        } else {
+            v7_blue_tint(theme.mode)
+        };
+        let badge_ring = if is_selected {
+            theme.raised
+        } else {
+            theme.panel
+        };
         div()
             .flex()
             .flex_row()
@@ -5306,6 +6056,7 @@ fn render_remote_host_root_row(
                         "btn-toggle-remote-host-children-{row_scope}-{host_idx}-{family_idx}-{}",
                         remote.thread_id
                     )))
+                    .relative()
                     .size(px(16.))
                     .rounded(px(4.))
                     .cursor_pointer()
@@ -5324,7 +6075,20 @@ fn render_remote_host_root_row(
                             .path(chevron.path())
                             .size(px(12.))
                             .text_color(theme.text_faint),
-                    ),
+                    )
+                    .when(show_collapsed_unread_badge, |btn| {
+                        btn.child(
+                            div()
+                                .absolute()
+                                .top(px(-1.))
+                                .right(px(-1.))
+                                .size(px(7.))
+                                .rounded_full()
+                                .bg(badge_color)
+                                .border(px(1.5))
+                                .border_color(badge_ring),
+                        )
+                    }),
             )
             .child(render_harness_icon(theme, harness_icon, 15.0))
             .into_any_element()
@@ -5332,61 +6096,7 @@ fn render_remote_host_root_row(
         render_harness_icon(theme, harness_icon, 15.0).into_any_element()
     };
 
-    let trailing_status: AnyElement = match activity {
-        Some(ActiveSessionBadge::PendingApproval) => div()
-            .flex_shrink_0()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(3.))
-            .child(
-                svg()
-                    .path(IconName::ShieldCheck.path())
-                    .size(px(13.5))
-                    .text_color(theme.signal_pending_ink),
-            )
-            .when(total_pending > 1, |el| {
-                el.child(
-                    div()
-                        .font(theme.fonts.mono_font.clone())
-                        .font_features(theme.tabular_nums())
-                        .text_size(theme.fonts.micro_label())
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.signal_pending_ink)
-                        .child(total_pending.to_string()),
-                )
-            })
-            .into_any_element(),
-        Some(ActiveSessionBadge::Running) => div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .child(div().size(px(6.)).rounded_full().bg(theme.good))
-            .into_any_element(),
-        Some(ActiveSessionBadge::UnreadCompleted) => div()
-            .flex_shrink_0()
-            .child(
-                div()
-                    .size(px(6.5))
-                    .rounded_full()
-                    .bg(v7_blue_tint(theme.mode)),
-            )
-            .into_any_element(),
-        None => match status {
-            Some(TreeStatus::Error) => svg()
-                .path(IconName::CircleX.path())
-                .size(px(13.))
-                .flex_shrink_0()
-                .text_color(theme.bad)
-                .into_any_element(),
-            _ => div()
-                .flex_shrink_0()
-                .text_size(theme.fonts.micro_label())
-                .text_color(theme.text_faint)
-                .child(remote.updated_label.clone())
-                .into_any_element(),
-        },
-    };
+    let trailing_status = render_status_slot(theme, row_status, is_offline);
 
     div()
         .id(SharedString::from(format!(
@@ -5414,15 +6124,17 @@ fn render_remote_host_root_row(
         .cursor_pointer()
         .text_size(theme.fonts.caption())
         .line_height(px(20.))
-        .text_color(if is_selected {
+        .text_color(if is_offline {
+            theme.text_ghost
+        } else if title_bold {
             theme.text
         } else {
             theme.text_muted
         })
+        .when(title_bold, |row| row.font_weight(gpui::FontWeight::SEMIBOLD))
         .when(is_selected, |row| {
             row.bg(theme.raised)
                 .shadow(theme.sh_xs.clone())
-                .font_weight(gpui::FontWeight::SEMIBOLD)
                 .child(selection_mark(theme))
         })
         .when(!is_selected, |row| {
@@ -5509,7 +6221,7 @@ fn render_remote_host_root_row(
                             .text_color(theme.brand),
                     )
                 })
-                .child(trailing_status),
+                .when_some(trailing_status, |row, slot| row.pr(px(2.)).child(slot)),
         )
         .when(show_host_chip, |col| {
             col.child(
@@ -6157,12 +6869,15 @@ fn wrap_with_tree_guides(
     row.child(row_card).into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_local_thread_family(
     theme: &GpuiTheme,
     store: &WorkbenchStore,
     entry: SidebarLocalFamilyEntry<'_>,
     pinned_threads: &BTreeSet<String>,
     detached_threads: &BTreeSet<String>,
+    unread_threads: &BTreeMap<String, TurnOutcome>,
+    last_turn_outcomes: &BTreeMap<String, TurnOutcome>,
     in_pinned_section: bool,
     cx: &mut Context<WorkbenchShell>,
 ) -> AnyElement {
@@ -6180,6 +6895,8 @@ fn render_local_thread_family(
             entry.activity,
             pinned_threads,
             detached_threads,
+            unread_threads,
+            last_turn_outcomes,
             in_pinned_section,
             cx,
         ))
@@ -6195,6 +6912,8 @@ fn render_local_thread_family(
                 ordinal,
                 pinned_threads,
                 detached_threads,
+                unread_threads,
+                last_turn_outcomes,
                 cx,
             )
         }))
@@ -6210,6 +6929,8 @@ fn render_local_root_row(
     activity: Option<ActiveSessionBadge>,
     pinned_threads: &BTreeSet<String>,
     detached_threads: &BTreeSet<String>,
+    unread_threads: &BTreeMap<String, TurnOutcome>,
+    last_turn_outcomes: &BTreeMap<String, TurnOutcome>,
     in_pinned_section: bool,
     cx: &mut Context<WorkbenchShell>,
 ) -> AnyElement {
@@ -6226,6 +6947,8 @@ fn render_local_root_row(
         .map(str::trim)
         .is_some_and(|p| !p.is_empty() && p != thread.id.as_str());
     let is_detached = detached_threads.contains(&pref_key);
+    let own_unread = unread_threads.get(&pref_key).copied();
+    let own_last_outcome = last_turn_outcomes.get(&pref_key).copied();
 
     let search = store.effective_search_result_for(thread);
     let search_result = search.as_ref();
@@ -6243,7 +6966,6 @@ fn render_local_root_row(
     let highlights = search_result.map_or(&[][..], |res| res.title_highlights.as_slice());
     let harness_icon =
         SidebarHarnessIcon::from_harness_and_model(thread.harness, thread.model_id.as_deref());
-    let elapsed_label = format_compact_elapsed(&thread.turn_metrics);
     let total_pending = thread.pending_interactions.len() + node.pending_descendant_count;
     let show_progress =
         activity == Some(ActiveSessionBadge::Running) && node.descendant_count > 0;
@@ -6252,17 +6974,12 @@ fn render_local_root_row(
     } else {
         0.0
     };
-    let status = tree_status(
-        &thread.state,
-        thread.has_pending_interactions(),
-        thread.delegation_phase,
-    );
-
+    let status_line =
+        format_local_sidebar_status_tooltip(thread, store, own_last_outcome, own_unread);
     let mut tooltip = format!(
-        "{} · {}\n{}",
+        "{} · {}\n{status_line}",
         thread.title,
         harness_icon.label(),
-        thread.sidebar_subtitle()
     );
     if store.workspaces.len() > 1 || in_pinned_section {
         tooltip.push_str(&format!("\n工作区：{workspace_name}"));
@@ -6272,6 +6989,16 @@ fn render_local_root_row(
             "\n子会话：{}/{} 已完成",
             node.completed_descendant_count, node.descendant_count
         ));
+        if node.unread_descendant_count > 0 {
+            if node.failed_unread_descendant_count > 0 {
+                tooltip.push_str(&format!(
+                    "\n未读 {}（失败 {}）",
+                    node.unread_descendant_count, node.failed_unread_descendant_count
+                ));
+            } else {
+                tooltip.push_str(&format!("\n未读 {}", node.unread_descendant_count));
+            }
+        }
     }
     if has_parent && is_detached {
         tooltip.push_str("\n已独立为顶级会话 · 右键或悬停可恢复归属父会话");
@@ -6282,6 +7009,19 @@ fn render_local_root_row(
     if let Some(wt) = store.thread_worktree_for(&thread.id) {
         tooltip.push_str(&format!("\n{} · {}", wt.branch, wt.path));
     }
+
+    let row_status = resolve_row_status(
+        activity == Some(ActiveSessionBadge::PendingApproval),
+        total_pending,
+        activity == Some(ActiveSessionBadge::Running),
+        own_unread,
+        own_last_outcome == Some(TurnOutcome::Failed)
+            || thread.delegation_phase == Some(DelegationPhase::Failed),
+        thread.state == ThreadRunState::Completed
+            || thread.delegation_phase == Some(DelegationPhase::Succeeded),
+        false,
+    );
+    let title_bold = is_selected || row_title_needs_attention(row_status, own_unread);
 
     let thread_ref = thread.to_reference();
     let ctx_ref = thread_ref.clone();
@@ -6304,6 +7044,17 @@ fn render_local_root_row(
         } else {
             IconName::ChevronDown
         };
+        let show_collapsed_unread_badge = node.collapsed && node.unread_descendant_count > 0;
+        let badge_color = if node.failed_unread_descendant_count > 0 {
+            theme.bad
+        } else {
+            v7_blue_tint(theme.mode)
+        };
+        let badge_ring = if is_selected {
+            theme.raised
+        } else {
+            theme.panel
+        };
         div()
             .flex()
             .flex_row()
@@ -6315,6 +7066,7 @@ fn render_local_root_row(
                     .id(SharedString::from(format!(
                         "btn-toggle-children-{row_scope}-{id}"
                     )))
+                    .relative()
                     .size(px(16.))
                     .rounded(px(4.))
                     .cursor_pointer()
@@ -6333,7 +7085,20 @@ fn render_local_root_row(
                             .path(chevron.path())
                             .size(px(12.))
                             .text_color(theme.text_faint),
-                    ),
+                    )
+                    .when(show_collapsed_unread_badge, |btn| {
+                        btn.child(
+                            div()
+                                .absolute()
+                                .top(px(-1.))
+                                .right(px(-1.))
+                                .size(px(7.))
+                                .rounded_full()
+                                .bg(badge_color)
+                                .border(px(1.5))
+                                .border_color(badge_ring),
+                        )
+                    }),
             )
             .child(render_harness_icon(theme, harness_icon, 15.0))
             .into_any_element()
@@ -6341,74 +7106,7 @@ fn render_local_root_row(
         render_harness_icon(theme, harness_icon, 15.0).into_any_element()
     };
 
-    let trailing_status: AnyElement = match activity {
-        Some(ActiveSessionBadge::PendingApproval) => div()
-            .flex_shrink_0()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(3.))
-            .child(
-                svg()
-                    .path(IconName::ShieldCheck.path())
-                    .size(px(13.5))
-                    .text_color(theme.signal_pending_ink),
-            )
-            .when(total_pending > 1, |el| {
-                el.child(
-                    div()
-                        .font(theme.fonts.mono_font.clone())
-                        .font_features(theme.tabular_nums())
-                        .text_size(theme.fonts.micro_label())
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.signal_pending_ink)
-                        .child(total_pending.to_string()),
-                )
-            })
-            .into_any_element(),
-        Some(ActiveSessionBadge::Running) => div()
-            .flex_shrink_0()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(4.))
-            .child(div().size(px(6.)).rounded_full().bg(theme.good))
-            .when_some(elapsed_label, |el, elapsed| {
-                el.child(
-                    div()
-                        .font(theme.fonts.mono_font.clone())
-                        .font_features(theme.tabular_nums())
-                        .text_size(theme.fonts.micro_label())
-                        .text_color(theme.good_ink)
-                        .child(elapsed),
-                )
-            })
-            .into_any_element(),
-        Some(ActiveSessionBadge::UnreadCompleted) => div()
-            .flex_shrink_0()
-            .pr(px(2.))
-            .child(
-                div()
-                    .size(px(6.5))
-                    .rounded_full()
-                    .bg(v7_blue_tint(theme.mode)),
-            )
-            .into_any_element(),
-        None => match status {
-            Some(TreeStatus::Error) => svg()
-                .path(IconName::CircleX.path())
-                .size(px(13.))
-                .flex_shrink_0()
-                .text_color(theme.bad)
-                .into_any_element(),
-            _ => div()
-                .flex_shrink_0()
-                .text_size(theme.fonts.micro_label())
-                .text_color(theme.text_faint)
-                .child(thread.updated_label.clone())
-                .into_any_element(),
-        },
-    };
+    let trailing_status = render_status_slot(theme, row_status, false);
 
     div()
         .id(SharedString::from(format!(
@@ -6440,15 +7138,15 @@ fn render_local_root_row(
         .cursor_pointer()
         .text_size(theme.fonts.caption())
         .line_height(px(20.))
-        .text_color(if is_selected {
+        .text_color(if title_bold {
             theme.text
         } else {
             theme.text_muted
         })
+        .when(title_bold, |row| row.font_weight(gpui::FontWeight::SEMIBOLD))
         .when(is_selected, |row| {
             row.bg(theme.raised)
                 .shadow(theme.sh_xs.clone())
-                .font_weight(gpui::FontWeight::SEMIBOLD)
                 .child(selection_mark(theme))
         })
         .when(!is_selected, |row| {
@@ -6525,7 +7223,7 @@ fn render_local_root_row(
                             .text_color(theme.brand),
                     )
                 })
-                .child(trailing_status),
+                .when_some(trailing_status, |row, slot| row.pr(px(2.)).child(slot)),
         )
         .when(show_workspace_subline, |col| {
             col.child(
@@ -6587,6 +7285,7 @@ fn render_local_root_row(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_local_child_row(
     theme: &GpuiTheme,
     store: &WorkbenchStore,
@@ -6594,6 +7293,8 @@ fn render_local_child_row(
     sibling_ordinal: usize,
     pinned_threads: &BTreeSet<String>,
     detached_threads: &BTreeSet<String>,
+    unread_threads: &BTreeMap<String, TurnOutcome>,
+    last_turn_outcomes: &BTreeMap<String, TurnOutcome>,
     cx: &mut Context<WorkbenchShell>,
 ) -> AnyElement {
     let thread = node.thread;
@@ -6604,6 +7305,8 @@ fn render_local_child_row(
     let pref_key = local_thread_pref_key(&thread.id);
     let is_pinned = pinned_threads.contains(&pref_key);
     let is_detached = detached_threads.contains(&pref_key);
+    let own_unread = unread_threads.get(&pref_key).copied();
+    let own_last_outcome = last_turn_outcomes.get(&pref_key).copied();
     let id_suffix = format!("loc-child-{}", thread.id);
     let row_group = SharedString::from(format!("thr-grp-{id_suffix}"));
 
@@ -6623,21 +7326,26 @@ fn render_local_child_row(
     let highlights = search_result.map_or(&[][..], |res| res.title_highlights.as_slice());
     let harness_icon =
         SidebarHarnessIcon::from_harness_and_model(thread.harness, thread.model_id.as_deref());
-    let status = tree_status(
-        &thread.state,
-        thread.has_pending_interactions(),
-        thread.delegation_phase,
+    let own_activity = classify_local_thread_activity(thread, store, unread_threads);
+    let row_status = resolve_row_status(
+        own_activity == Some(ActiveSessionBadge::PendingApproval),
+        thread.pending_interactions.len().max(1),
+        own_activity == Some(ActiveSessionBadge::Running),
+        own_unread,
+        own_last_outcome == Some(TurnOutcome::Failed)
+            || thread.delegation_phase == Some(DelegationPhase::Failed),
+        thread.state == ThreadRunState::Completed
+            || thread.delegation_phase == Some(DelegationPhase::Succeeded),
+        true,
     );
-    let pending_label = match thread.first_pending_interaction().map(|p| p.kind) {
-        Some(PendingInteractionKind::Question) => "待回答",
-        _ => "待审批",
-    };
+    let title_bold = is_selected || row_title_needs_attention(row_status, own_unread);
+    let status_line =
+        format_local_sidebar_status_tooltip(thread, store, own_last_outcome, own_unread);
 
     let mut tooltip = format!(
-        "#{sibling_ordinal} {} · {}\n{}",
+        "#{sibling_ordinal} {} · {}\n{status_line}",
         thread.title,
         harness_icon.label(),
-        thread.sidebar_subtitle()
     );
     if let Some(hit) = &click_body_hit {
         tooltip.push_str(&format!("\n{}", hit.snippet));
@@ -6650,7 +7358,7 @@ fn render_local_child_row(
     let ctx_ref = thread_ref.clone();
     let drag_theme = theme.clone();
     let weak_shell = cx.weak_entity();
-    let elapsed_label = format_compact_elapsed(&thread.turn_metrics);
+    let trailing_status = render_status_slot(theme, row_status, false);
 
     let row_card = div()
         .id(SharedString::from(format!("thread-row-child-{}", thread.id)))
@@ -6674,15 +7382,15 @@ fn render_local_child_row(
         .cursor_pointer()
         .text_size(theme.fonts.caption())
         .line_height(px(20.))
-        .text_color(if is_selected {
+        .text_color(if title_bold {
             theme.text
         } else {
             theme.text_muted
         })
+        .when(title_bold, |row| row.font_weight(gpui::FontWeight::SEMIBOLD))
         .when(is_selected, |row| {
             row.bg(theme.raised)
                 .shadow(theme.sh_xs.clone())
-                .font_weight(gpui::FontWeight::SEMIBOLD)
                 .child(selection_mark(theme))
         })
         .when(!is_selected, |row| {
@@ -6732,9 +7440,21 @@ fn render_local_child_row(
             } else {
                 IconName::ChevronDown
             };
+            let show_collapsed_unread_badge = node.collapsed && node.unread_descendant_count > 0;
+            let badge_color = if node.failed_unread_descendant_count > 0 {
+                theme.bad
+            } else {
+                v7_blue_tint(theme.mode)
+            };
+            let badge_ring = if is_selected {
+                theme.raised
+            } else {
+                theme.panel
+            };
             row.child(
                 div()
                     .id(SharedString::from(format!("btn-toggle-children-{id}")))
+                    .relative()
                     .size(px(14.))
                     .flex_shrink_0()
                     .rounded(px(4.))
@@ -6752,7 +7472,20 @@ fn render_local_child_row(
                             .path(chevron.path())
                             .size(px(11.))
                             .text_color(theme.text_faint),
-                    ),
+                    )
+                    .when(show_collapsed_unread_badge, |btn| {
+                        btn.child(
+                            div()
+                                .absolute()
+                                .top(px(-1.))
+                                .right(px(-1.))
+                                .size(px(7.))
+                                .rounded_full()
+                                .bg(badge_color)
+                                .border(px(1.5))
+                                .border_color(badge_ring),
+                        )
+                    }),
             )
         })
         .child(render_harness_icon(theme, harness_icon, 15.0))
@@ -6782,49 +7515,7 @@ fn render_local_child_row(
                     .text_color(theme.brand),
             )
         })
-        .when_some(status, |row, st| match st {
-            TreeStatus::Pending => row.child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(theme.fonts.micro_label())
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme.signal_pending_ink)
-                    .child(pending_label),
-            ),
-            TreeStatus::Running => row.child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(div().size(px(6.)).rounded_full().bg(theme.good))
-                    .when_some(elapsed_label, |el, elapsed| {
-                        el.child(
-                            div()
-                                .font(theme.fonts.mono_font.clone())
-                                .font_features(theme.tabular_nums())
-                                .text_size(theme.fonts.micro_label())
-                                .text_color(theme.good_ink)
-                                .child(elapsed),
-                        )
-                    }),
-            ),
-            TreeStatus::Done => row.child(
-                svg()
-                    .path(IconName::CircleCheck.path())
-                    .size(px(13.5))
-                    .flex_shrink_0()
-                    .text_color(theme.good),
-            ),
-            TreeStatus::Error => row.child(
-                svg()
-                    .path(IconName::CircleX.path())
-                    .size(px(13.5))
-                    .flex_shrink_0()
-                    .text_color(theme.bad),
-            ),
-        })
+        .when_some(trailing_status, |row, slot| row.pr(px(2.)).child(slot))
         .child(render_thread_hover_actions(
             theme,
             &id_suffix,
@@ -6860,6 +7551,8 @@ fn render_remote_child_row(
     child_idx: usize,
     pinned_threads: &BTreeSet<String>,
     detached_threads: &BTreeSet<String>,
+    unread_threads: &BTreeMap<String, TurnOutcome>,
+    last_turn_outcomes: &BTreeMap<String, TurnOutcome>,
     cx: &mut Context<WorkbenchShell>,
 ) -> AnyElement {
     let remote = node.remote;
@@ -6878,18 +7571,34 @@ fn render_remote_child_row(
     let pref_key = remote_thread_pref_key(&remote.host_id, &remote.thread_id);
     let is_pinned = pinned_threads.contains(&pref_key);
     let is_detached = detached_threads.contains(&pref_key);
+    let own_unread = unread_threads.get(&pref_key).copied();
+    let own_last_outcome = last_turn_outcomes.get(&pref_key).copied();
+    let is_offline = matches!(
+        peer_status,
+        PeerConnectionStatus::Offline | PeerConnectionStatus::Revoked
+    );
     let id_suffix = format!("{id_prefix}-{child_idx}-{}", remote.thread_id);
     let row_group = SharedString::from(format!("thr-grp-{id_suffix}"));
 
     let harness_icon = SidebarHarnessIcon::from_harness_and_model(remote.harness, None);
-    let status = tree_status(
-        &remote.state,
-        remote.pending_interaction_count > 0,
-        remote.delegation_phase,
+    let own_activity = classify_remote_thread_activity(remote, unread_threads);
+    let row_status = resolve_row_status(
+        own_activity == Some(ActiveSessionBadge::PendingApproval),
+        remote.pending_interaction_count.max(1),
+        own_activity == Some(ActiveSessionBadge::Running),
+        own_unread,
+        own_last_outcome == Some(TurnOutcome::Failed)
+            || remote.delegation_phase == Some(DelegationPhase::Failed),
+        remote.state == ThreadRunState::Completed
+            || remote.delegation_phase == Some(DelegationPhase::Succeeded),
+        true,
     );
+    let title_bold = is_selected || row_title_needs_attention(row_status, own_unread);
+    let status_line =
+        format_remote_sidebar_status_tooltip(remote, own_last_outcome, own_unread);
     let ordinal = node.sibling_ordinal.max(1);
     let mut tooltip = format!(
-        "#{ordinal} {} · {}\n远端主机：{} ({})",
+        "#{ordinal} {} · {}\n{status_line}\n远端主机：{} ({})",
         remote.title,
         harness_icon.label(),
         host_display_name,
@@ -6907,6 +7616,7 @@ fn render_remote_child_row(
     let drag_theme = theme.clone();
     let drag_host_label = host_display_name.to_string();
     let weak_shell = cx.weak_entity();
+    let trailing_status = render_status_slot(theme, row_status, is_offline);
 
     let row_card = div()
         .id(SharedString::from(format!(
@@ -6933,15 +7643,17 @@ fn render_remote_child_row(
         .cursor_pointer()
         .text_size(theme.fonts.caption())
         .line_height(px(20.))
-        .text_color(if is_selected {
+        .text_color(if is_offline {
+            theme.text_ghost
+        } else if title_bold {
             theme.text
         } else {
             theme.text_muted
         })
+        .when(title_bold, |row| row.font_weight(gpui::FontWeight::SEMIBOLD))
         .when(is_selected, |row| {
             row.bg(theme.raised)
                 .shadow(theme.sh_xs.clone())
-                .font_weight(gpui::FontWeight::SEMIBOLD)
                 .child(selection_mark(theme))
         })
         .when(!is_selected, |row| {
@@ -7001,12 +7713,26 @@ fn render_remote_child_row(
             } else {
                 IconName::ChevronDown
             };
+            let show_collapsed_unread_badge = node.collapsed && node.unread_descendant_count > 0;
+            let badge_color = if is_offline {
+                theme.text_ghost
+            } else if node.failed_unread_descendant_count > 0 {
+                theme.bad
+            } else {
+                v7_blue_tint(theme.mode)
+            };
+            let badge_ring = if is_selected {
+                theme.raised
+            } else {
+                theme.panel
+            };
             row.child(
                 div()
                     .id(SharedString::from(format!(
                         "btn-toggle-{id_prefix}-{child_idx}-{}",
                         remote.thread_id
                     )))
+                    .relative()
                     .size(px(14.))
                     .flex_shrink_0()
                     .rounded(px(4.))
@@ -7024,7 +7750,20 @@ fn render_remote_child_row(
                             .path(chevron.path())
                             .size(px(11.))
                             .text_color(theme.text_faint),
-                    ),
+                    )
+                    .when(show_collapsed_unread_badge, |btn| {
+                        btn.child(
+                            div()
+                                .absolute()
+                                .top(px(-1.))
+                                .right(px(-1.))
+                                .size(px(7.))
+                                .rounded_full()
+                                .bg(badge_color)
+                                .border(px(1.5))
+                                .border_color(badge_ring),
+                        )
+                    }),
             )
         })
         .child(render_harness_icon(theme, harness_icon, 15.0))
@@ -7054,37 +7793,7 @@ fn render_remote_child_row(
                     .text_color(theme.brand),
             )
         })
-        .when_some(status, |row, st| match st {
-            TreeStatus::Pending => row.child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(theme.fonts.micro_label())
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme.signal_pending_ink)
-                    .child("待审批"),
-            ),
-            TreeStatus::Running => row.child(
-                div()
-                    .size(px(6.))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .bg(theme.good),
-            ),
-            TreeStatus::Done => row.child(
-                svg()
-                    .path(IconName::CircleCheck.path())
-                    .size(px(13.5))
-                    .flex_shrink_0()
-                    .text_color(theme.good),
-            ),
-            TreeStatus::Error => row.child(
-                svg()
-                    .path(IconName::CircleX.path())
-                    .size(px(13.5))
-                    .flex_shrink_0()
-                    .text_color(theme.bad),
-            ),
-        })
+        .when_some(trailing_status, |row, slot| row.pr(px(2.)).child(slot))
         .child(render_thread_hover_actions(
             theme,
             &id_suffix,
@@ -7281,12 +7990,14 @@ fn render_remote_pending_row(
         .into_any_element()
 }
 
-/// Renders the lightweight Oryn floating right-click context menu for a sidebar thread row (`M4-07`, `WO-018`).
+/// Renders the lightweight Oryn floating right-click context menu for a sidebar thread row (`M4-07`, `WO-018`, `WO-029`).
+#[allow(clippy::too_many_arguments)]
 pub fn render_thread_context_menu(
     theme: &GpuiTheme,
     menu: &ThreadContextMenuState,
     pinned_threads: &BTreeSet<String>,
     detached_threads: &BTreeSet<String>,
+    unread_threads: &BTreeMap<String, TurnOutcome>,
     viewport_width: f32,
     viewport_height: f32,
     cx: &mut Context<WorkbenchShell>,
@@ -7296,8 +8007,13 @@ pub fn render_thread_context_menu(
     let pref_key = thread_reference_pref_key(&menu.reference);
     let is_pinned = pinned_threads.contains(&pref_key);
     let is_detached = detached_threads.contains(&pref_key);
+    let is_unread = unread_threads.contains_key(&pref_key);
     let show_detach_action = menu.has_parent_thread;
-    let mut menu_h: f32 = 154.0;
+    let has_unread_descendants = !menu.unread_descendant_keys.is_empty();
+    let mut menu_h: f32 = 192.0;
+    if has_unread_descendants {
+        menu_h += 34.0;
+    }
     if show_detach_action {
         menu_h += 34.0;
     }
@@ -7306,6 +8022,8 @@ pub fn render_thread_context_menu(
     }
     let clamped_x = menu.x.clamp(8.0, (viewport_width - MENU_W - 8.0).max(8.0));
     let clamped_y = menu.y.clamp(8.0, (viewport_height - menu_h - 8.0).max(8.0));
+    let unread_toggle_key = pref_key.clone();
+    let unread_desc_keys = menu.unread_descendant_keys.clone();
     let pin_key = pref_key.clone();
     let detach_key = pref_key;
     let attach_ref = menu.reference.clone();
@@ -7420,6 +8138,83 @@ pub fn render_thread_context_menu(
                                 .child(menu.reference.title.clone()),
                         ),
                 )
+                .child(
+                    div()
+                        .id("btn-ctx-toggle-unread")
+                        .h(px(30.))
+                        .px(px(8.))
+                        .rounded(theme.r_control)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_thread_unread_manual(unread_toggle_key.clone(), cx);
+                        }))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(
+                            svg()
+                                .path(if is_unread {
+                                    IconName::CircleCheck.path()
+                                } else {
+                                    IconName::Circle.path()
+                                })
+                                .size(px(12.5))
+                                .text_color(if is_unread {
+                                    theme.text_faint
+                                } else {
+                                    v7_blue_tint(theme.mode)
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .child(if is_unread {
+                                    "标为已读"
+                                } else {
+                                    "标为未读"
+                                }),
+                        ),
+                )
+                .when(has_unread_descendants, |card| {
+                    let count = unread_desc_keys.len();
+                    let keys = unread_desc_keys.clone();
+                    card.child(
+                        div()
+                            .id("btn-ctx-mark-children-read")
+                            .h(px(30.))
+                            .px(px(8.))
+                            .rounded(theme.r_control)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.mark_threads_read(keys.clone(), true, cx);
+                            }))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(
+                                svg()
+                                    .path(IconName::CheckCheck.path())
+                                    .size(px(12.5))
+                                    .text_color(theme.text_muted),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.ui_sm_size))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .child(format!("子会话全部标为已读（{count}）")),
+                            ),
+                    )
+                })
+                .child(div().h(px(1.)).mx(px(6.)).my(px(2.)).bg(theme.line))
                 .child(
                     div()
                         .id("btn-ctx-pin-thread")
@@ -9010,6 +9805,8 @@ mod tests {
             completed_descendant_count: 2,
             running_descendant_count: 2,
             pending_descendant_count: 1,
+            unread_descendant_count: 0,
+            failed_unread_descendant_count: 0,
             collapsed: true,
             is_last_sibling: true,
             ancestor_continuations: vec![],
@@ -9499,7 +10296,7 @@ mod tests {
         };
         b_c1.updated_at_ms = 6_100;
 
-        // Parent C: completed with unread changes -> inline UnreadCompleted badge.
+        // Parent C: completed with unread turn result (`WO-029`, decoupled from has_unread_changes).
         let mut p_c = make_thread("thr-c", None, None);
         p_c.title = "SQLite 索引压测".into();
         p_c.harness = HarnessKind::Pi;
@@ -9526,13 +10323,16 @@ mod tests {
 
         store.threads = vec![p_a, a_c1, a_c2, p_b, b_c1, p_c, p_d, d_c1, r1, r2];
 
-        let proj = build_sidebar_projection(
+        let mut unread = BTreeMap::new();
+        unread.insert(local_thread_pref_key("thr-c"), TurnOutcome::Done);
+        let proj = build_sidebar_projection_with_unread(
             &store,
             &BTreeSet::new(),
             &SidebarHostFilter::Local,
             &BTreeSet::new(),
             &BTreeSet::new(),
             &BTreeSet::new(),
+            &unread,
         );
         assert!(proj.pinned_entries.is_empty());
         assert_eq!(proj.workspaces.len(), 1);
@@ -9555,7 +10355,7 @@ mod tests {
         assert_eq!(
             summary,
             vec![
-                ("thr-c", Some(ActiveSessionBadge::UnreadCompleted), 0),
+                ("thr-c", Some(ActiveSessionBadge::UnreadDone), 0),
                 ("thr-b", Some(ActiveSessionBadge::Running), 1),
                 ("thr-a", Some(ActiveSessionBadge::PendingApproval), 2),
                 ("thr-d", Some(ActiveSessionBadge::Running), 1),
@@ -9569,13 +10369,14 @@ mod tests {
         let mut collapsed = BTreeSet::new();
         collapsed.insert("thr-a".to_string());
         collapsed.insert("thr-d".to_string());
-        let proj_collapsed = build_sidebar_projection(
+        let proj_collapsed = build_sidebar_projection_with_unread(
             &store,
             &collapsed,
             &SidebarHostFilter::Local,
             &BTreeSet::new(),
             &BTreeSet::new(),
             &BTreeSet::new(),
+            &unread,
         );
         let SidebarWorkspaceSection::Local(ws_c) = &proj_collapsed.workspaces[0] else {
             panic!("expected local workspace section");
@@ -9595,7 +10396,7 @@ mod tests {
         assert_eq!(
             collapsed_summary,
             vec![
-                ("thr-c", Some(ActiveSessionBadge::UnreadCompleted), 0, false),
+                ("thr-c", Some(ActiveSessionBadge::UnreadDone), 0, false),
                 ("thr-b", Some(ActiveSessionBadge::Running), 1, false),
                 ("thr-a", Some(ActiveSessionBadge::PendingApproval), 0, true),
                 ("thr-d", Some(ActiveSessionBadge::Running), 0, true),
@@ -10574,7 +11375,7 @@ mod tests {
             .split_once("\nmod tests {")
             .expect("sidebar/mod.rs must contain top-level `mod tests {`");
         assert!(prod_src.contains("render_sidebar_host_tabs("));
-        assert!(prod_src.contains("build_sidebar_projection("));
+        assert!(prod_src.contains("build_sidebar_projection_with_unread("));
         assert!(prod_src.contains("render_remote_host_chip("));
         assert!(!prod_src.contains("fn render_remote_host_group("));
     }
@@ -11549,5 +12350,106 @@ mod tests {
         assert!(prod_src.contains("btn-sidebar-add-workspace"));
         assert!(prod_src.contains("btn-sidebar-search"));
         assert!(prod_src.contains("btn-sidebar-pending-toggle"));
+    }
+
+    #[test]
+    fn wo_029_sidebar_removes_inline_times_uses_gpu_glint_and_projects_turn_unread() {
+        // 1. Source invariants: GPU timed transformation capped at 24fps, zero `.repeat()` view repaint loops.
+        let src = include_str!("mod.rs");
+        let (prod_src, _) = src
+            .split_once("\nmod tests {")
+            .expect("sidebar/mod.rs must contain top-level `mod tests {`");
+        assert!(
+            !prod_src.contains(".repeat(") && !prod_src.contains(".repeat_synced("),
+            "WO-029: sidebar must not use view-repainting .repeat() loops"
+        );
+        assert!(
+            prod_src.contains("with_timed_transformation")
+                && prod_src.contains("with_max_fps(24.)"),
+            "WO-029: render_doing_glint must use GPU with_timed_transformation capped at 24fps"
+        );
+
+        // 2. Tooltip relocates elapsed & updated labels cleanly.
+        let store = WorkbenchStore::empty_state();
+        let mut running = make_thread("t-run", None, None);
+        running.state = ThreadRunState::Running {
+            action_summary: "编译测试".into(),
+        };
+        running.turn_metrics.elapsed_secs = Some(78);
+        let run_tip = format_local_sidebar_status_tooltip(&running, &store, None, None);
+        assert!(run_tip.contains("运行中"));
+        assert!(run_tip.contains("编译测试"));
+        assert!(run_tip.contains("已运行 1m18s"));
+
+        let mut done = make_thread("t-done", None, None);
+        done.state = ThreadRunState::Completed;
+        done.updated_label = "3分钟".into();
+        done.turn_metrics.elapsed_secs = Some(42);
+        let done_tip =
+            format_local_sidebar_status_tooltip(&done, &store, Some(TurnOutcome::Done), None);
+        assert_eq!(done_tip, "已完成 · 最近更新 3分钟 · 上轮用时 42s");
+
+        // 3. Status priority & title boldness matrix (including running + unread exception).
+        assert_eq!(
+            resolve_row_status(true, 2, true, Some(TurnOutcome::Failed), true, false, false),
+            SidebarRowStatus::Pending { count: 2 }
+        );
+        assert_eq!(
+            resolve_row_status(false, 0, true, Some(TurnOutcome::Done), false, false, false),
+            SidebarRowStatus::Running
+        );
+        assert!(row_title_needs_attention(
+            SidebarRowStatus::Running,
+            Some(TurnOutcome::Done)
+        ));
+        assert!(!row_title_needs_attention(SidebarRowStatus::Running, None));
+        assert_eq!(
+            resolve_row_status(false, 0, false, Some(TurnOutcome::Failed), false, false, false),
+            SidebarRowStatus::UnreadFailed
+        );
+        assert_eq!(
+            resolve_row_status(false, 0, false, Some(TurnOutcome::Done), false, true, false),
+            SidebarRowStatus::UnreadDone
+        );
+        assert_eq!(
+            resolve_row_status(false, 0, false, None, true, false, false),
+            SidebarRowStatus::ReadFailed
+        );
+        assert_eq!(
+            resolve_row_status(false, 0, false, None, false, true, false),
+            SidebarRowStatus::Idle
+        );
+        assert_eq!(
+            resolve_row_status(false, 0, false, None, false, true, true),
+            SidebarRowStatus::ReadDoneChild
+        );
+
+        // 4. `has_unread_changes` no longer drives sidebar unread badge; `unread_threads` does.
+        let mut root = make_thread("root-u", None, None);
+        root.has_unread_changes = true;
+        root.state = ThreadRunState::Completed;
+        let mut child_ok = make_thread("child-ok", Some("root-u"), Some(DelegationPhase::Succeeded));
+        child_ok.state = ThreadRunState::Completed;
+        let mut child_fail = make_thread("child-fail", Some("root-u"), Some(DelegationPhase::Failed));
+        child_fail.state = ThreadRunState::Idle;
+
+        assert_eq!(
+            classify_local_thread_activity(&root, &store, &BTreeMap::new()),
+            None
+        );
+
+        let mut unread = BTreeMap::new();
+        unread.insert(local_thread_pref_key("child-ok"), TurnOutcome::Done);
+        unread.insert(local_thread_pref_key("child-fail"), TurnOutcome::Failed);
+        let collapsed = BTreeSet::from(["root-u".to_string()]);
+        let tree = build_sidebar_thread_tree_with_unread(
+            &[&root, &child_ok, &child_fail],
+            &collapsed,
+            &BTreeSet::new(),
+            &unread,
+        );
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree[0].unread_descendant_count, 2);
+        assert_eq!(tree[0].failed_unread_descendant_count, 1);
     }
 }

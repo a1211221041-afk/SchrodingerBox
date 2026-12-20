@@ -167,6 +167,9 @@ impl WorkbenchShell {
                 self.relay_url_input
                     .update(cx, |input, cx| input.set_value(relay_val, window, cx));
                 self.initial_state_loaded = true;
+                if let Some(active_key) = self.active_displayed_thread_pref_key() {
+                    self.mark_thread_viewed_on_switch(&active_key, cx);
+                }
                 if self.is_new_session_draft() {
                     let harness = if let Some(explicit) = self.app_recent_harness {
                         explicit
@@ -252,6 +255,17 @@ impl WorkbenchShell {
             }
             CoreEvent::ThreadTailPageLoaded { thread, tail_page } => {
                 let target_tid = thread.id.clone();
+                let prev_delegation_failed = self
+                    .store
+                    .threads
+                    .iter()
+                    .find(|t| t.id == target_tid)
+                    .is_some_and(|t| {
+                        t.delegation_phase
+                            == Some(workbench_core::delegation::DelegationPhase::Failed)
+                    });
+                let now_delegation_failed = thread.delegation_phase
+                    == Some(workbench_core::delegation::DelegationPhase::Failed);
                 if self
                     .editing_user_message
                     .as_ref()
@@ -273,12 +287,20 @@ impl WorkbenchShell {
                 {
                     existing.native_session_id = thread.native_session_id;
                     existing.state = thread.state;
+                    existing.delegation_phase = thread.delegation_phase;
                     existing.updated_at_ms = thread.updated_at_ms;
                     existing.updated_label = thread.updated_label;
                     existing.pending_interactions = thread.pending_interactions;
                     existing.total_transcript_items = tail_page.total_items;
                     existing.transcript.clear();
                     existing.transcript_loaded = false;
+                }
+                if !prev_delegation_failed && now_delegation_failed {
+                    self.record_turn_finished_for_unread(
+                        crate::theme::local_thread_pref_key(&target_tid),
+                        crate::theme::TurnOutcome::Failed,
+                        cx,
+                    );
                 }
                 true
             }
@@ -863,11 +885,28 @@ impl WorkbenchShell {
                     .iter()
                     .find(|t| t.id == thread_id)
                     .is_some_and(super::compose::is_thread_running_for_queue);
+                let was_user_stop = self.stop_pending_for.as_deref() == Some(thread_id.as_str());
                 if !state.is_running() {
                     self.clear_stop_pending_for(&thread_id);
                 }
                 self.store
                     .apply_thread_state_updated(&thread_id, state.clone(), turn_metrics);
+                if prev_was_running {
+                    let key = crate::theme::local_thread_pref_key(&thread_id);
+                    if state == ThreadRunState::Completed {
+                        self.record_turn_finished_for_unread(
+                            key,
+                            crate::theme::TurnOutcome::Done,
+                            cx,
+                        );
+                    } else if state == ThreadRunState::Idle && !was_user_stop {
+                        self.record_turn_finished_for_unread(
+                            key,
+                            crate::theme::TurnOutcome::Failed,
+                            cx,
+                        );
+                    }
+                }
                 let has_queued = !self.queued_messages.is_empty_for(&thread_id);
                 let is_archived = self.store.is_thread_archived(&thread_id);
                 let has_pending_interactions = self
@@ -1110,6 +1149,17 @@ impl WorkbenchShell {
                 self.remote_sync.mark_finished(&host_id);
                 self.peer_host_groups.remove_remote_host(&host_id);
                 self.queued_messages.clear_remote_host(&host_id);
+                let prefix = format!("remote:{host_id}:");
+                crate::theme::clear_unread_prefix_preference(&prefix, cx);
+                self.last_turn_outcomes
+                    .retain(|k, _| !k.starts_with(&prefix));
+                if self
+                    .manual_unread_hold
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with(&prefix))
+                {
+                    self.manual_unread_hold = None;
+                }
                 self.store.apply_paired_peer_removed(&host_id, peers);
                 self.reconcile_sidebar_host_filter();
                 if was_viewing {
@@ -1179,6 +1229,66 @@ impl WorkbenchShell {
             }
             CoreEvent::RemoteHostThreadsLoaded(page) => {
                 self.remote_sync.mark_finished(&page.host_id);
+                // T4 (WO-029): snapshot previous running states before overwriting remote threads.
+                let prev_remote_states: std::collections::BTreeMap<
+                    String,
+                    (bool, Option<workbench_core::delegation::DelegationPhase>),
+                > = self
+                    .store
+                    .remote_host_states
+                    .get(&page.host_id)
+                    .map(|hs| {
+                        hs.threads
+                            .iter()
+                            .map(|t| {
+                                let active_del = matches!(
+                                    t.delegation_phase,
+                                    Some(
+                                        workbench_core::delegation::DelegationPhase::Registered
+                                            | workbench_core::delegation::DelegationPhase::Dispatching
+                                            | workbench_core::delegation::DelegationPhase::Accepted
+                                    )
+                                );
+                                (
+                                    t.thread_id.clone(),
+                                    (t.state.is_running() || active_del, t.delegation_phase),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let incoming_transitions: Vec<(String, crate::theme::TurnOutcome)> = page
+                    .threads
+                    .iter()
+                    .filter_map(|t| {
+                        let (prev_running, prev_phase) = prev_remote_states
+                            .get(&t.thread_id)
+                            .copied()
+                            .unwrap_or((false, None));
+                        let key =
+                            crate::theme::remote_thread_pref_key(&page.host_id, &t.thread_id);
+                        if t.delegation_phase
+                            == Some(workbench_core::delegation::DelegationPhase::Failed)
+                            && prev_phase
+                                != Some(workbench_core::delegation::DelegationPhase::Failed)
+                        {
+                            Some((key, crate::theme::TurnOutcome::Failed))
+                        } else if prev_running {
+                            if t.state == ThreadRunState::Completed
+                                || t.delegation_phase
+                                    == Some(workbench_core::delegation::DelegationPhase::Succeeded)
+                            {
+                                Some((key, crate::theme::TurnOutcome::Done))
+                            } else if t.state == ThreadRunState::Idle {
+                                Some((key, crate::theme::TurnOutcome::Failed))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
                 // B3: Verify scope before recording last_success_at so stale queries never
                 // overwrite host freshness or cross-pollute another host.
                 let query_matches = page
@@ -1196,6 +1306,9 @@ impl WorkbenchShell {
                         .record_host_success(&page.host_id, format!("{hh:02}:{mm:02}"));
                 }
                 self.store.apply_remote_host_threads_loaded(page);
+                for (key, outcome) in incoming_transitions {
+                    self.record_turn_finished_for_unread(key, outcome, cx);
+                }
                 true
             }
             CoreEvent::RemoteHostPendingInteractionsSynced {
@@ -1233,8 +1346,10 @@ impl WorkbenchShell {
                         })
                     })
                 });
+                let opened_key = crate::theme::remote_thread_pref_key(&host_id, &opened_tid);
                 self.store
                     .apply_remote_thread_opened(host_id, thread, snapshot, subscription_id);
+                self.mark_thread_viewed_on_switch(&opened_key, cx);
                 self.composer_menu = None;
                 self.store.focused_interaction_id = focus_id.clone();
                 if !should_reveal_jump {
@@ -1322,6 +1437,22 @@ impl WorkbenchShell {
                     self.ensure_question_inputs_for_active_thread(window, cx);
                 }
                 if let Some(state) = next_remote_state {
+                    if prev_remote_running {
+                        let pref_key = crate::theme::remote_thread_pref_key(&host_id, &thread_id);
+                        if state == ThreadRunState::Completed {
+                            self.record_turn_finished_for_unread(
+                                pref_key,
+                                crate::theme::TurnOutcome::Done,
+                                cx,
+                            );
+                        } else if state == ThreadRunState::Idle {
+                            self.record_turn_finished_for_unread(
+                                pref_key,
+                                crate::theme::TurnOutcome::Failed,
+                                cx,
+                            );
+                        }
+                    }
                     let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
                     let has_queued = !self.queued_messages.is_empty_for(&remote_key);
                     let has_pending = self
@@ -1549,6 +1680,19 @@ impl WorkbenchShell {
                     .unwrap_or_else(|| "会话".to_string());
                 let child_count = archived_thread_ids.len().saturating_sub(1);
                 self.queued_messages.clear_threads(&archived_thread_ids);
+                let archived_keys: Vec<String> = archived_thread_ids
+                    .iter()
+                    .map(|id| crate::theme::local_thread_pref_key(id))
+                    .collect();
+                if let Some(ref held) = self.manual_unread_hold
+                    && archived_keys.iter().any(|k| k == held)
+                {
+                    self.manual_unread_hold = None;
+                }
+                for key in &archived_keys {
+                    self.last_turn_outcomes.remove(key);
+                }
+                crate::theme::clear_threads_unread_preference(&archived_keys, cx);
                 let active_changed = self
                     .store
                     .apply_threads_archived(&archived_thread_ids, archived_threads);
