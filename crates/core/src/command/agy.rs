@@ -126,11 +126,13 @@ impl CoreWorker {
 
         let tx = self.async_result_tx.clone();
         let shared_cancel = Arc::clone(&self.shared);
+        let (done_tx, done_rx) = flume::bounded::<()>(1);
         let spawn_res = thread::Builder::new()
             .name("agy-quota-fetch".to_string())
             .spawn(move || {
                 struct QuotaInFlightGuard {
                     tx: Sender<WorkerAsyncResult>,
+                    done_tx: Sender<()>,
                     force: bool,
                     sent: bool,
                 }
@@ -145,10 +147,12 @@ impl CoreWorker {
                                 force: self.force,
                             });
                         }
+                        let _ = self.done_tx.try_send(());
                     }
                 }
                 let mut guard = QuotaInFlightGuard {
                     tx: tx.clone(),
+                    done_tx,
                     force,
                     sent: false,
                 };
@@ -173,13 +177,19 @@ impl CoreWorker {
                 guard.sent = true;
                 let _ = tx.send(WorkerAsyncResult::AgyQuotaFetched { result, force });
             });
-        if spawn_res.is_err() {
-            self.agy_quota_in_flight = false;
-            self.emit(CoreEvent::AgyQuotaUpdated {
-                quota: self.agy_quota.clone(),
-                refreshing: false,
-                error: Some("无法启动 agy 额度查询后台线程".to_string()),
-            });
+        match spawn_res {
+            Ok(handle) => {
+                self.agy_quota_worker = Some(handle);
+                self.agy_quota_done_rx = Some(done_rx);
+            }
+            Err(_) => {
+                self.agy_quota_in_flight = false;
+                self.emit(CoreEvent::AgyQuotaUpdated {
+                    quota: self.agy_quota.clone(),
+                    refreshing: false,
+                    error: Some("无法启动 agy 额度查询后台线程".to_string()),
+                });
+            }
         }
     }
 
@@ -206,15 +216,30 @@ impl CoreWorker {
             .or_insert(0);
         *entry = entry.saturating_add(1);
         let generation = *entry;
+        if self.agy_usage_in_flight.contains(local_tid) {
+            if let Some(existing) = self.agy_usage_queued.get_mut(local_tid) {
+                existing.generation = generation;
+                if native_sid.is_some() {
+                    existing.native_sid = native_sid;
+                }
+                existing.observation.merge_newer(observation);
+            } else {
+                self.agy_usage_queued.insert(
+                    local_tid.to_string(),
+                    PendingAgyUsageCollect {
+                        generation,
+                        native_sid,
+                        observation,
+                    },
+                );
+            }
+            return;
+        }
         let job = PendingAgyUsageCollect {
             generation,
             native_sid,
             observation,
         };
-        if self.agy_usage_in_flight.contains(local_tid) {
-            self.agy_usage_queued.insert(local_tid.to_string(), job);
-            return;
-        }
         self.dispatch_agy_usage_collect_job(local_tid.to_string(), job);
     }
 
@@ -390,6 +415,17 @@ impl CoreWorker {
     }
 
     pub(super) fn shutdown_all_agy(&mut self) {
+        self.shared
+            .shutdown_requested
+            .store(true, Ordering::Release);
+        if let Some(done_rx) = self.agy_quota_done_rx.take()
+            && done_rx.recv_timeout(Duration::from_secs(2)).is_ok()
+            && let Some(handle) = self.agy_quota_worker.take()
+        {
+            let _ = handle.join();
+        }
+        self.agy_quota_worker = None;
+        self.agy_quota_in_flight = false;
         self.session_credentials
             .revoke_for_harness(HarnessKind::Agy);
         let rxs = std::mem::take(&mut self.agy_reclaim_done_rxs);

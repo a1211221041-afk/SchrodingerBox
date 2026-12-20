@@ -6864,6 +6864,8 @@ fn wo_007_r007_p1_6_codex_model_switch_bills_incrementally() {
         agy_quota_mode: CoreAgyMode::Disabled,
         agy_quota: None,
         agy_quota_in_flight: false,
+        agy_quota_worker: None,
+        agy_quota_done_rx: None,
         agy_quota_last_fetched_at: None,
         agy_quota_failure_count: 0,
         price_catalog: Arc::new(ModelPriceCatalog::builtin()),
@@ -7030,6 +7032,71 @@ fn wo_007_r007_p2_update_thread_usage_metrics_preserves_updated_at_ms() {
     assert_eq!(listed.threads.len(), 2);
     assert_eq!(listed.threads[0].id, newer.id);
     assert_eq!(listed.threads[1].id, older.id);
+
+    // R-007 round-2: async context-window writeback must ALSO preserve `updated_at_ms`!
+    assert!(
+        db.update_thread_context_window_without_touching_recency(&older.id, 1_048_576)
+            .unwrap()
+    );
+    let listed_after = db.search_threads("", false, 0, 10, 20_000).unwrap();
+    assert_eq!(listed_after.threads[0].id, newer.id);
+    assert_eq!(listed_after.threads[1].id, older.id);
+    assert_eq!(
+        listed_after.threads[1].turn_metrics.context_window_tokens,
+        Some(1_048_576)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn wo_007_r007_round2_shutdown_cancels_inflight_quota_query_promptly() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "wb-wo007-r2-shutdown-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let slow_agy = tmp.join("slow-agy.sh");
+    std::fs::write(&slow_agy, "#!/bin/sh\nsleep 30\n").unwrap();
+    let mut perms = std::fs::metadata(&slow_agy).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&slow_agy, perms).unwrap();
+
+    let handle = CoreRuntime::spawn_in_memory(
+        CoreRuntimeConfig::default()
+            .with_agy_launch(AgyLaunchConfig::for_binary(slow_agy))
+            .with_control_pipe(false),
+    );
+    let mut guard = EventSeqGuard::new();
+    handle
+        .try_send(UiCommand::RefreshAgyQuota { force: true })
+        .unwrap();
+    // Wait until refreshing=true confirms the quota worker is in-flight
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if matches!(
+            wait_event(&handle, &mut guard).event,
+            CoreEvent::AgyQuotaUpdated {
+                refreshing: true,
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+
+    let shutdown_start = Instant::now();
+    handle.shutdown();
+    assert!(
+        shutdown_start.elapsed() < Duration::from_secs(4),
+        "shutdown must cancel in-flight quota fetch promptly instead of waiting 20s: {:?}",
+        shutdown_start.elapsed()
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]

@@ -16,16 +16,17 @@
 //! - **Checked integer conversions (P1-4)** and **turn-scoped freshness (P1-5)**.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::fs::{DirBuilder, File};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ring::rand::{SecureRandom as _, SystemRandom};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::Value;
 
@@ -62,7 +63,26 @@ const MAX_NATIVE_WAL_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_METADATA_BYTES: i64 = 8 * 1024 * 1024;
 const NANOS_PER_MS: u128 = 1_000_000;
 
-static SNAPSHOT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Terminates the managed process tree and polls non-blocking `try_wait()` + `alive_pids()`
+/// strictly within `timeout`, never falling back to an unbounded `child.wait()` (R-007 round-2).
+fn terminate_tree_bounded(tree: &mut ManagedProcessTree, timeout: Duration) -> bool {
+    let _ = tree.job().terminate(1);
+    let deadline = Instant::now() + timeout;
+    loop {
+        let _ = tree.try_wait();
+        let empty = tree
+            .alive_pids()
+            .map(|pids| pids.is_empty())
+            .unwrap_or(false);
+        if empty {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+}
 
 /// Safe internal classification for quota query failures (never embeds raw stderr).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -472,7 +492,7 @@ pub fn fetch_agy_quota_cancellable(
         }
     }
     if tree.has_alive_processes() || timed_out || cancelled || limit_exceeded || parsed.is_some() {
-        let _ = tree.terminate_and_wait(Duration::from_millis(500));
+        let _ = terminate_tree_bounded(&mut tree, Duration::from_millis(500));
     }
 
     if let Some(snap) = parsed {
@@ -693,6 +713,10 @@ struct NativeStepFacts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeTranscriptStep {
     pub step_index: u64,
+    /// Original trimmed model ID from `transcript.jsonl` (e.g. `gpt-5.1-codex-max`), preserved for
+    /// exact-first lookup in [`ModelPriceCatalog`] (R-007 round-2).
+    pub raw_model: Option<String>,
+    /// Normalized model ID (effort/thinking suffixes stripped) used for context-window matching.
     pub model: Option<String>,
     pub provider: Option<String>,
     /// Total prompt input tokens (`uncached + cached_read + cached_write`).
@@ -701,6 +725,15 @@ pub struct NativeTranscriptStep {
     pub cached_write_tokens: Option<u64>,
     pub output_tokens: u64,
     pub has_tool_calls: bool,
+}
+
+/// Parsed native `transcript.jsonl` result carrying truncation provenance so oversized files
+/// (`> 16 MiB` / `> 20_000` lines / `> 2_048` steps) read from the tail and never present partial
+/// session totals as complete (R-007 round-2).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ParsedNativeTranscript {
+    pub steps: BTreeMap<u64, NativeTranscriptStep>,
+    pub truncated: bool,
 }
 
 fn usage_matches_proto(fields: &[ProtoField<'_>], step: &NativeTranscriptStep) -> bool {
@@ -830,20 +863,39 @@ fn extract_step_facts_from_blobs(
 }
 
 /// Parses `PLANNER_RESPONSE` usage rows from an agy native `transcript.jsonl` file with strict
-/// byte, line-length, line-count, and step-count limits (P1-3).
-pub fn parse_agy_transcript_usage(path: &Path) -> Option<BTreeMap<u64, NativeTranscriptStep>> {
-    let file = File::open(path).ok()?;
+/// byte, line-length, line-count, and step-count limits.
+///
+/// When the file exceeds `MAX_TRANSCRIPT_BYTES` (16 MiB), seeks to `SeekFrom::End(-16 MiB)`,
+/// discards the leading partial line, parses the newest tail, and marks `truncated = true` so
+/// callers never mistake a stale file prefix for the latest turn (R-007 round-2).
+pub fn parse_agy_transcript_usage(path: &Path) -> Option<ParsedNativeTranscript> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok().map(|m| m.len()).unwrap_or(0);
+    let mut truncated = false;
+    if file_len > MAX_TRANSCRIPT_BYTES {
+        let seek_offset = -(MAX_TRANSCRIPT_BYTES as i64);
+        if file.seek(SeekFrom::End(seek_offset)).is_ok() {
+            truncated = true;
+        }
+    }
     let mut reader = BufReader::new(file.take(MAX_TRANSCRIPT_BYTES));
+    if truncated {
+        // Discard the partial first line landed on after seeking to the tail.
+        let _ = read_bounded_line(&mut reader, MAX_TRANSCRIPT_LINE_BYTES);
+    }
+
     let mut steps = BTreeMap::new();
     let mut lines_read = 0usize;
 
     loop {
         if lines_read >= MAX_TRANSCRIPT_LINES {
+            truncated = true;
             break;
         }
         let line = match read_bounded_line(&mut reader, MAX_TRANSCRIPT_LINE_BYTES) {
             BoundedLineOutcome::Line(l) => l,
             BoundedLineOutcome::LineTooLong => {
+                truncated = true;
                 lines_read += 1;
                 continue;
             }
@@ -873,9 +925,14 @@ pub fn parse_agy_transcript_usage(path: &Path) -> Option<BTreeMap<u64, NativeTra
         let Some(output_tokens) = record.get("output_tokens").and_then(Value::as_u64) else {
             continue;
         };
-        let (norm_model, provider) = record
+        let raw_model = record
             .get("model")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let (norm_model, provider) = raw_model
+            .as_deref()
             .map(normalize_usage_model)
             .unwrap_or_default();
         let model = (!norm_model.is_empty()).then_some(norm_model);
@@ -901,6 +958,7 @@ pub fn parse_agy_transcript_usage(path: &Path) -> Option<BTreeMap<u64, NativeTra
             step_index,
             NativeTranscriptStep {
                 step_index,
+                raw_model,
                 model,
                 provider,
                 input_tokens: total_input,
@@ -912,9 +970,37 @@ pub fn parse_agy_transcript_usage(path: &Path) -> Option<BTreeMap<u64, NativeTra
         );
         if steps.len() > MAX_TRANSCRIPT_STEPS {
             let _ = steps.pop_first();
+            truncated = true;
         }
     }
-    Some(steps)
+    Some(ParsedNativeTranscript { steps, truncated })
+}
+
+fn generate_random_uuid_v4() -> Option<String> {
+    let mut bytes = [0u8; 16];
+    SystemRandom::new().fill(&mut bytes).ok()?;
+    // RFC 4122 version 4 & variant 1 bits
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Some(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    ))
 }
 
 struct SnapshotTempDir {
@@ -922,15 +1008,23 @@ struct SnapshotTempDir {
 }
 
 impl SnapshotTempDir {
+    /// Exclusively creates a cryptographically unpredictable, owner-only (`0o700` on Unix)
+    /// temporary directory for zero-write SQLite snapshots (R-007 round-2).
     fn create() -> Option<Self> {
-        let seq = SNAPSHOT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "wb-agy-db-snap-{}-{seq}-{}",
-            std::process::id(),
-            now_unix_ms()
-        ));
-        std::fs::create_dir_all(&path).ok()?;
-        Some(Self { path })
+        let mut builder = DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        for _ in 0..4 {
+            let uuid = generate_random_uuid_v4()?;
+            let path = std::env::temp_dir().join(format!("wb-agy-db-snap-{uuid}"));
+            if builder.create(&path).is_ok() {
+                return Some(Self { path });
+            }
+        }
+        None
     }
 }
 
@@ -1051,6 +1145,79 @@ pub struct AgyTurnObservation {
     pub is_turn_completion: bool,
 }
 
+impl AgyTurnObservation {
+    /// Merges a newer queued observation into an existing pending observation without ever
+    /// discarding a queued `PromptCompleted` (`is_turn_completion`, `prompt_usage`, or turn timing)
+    /// when followed by a `UsageContext` or `SelectThread` refresh (R-007 round-2).
+    pub fn merge_newer(&mut self, incoming: AgyTurnObservation) {
+        if incoming.active_model_id.is_some() {
+            self.active_model_id = incoming.active_model_id;
+        }
+        if incoming.acp_context_used.is_some() {
+            self.acp_context_used = incoming.acp_context_used;
+        }
+        if incoming.acp_context_window.is_some() {
+            self.acp_context_window = incoming.acp_context_window;
+        }
+        if incoming.is_turn_completion {
+            self.is_turn_completion = true;
+            if let Some(new_pu) = incoming.prompt_usage {
+                self.prompt_usage = Some(match self.prompt_usage.take() {
+                    Some(prev) => merge_prompt_usages(prev, new_pu),
+                    None => new_pu,
+                });
+            }
+            if incoming.host_ttft_ms.is_some() {
+                self.host_ttft_ms = incoming.host_ttft_ms;
+            }
+            if incoming.host_stream_duration_ms.is_some() {
+                self.host_stream_duration_ms = incoming.host_stream_duration_ms;
+            }
+            if incoming.turn_duration_ms.is_some() {
+                self.turn_duration_ms = incoming.turn_duration_ms;
+            }
+        } else {
+            // Non-completion event (UsageContext / SelectThread): preserve any pending completion's
+            // prompt_usage and turn timing; only fill missing fields.
+            if self.prompt_usage.is_none() && incoming.prompt_usage.is_some() {
+                self.prompt_usage = incoming.prompt_usage;
+            }
+            if self.host_ttft_ms.is_none() && incoming.host_ttft_ms.is_some() {
+                self.host_ttft_ms = incoming.host_ttft_ms;
+            }
+            if self.host_stream_duration_ms.is_none() && incoming.host_stream_duration_ms.is_some()
+            {
+                self.host_stream_duration_ms = incoming.host_stream_duration_ms;
+            }
+            if self.turn_duration_ms.is_none() && incoming.turn_duration_ms.is_some() {
+                self.turn_duration_ms = incoming.turn_duration_ms;
+            }
+        }
+        if incoming.previous_usage.is_some() {
+            self.previous_usage = incoming.previous_usage;
+        }
+    }
+}
+
+fn sum_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.saturating_add(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+fn merge_prompt_usages(left: AgyPromptUsage, right: AgyPromptUsage) -> AgyPromptUsage {
+    AgyPromptUsage {
+        input_tokens: sum_opt_u64(left.input_tokens, right.input_tokens),
+        output_tokens: sum_opt_u64(left.output_tokens, right.output_tokens),
+        cached_read_tokens: sum_opt_u64(left.cached_read_tokens, right.cached_read_tokens),
+        cached_write_tokens: sum_opt_u64(left.cached_write_tokens, right.cached_write_tokens),
+        thought_tokens: sum_opt_u64(left.thought_tokens, right.thought_tokens),
+        total_tokens: sum_opt_u64(left.total_tokens, right.total_tokens),
+    }
+}
+
 fn resolve_agy_home(override_home: Option<&Path>) -> Option<PathBuf> {
     if let Some(h) = override_home {
         return Some(h.to_path_buf());
@@ -1082,6 +1249,7 @@ pub fn collect_agy_session_usage(
     }
 
     let mut native_steps: BTreeMap<u64, NativeTranscriptStep> = BTreeMap::new();
+    let mut native_truncated = false;
     let mut native_facts: HashMap<u64, NativeStepFacts> = HashMap::new();
 
     if let Some(sid) = native_session_id
@@ -1096,8 +1264,9 @@ pub fn collect_agy_session_usage(
             .join(".system_generated")
             .join("logs")
             .join("transcript.jsonl");
-        if let Some(steps) = parse_agy_transcript_usage(&transcript_path) {
-            native_steps = steps;
+        if let Some(parsed) = parse_agy_transcript_usage(&transcript_path) {
+            native_steps = parsed.steps;
+            native_truncated = parsed.truncated;
         }
         if !native_steps.is_empty() {
             let db_path = agy_root.join("conversations").join(format!("{sid}.db"));
@@ -1107,8 +1276,9 @@ pub fn collect_agy_session_usage(
 
     let mut native_context_window: Option<u64> = None;
 
-    // 1. Native per-step aggregation (exact session totals, cache hit rates, native timing, cost)
-    if !native_steps.is_empty() {
+    // 1. Native per-step aggregation (exact session totals when untruncated; tail latest-step only
+    //    when truncated so partial tails never fabricate incomplete session totals/costs).
+    if !native_steps.is_empty() && !native_truncated {
         let mut total_input = 0u64;
         let mut total_output = 0u64;
         let mut total_cached_read = 0u64;
@@ -1140,8 +1310,8 @@ pub fn collect_agy_session_usage(
                 Some(cw) => total_cached_write = total_cached_write.saturating_add(cw),
                 None => all_have_cached_write = false,
             }
-            if let Some(ref m) = step.model {
-                last_model = Some(m.clone());
+            if let Some(ref m) = step.raw_model.as_ref().or(step.model.as_ref()) {
+                last_model = Some((*m).clone());
             }
 
             if let Some(facts) = native_facts.get(&step_idx) {
@@ -1167,10 +1337,12 @@ pub fn collect_agy_session_usage(
                 }
             }
 
+            // R-007 round-2: preserve raw full model ID (e.g. `gpt-5.1-codex-max`) for exact-first pricing.
             priced_requests.push(PricedUsageRequest {
                 model: step
-                    .model
+                    .raw_model
                     .clone()
+                    .or_else(|| step.model.clone())
                     .or_else(|| observation.active_model_id.clone()),
                 provider: step.provider.clone(),
                 input_tokens: step.input_tokens,
@@ -1210,7 +1382,10 @@ pub fn collect_agy_session_usage(
             snap.latest_request_ttft_ms = latest_facts.and_then(|f| f.ttft_ms);
             snap.output_tokens_per_sec_x10 = latest_facts.and_then(|f| {
                 let (start, end) = (f.stream_started_at_ms?, f.stream_completed_at_ms?);
-                if end <= start || latest.has_tool_calls || latest.output_tokens <= f.reasoning_output_tokens {
+                if end <= start
+                    || latest.has_tool_calls
+                    || latest.output_tokens <= f.reasoning_output_tokens
+                {
                     return None;
                 }
                 let non_thought = latest.output_tokens.saturating_sub(f.reasoning_output_tokens);
@@ -1233,124 +1408,202 @@ pub fn collect_agy_session_usage(
         } else {
             "agy ACP + 原生轨迹/DB".to_string()
         });
-    } else if let Some(ref pu) = observation.prompt_usage {
-        // Fallback when native transcript.jsonl is absent (e.g. test fixtures / fresh turn):
-        // accumulate session totals faithfully and set latest-request fields strictly from this turn.
-        let (norm_model, provider) = observation
-            .active_model_id
-            .as_deref()
-            .map(normalize_usage_model)
-            .unwrap_or_default();
-        let model = (!norm_model.is_empty()).then_some(norm_model);
-        let cached_read = pu.cached_read_tokens;
-        let cached_write = pu.cached_write_tokens.or_else(|| {
-            (cached_read.is_some()
-                && has_implicit_zero_cache_write(model.as_deref(), provider.as_deref()))
-            .then_some(0)
-        });
-        let req_input = pu.input_tokens.map(|raw_in| {
-            raw_in
-                .saturating_add(cached_read.unwrap_or(0))
-                .saturating_add(cached_write.unwrap_or(0))
-        });
-        let req_output = pu.output_tokens;
+    } else {
+        // Either native transcript is absent OR oversized/truncated (read from tail).
+        // When truncated: extract ONLY latest-request metrics from the tail, honestly withhold
+        // incomplete session totals/cost, and still apply any fresh ACP prompt_usage update.
+        if native_truncated {
+            snap.input_tokens = None;
+            snap.uncached_input_tokens = None;
+            snap.cached_read_tokens = None;
+            snap.cached_write_tokens = None;
+            snap.output_tokens = None;
+            snap.reasoning_output_tokens = None;
+            snap.total_tokens = None;
+            snap.session_cache_hit_permille = None;
+            snap.session_output_tokens_per_sec_x10 = None;
+            snap.estimated_cost_micros = None;
+            snap.input_cost_micros = None;
+            snap.cache_read_cost_micros = None;
+            snap.cache_write_cost_micros = None;
+            snap.output_cost_micros = None;
+            snap.cost_source = None;
+            snap.unpriced_models.clear();
 
-        if let Some(inp) = req_input {
-            let prev_in = snap.input_tokens.unwrap_or(0);
-            let next_in = prev_in.saturating_add(inp);
-            snap.input_tokens = Some(next_in);
-            let next_cr = match (snap.cached_read_tokens, cached_read, snap.request_count) {
-                (Some(prev), Some(c), _) => Some(prev.saturating_add(c)),
-                (None, Some(c), 0) => Some(c),
-                _ => None,
-            };
-            let next_cw = match (snap.cached_write_tokens, cached_write, snap.request_count) {
-                (Some(prev), Some(c), _) => Some(prev.saturating_add(c)),
-                (None, Some(c), 0) => Some(c),
-                _ => None,
-            };
-            snap.cached_read_tokens = next_cr;
-            snap.cached_write_tokens = next_cw;
-            snap.uncached_input_tokens = Some(next_in.saturating_sub(
-                next_cr.unwrap_or(0).saturating_add(next_cw.unwrap_or(0)),
-            ));
-            snap.latest_cache_hit_permille = cached_read
-                .filter(|_| inp > 0)
-                .and_then(|cr| SessionUsageSnapshot::ratio_permille(cr, inp));
-            snap.session_cache_hit_permille = next_cr
-                .filter(|_| next_in > 0)
-                .and_then(|cr| SessionUsageSnapshot::ratio_permille(cr, next_in));
-        }
-        if let Some(out) = req_output {
-            snap.output_tokens = Some(snap.output_tokens.unwrap_or(0).saturating_add(out));
-            if let Some(dur) = observation.host_stream_duration_ms
-                && let Some(speed) = SessionUsageSnapshot::speed_x10(out, dur)
-            {
-                snap.output_tokens_per_sec_x10 = Some(speed);
+            if let Some((&latest_idx, latest)) = native_steps.iter().next_back() {
+                if let Some(m) = latest.raw_model.as_ref().or(latest.model.as_ref()) {
+                    snap.last_model_id = Some(m.clone());
+                }
+                snap.latest_cache_hit_permille = latest
+                    .cached_read_tokens
+                    .filter(|_| latest.input_tokens > 0)
+                    .and_then(|cr| SessionUsageSnapshot::ratio_permille(cr, latest.input_tokens));
+                let latest_facts = native_facts.get(&latest_idx);
+                if let Some(win) = latest_facts.and_then(|f| f.context_window_tokens) {
+                    native_context_window = Some(win);
+                }
+                snap.latest_request_ttft_ms = latest_facts.and_then(|f| f.ttft_ms);
+                snap.output_tokens_per_sec_x10 = latest_facts.and_then(|f| {
+                    let (start, end) = (f.stream_started_at_ms?, f.stream_completed_at_ms?);
+                    if end <= start
+                        || latest.has_tool_calls
+                        || latest.output_tokens <= f.reasoning_output_tokens
+                    {
+                        return None;
+                    }
+                    let non_thought = latest
+                        .output_tokens
+                        .saturating_sub(f.reasoning_output_tokens);
+                    SessionUsageSnapshot::speed_x10(non_thought, end - start)
+                });
             }
-        }
-        if let Some(th) = pu.thought_tokens {
-            snap.reasoning_output_tokens =
-                Some(snap.reasoning_output_tokens.unwrap_or(0).saturating_add(th));
-        }
-        if let (Some(i), Some(o)) = (snap.input_tokens, snap.output_tokens) {
-            snap.total_tokens = Some(i.saturating_add(o));
-        } else if let Some(tot) = pu.total_tokens {
-            snap.total_tokens = Some(snap.total_tokens.unwrap_or(0).saturating_add(tot));
-        }
-        snap.request_count = snap.request_count.saturating_add(1);
-        if let Some(ref m) = model {
-            snap.last_model_id = Some(m.clone());
-        }
-
-        if let (Some(inp), Some(out)) = (req_input, req_output) {
-            let turn_cost = pricing.estimate_requests(&[PricedUsageRequest {
-                model: observation
+            if let Some(ref pu) = observation.prompt_usage {
+                let (norm_model, provider) = observation
                     .active_model_id
-                    .clone()
-                    .or(model),
-                provider,
-                input_tokens: inp,
-                cached_read_tokens: cached_read,
-                cached_write_tokens: cached_write,
-                output_tokens: out,
-            }]);
-            if let Some(add_total) = turn_cost.total_cost_micros {
-                snap.estimated_cost_micros = Some(
-                    snap.estimated_cost_micros
-                        .unwrap_or(0)
-                        .saturating_add(add_total),
-                );
-                snap.input_cost_micros = Some(
-                    snap.input_cost_micros
-                        .unwrap_or(0)
-                        .saturating_add(turn_cost.input_cost_micros.unwrap_or(0)),
-                );
-                snap.cache_read_cost_micros = Some(
-                    snap.cache_read_cost_micros
-                        .unwrap_or(0)
-                        .saturating_add(turn_cost.cache_read_cost_micros.unwrap_or(0)),
-                );
-                snap.cache_write_cost_micros = Some(
-                    snap.cache_write_cost_micros
-                        .unwrap_or(0)
-                        .saturating_add(turn_cost.cache_write_cost_micros.unwrap_or(0)),
-                );
-                snap.output_cost_micros = Some(
-                    snap.output_cost_micros
-                        .unwrap_or(0)
-                        .saturating_add(turn_cost.output_cost_micros.unwrap_or(0)),
-                );
-                snap.cost_source = Some(CostSource::PublicPrice);
-                snap.pricing_table_source = Some(turn_cost.table_source);
-            }
-            for unpriced in turn_cost.unpriced_models {
-                if !snap.unpriced_models.contains(&unpriced) {
-                    snap.unpriced_models.push(unpriced);
+                    .as_deref()
+                    .map(normalize_usage_model)
+                    .unwrap_or_default();
+                let model = (!norm_model.is_empty()).then_some(norm_model);
+                let cached_read = pu.cached_read_tokens;
+                let cached_write = pu.cached_write_tokens.or_else(|| {
+                    (cached_read.is_some()
+                        && has_implicit_zero_cache_write(model.as_deref(), provider.as_deref()))
+                    .then_some(0)
+                });
+                if let Some(raw_in) = pu.input_tokens {
+                    let req_in = raw_in
+                        .saturating_add(cached_read.unwrap_or(0))
+                        .saturating_add(cached_write.unwrap_or(0));
+                    if let Some(cr) = cached_read
+                        && req_in > 0
+                    {
+                        snap.latest_cache_hit_permille =
+                            SessionUsageSnapshot::ratio_permille(cr, req_in);
+                    }
+                }
+                if snap.output_tokens_per_sec_x10.is_none()
+                    && let (Some(out), Some(dur)) =
+                        (pu.output_tokens, observation.host_stream_duration_ms)
+                {
+                    snap.output_tokens_per_sec_x10 = SessionUsageSnapshot::speed_x10(out, dur);
                 }
             }
+            snap.data_source = Some("agy 原生轨迹（超长仅尾部 · 累计不完整）".to_string());
+        } else if let Some(ref pu) = observation.prompt_usage {
+            // Native transcript absent: accumulate session totals faithfully from ACP PromptResponse.usage.
+            let (norm_model, provider) = observation
+                .active_model_id
+                .as_deref()
+                .map(normalize_usage_model)
+                .unwrap_or_default();
+            let model = (!norm_model.is_empty()).then_some(norm_model);
+            let cached_read = pu.cached_read_tokens;
+            let cached_write = pu.cached_write_tokens.or_else(|| {
+                (cached_read.is_some()
+                    && has_implicit_zero_cache_write(model.as_deref(), provider.as_deref()))
+                .then_some(0)
+            });
+            let req_input = pu.input_tokens.map(|raw_in| {
+                raw_in
+                    .saturating_add(cached_read.unwrap_or(0))
+                    .saturating_add(cached_write.unwrap_or(0))
+            });
+            let req_output = pu.output_tokens;
+
+            if let Some(inp) = req_input {
+                let prev_in = snap.input_tokens.unwrap_or(0);
+                let next_in = prev_in.saturating_add(inp);
+                snap.input_tokens = Some(next_in);
+                let next_cr = match (snap.cached_read_tokens, cached_read, snap.request_count) {
+                    (Some(prev), Some(c), _) => Some(prev.saturating_add(c)),
+                    (None, Some(c), 0) => Some(c),
+                    _ => None,
+                };
+                let next_cw = match (snap.cached_write_tokens, cached_write, snap.request_count) {
+                    (Some(prev), Some(c), _) => Some(prev.saturating_add(c)),
+                    (None, Some(c), 0) => Some(c),
+                    _ => None,
+                };
+                snap.cached_read_tokens = next_cr;
+                snap.cached_write_tokens = next_cw;
+                snap.uncached_input_tokens = Some(next_in.saturating_sub(
+                    next_cr.unwrap_or(0).saturating_add(next_cw.unwrap_or(0)),
+                ));
+                snap.latest_cache_hit_permille = cached_read
+                    .filter(|_| inp > 0)
+                    .and_then(|cr| SessionUsageSnapshot::ratio_permille(cr, inp));
+                snap.session_cache_hit_permille = next_cr
+                    .filter(|_| next_in > 0)
+                    .and_then(|cr| SessionUsageSnapshot::ratio_permille(cr, next_in));
+            }
+            if let Some(out) = req_output {
+                snap.output_tokens = Some(snap.output_tokens.unwrap_or(0).saturating_add(out));
+                if let Some(dur) = observation.host_stream_duration_ms
+                    && let Some(speed) = SessionUsageSnapshot::speed_x10(out, dur)
+                {
+                    snap.output_tokens_per_sec_x10 = Some(speed);
+                }
+            }
+            if let Some(th) = pu.thought_tokens {
+                snap.reasoning_output_tokens =
+                    Some(snap.reasoning_output_tokens.unwrap_or(0).saturating_add(th));
+            }
+            if let (Some(i), Some(o)) = (snap.input_tokens, snap.output_tokens) {
+                snap.total_tokens = Some(i.saturating_add(o));
+            } else if let Some(tot) = pu.total_tokens {
+                snap.total_tokens = Some(snap.total_tokens.unwrap_or(0).saturating_add(tot));
+            }
+            snap.request_count = snap.request_count.saturating_add(1);
+            if let Some(ref m) = observation.active_model_id.as_ref().or(model.as_ref()) {
+                snap.last_model_id = Some((*m).clone());
+            }
+
+            if let (Some(inp), Some(out)) = (req_input, req_output) {
+                let turn_cost = pricing.estimate_requests(&[PricedUsageRequest {
+                    model: observation.active_model_id.clone().or(model),
+                    provider,
+                    input_tokens: inp,
+                    cached_read_tokens: cached_read,
+                    cached_write_tokens: cached_write,
+                    output_tokens: out,
+                }]);
+                if let Some(add_total) = turn_cost.total_cost_micros {
+                    snap.estimated_cost_micros = Some(
+                        snap.estimated_cost_micros
+                            .unwrap_or(0)
+                            .saturating_add(add_total),
+                    );
+                    snap.input_cost_micros = Some(
+                        snap.input_cost_micros
+                            .unwrap_or(0)
+                            .saturating_add(turn_cost.input_cost_micros.unwrap_or(0)),
+                    );
+                    snap.cache_read_cost_micros = Some(
+                        snap.cache_read_cost_micros
+                            .unwrap_or(0)
+                            .saturating_add(turn_cost.cache_read_cost_micros.unwrap_or(0)),
+                    );
+                    snap.cache_write_cost_micros = Some(
+                        snap.cache_write_cost_micros
+                            .unwrap_or(0)
+                            .saturating_add(turn_cost.cache_write_cost_micros.unwrap_or(0)),
+                    );
+                    snap.output_cost_micros = Some(
+                        snap.output_cost_micros
+                            .unwrap_or(0)
+                            .saturating_add(turn_cost.output_cost_micros.unwrap_or(0)),
+                    );
+                    snap.cost_source = Some(CostSource::PublicPrice);
+                    snap.pricing_table_source = Some(turn_cost.table_source);
+                }
+                for unpriced in turn_cost.unpriced_models {
+                    if !snap.unpriced_models.contains(&unpriced) {
+                        snap.unpriced_models.push(unpriced);
+                    }
+                }
+            }
+            snap.data_source = Some("agy ACP".to_string());
         }
-        snap.data_source = Some("agy ACP".to_string());
     }
 
     // 2. Apply live ACP context window (P1-5: allow fresh ACP window to update instead of locking
@@ -1682,6 +1935,173 @@ mod tests {
         assert_eq!(snap2.latest_request_ttft_ms, None);
         assert_eq!(snap2.output_tokens_per_sec_x10, None);
         assert_eq!(snap2.latest_cache_hit_permille, None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn observation_coalescing_preserves_prompt_completed_data() {
+        let mut pending = AgyTurnObservation {
+            active_model_id: Some("gemini-4-neon-high".into()),
+            acp_context_used: Some(40_000),
+            acp_context_window: Some(1_000_000),
+            prompt_usage: Some(AgyPromptUsage {
+                input_tokens: Some(10_000),
+                output_tokens: Some(500),
+                cached_read_tokens: Some(30_000),
+                cached_write_tokens: Some(0),
+                thought_tokens: Some(100),
+                total_tokens: Some(40_500),
+            }),
+            host_ttft_ms: Some(900),
+            host_stream_duration_ms: Some(5_000),
+            turn_duration_ms: Some(5_900),
+            previous_usage: None,
+            is_turn_completion: true,
+        };
+        let follow_up_select = AgyTurnObservation {
+            active_model_id: Some("gemini-4-neon-high".into()),
+            acp_context_used: Some(42_000),
+            acp_context_window: Some(1_000_000),
+            prompt_usage: None,
+            host_ttft_ms: None,
+            host_stream_duration_ms: None,
+            turn_duration_ms: None,
+            previous_usage: None,
+            is_turn_completion: false,
+        };
+        pending.merge_newer(follow_up_select);
+        assert!(pending.is_turn_completion);
+        assert_eq!(pending.prompt_usage.as_ref().unwrap().output_tokens, Some(500));
+        assert_eq!(pending.host_ttft_ms, Some(900));
+        assert_eq!(pending.turn_duration_ms, Some(5_900));
+        assert_eq!(pending.acp_context_used, Some(42_000));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_temp_dir_is_exclusive_mode_0700_and_cleaned_on_drop() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let path = {
+            let guard = SnapshotTempDir::create().expect("create private temp dir");
+            let mode = std::fs::metadata(&guard.path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "temp snapshot dir must be 0700");
+            assert!(
+                guard
+                    .path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("wb-agy-db-snap-")
+            );
+            guard.path.clone()
+        };
+        assert!(!path.exists(), "temp snapshot dir must be removed on drop");
+    }
+
+    #[test]
+    fn oversized_transcript_reads_tail_latest_step_and_marks_incomplete_cost() {
+        use std::io::Write as _;
+
+        let tmp = std::env::temp_dir().join(format!("wb-agy-tail-{}", now_unix_ms()));
+        let sid = "conv-tail-007";
+        let logs_dir = tmp
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join(sid)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let path = logs_dir.join("transcript.jsonl");
+
+        let mut f = File::create(&path).unwrap();
+        // Old prefix step with 10% cache hit
+        writeln!(
+            f,
+            r#"{{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":9000,"cache_read_tokens":1000,"output_tokens":100}}"#
+        )
+        .unwrap();
+        // Pad > 16 MiB with dummy non-planner lines
+        let pad_line = format!(
+            r#"{{"type":"PADDING","text":"{}"}}"#,
+            "x".repeat(4000)
+        );
+        for _ in 0..4_500 {
+            writeln!(f, "{pad_line}").unwrap();
+        }
+        // Newest tail step with 90% cache hit (1000 uncached + 9000 cached = 10000)
+        writeln!(
+            f,
+            r#"{{"step_index":999,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":1000,"cache_read_tokens":9000,"output_tokens":400}}"#
+        )
+        .unwrap();
+        f.flush().unwrap();
+        drop(f);
+
+        let pricing = ModelPriceCatalog::builtin();
+        let obs = AgyTurnObservation {
+            active_model_id: Some("gemini-4-neon-high".into()),
+            acp_context_used: Some(10_000),
+            acp_context_window: Some(1_000_000),
+            prompt_usage: None,
+            host_ttft_ms: Some(500),
+            host_stream_duration_ms: None,
+            turn_duration_ms: Some(2_000),
+            previous_usage: None,
+            is_turn_completion: true,
+        };
+        let snap = collect_agy_session_usage(Some(sid), Some(&tmp), &obs, &pricing);
+        // Must read tail step 999 (90% cache hit), NOT stale prefix step 1 (10%)!
+        assert_eq!(snap.latest_cache_hit_permille, Some(900));
+        // Must honestly withhold incomplete cumulative cost & session totals!
+        assert_eq!(snap.estimated_cost_micros, None);
+        assert_eq!(snap.input_tokens, None);
+        assert!(
+            snap.data_source
+                .as_deref()
+                .unwrap_or("")
+                .contains("尾部")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn native_transcript_preserves_raw_full_model_id_for_exact_pricing() {
+        let tmp = std::env::temp_dir().join(format!("wb-agy-rawmodel-{}", now_unix_ms()));
+        let sid = "conv-rawmodel-007";
+        let logs_dir = tmp
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join(sid)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+
+        // Native transcript records `gpt-5.1-codex-max` (distinct price from `gpt-5.1-codex`).
+        let line = r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","model":"gpt-5.1-codex-max","input_tokens":100000,"cache_read_tokens":0,"output_tokens":10000}"#;
+        std::fs::write(logs_dir.join("transcript.jsonl"), format!("{line}\n")).unwrap();
+
+        let catalog_json = r#"{
+            "fetchedAtMs": 1797661156400,
+            "providers": {
+                "openai": {
+                    "gpt-5.1-codex": [1.0, 5.0, 0.1, null, true],
+                    "gpt-5.1-codex-max": [5.0, 25.0, 0.5, null, true]
+                }
+            }
+        }"#;
+        let pricing = ModelPriceCatalog::from_models_dev_json(catalog_json, "test.json").unwrap();
+        let obs = AgyTurnObservation::default();
+        let snap = collect_agy_session_usage(Some(sid), Some(&tmp), &obs, &pricing);
+
+        // 100k * $5/M ($0.500) + 10k * $25/M ($0.250) = $0.750 (750_000 micros),
+        // NOT gpt-5.1-codex ($0.100 + $0.050 = $0.150)!
+        assert_eq!(snap.estimated_cost_micros, Some(750_000));
+        assert_eq!(snap.last_model_id.as_deref(), Some("gpt-5.1-codex-max"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

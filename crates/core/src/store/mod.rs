@@ -2416,6 +2416,22 @@ impl WorkbenchDb {
         Ok(rows > 0)
     }
 
+    /// Updates only `context_window_tokens` without modifying `updated_at_ms` so asynchronous
+    /// native context-window discovery on historical threads never reorders the sidebar (R-007 round-2).
+    pub fn update_thread_context_window_without_touching_recency(
+        &mut self,
+        thread_id: &str,
+        context_window_tokens: u64,
+    ) -> Result<bool, StoreError> {
+        let rows = self.conn.execute(
+            "UPDATE threads
+             SET context_window_tokens = ?1
+             WHERE id = ?2",
+            params![context_window_tokens as i64, thread_id],
+        )?;
+        Ok(rows > 0)
+    }
+
     /// Loads a thread's persisted rich usage snapshot from SQLite (`Schema v15`).
     pub fn load_thread_usage_metrics(
         &self,

@@ -1296,6 +1296,8 @@ struct CoreWorker {
     agy_quota_mode: CoreAgyMode,
     agy_quota: Option<crate::model::AgyQuotaSnapshot>,
     agy_quota_in_flight: bool,
+    agy_quota_worker: Option<JoinHandle<()>>,
+    agy_quota_done_rx: Option<Receiver<()>>,
     agy_quota_last_fetched_at: Option<Instant>,
     agy_quota_failure_count: u32,
     price_catalog: Arc<ModelPriceCatalog>,
