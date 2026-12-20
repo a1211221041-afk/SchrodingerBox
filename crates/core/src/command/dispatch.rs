@@ -2045,50 +2045,67 @@ impl CoreWorker {
                 }
             }
             UiCommand::ImportLocalSessions { items, roots } => {
+                if items.is_empty() {
+                    let mut outcome = crate::model::LocalSessionImportOutcome::default();
+                    outcome.workspaces = self.db.list_projects(now).unwrap_or_default();
+                    return self.emit(CoreEvent::LocalSessionsImported(outcome));
+                }
                 let existing_map = match self.db.list_imported_native_session_map() {
                     Ok(m) => m,
-                    Err(e) => return self.emit(CoreEvent::Error {
-                        operation: op.to_string(),
-                        message: e.to_string(),
-                    }),
+                    Err(e) => {
+                        return self.emit(CoreEvent::Error {
+                            operation: op.to_string(),
+                            message: e.to_string(),
+                        });
+                    }
                 };
                 self.prune_finished_dispatch_workers();
+                self.next_local_import_batch_id = self.next_local_import_batch_id.saturating_add(1);
+                let batch_id = self.next_local_import_batch_id;
+                let total_items = items.len();
                 let result_tx = self.async_result_tx.clone();
                 let spawn_res = thread::Builder::new()
                     .name("local-session-import-parse".to_string())
                     .spawn(move || {
-                        let mut prepared = Vec::new();
-                        let mut skipped_duplicate_count = 0usize;
-                        let mut errors = Vec::new();
                         for item in items {
                             let key = (item.harness, item.external_session_id.trim().to_string());
-                            if !key.1.is_empty() && existing_map.contains_key(&key) {
-                                skipped_duplicate_count += 1;
-                                continue;
-                            }
-                            match crate::harness::local_sessions::load_local_session_transcript(
-                                &item,
-                                roots.as_ref(),
-                            ) {
-                                Ok(transcript_items) => {
-                                    prepared.push((item, transcript_items));
-                                }
-                                Err(err) => {
-                                    errors.push(format!(
-                                        "{} ({}): 读取/校验历史失败: {err}",
-                                        item.title, item.external_session_id
-                                    ));
-                                }
+                            let item_result =
+                                if !key.1.is_empty() && existing_map.contains_key(&key) {
+                                    LocalSessionPreparedItem::Duplicate
+                                } else {
+                                    match crate::harness::local_sessions::load_local_session_transcript(
+                                        &item,
+                                        roots.as_ref(),
+                                    ) {
+                                        Ok(transcript_items) => {
+                                            LocalSessionPreparedItem::Ready(item, transcript_items)
+                                        }
+                                        Err(err) => LocalSessionPreparedItem::Failed(format!(
+                                            "{} ({}): 读取/校验历史失败: {err}",
+                                            item.title, item.external_session_id
+                                        )),
+                                    }
+                                };
+                            if result_tx
+                                .send(WorkerAsyncResult::LocalSessionImportItemReady {
+                                    batch_id,
+                                    item_result,
+                                })
+                                .is_err()
+                            {
+                                break;
                             }
                         }
-                        let _ = result_tx.send(WorkerAsyncResult::LocalSessionsImportPrepared {
-                            prepared,
-                            skipped_duplicate_count,
-                            errors,
-                        });
                     });
                 match spawn_res {
                     Ok(handle) => {
+                        self.active_local_imports.insert(
+                            batch_id,
+                            LocalImportBatchState {
+                                remaining: total_items,
+                                outcome: crate::model::LocalSessionImportOutcome::default(),
+                            },
+                        );
                         self.codex_dispatch_workers.push(handle);
                         Ok(None)
                     }

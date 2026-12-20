@@ -1470,7 +1470,6 @@ impl WorkbenchShell {
             CoreEvent::LocalSessionsImported(outcome) => {
                 let first_imported_tid = outcome.imported_threads.first().map(|t| t.id.clone());
                 let origin_tid = self.import_sessions.import_origin_thread_id.take();
-                let modal_still_open = self.import_sessions.open;
                 let user_stayed_on_origin = self.store.active_thread_id == origin_tid;
                 self.import_sessions.apply_import_outcome(&outcome);
                 self.store.apply_local_sessions_imported(
@@ -1527,7 +1526,7 @@ impl WorkbenchShell {
 
                 if outcome.failed_count == 0
                     && outcome.imported_count > 0
-                    && (modal_still_open || user_stayed_on_origin)
+                    && user_stayed_on_origin
                 {
                     self.close_import_sessions_modal(false, window, cx);
                     if let Some(tid) = first_imported_tid {

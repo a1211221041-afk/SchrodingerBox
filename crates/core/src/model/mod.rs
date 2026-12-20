@@ -1909,6 +1909,9 @@ pub struct WorkbenchStore {
     pub persistence_backed: bool,
     /// Authoritative paginated thread IDs returned by SQLite full-text / title / inbox search when backed by DB.
     pub sqlite_search_result_ids: Option<Vec<String>>,
+    /// Recently imported local thread IDs pinned into unfiltered page-0 sidebar views so importing
+    /// older historical sessions is never swept away by the immediate page-0 SQLite refresh (`WO-006`).
+    pub pinned_imported_thread_ids: BTreeSet<String>,
     /// Per-thread title & FTS5 body match snippets/highlights returned by the latest SQLite search (`V3-16`).
     pub search_results_by_thread: BTreeMap<String, ThreadSearchResult>,
     /// Active in-transcript search jump target recorded when clicking a search result (`V3-16`).
@@ -2002,6 +2005,7 @@ impl WorkbenchStore {
             thread_forks: BTreeMap::new(),
             persistence_backed: false,
             sqlite_search_result_ids: None,
+            pinned_imported_thread_ids: BTreeSet::new(),
             search_results_by_thread: BTreeMap::new(),
             active_search_jump: None,
             search_page: 0,
@@ -2069,6 +2073,7 @@ impl WorkbenchStore {
             thread_forks: BTreeMap::new(),
             persistence_backed: true,
             sqlite_search_result_ids: Some(Vec::new()),
+            pinned_imported_thread_ids: BTreeSet::new(),
             search_results_by_thread: BTreeMap::new(),
             active_search_jump: None,
             search_page: 0,
@@ -2745,6 +2750,7 @@ impl WorkbenchStore {
             thread_forks: BTreeMap::new(),
             persistence_backed: false,
             sqlite_search_result_ids: None,
+            pinned_imported_thread_ids: BTreeSet::new(),
             search_results_by_thread: BTreeMap::new(),
             active_search_jump: None,
             search_page: 0,
@@ -4747,8 +4753,9 @@ impl WorkbenchStore {
         }
 
         // Prune stale inactive index rows that are no longer in the current search result set
-        // when starting a fresh page-0 query (preserving the active thread and any pending
-        // optimistic local placeholder thread).
+        // when starting a fresh page-0 query (preserving the active thread, any pending
+        // optimistic local placeholder thread, and recently imported threads when unfiltered).
+        let preserve_imported = !append && page.query.trim().is_empty() && !page.inbox_only;
         if !append {
             let active_id = self.active_thread_id.clone();
             let keep_set: BTreeSet<&str> = next_ids.iter().map(String::as_str).collect();
@@ -4756,7 +4763,25 @@ impl WorkbenchStore {
                 keep_set.contains(t.id.as_str())
                     || active_id.as_deref() == Some(t.id.as_str())
                     || Self::is_optimistic_thread_id(&t.id)
+                    || (preserve_imported && self.pinned_imported_thread_ids.contains(&t.id))
             });
+        }
+        if preserve_imported {
+            for pinned_id in &self.pinned_imported_thread_ids {
+                if self.threads.iter().any(|t| t.id == *pinned_id)
+                    && !self.is_thread_archived(pinned_id)
+                    && !next_ids.iter().any(|id| id == pinned_id)
+                {
+                    next_ids.push(pinned_id.clone());
+                }
+            }
+            if let Some(ref active_id) = self.active_thread_id
+                && self.threads.iter().any(|t| t.id == *active_id)
+                && !self.is_thread_archived(active_id)
+                && !next_ids.iter().any(|id| id == active_id)
+            {
+                next_ids.push(active_id.clone());
+            }
         }
 
         if !append {
@@ -4814,6 +4839,7 @@ impl WorkbenchStore {
             self.filter.search_query.trim().is_empty() && !self.filter.inbox_only;
         for thread in imported_threads {
             let tid = thread.id.clone();
+            self.pinned_imported_thread_ids.insert(tid.clone());
             if let Some(existing) = self.threads.iter_mut().find(|t| t.id == tid) {
                 *existing = thread;
             } else {

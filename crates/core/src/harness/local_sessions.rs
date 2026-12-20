@@ -12,12 +12,12 @@
 //!   depth, file byte limits, and line byte limits.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::fs::{self, DirBuilder, File};
+use std::io::{BufRead, BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
+use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
@@ -35,10 +35,53 @@ const MAX_TITLE_CHARS: usize = 72;
 pub const MAX_SCAN_DEPTH: usize = 8;
 /// Maximum file size (64 MiB) accepted for external JSONL session scanning/parsing.
 pub const MAX_SESSION_FILE_BYTES: u64 = 64 * 1024 * 1024;
-/// Maximum bytes buffered for a single JSONL line (4 MiB) before safely skipping the line.
+/// Maximum bytes buffered for a single JSONL line (4 MiB) before rejecting the file.
 pub const MAX_JSONL_LINE_BYTES: usize = 4 * 1024 * 1024;
 
-static RO_SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Generates a cryptographically random RFC 4122 UUID v4 string without extra crate dependencies.
+fn generate_random_uuid_v4() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| "生成随机 UUID 失败".to_string())?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15],
+    ))
+}
+
+/// Creates a private, exclusively owned disposable directory (`0700` on Unix via `create_dir`).
+fn create_private_temp_dir(prefix: &str) -> Result<PathBuf, String> {
+    let id = generate_random_uuid_v4()?;
+    let dir = std::env::temp_dir().join(format!("{prefix}_{id}"));
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(&dir)
+        .map_err(|e| format!("独占创建私有临时目录失败: {e}"))?;
+    Ok(dir)
+}
 
 /// Existing imported-session metadata returned by `WorkbenchDb::list_imported_native_session_map`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,11 +126,12 @@ fn resolve_user_home_dir() -> Option<PathBuf> {
 
 /// Disposable temporary-directory snapshot of an external SQLite database (+ optional `-wal`).
 ///
-/// Copying into `std::env::temp_dir()` guarantees zero writes and zero `-shm` creation inside the
-/// external Harness directory (even when the source DB uses WAL mode).
+/// Copying into a private exclusively-created directory inside `std::env::temp_dir()` guarantees
+/// zero writes and zero `-shm` creation inside the external Harness directory. `conn` is always
+/// closed before `temp_dir` is removed on drop.
 struct ReadOnlySqliteSnapshot {
+    conn: Option<Connection>,
     temp_dir: PathBuf,
-    conn: Connection,
 }
 
 impl ReadOnlySqliteSnapshot {
@@ -98,18 +142,7 @@ impl ReadOnlySqliteSnapshot {
             return Err("跳过符号链接或非普通数据库文件".to_string());
         }
 
-        let seq = RO_SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let temp_dir = std::env::temp_dir().join(format!(
-            "workbench_ro_sqlite_{}_{}_{}",
-            std::process::id(),
-            ts,
-            seq
-        ));
-        fs::create_dir_all(&temp_dir).map_err(|e| format!("创建临时快照目录失败: {e}"))?;
+        let temp_dir = create_private_temp_dir("workbench_ro_sqlite")?;
 
         let cleanup_on_err = |dir: &Path, msg: String| -> String {
             let _ = fs::remove_dir_all(dir);
@@ -127,17 +160,35 @@ impl ReadOnlySqliteSnapshot {
         let mut wal_src = source_db.as_os_str().to_os_string();
         wal_src.push("-wal");
         let wal_src_path = PathBuf::from(wal_src);
-        let mut has_wal = false;
-        if let Ok(wal_meta) = fs::symlink_metadata(&wal_src_path)
-            && !wal_meta.file_type().is_symlink()
-            && wal_meta.file_type().is_file()
-            && wal_meta.len() > 0
-        {
-            let dest_wal = temp_dir.join("snapshot.db-wal");
-            if fs::copy(&wal_src_path, &dest_wal).is_ok() {
-                has_wal = true;
+        let has_wal = match fs::symlink_metadata(&wal_src_path) {
+            Ok(wal_meta) => {
+                if wal_meta.file_type().is_symlink() || !wal_meta.file_type().is_file() {
+                    return Err(cleanup_on_err(
+                        &temp_dir,
+                        "外部 -wal 为符号链接或非普通文件，拒绝读取".to_string(),
+                    ));
+                }
+                if wal_meta.len() > 0 {
+                    let dest_wal = temp_dir.join("snapshot.db-wal");
+                    if let Err(e) = fs::copy(&wal_src_path, &dest_wal) {
+                        return Err(cleanup_on_err(
+                            &temp_dir,
+                            format!("复制外部 WAL 快照失败，拒绝降级读取旧主库: {e}"),
+                        ));
+                    }
+                    true
+                } else {
+                    false
+                }
             }
-        }
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(e) => {
+                return Err(cleanup_on_err(
+                    &temp_dir,
+                    format!("检查外部 -wal 失败，拒绝降级读取旧主库: {e}"),
+                ));
+            }
+        };
 
         let conn_res = if has_wal {
             // Replaying WAL on the isolated temp copy may create a temp `-shm` solely inside
@@ -159,7 +210,10 @@ impl ReadOnlySqliteSnapshot {
         };
 
         match conn_res {
-            Ok(conn) => Ok(Self { temp_dir, conn }),
+            Ok(conn) => Ok(Self {
+                conn: Some(conn),
+                temp_dir,
+            }),
             Err(e) => Err(cleanup_on_err(
                 &temp_dir,
                 format!("打开只读快照失败: {e}"),
@@ -168,12 +222,17 @@ impl ReadOnlySqliteSnapshot {
     }
 
     fn conn(&self) -> &Connection {
-        &self.conn
+        self.conn
+            .as_ref()
+            .expect("sqlite snapshot connection open before drop")
     }
 }
 
 impl Drop for ReadOnlySqliteSnapshot {
     fn drop(&mut self) {
+        // Explicitly close SQLite connection (releasing file/SHM handles on Windows/Unix) BEFORE
+        // removing the temporary snapshot directory.
+        drop(self.conn.take());
         let _ = fs::remove_dir_all(&self.temp_dir);
     }
 }
@@ -212,21 +271,81 @@ fn validate_regular_bounded_file(path: &Path) -> Result<fs::Metadata, String> {
     Ok(meta)
 }
 
+/// Validates every path component from `root` through `rel_components` using `symlink_metadata`,
+/// rejecting any symlink, path traversal component, non-directory intermediate, non-regular leaf,
+/// or oversized file.
+fn validate_no_symlink_file_under(root: &Path, rel_components: &[&str]) -> Result<PathBuf, String> {
+    let root_meta = fs::symlink_metadata(root).map_err(|e| format!("无法访问根目录: {e}"))?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err("根目录为符号链接或非目录".to_string());
+    }
+    let mut cur = root.to_path_buf();
+    for (idx, &comp) in rel_components.iter().enumerate() {
+        if comp.is_empty()
+            || comp == "."
+            || comp == ".."
+            || comp.contains('/')
+            || comp.contains('\\')
+        {
+            return Err(format!("非法路径组件: {comp}"));
+        }
+        cur.push(comp);
+        let meta = fs::symlink_metadata(&cur).map_err(|e| format!("无法访问路径组件: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("路径包含符号链接组件: {}", cur.display()));
+        }
+        let is_last = idx + 1 == rel_components.len();
+        if is_last {
+            if !meta.file_type().is_file() {
+                return Err("目标非普通文件".to_string());
+            }
+            if meta.len() > MAX_SESSION_FILE_BYTES {
+                return Err(format!(
+                    "文件体积超过上限 ({} MiB > {} MiB)",
+                    meta.len() / (1024 * 1024),
+                    MAX_SESSION_FILE_BYTES / (1024 * 1024)
+                ));
+            }
+        } else if !meta.file_type().is_dir() {
+            return Err(format!("中间路径非目录: {}", cur.display()));
+        }
+    }
+    Ok(cur)
+}
+
+#[derive(Debug)]
+enum BoundedLineError {
+    TooLong,
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for BoundedLineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLong => write!(
+                f,
+                "单行长度超过上限 ({} MiB)",
+                MAX_JSONL_LINE_BYTES / (1024 * 1024)
+            ),
+            Self::Io(e) => write!(f, "读取文件 I/O 错误: {e}"),
+        }
+    }
+}
+
 /// Reads a single `\n`-terminated line up to `max_bytes`.
 ///
-/// Returns:
-/// - `Ok(None)` on EOF
-/// - `Ok(Some(Some(line)))` for a bounded UTF-8 line
-/// - `Ok(Some(None))` when the line exceeded `max_bytes` (drained safely without OOM)
+/// Returns `Err(BoundedLineError::TooLong)` if the line exceeds `max_bytes` or
+/// `Err(BoundedLineError::Io)` on underlying I/O failure so callers never silently accept
+/// truncated session histories.
 fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     max_bytes: usize,
-) -> std::io::Result<Option<Option<String>>> {
+) -> Result<Option<String>, BoundedLineError> {
     buf.clear();
     let mut exceeded = false;
     loop {
-        let available = reader.fill_buf()?;
+        let available = reader.fill_buf().map_err(BoundedLineError::Io)?;
         if available.is_empty() {
             if buf.is_empty() && !exceeded {
                 return Ok(None);
@@ -259,9 +378,9 @@ fn read_bounded_line<R: BufRead>(
         }
     }
     if exceeded {
-        return Ok(Some(None));
+        return Err(BoundedLineError::TooLong);
     }
-    Ok(Some(Some(String::from_utf8_lossy(buf).into_owned())))
+    Ok(Some(String::from_utf8_lossy(buf).into_owned()))
 }
 
 /// Scans Codex, Antigravity (`agy`), and Pi local session directories strictly read-only.
@@ -399,42 +518,40 @@ pub fn load_local_session_transcript(
             parsed.items
         }
         HarnessKind::Agy => {
-            let transcript_path = item
+            if let Some(raw_source) = item
                 .source_path
                 .as_deref()
-                .map(PathBuf::from)
-                .filter(|p| {
-                    fs::symlink_metadata(p)
-                        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
-                })
-                .or_else(|| {
-                    let candidate = resolved
-                        .agy_cli_root
-                        .join("brain")
-                        .join(expected_id)
-                        .join(".system_generated")
-                        .join("logs")
-                        .join("transcript.jsonl");
-                    fs::symlink_metadata(&candidate)
-                        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
-                        .then_some(candidate)
-                });
-            if let Some(path) = transcript_path {
-                let parsed = parse_agy_transcript_file(&path, expected_id, true)?;
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                // Validate every path component beneath `agy_cli_root` is symlink-free and
+                // matches the expected `brain/<id>/.system_generated/logs/transcript.jsonl`.
+                let expected_path = validate_no_symlink_file_under(
+                    &resolved.agy_cli_root,
+                    &["brain", expected_id, ".system_generated", "logs", "transcript.jsonl"],
+                )?;
+                if Path::new(raw_source) != expected_path.as_path() {
+                    return Err(format!(
+                        "agy 源文件路径与预期脑区目录不匹配: {raw_source}"
+                    ));
+                }
+                let parsed = parse_agy_transcript_file(&expected_path, expected_id, true)?;
                 if !parsed.items.is_empty() {
                     parsed.items
                 } else {
                     let db_path = resolved.agy_cli_root.join("conversation_summaries.db");
                     if db_path.is_file() {
-                        read_agy_fts_fallback_items(&db_path, expected_id).unwrap_or_default()
+                        read_agy_fts_fallback_items(&db_path, expected_id)?
                     } else {
                         Vec::new()
                     }
                 }
             } else {
+                // DB-only session (source_path == None): read strictly from `conversations_fts`,
+                // never synthesize or trust an unverified disk path.
                 let db_path = resolved.agy_cli_root.join("conversation_summaries.db");
                 if db_path.is_file() {
-                    read_agy_fts_fallback_items(&db_path, expected_id).unwrap_or_default()
+                    read_agy_fts_fallback_items(&db_path, expected_id)?
                 } else {
                     Vec::new()
                 }
@@ -578,10 +695,12 @@ fn read_codex_session_index(codex_home: &Path) -> HashMap<String, CodexIndexEntr
     };
     let mut reader = BufReader::new(file);
     let mut buf = Vec::new();
-    while let Ok(Some(maybe_line)) = read_bounded_line(&mut reader, &mut buf, MAX_JSONL_LINE_BYTES)
-    {
-        let Some(line) = maybe_line else {
-            continue;
+    loop {
+        let line = match read_bounded_line(&mut reader, &mut buf, MAX_JSONL_LINE_BYTES) {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(BoundedLineError::TooLong) => continue,
+            Err(BoundedLineError::Io(_)) => break,
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -767,11 +886,11 @@ fn parse_codex_jsonl_file(path: &Path, collect_items: bool) -> Result<ParsedCode
     let mut event_msgs: Vec<(bool, String, String)> = Vec::new();
     let mut last_agent_fallback: Option<(String, String)> = None;
 
-    while let Ok(Some(maybe_line)) =
-        read_bounded_line(&mut reader, &mut line_buf, MAX_JSONL_LINE_BYTES)
-    {
-        let Some(raw_line) = maybe_line else {
-            continue;
+    loop {
+        let raw_line = match read_bounded_line(&mut reader, &mut line_buf, MAX_JSONL_LINE_BYTES) {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(err) => return Err(err.to_string()),
         };
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
@@ -1296,11 +1415,11 @@ fn parse_agy_transcript_file(
     let mut message_count = 0usize;
     let mut items = Vec::new();
 
-    while let Ok(Some(maybe_line)) =
-        read_bounded_line(&mut reader, &mut line_buf, MAX_JSONL_LINE_BYTES)
-    {
-        let Some(raw_line) = maybe_line else {
-            continue;
+    loop {
+        let raw_line = match read_bounded_line(&mut reader, &mut line_buf, MAX_JSONL_LINE_BYTES) {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(err) => return Err(err.to_string()),
         };
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
@@ -1518,21 +1637,41 @@ fn scan_agy_sessions(
             else {
                 continue;
             };
-            let transcript_path = conv_dir
+            let rel = [
+                "brain",
+                conv_id,
+                ".system_generated",
+                "logs",
+                "transcript.jsonl",
+            ];
+            let candidate_path = conv_dir
                 .join(".system_generated")
                 .join("logs")
                 .join("transcript.jsonl");
-            let Ok(tmeta) = fs::symlink_metadata(&transcript_path) else {
-                continue;
+            // Check every intermediate component against symlink traversal; only silently ignore
+            // when the transcript path genuinely does not exist.
+            let transcript_path = match validate_no_symlink_file_under(agy_cli_root, &rel) {
+                Ok(p) => p,
+                Err(reason) => {
+                    // Distinguish missing transcript (valid DB-only conversation) from symlink/oversize hazard.
+                    let sys_gen = conv_dir.join(".system_generated");
+                    let logs_dir = sys_gen.join("logs");
+                    let has_symlink_hazard = fs::symlink_metadata(&sys_gen)
+                        .is_ok_and(|m| m.file_type().is_symlink())
+                        || fs::symlink_metadata(&logs_dir)
+                            .is_ok_and(|m| m.file_type().is_symlink())
+                        || fs::symlink_metadata(&candidate_path).is_ok();
+                    if has_symlink_hazard {
+                        let _ = db_rows.remove(conv_id);
+                        push_skipped(
+                            skipped_count,
+                            skipped_samples,
+                            format!("agy {}: {reason}", candidate_path.display()),
+                        );
+                    }
+                    continue;
+                }
             };
-            if tmeta.file_type().is_symlink() || !tmeta.file_type().is_file() {
-                push_skipped(
-                    skipped_count,
-                    skipped_samples,
-                    format!("agy 跳过符号链接或非普通文件: {}", transcript_path.display()),
-                );
-                continue;
-            }
             let db_summary = db_rows.remove(conv_id);
             match parse_agy_transcript_file(&transcript_path, conv_id, false) {
                 Ok(parsed) => {
@@ -1744,11 +1883,11 @@ fn parse_pi_jsonl_file(path: &Path, collect_items: bool) -> Result<ParsedPiSessi
     let mut message_count = 0usize;
     let mut items = Vec::new();
 
-    while let Ok(Some(maybe_line)) =
-        read_bounded_line(&mut reader, &mut line_buf, MAX_JSONL_LINE_BYTES)
-    {
-        let Some(raw_line) = maybe_line else {
-            continue;
+    loop {
+        let raw_line = match read_bounded_line(&mut reader, &mut line_buf, MAX_JSONL_LINE_BYTES) {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(err) => return Err(err.to_string()),
         };
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
@@ -2016,7 +2155,8 @@ mod tests {
     use super::*;
     use crate::command::{CoreEvent, CoreRuntime, CoreRuntimeConfig, UiCommand};
     use crate::store::WorkbenchDb;
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, SystemTime};
 
     static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -2265,19 +2405,19 @@ not-json-line
     #[test]
     fn wo_006_r006_agy_wal_sqlite_strictly_zero_writes_in_external_dir() {
         let tmp = TempTestDir::new("agy_wal_zero_write");
+        let live_dir = tmp.path.join("live_writer");
         let agy_root = tmp.path.join("agy");
+        fs::create_dir_all(&live_dir).unwrap();
         fs::create_dir_all(&agy_root).unwrap();
-        let db_path = agy_root.join("conversation_summaries.db");
+        let live_db = live_dir.join("conversation_summaries.db");
 
-        // Create a real WAL-mode SQLite DB with an uncheckpointed write inside `-wal`, then keep
-        // `-wal` without `-shm` so a naive read-only open would create `-shm` in `agy_root`.
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            let _: String = conn
-                .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
-                .unwrap();
-            let _ = conn.pragma_update(None, "wal_autocheckpoint", 0_i64);
-            conn.execute_batch(
+        // Keep the writer connection OPEN so the inserted row lives strictly in the uncheckpointed `-wal`.
+        let writer_conn = Connection::open(&live_db).unwrap();
+        let _: String = writer_conn
+            .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+            .unwrap();
+        writer_conn
+            .execute_batch(
                 "CREATE TABLE conversation_summaries (
                     conversation_id TEXT PRIMARY KEY,
                     title TEXT NOT NULL DEFAULT '',
@@ -2294,21 +2434,58 @@ not-json-line
                 );",
             )
             .unwrap();
-            conn.execute(
+        // Checkpoint schema creation into the main DB, then disable auto-checkpoint before writing row.
+        writer_conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+        writer_conn
+            .execute(
                 "INSERT INTO conversation_summaries VALUES ('agy-wal-1', 'WAL 未刷盘标题', '', 2, '2026-12-19 09:00:00+00:00', '[\"file:///work/wal-repo\"]')",
                 [],
             )
             .unwrap();
-            conn.execute(
+        writer_conn
+            .execute(
                 "INSERT INTO conversations_fts VALUES ('agy-wal-1', 0, 'WAL 用户消息', 'WAL 助手回复')",
                 [],
             )
             .unwrap();
-        }
-        // Remove any `-shm` created during fixture setup to verify scanning NEVER recreates it.
+
+        let live_wal = live_dir.join("conversation_summaries.db-wal");
+        assert!(
+            live_wal.is_file() && fs::metadata(&live_wal).unwrap().len() > 0,
+            "live -wal must exist and be non-empty while writer stays open"
+        );
+
+        // Copy only `.db` + uncheckpointed `-wal` (no `-shm`) into isolated `agy_root` while writer stays open.
+        let db_path = agy_root.join("conversation_summaries.db");
+        let wal_path = agy_root.join("conversation_summaries.db-wal");
         let shm_path = agy_root.join("conversation_summaries.db-shm");
-        let _ = fs::remove_file(&shm_path);
+        fs::copy(&live_db, &db_path).unwrap();
+        fs::copy(&live_wal, &wal_path).unwrap();
         assert!(!shm_path.exists());
+
+        // Prove the target row does NOT exist in the main `.db` file alone (immutable=1 sees 0 rows).
+        {
+            let uri = format!(
+                "file:{}?mode=ro&immutable=1",
+                percent_encode_sqlite_uri_path(&db_path)
+            );
+            let imm_conn = Connection::open_with_flags(
+                &uri,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .unwrap();
+            let count_in_main: i64 = imm_conn
+                .query_row("SELECT COUNT(*) FROM conversation_summaries", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                count_in_main, 0,
+                "row must exist exclusively in uncheckpointed -wal, not main .db"
+            );
+        }
 
         let snapshot_dir_state = || -> BTreeMap<String, (u64, Option<SystemTime>)> {
             let mut m = BTreeMap::new();
@@ -2343,6 +2520,157 @@ not-json-line
             "external agy directory must have zero new/modified files (including no -shm)"
         );
         assert!(!shm_path.exists());
+
+        // Verify unreadable/symlinked `-wal` returns Err instead of silently downgrading to stale main `.db`.
+        #[cfg(unix)]
+        {
+            let bad_wal_dir = tmp.path.join("bad_wal");
+            fs::create_dir_all(&bad_wal_dir).unwrap();
+            let bad_db = bad_wal_dir.join("conversation_summaries.db");
+            fs::copy(&live_db, &bad_db).unwrap();
+            std::os::unix::fs::symlink(
+                &live_wal,
+                bad_wal_dir.join("conversation_summaries.db-wal"),
+            )
+            .unwrap();
+            assert!(
+                ReadOnlySqliteSnapshot::open(&bad_db).is_err(),
+                "symlinked -wal must fail explicitly instead of silently downgrading to immutable=1"
+            );
+        }
+
+        drop(writer_conn);
+    }
+
+    #[test]
+    fn wo_006_r006_round2_oversize_line_agy_intermediate_symlink_and_db_only_isolation() {
+        let tmp = TempTestDir::new("round2_guards");
+        let codex_home = tmp.path.join("codex");
+        let agy_root = tmp.path.join("agy");
+        let pi_sessions = tmp.path.join("pi_sessions");
+
+        // 1. Oversize single JSONL line (> 4 MiB) must reject the entire session, never truncate & import.
+        let oversize_codex = codex_home.join("sessions/oversize_line.jsonl");
+        let huge_text = "x".repeat(MAX_JSONL_LINE_BYTES + 128);
+        write_file(
+            &oversize_codex,
+            &format!(
+                "{}\n{}\n{}\n",
+                r#"{"timestamp":"2026-12-19T09:50:00.000Z","type":"session_meta","payload":{"id":"codex-oversize","cwd":"/work/repo"}}"#,
+                r#"{"timestamp":"2026-12-19T09:50:01.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"valid line 1"}]}}"#,
+                format!(
+                    r#"{{"timestamp":"2026-12-19T09:50:02.000Z","type":"response_item","payload":{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":"{huge_text}"}}]}}}}"#
+                ),
+            ),
+        );
+        let oversize_item = LocalSessionImportItem {
+            harness: HarnessKind::Codex,
+            external_session_id: "codex-oversize".to_string(),
+            title: "oversize".to_string(),
+            workspace_path: "/work/repo".to_string(),
+            updated_at_ms: 1_790_000_000_000,
+            source_path: Some(oversize_codex.to_string_lossy().into_owned()),
+            model_id: None,
+            thinking_level: None,
+        };
+        assert!(
+            load_local_session_transcript(&oversize_item, None).is_err(),
+            "oversize line must reject import instead of accepting truncated history"
+        );
+
+        // 2. Agy intermediate symlink (`brain/<id>/.system_generated` -> outside dir) must be rejected.
+        fs::create_dir_all(&agy_root).unwrap();
+        #[cfg(unix)]
+        {
+            let outside_logs = tmp.path.join("outside_agy_sys/logs");
+            write_file(
+                &outside_logs.join("transcript.jsonl"),
+                r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-19T08:25:00Z","content":"secret outside"}"#,
+            );
+            let conv_dir = agy_root.join("brain/agy-mid-symlink");
+            fs::create_dir_all(&conv_dir).unwrap();
+            std::os::unix::fs::symlink(
+                tmp.path.join("outside_agy_sys"),
+                conv_dir.join(".system_generated"),
+            )
+            .unwrap();
+        }
+
+        // 3. DB-only Agy session (`source_path: None`) must read ONLY from FTS and never trust a disk path.
+        {
+            let conn = Connection::open(agy_root.join("conversation_summaries.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    preview TEXT NOT NULL DEFAULT '',
+                    step_count INTEGER NOT NULL DEFAULT 0,
+                    last_modified_time DATETIME NOT NULL,
+                    workspace_uris TEXT NOT NULL
+                );
+                CREATE TABLE conversations_fts (
+                    conversation_id TEXT,
+                    chunk_index INTEGER,
+                    user_body TEXT,
+                    agent_body TEXT
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES ('agy-db-only', 'DB Only', '', 2, '2026-12-19 09:00:00+00:00', '[\"file:///work/repo\"]')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversations_fts VALUES ('agy-db-only', 0, '来自 FTS 的正文', 'FTS 回答')",
+                [],
+            )
+            .unwrap();
+        }
+        // Plant an unrelated file on disk at `brain/agy-db-only/.../transcript.jsonl` AFTER DB-only item creation.
+        write_file(
+            &agy_root.join("brain/agy-db-only/.system_generated/logs/transcript.jsonl"),
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-19T08:25:00Z","content":"不应读取磁盘文件"}"#,
+        );
+
+        let roots = LocalSessionScanRoots {
+            codex_home: Some(codex_home),
+            agy_cli_root: Some(agy_root.clone()),
+            pi_sessions_dir: Some(pi_sessions),
+        };
+        let summary = scan_local_sessions(Some(&roots), &BTreeMap::new(), 1_790_000_000_000);
+        assert!(
+            summary
+                .sessions
+                .iter()
+                .all(|s| s.external_session_id != "codex-oversize"),
+            "oversize codex session must be skipped during scan"
+        );
+        assert!(
+            summary
+                .sessions
+                .iter()
+                .all(|s| s.external_session_id != "agy-mid-symlink"),
+            "agy session with symlinked intermediate dir must be skipped during scan"
+        );
+        assert!(summary.skipped_count >= 1);
+
+        let db_only_item = LocalSessionImportItem {
+            harness: HarnessKind::Agy,
+            external_session_id: "agy-db-only".to_string(),
+            title: "DB Only".to_string(),
+            workspace_path: "/work/repo".to_string(),
+            updated_at_ms: 1_790_000_000_000,
+            source_path: None,
+            model_id: None,
+            thinking_level: None,
+        };
+        let loaded = load_local_session_transcript(&db_only_item, Some(&roots)).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert!(matches!(
+            &loaded[0],
+            TranscriptItem::UserMessage { content, .. } if content == "来自 FTS 的正文"
+        ));
     }
 
     #[test]
@@ -2564,12 +2892,13 @@ not-json-line
 
         // Add a real Agy transcript with the same ID as Codex (`codex-sid-001`) to test
         // cross-harness `(harness, external_session_id)` isolation with real message content.
+        let cross_agy_path = roots
+            .agy_cli_root
+            .as_ref()
+            .unwrap()
+            .join("brain/codex-sid-001/.system_generated/logs/transcript.jsonl");
         write_file(
-            &roots
-                .agy_cli_root
-                .as_ref()
-                .unwrap()
-                .join("brain/codex-sid-001/.system_generated/logs/transcript.jsonl"),
+            &cross_agy_path,
             r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-19T08:25:00Z","content":"跨引擎同 ID 真实正文"}"#,
         );
 
@@ -2726,7 +3055,7 @@ not-json-line
             title: "跨引擎同 ID 会话".to_string(),
             workspace_path: "/work/repo-alpha".to_string(),
             updated_at_ms: 1_790_000_123_000,
-            source_path: None,
+            source_path: Some(cross_agy_path.to_string_lossy().into_owned()),
             model_id: None,
             thinking_level: None,
         };

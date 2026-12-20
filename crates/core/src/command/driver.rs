@@ -563,43 +563,50 @@ impl CoreWorker {
             WorkerAsyncResult::LocalSessionsScanned(summary) => {
                 self.emit(CoreEvent::LocalSessionsScanned(summary));
             }
-            WorkerAsyncResult::LocalSessionsImportPrepared {
-                prepared,
-                skipped_duplicate_count,
-                errors,
+            WorkerAsyncResult::LocalSessionImportItemReady {
+                batch_id,
+                item_result,
             } => {
-                let mut outcome = crate::model::LocalSessionImportOutcome {
-                    imported_count: 0,
-                    skipped_duplicate_count,
-                    failed_count: errors.len(),
-                    created_workspaces: Vec::new(),
-                    workspaces: Vec::new(),
-                    imported_threads: Vec::new(),
-                    errors,
+                let Some(batch) = self.active_local_imports.get_mut(&batch_id) else {
+                    return;
                 };
-                for (item, transcript_items) in prepared {
-                    match self.db.import_local_session(&item, &transcript_items, now) {
-                        Ok(Some((thread, created_ws))) => {
-                            outcome.imported_count += 1;
-                            outcome.imported_threads.push(thread);
-                            if let Some(ws) = created_ws {
-                                outcome.created_workspaces.push(ws);
+                match item_result {
+                    LocalSessionPreparedItem::Duplicate => {
+                        batch.outcome.skipped_duplicate_count += 1;
+                    }
+                    LocalSessionPreparedItem::Failed(msg) => {
+                        batch.outcome.failed_count += 1;
+                        batch.outcome.errors.push(msg);
+                    }
+                    LocalSessionPreparedItem::Ready(item, transcript_items) => {
+                        match self.db.import_local_session(&item, &transcript_items, now) {
+                            Ok(Some((thread, created_ws))) => {
+                                batch.outcome.imported_count += 1;
+                                batch.outcome.imported_threads.push(thread);
+                                if let Some(ws) = created_ws {
+                                    batch.outcome.created_workspaces.push(ws);
+                                }
                             }
-                        }
-                        Ok(None) => {
-                            outcome.skipped_duplicate_count += 1;
-                        }
-                        Err(err) => {
-                            outcome.failed_count += 1;
-                            outcome.errors.push(format!(
-                                "{} ({}): 写入失败: {err}",
-                                item.title, item.external_session_id
-                            ));
+                            Ok(None) => {
+                                batch.outcome.skipped_duplicate_count += 1;
+                            }
+                            Err(err) => {
+                                batch.outcome.failed_count += 1;
+                                batch.outcome.errors.push(format!(
+                                    "{} ({}): 写入失败: {err}",
+                                    item.title, item.external_session_id
+                                ));
+                            }
                         }
                     }
                 }
-                outcome.workspaces = self.db.list_projects(now).unwrap_or_default();
-                self.emit(CoreEvent::LocalSessionsImported(outcome));
+                batch.remaining = batch.remaining.saturating_sub(1);
+                if batch.remaining == 0
+                    && let Some(mut finished) = self.active_local_imports.remove(&batch_id)
+                {
+                    finished.outcome.workspaces = self.db.list_projects(now).unwrap_or_default();
+                    self.emit(CoreEvent::LocalSessionsImported(finished.outcome));
+                }
             }
         }
     }
@@ -786,6 +793,8 @@ pub(super) fn run_worker_loop(
         peer_relay_url: initial_peer_relay_url,
         peer_relay_tls,
         peer_disable_direct_for_test,
+        next_local_import_batch_id: 0,
+        active_local_imports: HashMap::new(),
     };
 
     if let Some(listen_addr) = peer_listen_addr {

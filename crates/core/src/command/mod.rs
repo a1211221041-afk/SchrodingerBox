@@ -1194,12 +1194,23 @@ enum WorkerAsyncResult {
     PeerRelayStateChanged(RelayRegistrationState),
     /// Completed background read-only scan of local external Harness sessions (`WO-006`).
     LocalSessionsScanned(crate::model::LocalSessionScanSummary),
-    /// Completed background parsing of selected external local sessions ready for atomic SQLite import (`WO-006`).
-    LocalSessionsImportPrepared {
-        prepared: Vec<(crate::model::LocalSessionImportItem, Vec<TranscriptItem>)>,
-        skipped_duplicate_count: usize,
-        errors: Vec<String>,
+    /// One background-parsed external session streamed back to CoreWorker so SQLite writes
+    /// run one session at a time without starving the worker event loop (`WO-006`).
+    LocalSessionImportItemReady {
+        batch_id: u64,
+        item_result: LocalSessionPreparedItem,
     },
+}
+
+enum LocalSessionPreparedItem {
+    Ready(crate::model::LocalSessionImportItem, Vec<TranscriptItem>),
+    Duplicate,
+    Failed(String),
+}
+
+struct LocalImportBatchState {
+    remaining: usize,
+    outcome: crate::model::LocalSessionImportOutcome,
 }
 
 enum RemoteToolReplyTarget {
@@ -1366,6 +1377,10 @@ struct CoreWorker {
     peer_relay_tls: RelayTlsConfig,
     /// When `true`, skips all direct TCP endpoints to force Relay-only mode (`M7-04`).
     peer_disable_direct_for_test: bool,
+    /// Monotonic batch ID generator for streaming local-session imports (`WO-006`).
+    next_local_import_batch_id: u64,
+    /// In-flight per-item streaming local-session import batches (`WO-006`).
+    active_local_imports: HashMap<u64, LocalImportBatchState>,
 }
 
 #[derive(Debug, Clone)]

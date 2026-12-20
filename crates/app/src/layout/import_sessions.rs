@@ -380,19 +380,27 @@ impl WorkbenchShell {
             return;
         }
         if self.core_handle.is_some() {
-            self.close_import_sessions_modal(false, window, cx);
-            if self.store.active_remote_thread.is_some() {
-                self.dispatch_core_command(UiCommand::CloseRemoteThread);
-                self.store.active_remote_thread = None;
-            }
-            self.cold_start_ignition.interrupt();
-            self.store.active_thread_id = Some(thread_id.clone());
-            self.store.focused_interaction_id = None;
-            if let Err(err) = self.try_dispatch_core_command(UiCommand::SelectThread {
-                thread_id,
+            // Enqueue SelectThread BEFORE closing the modal or mutating local active_thread_id
+            // so dispatch backpressure/errors never leave the UI in a closed/mismatched state.
+            match self.try_dispatch_core_command(UiCommand::SelectThread {
+                thread_id: thread_id.clone(),
                 tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
             }) {
-                self.show_toast(ToastTone::Error, format!("加载已导入会话失败：{err}"), cx);
+                Ok(()) => {
+                    self.close_import_sessions_modal(false, window, cx);
+                    if self.store.active_remote_thread.is_some() {
+                        self.dispatch_core_command(UiCommand::CloseRemoteThread);
+                        self.store.active_remote_thread = None;
+                    }
+                    self.cold_start_ignition.interrupt();
+                    self.store.active_thread_id = Some(thread_id);
+                    self.store.focused_interaction_id = None;
+                }
+                Err(err) => {
+                    self.import_sessions.error_message =
+                        Some(format!("加载已导入会话失败：{err}"));
+                    self.show_toast(ToastTone::Error, format!("加载已导入会话失败：{err}"), cx);
+                }
             }
             cx.notify();
         } else {
@@ -1405,18 +1413,50 @@ mod tests {
         );
         assert!(state.selected_keys.is_empty());
 
-        // Regression (R-006 P1-2): persistence-backed empty store immediately surfaces newly
-        // imported threads in sidebar `filtered_workspace_groups()` without losing search state.
+        // Regression (R-006 P1-2 + round-2 #6): persistence-backed empty store immediately surfaces
+        // newly imported older threads in sidebar `filtered_workspace_groups()` and preserves them
+        // even when a subsequent unfiltered page-0 refresh only returns newer threads.
         let mut store = WorkbenchStore::empty_for_persistence();
         assert!(store.filtered_workspace_groups().is_empty());
+        let mut older_imported = imported_thread.clone();
+        older_imported.id = "thr-older-imported".to_string();
+        older_imported.updated_at_ms = 1_700_000_000_000;
         store.apply_local_sessions_imported(
             vec![WorkspaceProject::from_local_path("ws-1", "/workspace/alpha")],
-            vec![imported_thread],
+            vec![older_imported],
         );
         let groups = store.filtered_workspace_groups();
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].threads.len(), 1);
-        assert_eq!(groups[0].threads[0].id, "thr-new-1");
+        assert_eq!(groups[0].threads[0].id, "thr-older-imported");
+
+        // Simulate page-0 SQLite refresh containing only a newer thread (not `thr-older-imported`).
+        let mut newer_thread = imported_thread;
+        newer_thread.id = "thr-newer-page0".to_string();
+        newer_thread.updated_at_ms = 1_800_000_000_000;
+        store.apply_search_page(
+            workbench_core::model::ThreadSearchPage {
+                query: String::new(),
+                inbox_only: false,
+                page: 0,
+                page_size: 50,
+                total_matches: 2,
+                has_more: true,
+                threads: vec![newer_thread],
+                results: Vec::new(),
+            },
+            false,
+        );
+        let groups_after_refresh = store.filtered_workspace_groups();
+        let visible_ids: Vec<&str> = groups_after_refresh
+            .iter()
+            .flat_map(|g| g.threads.iter().map(|t| t.id.as_str()))
+            .collect();
+        assert!(visible_ids.contains(&"thr-newer-page0"));
+        assert!(
+            visible_ids.contains(&"thr-older-imported"),
+            "older newly imported thread must remain visible after page-0 refresh: {visible_ids:?}"
+        );
     }
 
     #[test]
