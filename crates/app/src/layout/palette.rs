@@ -51,6 +51,7 @@ pub enum PaletteCommandKind {
     ToggleTheme,
     ToggleReduceMotion,
     ToggleRightPanel,
+    ToggleSessionNavMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,7 +63,7 @@ pub struct PaletteCommandSpec {
     pub keywords: &'static str,
 }
 
-pub const PALETTE_COMMANDS: [PaletteCommandSpec; 22] = [
+pub const PALETTE_COMMANDS: [PaletteCommandSpec; 23] = [
     PaletteCommandSpec {
         kind: PaletteCommandKind::NewThreadDefault,
         title: "按默认引擎新建会话",
@@ -217,6 +218,13 @@ pub const PALETTE_COMMANDS: [PaletteCommandSpec; 22] = [
         shortcut: None,
         keywords: "right panel inspector changes files session 切换 右栏 检查器",
     },
+    PaletteCommandSpec {
+        kind: PaletteCommandKind::ToggleSessionNavMode,
+        title: "切换会话布局：侧栏 / 顶部标签",
+        description: "在左侧栏列表模式与主区域顶部会话标签页模式间切换",
+        shortcut: None,
+        keywords: "tabs sidebar nav session layout 切换 会话 布局 侧栏 顶部 标签",
+    },
 ];
 
 impl PaletteCommandSpec {
@@ -244,6 +252,7 @@ impl PaletteCommandSpec {
             PaletteCommandKind::ToggleTheme => IconName::Sun,
             PaletteCommandKind::ToggleReduceMotion => IconName::Sparkles,
             PaletteCommandKind::ToggleRightPanel => IconName::PanelRightOpen,
+            PaletteCommandKind::ToggleSessionNavMode => IconName::PanelTop,
         }
     }
 }

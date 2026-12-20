@@ -3907,6 +3907,76 @@ impl WorkbenchShell {
             editing_user_message: self.editing_user_message.is_some(),
             diff_editor_open,
         };
+        // WO-026: Keyboard navigation for open ChildDropdown (`↑ / ↓ / Enter / Esc`).
+        if matches!(
+            self.session_tab_menu,
+            Some(super::session_tabs::SessionTabMenuState::ChildDropdown { .. })
+        ) && !guard.is_composing
+        {
+            match event.keystroke.key.as_str() {
+                "up" => {
+                    self.step_session_tab_child_dropdown(-1, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "down" => {
+                    self.step_session_tab_child_dropdown(1, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "enter" => {
+                    self.accept_session_tab_child_dropdown(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "escape" => {
+                    self.dismiss_session_tab_menu(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        // WO-026: Top Session Tabs keyboard shortcuts (`Ctrl+Tab`, `Ctrl+Shift+Tab`, `Ctrl+1..9`,
+        // and `Ctrl+Shift+T` when composer is unfocused so composer's Thinking picker stays intact).
+        if !guard.is_composing
+            && !self.has_blocking_modal_overlay(cx)
+            && !self.palette.open
+            && !self.editing_user_message.is_some()
+            && !diff_editor_open
+            && crate::theme::current_ui_preferences(cx).session_nav_mode
+                == crate::theme::SessionNavMode::Tabs
+            && (mods.control || mods.platform)
+            && !mods.alt
+        {
+            let k = event.keystroke.key.as_str();
+            if k.eq_ignore_ascii_case("tab") {
+                self.cycle_session_tab(mods.shift, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if !mods.shift && k.len() == 1 {
+                let b = k.as_bytes()[0];
+                if (b'1'..=b'9').contains(&b) {
+                    self.jump_to_session_tab_shortcut((b - b'0') as usize, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+            if mods.shift
+                && k.eq_ignore_ascii_case("t")
+                && !self.closed_tabs_stack.is_empty()
+                && !self
+                    .composer_textarea
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            {
+                self.undo_last_closed_session_tab(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
         // F6 / Shift+F6: cycle visible shell regions (`005` / F1).
         if !mods.control
             && !mods.alt

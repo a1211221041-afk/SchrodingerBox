@@ -38,11 +38,12 @@ pub use state::{
 };
 
 use crate::theme::{
-    CodeFontSize, GpuiTheme, MotionPreference, NewSessionModelPolicy, ProseFontSize, UiDensity,
-    current_ui_preferences, set_code_font_size, set_default_harness_preference,
-    set_default_thinking_level_preference, set_harness_binary_override,
-    set_manual_default_model_preference, set_motion_preference, set_new_session_model_policy,
-    set_prose_font_size, set_ui_density,
+    CodeFontSize, GpuiTheme, MotionPreference, NewSessionModelPolicy, ProseFontSize,
+    SessionNavMode, UiDensity, current_ui_preferences, set_code_font_size,
+    set_default_harness_preference, set_default_thinking_level_preference,
+    set_harness_binary_override, set_manual_default_model_preference, set_motion_preference,
+    set_new_session_model_policy, set_prose_font_size, set_session_nav_mode_preference,
+    set_ui_density,
 };
 
 const SETTINGS_NAV_WIDTH: f32 = 212.0;
@@ -1377,6 +1378,24 @@ impl SettingsWindow {
         set_motion_preference(motion, cx);
         window.refresh();
         cx.notify();
+    }
+
+    pub fn select_session_nav_mode(
+        &mut self,
+        mode: SessionNavMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        set_session_nav_mode_preference(mode, cx);
+        cx.defer(move |cx| {
+            crate::layout::apply_main_shell_session_nav_mode(mode, cx);
+        });
+        window.refresh();
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            format!("活跃会话导航已切换为「{}」", mode.label()),
+            cx,
+        );
     }
 
     pub fn select_default_harness(

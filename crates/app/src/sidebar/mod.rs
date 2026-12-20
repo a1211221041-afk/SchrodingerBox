@@ -484,25 +484,26 @@ const TREE_DEEP_INDENT_PX: f32 = 64.0;
 const TREE_RAIL_THICKNESS_PX: f32 = 1.0;
 const TREE_BRANCH_Y_PX: f32 = 15.0;
 
-/// Mutually-exclusive progress bucket used to aggregate descendant status counts for
-/// the AC-1 3-color segmented progress bar (`WO-020`).
+/// Mutually-exclusive progress bucket used to aggregate descendant status counts (`WO-020`, `WO-026`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DescendantProgressBucket {
     Pending,
     Running,
+    Failed,
     Completed,
     Idle,
 }
 
-/// Classifies one descendant thread into a mutually-exclusive progress bucket (`WO-020`).
+/// Classifies one descendant thread into a mutually-exclusive progress bucket (`WO-026`).
 ///
-/// Priority order: `Pending` > `Running` > `Completed` > `Idle` (cancelled / failed / not-started
-/// sessions fall into `Idle` so the neutral track represents remaining non-completed work).
+/// Priority order: `Pending` > `Running` > `Failed` > `Completed` > `Idle`.
 pub fn classify_descendant_progress(thread: &ThreadSummary) -> DescendantProgressBucket {
     if thread.has_pending_interactions() || thread.state == ThreadRunState::NeedsAttention {
         DescendantProgressBucket::Pending
     } else if thread.state.is_running() {
         DescendantProgressBucket::Running
+    } else if thread.delegation_phase == Some(DelegationPhase::Failed) {
+        DescendantProgressBucket::Failed
     } else if thread.state == ThreadRunState::Completed
         || thread.delegation_phase == Some(DelegationPhase::Succeeded)
     {
@@ -512,42 +513,365 @@ pub fn classify_descendant_progress(thread: &ThreadSummary) -> DescendantProgres
     }
 }
 
-/// Pure-flexbox proportional widths (`0.0..=1.0`) for the AC-1 `3px` 3-color segmented
-/// progress bar (`WO-020`).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SidebarProgressSegments {
-    pub completed_ratio: f32,
-    pub running_ratio: f32,
-    pub pending_ratio: f32,
-    pub idle_ratio: f32,
+/// Responsive density tier for the Scheme A collapsed parent child-count chip (`WO-026` §4.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChipTier {
+    /// Sidebar width `>= 300 DIP`: shows up to 2 active signal buckets side-by-side (`◆1 ●2 /5`).
+    Full,
+    /// Sidebar width `240..300 DIP` (default 256 / 288): top-priority single bucket (`●2/5`, idle `≋5`).
+    Single,
+    /// Sidebar width `< 240 DIP`: count-only compact chip (`●2`, idle `5`) protecting title legibility.
+    Minimal,
 }
 
-/// Computes zero-division-safe, clamped segment ratios for a parent thread's descendants (`WO-020`).
-pub fn compute_progress_segments(
-    completed: usize,
+/// Maps sidebar width in DIP to the Scheme A chip density tier without text measurement (`WO-026`).
+pub(crate) fn parent_chip_tier(sidebar_width: f32) -> ChipTier {
+    if sidebar_width >= 300.0 {
+        ChipTier::Full
+    } else if sidebar_width >= 240.0 {
+        ChipTier::Single
+    } else {
+        ChipTier::Minimal
+    }
+}
+
+/// Highest-priority signal bucket displayed by [`ParentChipModel`] (`WO-026` §4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParentChipPrimary {
+    Pending,
+    Running,
+    Failed,
+    Idle,
+}
+
+/// Structured model for the Scheme A segmented descendant count chip shared by sidebar rows
+/// and top session tabs (`WO-026` §4.2, `WO-029` §5.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ParentChipModel {
+    pub pending: usize,
+    pub running: usize,
+    pub failed: usize,
+    pub total: usize,
+    pub unread: usize,
+    pub failed_unread: usize,
+    pub tier: ChipTier,
+}
+
+impl ParentChipModel {
+    pub fn from_counts(
+        pending: usize,
+        running: usize,
+        failed: usize,
+        total: usize,
+        unread: usize,
+        failed_unread: usize,
+        tier: ChipTier,
+    ) -> Option<Self> {
+        if total == 0 {
+            return None;
+        }
+        Some(Self {
+            pending,
+            running,
+            failed,
+            total,
+            unread,
+            failed_unread,
+            tier,
+        })
+    }
+
+    pub fn from_local_node(node: &SidebarTreeNode<'_>, sidebar_width: f32) -> Option<Self> {
+        if node.child_count == 0 {
+            return None;
+        }
+        Self::from_counts(
+            node.pending_descendant_count,
+            node.running_descendant_count,
+            node.failed_descendant_count,
+            node.descendant_count.max(node.child_count),
+            node.unread_descendant_count,
+            node.failed_unread_descendant_count,
+            parent_chip_tier(sidebar_width),
+        )
+    }
+
+    pub fn from_remote_node(node: &SidebarRemoteTreeNode<'_>, sidebar_width: f32) -> Option<Self> {
+        if node.child_count == 0 {
+            return None;
+        }
+        Self::from_counts(
+            node.pending_descendant_count,
+            node.running_descendant_count,
+            node.failed_descendant_count,
+            node.descendant_count.max(node.child_count),
+            node.unread_descendant_count,
+            node.failed_unread_descendant_count,
+            parent_chip_tier(sidebar_width),
+        )
+    }
+
+    pub const fn primary(self) -> ParentChipPrimary {
+        if self.pending > 0 {
+            ParentChipPrimary::Pending
+        } else if self.running > 0 {
+            ParentChipPrimary::Running
+        } else if self.failed > 0 {
+            ParentChipPrimary::Failed
+        } else {
+            ParentChipPrimary::Idle
+        }
+    }
+}
+
+/// Renders the shared Scheme A segmented descendant chip (`WO-026` §4.2 & `WO-029` §5.6).
+pub(crate) fn render_parent_child_chip(
+    theme: &GpuiTheme,
+    model: &ParentChipModel,
+    with_chevron: bool,
+    dropdown_open: bool,
+    badge_ring: gpui::Hsla,
+    offline: bool,
+) -> AnyElement {
+    let primary = model.primary();
+    let is_dark = theme.mode == ThemeMode::Dark;
+    let bg = if offline {
+        None
+    } else {
+        match primary {
+            ParentChipPrimary::Pending => Some(theme.signal(SignalPriority::Pending).bg),
+            ParentChipPrimary::Running => Some(theme.good.opacity(if is_dark { 0.12 } else { 0.10 })),
+            ParentChipPrimary::Failed => Some(theme.signal(SignalPriority::Error).bg),
+            ParentChipPrimary::Idle => None,
+        }
+    };
+    let pending_dot_color = if offline {
+        theme.text_ghost
+    } else {
+        theme.signal_pending
+    };
+    let pending_ink = if offline {
+        theme.text_ghost
+    } else {
+        theme.signal_pending_ink
+    };
+    let running_dot_color = if offline {
+        theme.text_ghost
+    } else {
+        theme.good
+    };
+    let running_ink = if offline {
+        theme.text_ghost
+    } else {
+        theme.good_ink
+    };
+    let failed_icon_color = if offline {
+        theme.text_ghost
+    } else {
+        theme.bad
+    };
+    let failed_ink = if offline {
+        theme.text_ghost
+    } else {
+        theme.bad_ink
+    };
+    let faint = if offline {
+        theme.text_ghost
+    } else {
+        theme.text_faint
+    };
+
+    let mut chip = div()
+        .relative()
+        .h(px(18.))
+        .px(px(5.))
+        .rounded(theme.r_chip)
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(3.))
+        .font(theme.fonts.mono_font.clone())
+        .font_features(theme.tabular_nums())
+        .text_size(theme.fonts.micro_label())
+        .line_height(px(14.))
+        .when_some(bg, |el, color| el.bg(color))
+        .when(dropdown_open, |el| {
+            el.border_1().border_color(theme.line_strong)
+        });
+
+    let push_pending = |el: gpui::Div, count: usize| -> gpui::Div {
+        el.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .size(px(6.))
+                        .rounded(px(1.5))
+                        .bg(pending_dot_color)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(pending_ink)
+                        .child(count.to_string()),
+                ),
+        )
+    };
+    let push_running = |el: gpui::Div, count: usize| -> gpui::Div {
+        el.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(running_dot_color)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(running_ink)
+                        .child(count.to_string()),
+                ),
+        )
+    };
+    let push_failed = |el: gpui::Div, count: usize| -> gpui::Div {
+        el.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(2.))
+                .child(
+                    svg()
+                        .path(IconName::CircleAlert.path())
+                        .size(px(10.))
+                        .flex_shrink_0()
+                        .text_color(failed_icon_color),
+                )
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(failed_ink)
+                        .child(count.to_string()),
+                ),
+        )
+    };
+
+    match (primary, model.tier) {
+        (ParentChipPrimary::Idle, ChipTier::Minimal) => {
+            chip = chip.child(div().text_color(faint).child(model.total.to_string()));
+        }
+        (ParentChipPrimary::Idle, ChipTier::Single | ChipTier::Full) => {
+            chip = chip
+                .child(
+                    svg()
+                        .path(IconName::Layers.path())
+                        .size(px(10.))
+                        .flex_shrink_0()
+                        .text_color(faint),
+                )
+                .child(div().text_color(faint).child(model.total.to_string()));
+        }
+        (ParentChipPrimary::Pending, ChipTier::Minimal) => {
+            chip = push_pending(chip, model.pending);
+        }
+        (ParentChipPrimary::Running, ChipTier::Minimal) => {
+            chip = push_running(chip, model.running);
+        }
+        (ParentChipPrimary::Failed, ChipTier::Minimal) => {
+            chip = push_failed(chip, model.failed);
+        }
+        (_, ChipTier::Single) => {
+            chip = match primary {
+                ParentChipPrimary::Pending => push_pending(chip, model.pending),
+                ParentChipPrimary::Running => push_running(chip, model.running),
+                ParentChipPrimary::Failed => push_failed(chip, model.failed),
+                ParentChipPrimary::Idle => chip,
+            }
+            .child(div().text_color(faint).child(format!("/{}", model.total)));
+        }
+        (_, ChipTier::Full) => {
+            let mut shown = 0usize;
+            if model.pending > 0 && shown < 2 {
+                chip = push_pending(chip, model.pending);
+                shown += 1;
+            }
+            if model.running > 0 && shown < 2 {
+                chip = push_running(chip, model.running);
+                shown += 1;
+            }
+            if model.failed > 0 && shown < 2 {
+                chip = push_failed(chip, model.failed);
+            }
+            chip = chip.child(div().text_color(faint).child(format!("/{}", model.total)));
+        }
+    }
+
+    if with_chevron {
+        chip = chip.child(
+            svg()
+                .path(IconName::ChevronDown.path())
+                .size(px(10.))
+                .flex_shrink_0()
+                .text_color(faint),
+        );
+    }
+
+    if model.unread > 0 {
+        let dot_color = if offline {
+            theme.text_ghost
+        } else if model.failed_unread > 0 {
+            theme.bad
+        } else {
+            v7_blue_tint(theme.mode)
+        };
+        chip = chip.child(
+            div()
+                .absolute()
+                .top(px(-2.))
+                .right(px(-2.))
+                .size(px(7.))
+                .rounded_full()
+                .bg(dot_color)
+                .border(px(1.5))
+                .border_color(badge_ring),
+        );
+    }
+
+    chip.into_any_element()
+}
+
+fn format_parent_chip_tooltip(
+    action_prefix: &str,
+    total: usize,
     running: usize,
     pending: usize,
-    total: usize,
-) -> SidebarProgressSegments {
-    if total == 0 {
-        return SidebarProgressSegments {
-            completed_ratio: 0.0,
-            running_ratio: 0.0,
-            pending_ratio: 0.0,
-            idle_ratio: 0.0,
-        };
+    failed: usize,
+    completed: usize,
+    unread: usize,
+    failed_unread: usize,
+) -> String {
+    let mut tip = format!(
+        "{action_prefix} · 共 {total} 个\n运行中 {running} · 待审批 {pending} · 失败 {failed} · 已完成 {completed}"
+    );
+    if unread > 0 {
+        if failed_unread > 0 {
+            tip.push_str(&format!("\n未读 {unread}（失败 {failed_unread}）"));
+        } else {
+            tip.push_str(&format!("\n未读 {unread}"));
+        }
     }
-    let clamped_completed = completed.min(total);
-    let clamped_running = running.min(total.saturating_sub(clamped_completed));
-    let clamped_pending = pending.min(total.saturating_sub(clamped_completed + clamped_running));
-    let remaining_idle = total.saturating_sub(clamped_completed + clamped_running + clamped_pending);
-    let denom = total as f32;
-    SidebarProgressSegments {
-        completed_ratio: clamped_completed as f32 / denom,
-        running_ratio: clamped_running as f32 / denom,
-        pending_ratio: clamped_pending as f32 / denom,
-        idle_ratio: remaining_idle as f32 / denom,
-    }
+    tip
 }
 
 /// One visible node in the flattened sidebar parent-child thread tree (`M4-07`, `WO-004`, `WO-020`).
@@ -566,6 +890,8 @@ pub struct SidebarTreeNode<'a> {
     pub running_descendant_count: usize,
     /// Number of descendant threads that have pending user interactions.
     pub pending_descendant_count: usize,
+    /// Number of descendant threads classified as failed (`WO-026`).
+    pub failed_descendant_count: usize,
     /// Number of descendant threads currently marked as unread (`WO-029`).
     pub unread_descendant_count: usize,
     /// Number of unread descendant threads whose turn outcome was `Failed` (`WO-029`).
@@ -783,11 +1109,12 @@ pub fn build_sidebar_thread_tree_with_unread<'a>(
         already_visited: &BTreeSet<&'a str>,
         unread_threads: &BTreeMap<String, TurnOutcome>,
         counted: &mut BTreeSet<&'a str>,
-    ) -> (usize, usize, usize, usize, usize, usize) {
+    ) -> (usize, usize, usize, usize, usize, usize, usize) {
         let mut total = 0usize;
         let mut completed = 0usize;
         let mut running = 0usize;
         let mut pending = 0usize;
+        let mut failed = 0usize;
         let mut unread = 0usize;
         let mut failed_unread = 0usize;
         if let Some(children) = children_by_parent.get(parent_id) {
@@ -800,6 +1127,7 @@ pub fn build_sidebar_thread_tree_with_unread<'a>(
                 match classify_descendant_progress(child) {
                     DescendantProgressBucket::Pending => pending += 1,
                     DescendantProgressBucket::Running => running += 1,
+                    DescendantProgressBucket::Failed => failed += 1,
                     DescendantProgressBucket::Completed => completed += 1,
                     DescendantProgressBucket::Idle => {}
                 }
@@ -814,6 +1142,7 @@ pub fn build_sidebar_thread_tree_with_unread<'a>(
                     sub_completed,
                     sub_running,
                     sub_pending,
+                    sub_failed,
                     sub_unread,
                     sub_failed_unread,
                 ) = collect_descendant_stats(
@@ -827,11 +1156,12 @@ pub fn build_sidebar_thread_tree_with_unread<'a>(
                 completed += sub_completed;
                 running += sub_running;
                 pending += sub_pending;
+                failed += sub_failed;
                 unread += sub_unread;
                 failed_unread += sub_failed_unread;
             }
         }
-        (total, completed, running, pending, unread, failed_unread)
+        (total, completed, running, pending, failed, unread, failed_unread)
     }
 
     fn mark_descendants_visited<'a>(
@@ -879,6 +1209,7 @@ pub fn build_sidebar_thread_tree_with_unread<'a>(
             completed_descendant_count,
             running_descendant_count,
             pending_descendant_count,
+            failed_descendant_count,
             unread_descendant_count,
             failed_unread_descendant_count,
         ) = collect_descendant_stats(
@@ -899,6 +1230,7 @@ pub fn build_sidebar_thread_tree_with_unread<'a>(
             completed_descendant_count,
             running_descendant_count,
             pending_descendant_count,
+            failed_descendant_count,
             unread_descendant_count,
             failed_unread_descendant_count,
             collapsed,
@@ -1536,6 +1868,8 @@ fn classify_remote_descendant_progress(remote: &RemoteThreadSummary) -> Descenda
         DescendantProgressBucket::Pending
     } else if remote.state.is_running() {
         DescendantProgressBucket::Running
+    } else if remote.delegation_phase == Some(DelegationPhase::Failed) {
+        DescendantProgressBucket::Failed
     } else if remote.state == ThreadRunState::Completed
         || remote.delegation_phase == Some(DelegationPhase::Succeeded)
     {
@@ -1557,6 +1891,7 @@ pub struct SidebarRemoteTreeNode<'a> {
     pub completed_descendant_count: usize,
     pub running_descendant_count: usize,
     pub pending_descendant_count: usize,
+    pub failed_descendant_count: usize,
     pub unread_descendant_count: usize,
     pub failed_unread_descendant_count: usize,
     pub collapsed: bool,
@@ -1650,11 +1985,12 @@ pub fn build_sidebar_remote_thread_tree_with_unread<'a>(
         already_visited: &BTreeSet<&'a str>,
         unread_threads: &BTreeMap<String, TurnOutcome>,
         counted: &mut BTreeSet<&'a str>,
-    ) -> (usize, usize, usize, usize, usize, usize) {
+    ) -> (usize, usize, usize, usize, usize, usize, usize) {
         let mut total = 0usize;
         let mut completed = 0usize;
         let mut running = 0usize;
         let mut pending = 0usize;
+        let mut failed = 0usize;
         let mut unread = 0usize;
         let mut failed_unread = 0usize;
         if let Some(children) = children_by_parent.get(parent_id) {
@@ -1667,6 +2003,7 @@ pub fn build_sidebar_remote_thread_tree_with_unread<'a>(
                 match classify_remote_descendant_progress(child) {
                     DescendantProgressBucket::Pending => pending += 1,
                     DescendantProgressBucket::Running => running += 1,
+                    DescendantProgressBucket::Failed => failed += 1,
                     DescendantProgressBucket::Completed => completed += 1,
                     DescendantProgressBucket::Idle => {}
                 }
@@ -1679,7 +2016,7 @@ pub fn build_sidebar_remote_thread_tree_with_unread<'a>(
                         failed_unread += 1;
                     }
                 }
-                let (st, sc, sr, sp, su, sfu) = collect_stats(
+                let (st, sc, sr, sp, sf, su, sfu) = collect_stats(
                     cid,
                     host_id,
                     children_by_parent,
@@ -1691,11 +2028,12 @@ pub fn build_sidebar_remote_thread_tree_with_unread<'a>(
                 completed += sc;
                 running += sr;
                 pending += sp;
+                failed += sf;
                 unread += su;
                 failed_unread += sfu;
             }
         }
-        (total, completed, running, pending, unread, failed_unread)
+        (total, completed, running, pending, failed, unread, failed_unread)
     }
 
     fn mark_visited<'a>(
@@ -1745,6 +2083,7 @@ pub fn build_sidebar_remote_thread_tree_with_unread<'a>(
             completed_descendant_count,
             running_descendant_count,
             pending_descendant_count,
+            failed_descendant_count,
             unread_descendant_count,
             failed_unread_descendant_count,
         ) = collect_stats(
@@ -1768,6 +2107,7 @@ pub fn build_sidebar_remote_thread_tree_with_unread<'a>(
             completed_descendant_count,
             running_descendant_count,
             pending_descendant_count,
+            failed_descendant_count,
             unread_descendant_count,
             failed_unread_descendant_count,
             collapsed,
@@ -2867,10 +3207,13 @@ pub struct SidebarRenderProps<'a> {
 }
 
 /// Keep the active family reachable while the full tree is temporarily folded.
+/// When `hide_family` is `true` (`SessionNavMode::Tabs`, `WO-026`), the rail hides the
+/// redundant family list and acts purely as a compact utility rail (New / Search / Settings).
 pub(crate) fn render_rail(
     theme: &GpuiTheme,
     store: &WorkbenchStore,
     detached_threads: &BTreeSet<String>,
+    hide_family: bool,
     focus: &crate::theme::FocusRingRegistry,
     cx: &mut Context<WorkbenchShell>,
 ) -> AnyElement {
@@ -3124,7 +3467,8 @@ pub(crate) fn render_rail(
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar_filter(window, cx))),
         )
         .child(div().w(px(24.)).h(px(1.)).bg(theme.line))
-        .child(family)
+        .when(!hide_family, |rail| rail.child(family))
+        .when(hide_family, |rail| rail.child(div().flex_1().min_h(px(0.))))
         .child(
             button(
                 "rail-theme",
@@ -4452,6 +4796,7 @@ fn render_threads_body(
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     let store = props.store;
+    let sidebar_width = props.width;
     let collapsed_workspaces = props.collapsed_workspaces;
     let stashed_empty_draft_workspaces = props.stashed_empty_draft_workspaces;
     let collapsed_parents = props.collapsed_parent_threads;
@@ -4810,6 +5155,7 @@ fn render_threads_body(
                                 theme,
                                 store,
                                 local,
+                                sidebar_width,
                                 pinned_threads,
                                 detached_threads,
                                 unread_threads,
@@ -4834,6 +5180,7 @@ fn render_threads_body(
                                     idx,
                                     remote.family,
                                     remote.activity,
+                                    sidebar_width,
                                     pinned_threads,
                                     detached_threads,
                                     unread_threads,
@@ -4930,6 +5277,7 @@ fn render_threads_body(
                                     theme,
                                     store,
                                     local_ws,
+                                    sidebar_width,
                                     collapsed_workspaces,
                                     stashed_empty_draft_workspaces,
                                     pinned_threads,
@@ -4945,6 +5293,7 @@ fn render_threads_body(
                                     store,
                                     remote_ws,
                                     ws_idx,
+                                    sidebar_width,
                                     collapsed_workspaces,
                                     pinned_threads,
                                     detached_threads,
@@ -5042,6 +5391,7 @@ fn render_local_workspace_section(
     theme: &GpuiTheme,
     store: &WorkbenchStore,
     section: SidebarLocalWorkspaceSection<'_>,
+    sidebar_width: f32,
     collapsed_workspaces: &BTreeSet<String>,
     stashed_empty_draft_workspaces: &BTreeSet<String>,
     pinned_threads: &BTreeSet<String>,
@@ -5368,6 +5718,7 @@ fn render_local_workspace_section(
                                 theme,
                                 store,
                                 entry,
+                                sidebar_width,
                                 pinned_threads,
                                 detached_threads,
                                 unread_threads,
@@ -5428,6 +5779,7 @@ fn render_remote_workspace_section(
     store: &WorkbenchStore,
     section: SidebarRemoteWorkspaceSection<'_>,
     ws_idx: usize,
+    sidebar_width: f32,
     collapsed_workspaces: &BTreeSet<String>,
     pinned_threads: &BTreeSet<String>,
     detached_threads: &BTreeSet<String>,
@@ -5669,6 +6021,7 @@ fn render_remote_workspace_section(
                                     ws_idx * 100 + fidx,
                                     entry.family,
                                     entry.activity,
+                                    sidebar_width,
                                     pinned_threads,
                                     detached_threads,
                                     unread_threads,
@@ -5854,6 +6207,7 @@ fn render_remote_host_family(
     family_idx: usize,
     family: SidebarRemoteThreadFamily<'_>,
     activity: Option<ActiveSessionBadge>,
+    sidebar_width: f32,
     pinned_threads: &BTreeSet<String>,
     detached_threads: &BTreeSet<String>,
     unread_threads: &BTreeMap<String, TurnOutcome>,
@@ -5883,6 +6237,7 @@ fn render_remote_host_family(
             family_idx,
             &family.root,
             activity,
+            sidebar_width,
             pinned_threads,
             detached_threads,
             unread_threads,
@@ -5923,6 +6278,7 @@ fn render_remote_host_root_row(
     family_idx: usize,
     node: &SidebarRemoteTreeNode<'_>,
     activity: Option<ActiveSessionBadge>,
+    sidebar_width: f32,
     pinned_threads: &BTreeSet<String>,
     detached_threads: &BTreeSet<String>,
     unread_threads: &BTreeMap<String, TurnOutcome>,
@@ -5965,13 +6321,25 @@ fn render_remote_host_root_row(
     let drag_host_label = host_display_name.to_string();
     let weak_shell = cx.weak_entity();
     let harness_icon = SidebarHarnessIcon::from_harness_and_model(remote.harness, None);
-    let total_pending = remote.pending_interaction_count + node.pending_descendant_count;
-    let show_progress =
-        activity == Some(ActiveSessionBadge::Running) && node.descendant_count > 0;
-    let progress_ratio = if node.descendant_count > 0 {
-        (node.completed_descendant_count as f32 / node.descendant_count as f32).clamp(0.08, 1.0)
+    let collapsed_with_children = node.collapsed && node.child_count > 0;
+    let collapsed_chip = collapsed_with_children
+        .then(|| ParentChipModel::from_remote_node(node, sidebar_width))
+        .flatten();
+    // WO-026 §4.2: when collapsed with children, the Scheme A pill owns descendant signals and
+    // row trailing shows ONLY this parent's own status.
+    let (trailing_pending, trailing_pending_count, trailing_running) = if collapsed_with_children {
+        let own_act = classify_remote_thread_activity(remote, unread_threads);
+        (
+            own_act == Some(ActiveSessionBadge::PendingApproval),
+            remote.pending_interaction_count.max(1),
+            own_act == Some(ActiveSessionBadge::Running),
+        )
     } else {
-        0.0
+        (
+            activity == Some(ActiveSessionBadge::PendingApproval),
+            remote.pending_interaction_count + node.pending_descendant_count,
+            activity == Some(ActiveSessionBadge::Running),
+        )
     };
     let status_line =
         format_remote_sidebar_status_tooltip(remote, own_last_outcome, own_unread);
@@ -5986,8 +6354,12 @@ fn render_remote_host_root_row(
     );
     if node.descendant_count > 0 {
         tooltip.push_str(&format!(
-            "\n子会话：{}/{} 已完成",
-            node.completed_descendant_count, node.descendant_count
+            "\n子会话：共 {} 个 · 运行中 {} · 待审批 {} · 失败 {} · 已完成 {}",
+            node.descendant_count,
+            node.running_descendant_count,
+            node.pending_descendant_count,
+            node.failed_descendant_count,
+            node.completed_descendant_count
         ));
         if node.unread_descendant_count > 0 {
             if node.failed_unread_descendant_count > 0 {
@@ -6004,9 +6376,9 @@ fn render_remote_host_root_row(
         tooltip.push_str("\n已独立为顶级会话 · 右键或悬停可恢复归属父会话");
     }
     let row_status = resolve_row_status(
-        activity == Some(ActiveSessionBadge::PendingApproval),
-        total_pending,
-        activity == Some(ActiveSessionBadge::Running),
+        trailing_pending,
+        trailing_pending_count,
+        trailing_running,
         own_unread,
         own_last_outcome == Some(TurnOutcome::Failed)
             || remote.delegation_phase == Some(DelegationPhase::Failed),
@@ -6018,31 +6390,34 @@ fn render_remote_host_root_row(
     let row_scope = if in_pinned_section { "pin" } else { "ws" };
     let id_suffix = format!("rem-{row_scope}-{host_idx}-{family_idx}-{}", remote.thread_id);
     let row_group = SharedString::from(format!("thr-grp-{id_suffix}"));
+    let badge_ring = if is_selected {
+        theme.raised
+    } else {
+        theme.panel
+    };
+    let collapse_key_for_chip = remote_parent_collapse_key(host_id_str, &remote.thread_id);
+    let chip_tip = format_parent_chip_tooltip(
+        if node.collapsed {
+            "展开远端子会话"
+        } else {
+            "折叠远端子会话"
+        },
+        node.descendant_count.max(node.child_count),
+        node.running_descendant_count,
+        node.pending_descendant_count,
+        node.failed_descendant_count,
+        node.completed_descendant_count,
+        node.unread_descendant_count,
+        node.failed_unread_descendant_count,
+    );
 
     let lead_icon: AnyElement = if node.child_count > 0 {
-        let collapse_key = remote_parent_collapse_key(host_id_str, &remote.thread_id);
-        let action = if node.collapsed { "展开" } else { "折叠" };
-        let tip = format!(
-            "{action}远端子会话 · {}/{} 已完成",
-            node.completed_descendant_count, node.descendant_count
-        );
+        let collapse_key = collapse_key_for_chip.clone();
+        let tip = chip_tip.clone();
         let chevron = if node.collapsed {
             IconName::ChevronRight
         } else {
             IconName::ChevronDown
-        };
-        let show_collapsed_unread_badge = node.collapsed && node.unread_descendant_count > 0;
-        let badge_color = if is_offline {
-            theme.text_ghost
-        } else if node.failed_unread_descendant_count > 0 {
-            theme.bad
-        } else {
-            v7_blue_tint(theme.mode)
-        };
-        let badge_ring = if is_selected {
-            theme.raised
-        } else {
-            theme.panel
         };
         div()
             .flex()
@@ -6056,7 +6431,6 @@ fn render_remote_host_root_row(
                         "btn-toggle-remote-host-children-{row_scope}-{host_idx}-{family_idx}-{}",
                         remote.thread_id
                     )))
-                    .relative()
                     .size(px(16.))
                     .rounded(px(4.))
                     .cursor_pointer()
@@ -6075,20 +6449,7 @@ fn render_remote_host_root_row(
                             .path(chevron.path())
                             .size(px(12.))
                             .text_color(theme.text_faint),
-                    )
-                    .when(show_collapsed_unread_badge, |btn| {
-                        btn.child(
-                            div()
-                                .absolute()
-                                .top(px(-1.))
-                                .right(px(-1.))
-                                .size(px(7.))
-                                .rounded_full()
-                                .bg(badge_color)
-                                .border(px(1.5))
-                                .border_color(badge_ring),
-                        )
-                    }),
+                    ),
             )
             .child(render_harness_icon(theme, harness_icon, 15.0))
             .into_any_element()
@@ -6212,6 +6573,33 @@ fn render_remote_host_root_row(
                         .line_clamp(1)
                         .child(remote.title.clone()),
                 )
+                .when_some(collapsed_chip, |row, chip_model| {
+                    let key = collapse_key_for_chip.clone();
+                    let tip = chip_tip.clone();
+                    row.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "chip-remote-children-{row_scope}-{host_idx}-{family_idx}-{}",
+                                remote.thread_id
+                            )))
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_parent_thread_collapsed(key.clone(), cx);
+                                cx.stop_propagation();
+                            }))
+                            .child(render_parent_child_chip(
+                                theme,
+                                &chip_model,
+                                false,
+                                false,
+                                badge_ring,
+                                is_offline,
+                            )),
+                    )
+                })
                 .when(is_pinned && in_pinned_section, |row| {
                     row.child(
                         svg()
@@ -6239,25 +6627,6 @@ fn render_remote_host_root_row(
                         peer_status,
                         transport,
                     )),
-            )
-        })
-        .when(show_progress, |row| {
-            row.child(
-                div()
-                    .absolute()
-                    .left(px(28.))
-                    .right(px(8.))
-                    .bottom(px(1.))
-                    .h(px(2.))
-                    .rounded_full()
-                    .bg(theme.line)
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .h_full()
-                            .w(gpui::relative(progress_ratio))
-                            .bg(theme.good),
-                    ),
             )
         })
         .child(render_thread_hover_actions(
@@ -6591,65 +6960,6 @@ fn tree_guide_rail_color(theme: &GpuiTheme, _depth: usize) -> gpui::Hsla {
     theme.line_strong
 }
 
-/// Formats the compact AC-1 completion-ratio fold pill (`{completed}/{total}`) and its semantic
-/// highlight priority (`Pending` > `Running` > neutral) for parent nodes (`WO-020`).
-pub fn format_ac1_fold_pill(
-    node: &SidebarTreeNode<'_>,
-) -> Option<(String, Option<SignalPriority>)> {
-    if node.child_count == 0 {
-        return None;
-    }
-    let total = node.descendant_count.max(node.child_count);
-    let completed = node.completed_descendant_count.min(total);
-    let priority = if node.pending_descendant_count > 0 {
-        Some(SignalPriority::Pending)
-    } else if node.running_descendant_count > 0 {
-        Some(SignalPriority::Running)
-    } else {
-        None
-    };
-    Some((format!("{completed}/{total}"), priority))
-}
-
-/// Formats the compact descendant count badge displayed on parent nodes (`WO-004`).
-///
-/// - Collapsed parents surface total descendant scale plus live pending/running descendant counts.
-/// - Expanded parents show a restrained descendant count indicator so delegation groups stand out
-///   clearly from plain leaf threads.
-pub fn format_tree_parent_badge(node: &SidebarTreeNode<'_>) -> Option<(String, Option<SignalPriority>)> {
-    if node.child_count == 0 {
-        return None;
-    }
-    let total = node.descendant_count.max(node.child_count);
-    if node.collapsed {
-        if node.pending_descendant_count > 0 {
-            Some((
-                format!("+{total} · {}待", node.pending_descendant_count),
-                Some(SignalPriority::Pending),
-            ))
-        } else if node.running_descendant_count > 0 {
-            Some((
-                format!("+{total} · {}运行", node.running_descendant_count),
-                Some(SignalPriority::Running),
-            ))
-        } else {
-            Some((format!("+{total}"), None))
-        }
-    } else if node.pending_descendant_count > 0 {
-        Some((
-            format!("{total} · {}待", node.pending_descendant_count),
-            Some(SignalPriority::Pending),
-        ))
-    } else if node.running_descendant_count > 0 {
-        Some((
-            format!("{total} · {}运行", node.running_descendant_count),
-            Some(SignalPriority::Running),
-        ))
-    } else {
-        Some((format!("{total}子"), None))
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TreeStatus {
     Pending,
@@ -6874,6 +7184,7 @@ fn render_local_thread_family(
     theme: &GpuiTheme,
     store: &WorkbenchStore,
     entry: SidebarLocalFamilyEntry<'_>,
+    sidebar_width: f32,
     pinned_threads: &BTreeSet<String>,
     detached_threads: &BTreeSet<String>,
     unread_threads: &BTreeMap<String, TurnOutcome>,
@@ -6893,6 +7204,7 @@ fn render_local_thread_family(
             &entry.family.root,
             entry.workspace_name,
             entry.activity,
+            sidebar_width,
             pinned_threads,
             detached_threads,
             unread_threads,
@@ -6927,6 +7239,7 @@ fn render_local_root_row(
     node: &SidebarTreeNode<'_>,
     workspace_name: &str,
     activity: Option<ActiveSessionBadge>,
+    sidebar_width: f32,
     pinned_threads: &BTreeSet<String>,
     detached_threads: &BTreeSet<String>,
     unread_threads: &BTreeMap<String, TurnOutcome>,
@@ -6966,13 +7279,25 @@ fn render_local_root_row(
     let highlights = search_result.map_or(&[][..], |res| res.title_highlights.as_slice());
     let harness_icon =
         SidebarHarnessIcon::from_harness_and_model(thread.harness, thread.model_id.as_deref());
-    let total_pending = thread.pending_interactions.len() + node.pending_descendant_count;
-    let show_progress =
-        activity == Some(ActiveSessionBadge::Running) && node.descendant_count > 0;
-    let progress_ratio = if node.descendant_count > 0 {
-        (node.completed_descendant_count as f32 / node.descendant_count as f32).clamp(0.08, 1.0)
+    let collapsed_with_children = node.collapsed && node.child_count > 0;
+    let collapsed_chip = collapsed_with_children
+        .then(|| ParentChipModel::from_local_node(node, sidebar_width))
+        .flatten();
+    // WO-026 §4.2: when collapsed with children, the Scheme A pill owns descendant signals and
+    // row trailing shows ONLY this parent's own status.
+    let (trailing_pending, trailing_pending_count, trailing_running) = if collapsed_with_children {
+        let own_act = classify_local_thread_activity(thread, store, unread_threads);
+        (
+            own_act == Some(ActiveSessionBadge::PendingApproval),
+            thread.pending_interactions.len().max(1),
+            own_act == Some(ActiveSessionBadge::Running),
+        )
     } else {
-        0.0
+        (
+            activity == Some(ActiveSessionBadge::PendingApproval),
+            thread.pending_interactions.len() + node.pending_descendant_count,
+            activity == Some(ActiveSessionBadge::Running),
+        )
     };
     let status_line =
         format_local_sidebar_status_tooltip(thread, store, own_last_outcome, own_unread);
@@ -6986,8 +7311,12 @@ fn render_local_root_row(
     }
     if node.descendant_count > 0 {
         tooltip.push_str(&format!(
-            "\n子会话：{}/{} 已完成",
-            node.completed_descendant_count, node.descendant_count
+            "\n子会话：共 {} 个 · 运行中 {} · 待审批 {} · 失败 {} · 已完成 {}",
+            node.descendant_count,
+            node.running_descendant_count,
+            node.pending_descendant_count,
+            node.failed_descendant_count,
+            node.completed_descendant_count
         ));
         if node.unread_descendant_count > 0 {
             if node.failed_unread_descendant_count > 0 {
@@ -7011,9 +7340,9 @@ fn render_local_root_row(
     }
 
     let row_status = resolve_row_status(
-        activity == Some(ActiveSessionBadge::PendingApproval),
-        total_pending,
-        activity == Some(ActiveSessionBadge::Running),
+        trailing_pending,
+        trailing_pending_count,
+        trailing_running,
         own_unread,
         own_last_outcome == Some(TurnOutcome::Failed)
             || thread.delegation_phase == Some(DelegationPhase::Failed),
@@ -7031,29 +7360,33 @@ fn render_local_root_row(
     let id_suffix = format!("loc-{row_scope}-{}", thread.id);
     let row_group = SharedString::from(format!("thr-grp-{id_suffix}"));
     let show_workspace_subline = in_pinned_section && store.workspaces.len() > 1;
+    let badge_ring = if is_selected {
+        theme.raised
+    } else {
+        theme.panel
+    };
+    let chip_tip = format_parent_chip_tooltip(
+        if node.collapsed {
+            "展开子会话"
+        } else {
+            "折叠子会话"
+        },
+        node.descendant_count.max(node.child_count),
+        node.running_descendant_count,
+        node.pending_descendant_count,
+        node.failed_descendant_count,
+        node.completed_descendant_count,
+        node.unread_descendant_count,
+        node.failed_unread_descendant_count,
+    );
 
     let lead_icon: AnyElement = if node.child_count > 0 {
         let id = thread.id.clone();
-        let action = if node.collapsed { "展开" } else { "折叠" };
-        let tip = format!(
-            "{action}子会话 · {}/{} 已完成",
-            node.completed_descendant_count, node.descendant_count
-        );
+        let tip = chip_tip.clone();
         let chevron = if node.collapsed {
             IconName::ChevronRight
         } else {
             IconName::ChevronDown
-        };
-        let show_collapsed_unread_badge = node.collapsed && node.unread_descendant_count > 0;
-        let badge_color = if node.failed_unread_descendant_count > 0 {
-            theme.bad
-        } else {
-            v7_blue_tint(theme.mode)
-        };
-        let badge_ring = if is_selected {
-            theme.raised
-        } else {
-            theme.panel
         };
         div()
             .flex()
@@ -7066,7 +7399,6 @@ fn render_local_root_row(
                     .id(SharedString::from(format!(
                         "btn-toggle-children-{row_scope}-{id}"
                     )))
-                    .relative()
                     .size(px(16.))
                     .rounded(px(4.))
                     .cursor_pointer()
@@ -7085,20 +7417,7 @@ fn render_local_root_row(
                             .path(chevron.path())
                             .size(px(12.))
                             .text_color(theme.text_faint),
-                    )
-                    .when(show_collapsed_unread_badge, |btn| {
-                        btn.child(
-                            div()
-                                .absolute()
-                                .top(px(-1.))
-                                .right(px(-1.))
-                                .size(px(7.))
-                                .rounded_full()
-                                .bg(badge_color)
-                                .border(px(1.5))
-                                .border_color(badge_ring),
-                        )
-                    }),
+                    ),
             )
             .child(render_harness_icon(theme, harness_icon, 15.0))
             .into_any_element()
@@ -7214,6 +7533,32 @@ fn render_local_root_row(
                         .line_clamp(1)
                         .child(render_highlighted_text(theme, &thread.title, highlights)),
                 )
+                .when_some(collapsed_chip, |row, chip_model| {
+                    let id = thread.id.clone();
+                    let tip = chip_tip.clone();
+                    row.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "chip-local-children-{row_scope}-{id}"
+                            )))
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_parent_thread_collapsed(id.clone(), cx);
+                                cx.stop_propagation();
+                            }))
+                            .child(render_parent_child_chip(
+                                theme,
+                                &chip_model,
+                                false,
+                                false,
+                                badge_ring,
+                                false,
+                            )),
+                    )
+                })
                 .when(is_pinned && in_pinned_section, |row| {
                     row.child(
                         svg()
@@ -7249,25 +7594,6 @@ fn render_local_root_row(
                             .text_color(theme.text_faint)
                             .truncate()
                             .child(workspace_name.to_string()),
-                    ),
-            )
-        })
-        .when(show_progress, |row| {
-            row.child(
-                div()
-                    .absolute()
-                    .left(px(28.))
-                    .right(px(8.))
-                    .bottom(px(1.))
-                    .h(px(2.))
-                    .rounded_full()
-                    .bg(theme.line)
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .h_full()
-                            .w(gpui::relative(progress_ratio))
-                            .bg(theme.good),
                     ),
             )
         })
@@ -8797,7 +9123,7 @@ pub fn render_archive_thread_confirm_modal(
                     div()
                         .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_muted)
-                        .child("归档后该会话将从主侧栏活跃列表中隐藏，历史记录仍完整保留，可随时在「设置 → 已归档」中查看或恢复。"),
+                        .child("归档后该会话将从主侧栏活跃列表和顶部标签中隐藏，历史记录仍完整保留，可随时在「设置 → 已归档」中查看或恢复。"),
                 )
                 .child(
                     div()
@@ -9660,8 +9986,16 @@ mod tests {
             ]
         );
         assert_eq!(
-            format_tree_parent_badge(&mid_nodes[2]),
-            Some(("+2 · 1运行".to_string(), Some(SignalPriority::Running)))
+            ParentChipModel::from_local_node(&mid_nodes[2], 256.0),
+            Some(ParentChipModel {
+                pending: 0,
+                running: 1,
+                failed: 0,
+                total: 2,
+                unread: 0,
+                failed_unread: 0,
+                tier: ChipTier::Single,
+            })
         );
 
         // Collapse root-a: hides entire 5-level subtree while keeping descendant & running counts.
@@ -9795,7 +10129,13 @@ mod tests {
         assert!(child_branch_rail_x(2) > g2.indent_px);
         assert!(child_branch_rail_x(3) > g3.indent_px);
 
-        // Badge formatting prioritizes pending > running > neutral count.
+        // Scheme A ParentChipModel prioritizes Pending > Running > Failed > Idle across width tiers.
+        assert_eq!(parent_chip_tier(220.0), ChipTier::Minimal);
+        assert_eq!(parent_chip_tier(239.0), ChipTier::Minimal);
+        assert_eq!(parent_chip_tier(240.0), ChipTier::Single);
+        assert_eq!(parent_chip_tier(299.0), ChipTier::Single);
+        assert_eq!(parent_chip_tier(300.0), ChipTier::Full);
+
         let root = make_thread("r", None, None);
         let pending_collapsed = SidebarTreeNode {
             thread: &root,
@@ -9805,37 +10145,56 @@ mod tests {
             completed_descendant_count: 2,
             running_descendant_count: 2,
             pending_descendant_count: 1,
-            unread_descendant_count: 0,
+            failed_descendant_count: 1,
+            unread_descendant_count: 1,
             failed_unread_descendant_count: 0,
             collapsed: true,
             is_last_sibling: true,
             ancestor_continuations: vec![],
         };
-        assert_eq!(
-            format_tree_parent_badge(&pending_collapsed),
-            Some(("+5 · 1待".to_string(), Some(SignalPriority::Pending)))
-        );
-        let idle_collapsed = SidebarTreeNode {
-            running_descendant_count: 0,
+        let chip_pending = ParentChipModel::from_local_node(&pending_collapsed, 320.0).unwrap();
+        assert_eq!(chip_pending.primary(), ParentChipPrimary::Pending);
+        assert_eq!(chip_pending.tier, ChipTier::Full);
+
+        let running_only = SidebarTreeNode {
             pending_descendant_count: 0,
             ..pending_collapsed.clone()
         };
         assert_eq!(
-            format_tree_parent_badge(&idle_collapsed),
-            Some(("+5".to_string(), None))
+            ParentChipModel::from_local_node(&running_only, 256.0)
+                .unwrap()
+                .primary(),
+            ParentChipPrimary::Running
         );
-        let idle_expanded = SidebarTreeNode {
-            collapsed: false,
-            ..idle_collapsed
+
+        let failed_only = SidebarTreeNode {
+            pending_descendant_count: 0,
+            running_descendant_count: 0,
+            ..pending_collapsed.clone()
         };
         assert_eq!(
-            format_tree_parent_badge(&idle_expanded),
-            Some(("5子".to_string(), None))
+            ParentChipModel::from_local_node(&failed_only, 230.0)
+                .unwrap()
+                .primary(),
+            ParentChipPrimary::Failed
+        );
+
+        let idle_collapsed = SidebarTreeNode {
+            running_descendant_count: 0,
+            pending_descendant_count: 0,
+            failed_descendant_count: 0,
+            ..pending_collapsed
+        };
+        assert_eq!(
+            ParentChipModel::from_local_node(&idle_collapsed, 256.0)
+                .unwrap()
+                .primary(),
+            ParentChipPrimary::Idle
         );
     }
 
     #[test]
-    fn sidebar_tree_aggregates_four_state_descendant_counts_and_fold_pill() {
+    fn sidebar_tree_aggregates_five_state_descendant_counts_and_scheme_a_chip() {
         let root = make_thread("root-ac1", None, None);
 
         // 1. Running child (L1)
@@ -9844,7 +10203,7 @@ mod tests {
             action_summary: "实现嵌套容器".into(),
         };
 
-        // 2. Pending grandchild (L2): even while state is Running, pending interaction wins (mutually exclusive)
+        // 2. Pending grandchild (L2): pending wins over running
         let mut g1 = make_thread("g1-pend", Some("c1-run"), Some(DelegationPhase::Accepted));
         g1.state = ThreadRunState::Running {
             action_summary: "等待审批".into(),
@@ -9868,18 +10227,18 @@ mod tests {
         // 5. Completed child (L1) via DelegationPhase::Succeeded
         let c2 = make_thread("c2-succeeded", Some("root-ac1"), Some(DelegationPhase::Succeeded));
 
-        // 6. Cancelled / Idle child (L1) -> must land in idle track, never completed
+        // 6. Cancelled child (L1) -> Idle
         let c3 = make_thread("c3-cancelled", Some("root-ac1"), Some(DelegationPhase::Cancelled));
 
-        // 7. Failed child (L1) -> must also land in idle/remaining track, never completed
+        // 7. Failed child (L1) -> Failed bucket (`WO-026` §4.6)
         let c4 = make_thread("c4-failed", Some("root-ac1"), Some(DelegationPhase::Failed));
 
         assert_eq!(classify_descendant_progress(&g1), DescendantProgressBucket::Pending);
         assert_eq!(classify_descendant_progress(&c1), DescendantProgressBucket::Running);
+        assert_eq!(classify_descendant_progress(&c4), DescendantProgressBucket::Failed);
         assert_eq!(classify_descendant_progress(&g2), DescendantProgressBucket::Completed);
         assert_eq!(classify_descendant_progress(&c2), DescendantProgressBucket::Completed);
         assert_eq!(classify_descendant_progress(&c3), DescendantProgressBucket::Idle);
-        assert_eq!(classify_descendant_progress(&c4), DescendantProgressBucket::Idle);
 
         let refs = vec![&root, &c1, &g1, &gg1, &g2, &c2, &c3, &c4];
         let expanded = build_sidebar_thread_tree(&refs, &BTreeSet::new());
@@ -9888,78 +10247,35 @@ mod tests {
         assert_eq!(r.completed_descendant_count, 2);
         assert_eq!(r.running_descendant_count, 2);
         assert_eq!(r.pending_descendant_count, 1);
+        assert_eq!(r.failed_descendant_count, 1);
         assert!(
-            r.completed_descendant_count + r.running_descendant_count + r.pending_descendant_count
+            r.completed_descendant_count
+                + r.running_descendant_count
+                + r.pending_descendant_count
+                + r.failed_descendant_count
                 <= r.descendant_count
         );
-        assert_eq!(
-            format_ac1_fold_pill(r),
-            Some(("2/7".to_string(), Some(SignalPriority::Pending)))
-        );
 
-        // Collapsing root preserves identical 4-state descendant counts and fold pill.
         let mut collapsed_set = BTreeSet::new();
         collapsed_set.insert("root-ac1".to_string());
         let collapsed = build_sidebar_thread_tree(&refs, &collapsed_set);
         assert_eq!(collapsed.len(), 1);
-        assert_eq!(collapsed[0].descendant_count, 7);
-        assert_eq!(collapsed[0].completed_descendant_count, 2);
-        assert_eq!(collapsed[0].running_descendant_count, 2);
-        assert_eq!(collapsed[0].pending_descendant_count, 1);
+        assert_eq!(collapsed[0].failed_descendant_count, 1);
         assert_eq!(
-            format_ac1_fold_pill(&collapsed[0]),
-            Some(("2/7".to_string(), Some(SignalPriority::Pending)))
+            ParentChipModel::from_local_node(&collapsed[0], 256.0)
+                .unwrap()
+                .primary(),
+            ParentChipPrimary::Pending
         );
 
-        // Running-only parent highlights Running; all-completed parent stays calm neutral.
-        let running_only = SidebarTreeNode {
-            pending_descendant_count: 0,
-            ..collapsed[0].clone()
-        };
-        assert_eq!(
-            format_ac1_fold_pill(&running_only),
-            Some(("2/7".to_string(), Some(SignalPriority::Running)))
-        );
-        let all_done = SidebarTreeNode {
-            completed_descendant_count: 7,
-            running_descendant_count: 0,
-            pending_descendant_count: 0,
-            ..collapsed[0].clone()
-        };
-        assert_eq!(format_ac1_fold_pill(&all_done), Some(("7/7".to_string(), None)));
-    }
-
-    #[test]
-    fn sidebar_progress_segments_handles_ratios_zero_division_and_clamping() {
-        // Zero-division safe when total == 0.
-        let zero = compute_progress_segments(0, 0, 0, 0);
-        assert_eq!(zero.completed_ratio, 0.0);
-        assert_eq!(zero.running_ratio, 0.0);
-        assert_eq!(zero.pending_ratio, 0.0);
-        assert_eq!(zero.idle_ratio, 0.0);
-
-        // AC-1 canonical 6-descendant mix: 2 done, 2 running, 1 pending, 1 idle.
-        let mix = compute_progress_segments(2, 2, 1, 6);
-        assert!((mix.completed_ratio - (2.0 / 6.0)).abs() < 1e-6);
-        assert!((mix.running_ratio - (2.0 / 6.0)).abs() < 1e-6);
-        assert!((mix.pending_ratio - (1.0 / 6.0)).abs() < 1e-6);
-        assert!((mix.idle_ratio - (1.0 / 6.0)).abs() < 1e-6);
-        let sum = mix.completed_ratio + mix.running_ratio + mix.pending_ratio + mix.idle_ratio;
-        assert!((sum - 1.0).abs() < 1e-6);
-
-        // All completed: 100% green bar, zero remaining track.
-        let full = compute_progress_segments(4, 0, 0, 4);
-        assert_eq!(full.completed_ratio, 1.0);
-        assert_eq!(full.running_ratio, 0.0);
-        assert_eq!(full.pending_ratio, 0.0);
-        assert_eq!(full.idle_ratio, 0.0);
-
-        // Defensive clamping if caller passes inconsistent totals (> total).
-        let clamped = compute_progress_segments(3, 5, 4, 4);
-        assert!((clamped.completed_ratio - 0.75).abs() < 1e-6);
-        assert!((clamped.running_ratio - 0.25).abs() < 1e-6);
-        assert_eq!(clamped.pending_ratio, 0.0);
-        assert_eq!(clamped.idle_ratio, 0.0);
+        // Source guard: green progress bar and dead helpers are removed (`WO-026` §3).
+        let src = include_str!("mod.rs");
+        let (prod_src, _) = src
+            .split_once("\nmod tests {")
+            .expect("sidebar/mod.rs must contain top-level `mod tests {`");
+        assert!(!prod_src.contains("show_progress"));
+        assert!(!prod_src.contains("compute_progress_segments"));
+        assert!(!prod_src.contains("format_ac1_fold_pill"));
     }
 
     #[test]

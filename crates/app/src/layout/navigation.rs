@@ -1259,7 +1259,16 @@ impl WorkbenchShell {
     /// Never mutates underlying `delegation_requests` or `parent_thread_id` audit records.
     pub fn toggle_thread_detached(&mut self, pref_key: String, cx: &mut Context<Self>) {
         self.thread_context_menu = None;
-        let now_detached = crate::theme::toggle_detached_thread_preference(pref_key, cx);
+        let now_detached = crate::theme::toggle_detached_thread_preference(pref_key.clone(), cx);
+        if !now_detached {
+            // WO-026 §5.6: reattaching a detached child merges its tab into its top-level ancestor.
+            let detached = crate::theme::current_ui_preferences(cx).detached_threads;
+            let ancestor_key =
+                super::session_tabs::resolve_tab_root_key(&self.store, &pref_key, &detached);
+            if ancestor_key != pref_key {
+                crate::theme::replace_session_tab_preference(&pref_key, ancestor_key, cx);
+            }
+        }
         self.show_toast(
             crate::theme::ToastTone::Success,
             if now_detached {
@@ -1269,6 +1278,492 @@ impl WorkbenchShell {
             },
             cx,
         );
+    }
+
+    // ── WO-026 Top Session Tabs Controller ──────────────────────────────────
+
+    /// Switches between `Sidebar` and `Tabs` navigation mode (`WO-026`).
+    ///
+    /// Entering `Tabs` automatically collapses the left sidebar to the 56 DIP Rail and seeds
+    /// initial tabs if empty; returning to `Sidebar` restores the sidebar open.
+    pub fn apply_session_nav_mode(
+        &mut self,
+        mode: crate::theme::SessionNavMode,
+        cx: &mut Context<Self>,
+    ) {
+        crate::theme::set_session_nav_mode_preference(mode, cx);
+        self.session_tab_menu = None;
+        match mode {
+            crate::theme::SessionNavMode::Tabs => {
+                self.layout.sidebar_user_open = false;
+                self.tree_overlay = false;
+                let prefs = crate::theme::current_ui_preferences(cx);
+                if prefs.session_tabs.is_empty() {
+                    let seeded = super::session_tabs::seed_initial_session_tabs(&self.store, &prefs);
+                    let active = self.active_displayed_thread_pref_key().map(|k| {
+                        super::session_tabs::resolve_tab_root_key(
+                            &self.store,
+                            &k,
+                            &prefs.detached_threads,
+                        )
+                    });
+                    crate::theme::seed_session_tabs_preference(seeded, active, cx);
+                } else if let Some(active_key) = self.active_displayed_thread_pref_key() {
+                    let root_key = super::session_tabs::resolve_tab_root_key(
+                        &self.store,
+                        &active_key,
+                        &prefs.detached_threads,
+                    );
+                    self.closed_this_run.remove(&root_key);
+                    crate::theme::open_session_tab_preference(root_key.clone(), None, cx);
+                    crate::theme::set_session_tab_active_preference(Some(root_key), cx);
+                }
+            }
+            crate::theme::SessionNavMode::Sidebar => {
+                self.layout.sidebar_user_open = true;
+                self.draft_tab_open = false;
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_session_nav_mode(&mut self, cx: &mut Context<Self>) {
+        let cur = crate::theme::current_ui_preferences(cx).session_nav_mode;
+        let next = match cur {
+            crate::theme::SessionNavMode::Sidebar => crate::theme::SessionNavMode::Tabs,
+            crate::theme::SessionNavMode::Tabs => crate::theme::SessionNavMode::Sidebar,
+        };
+        self.apply_session_nav_mode(next, cx);
+        self.show_toast(
+            crate::theme::ToastTone::Info,
+            format!("活跃会话导航已切换为「{}」", next.label()),
+            cx,
+        );
+    }
+
+    /// Ensures the top-level ancestor of `raw_key` is open and active in `session_tabs`
+    /// whenever the user opens a session in `Tabs` mode (`WO-026` §5.6).
+    pub(super) fn on_session_tab_opened_key(&mut self, raw_key: &str, cx: &mut Context<Self>) {
+        let prefs = crate::theme::current_ui_preferences(cx);
+        if prefs.session_nav_mode != crate::theme::SessionNavMode::Tabs {
+            return;
+        }
+        let root_key = super::session_tabs::resolve_tab_root_key(
+            &self.store,
+            raw_key,
+            &prefs.detached_threads,
+        );
+        self.closed_this_run.remove(&root_key);
+        self.draft_tab_open = false;
+        crate::theme::open_session_tab_preference(root_key.clone(), None, cx);
+        crate::theme::set_session_tab_active_preference(Some(root_key), cx);
+    }
+
+    /// Background event auto-add (idle->running / new pending): adds top-level ancestor in `Tabs`
+    /// mode without stealing focus, strictly honoring `closed_this_run` (`WO-026` §5.6).
+    pub(super) fn on_session_tab_background_activated(
+        &mut self,
+        raw_key: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let prefs = crate::theme::current_ui_preferences(cx);
+        if prefs.session_nav_mode != crate::theme::SessionNavMode::Tabs {
+            return;
+        }
+        let root_key = super::session_tabs::resolve_tab_root_key(
+            &self.store,
+            raw_key,
+            &prefs.detached_threads,
+        );
+        if self.closed_this_run.contains(&root_key) {
+            return;
+        }
+        crate::theme::open_session_tab_preference(root_key, None, cx);
+    }
+
+    /// Reconciles persisted tabs after initial store hydration completes (`WO-026` §5.6).
+    pub(super) fn reconcile_session_tabs_after_initial_load(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Prune deleted/missing local threads only after initial state is fully loaded.
+        let local_ids: BTreeSet<String> =
+            self.store.threads.iter().map(|t| t.id.clone()).collect();
+        let revoked_hosts: BTreeSet<String> = self
+            .store
+            .paired_peers
+            .iter()
+            .filter(|p| p.revoked)
+            .map(|p| p.host_id.clone())
+            .collect();
+        crate::theme::retain_session_tabs_preference(
+            |key| {
+                if let Some(lid) = key.strip_prefix("local:") {
+                    local_ids.contains(lid)
+                } else if let Some(rest) = key.strip_prefix("remote:")
+                    && let Some((hid, _)) = rest.split_once(':')
+                {
+                    !revoked_hosts.contains(hid)
+                } else {
+                    false
+                }
+            },
+            cx,
+        );
+        // Normalize any persisted key that became a non-detached child back to its root.
+        let updated_prefs = crate::theme::current_ui_preferences(cx);
+        for key in updated_prefs.session_tabs.clone() {
+            let root = super::session_tabs::resolve_tab_root_key(
+                &self.store,
+                &key,
+                &updated_prefs.detached_threads,
+            );
+            if root != key {
+                crate::theme::replace_session_tab_preference(&key, root, cx);
+            }
+        }
+        // Restore active tab on startup when in Tabs mode and no thread is selected yet.
+        let final_prefs = crate::theme::current_ui_preferences(cx);
+        if final_prefs.session_nav_mode == crate::theme::SessionNavMode::Tabs
+            && self.store.active_thread_id.is_none()
+            && self.store.active_remote_thread.is_none()
+            && let Some(active_tab) = final_prefs.session_tab_active.clone()
+        {
+            self.activate_session_tab_by_key(&active_tab, window, cx);
+        }
+    }
+
+    pub fn displayed_session_tab_models(
+        &self,
+        cx: &gpui::App,
+    ) -> Vec<super::session_tabs::SessionTabModel> {
+        let prefs = crate::theme::current_ui_preferences(cx);
+        super::session_tabs::build_session_tab_models(
+            &self.store,
+            &prefs,
+            &self.last_turn_outcomes,
+            self.draft_tab_open,
+        )
+    }
+
+    pub fn activate_session_tab_by_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_tab_menu = None;
+        if key == super::session_tabs::DRAFT_TAB_KEY {
+            return;
+        }
+        if let Some(local_id) = key.strip_prefix("local:") {
+            self.select_thread(local_id.to_string(), None, window, cx);
+        } else if let Some(rest) = key.strip_prefix("remote:")
+            && let Some((host_id, thread_id)) = rest.split_once(':')
+        {
+            let sw_id = self
+                .store
+                .remote_host_states
+                .get(host_id)
+                .and_then(|hs| hs.threads.iter().find(|t| t.thread_id == thread_id))
+                .map(|t| t.shared_workspace_id.clone());
+            self.open_remote_thread(host_id.to_string(), thread_id.to_string(), sw_id, window, cx);
+        }
+    }
+
+    pub fn close_session_tab_by_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_tab_menu = None;
+        let models = self.displayed_session_tab_models(cx);
+        let displayed_keys: Vec<String> = models.iter().map(|m| m.key.clone()).collect();
+        let was_active = models.iter().any(|m| m.key == key && m.is_active);
+        let next_key =
+            super::session_tabs::choose_next_active_tab_after_close(&displayed_keys, key);
+
+        if key == super::session_tabs::DRAFT_TAB_KEY {
+            self.draft_tab_open = false;
+            if let Some(next) = next_key {
+                self.activate_session_tab_by_key(&next, window, cx);
+            } else {
+                cx.notify();
+            }
+            return;
+        }
+
+        if let Some(prior_idx) = crate::theme::close_session_tab_preference(key, cx) {
+            self.closed_this_run.insert(key.to_string());
+            self.closed_tabs_stack.push((key.to_string(), prior_idx));
+            if self.closed_tabs_stack.len() > super::session_tabs::CLOSED_TABS_UNDO_CAP {
+                self.closed_tabs_stack.remove(0);
+            }
+            if was_active {
+                if let Some(next) = next_key {
+                    self.activate_session_tab_by_key(&next, window, cx);
+                } else {
+                    self.enter_empty_tabs_state(window, cx);
+                }
+            }
+            self.show_toast_with_undo_tab("已关闭标签 · 会话仍在后台运行", cx);
+        }
+    }
+
+    pub fn close_session_tabs_batch(
+        &mut self,
+        keys: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_tab_menu = None;
+        if keys.is_empty() {
+            return;
+        }
+        let models = self.displayed_session_tab_models(cx);
+        let active_key = models
+            .iter()
+            .find(|m| m.is_active)
+            .map(|m| m.key.clone());
+        let active_being_closed = active_key
+            .as_deref()
+            .is_some_and(|ak| keys.iter().any(|k| k == ak));
+        let remaining_first = models
+            .iter()
+            .find(|m| m.key != super::session_tabs::DRAFT_TAB_KEY && !keys.iter().any(|k| k == &m.key))
+            .map(|m| m.key.clone());
+
+        let removed = crate::theme::close_session_tabs_preference(&keys, cx);
+        if removed.is_empty() {
+            return;
+        }
+        let count = removed.len();
+        for (k, pos) in removed {
+            self.closed_this_run.insert(k.clone());
+            self.closed_tabs_stack.push((k, pos));
+            if self.closed_tabs_stack.len() > super::session_tabs::CLOSED_TABS_UNDO_CAP {
+                self.closed_tabs_stack.remove(0);
+            }
+        }
+        if active_being_closed {
+            if let Some(next) = remaining_first {
+                self.activate_session_tab_by_key(&next, window, cx);
+            } else {
+                self.enter_empty_tabs_state(window, cx);
+            }
+        }
+        self.show_toast_with_undo_tab(
+            format!("已关闭 {count} 个标签 · 会话仍在后台运行"),
+            cx,
+        );
+    }
+
+    fn enter_empty_tabs_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.active_remote_thread.is_some() && self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::CloseRemoteThread);
+        }
+        let ws = self.store.active_workspace_id.clone();
+        let harness = self.resolved_default_harness_for(&ws, cx);
+        self.store
+            .start_new_thread_with_harness((!ws.is_empty()).then_some(ws.as_str()), harness);
+        self.draft_tab_open = false;
+        self.enter_new_session_harness(harness, true, cx);
+        crate::remember_active_thread_id(cx, None);
+        self.question_inputs.clear();
+        self.question_textareas.clear();
+        self.reset_transcript_for_thread_switch(None, window, cx);
+        self.sync_composer_from_store_draft(window, cx);
+        cx.notify();
+    }
+
+    pub fn undo_last_closed_session_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_toast(cx);
+        let Some((key, _prior_idx)) = self.closed_tabs_stack.pop() else {
+            return;
+        };
+        self.closed_this_run.remove(&key);
+        crate::theme::open_session_tab_preference(key.clone(), None, cx);
+        self.activate_session_tab_by_key(&key, window, cx);
+    }
+
+    pub fn toggle_session_tab_child_dropdown(
+        &mut self,
+        tab_key: String,
+        anchor_x: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.thread_context_menu = None;
+        self.workspace_context_menu = None;
+        self.composer_menu = None;
+        if matches!(
+            &self.session_tab_menu,
+            Some(super::session_tabs::SessionTabMenuState::ChildDropdown { tab_key: k, .. }) if k == &tab_key
+        ) {
+            self.session_tab_menu = None;
+        } else {
+            let models = self.displayed_session_tab_models(cx);
+            let selected_idx = models
+                .iter()
+                .find(|m| m.key == tab_key)
+                .and_then(|m| m.children.iter().position(|c| c.is_active))
+                .unwrap_or(0);
+            self.session_tab_menu = Some(super::session_tabs::SessionTabMenuState::ChildDropdown {
+                tab_key,
+                anchor_x,
+                selected_idx,
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_all_session_tabs_popover(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.thread_context_menu = None;
+        self.workspace_context_menu = None;
+        self.composer_menu = None;
+        if matches!(
+            self.session_tab_menu,
+            Some(super::session_tabs::SessionTabMenuState::AllTabsPopover)
+        ) {
+            self.session_tab_menu = None;
+        } else {
+            self.all_tabs_search_input.update(cx, |inp, cx| {
+                inp.set_value("", window, cx);
+                inp.focus(window, cx);
+            });
+            self.session_tab_menu =
+                Some(super::session_tabs::SessionTabMenuState::AllTabsPopover);
+        }
+        cx.notify();
+    }
+
+    pub fn open_session_tab_context_menu(
+        &mut self,
+        tab_key: String,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.thread_context_menu = None;
+        self.workspace_context_menu = None;
+        self.composer_menu = None;
+        self.session_tab_menu = Some(super::session_tabs::SessionTabMenuState::TabContextMenu {
+            tab_key,
+            x: f32::from(position.x),
+            y: f32::from(position.y),
+        });
+        cx.notify();
+    }
+
+    pub fn dismiss_session_tab_menu(&mut self, cx: &mut Context<Self>) {
+        if self.session_tab_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn cycle_session_tab(&mut self, backward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let models = self.displayed_session_tab_models(cx);
+        if models.len() < 2 {
+            return;
+        }
+        let cur_idx = models.iter().position(|m| m.is_active).unwrap_or(0);
+        let next_idx = if backward {
+            (cur_idx + models.len() - 1) % models.len()
+        } else {
+            (cur_idx + 1) % models.len()
+        };
+        let target_key = models[next_idx].key.clone();
+        self.activate_session_tab_by_key(&target_key, window, cx);
+    }
+
+    pub fn jump_to_session_tab_shortcut(
+        &mut self,
+        digit_1_to_9: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let models = self.displayed_session_tab_models(cx);
+        if models.is_empty() {
+            return;
+        }
+        let target_idx = if digit_1_to_9 == 9 {
+            models.len() - 1
+        } else {
+            let idx = digit_1_to_9.saturating_sub(1);
+            if idx >= models.len() {
+                return;
+            }
+            idx
+        };
+        let target_key = models[target_idx].key.clone();
+        self.activate_session_tab_by_key(&target_key, window, cx);
+    }
+
+    pub fn step_session_tab_child_dropdown(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(super::session_tabs::SessionTabMenuState::ChildDropdown {
+            tab_key,
+            selected_idx,
+            ..
+        }) = self.session_tab_menu.clone()
+        else {
+            return;
+        };
+        let models = self.displayed_session_tab_models(cx);
+        let count = models
+            .iter()
+            .find(|m| m.key == tab_key)
+            .map_or(0, |m| m.children.len());
+        if count == 0 {
+            return;
+        }
+        let next = ((selected_idx as isize + delta).rem_euclid(count as isize)) as usize;
+        if let Some(super::session_tabs::SessionTabMenuState::ChildDropdown {
+            selected_idx: idx_mut,
+            ..
+        }) = self.session_tab_menu.as_mut()
+        {
+            *idx_mut = next;
+            cx.notify();
+        }
+    }
+
+    pub fn accept_session_tab_child_dropdown(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(super::session_tabs::SessionTabMenuState::ChildDropdown {
+            tab_key,
+            selected_idx,
+            ..
+        }) = self.session_tab_menu.clone()
+        else {
+            return;
+        };
+        let models = self.displayed_session_tab_models(cx);
+        let target = models
+            .iter()
+            .find(|m| m.key == tab_key)
+            .and_then(|m| m.children.get(selected_idx))
+            .cloned();
+        self.session_tab_menu = None;
+        if let Some(child) = target {
+            if let Some(hid) = child.host_id {
+                self.open_remote_thread(hid, child.thread_id, child.shared_workspace_id, window, cx);
+            } else {
+                self.select_thread(child.thread_id, None, window, cx);
+            }
+        } else {
+            cx.notify();
+        }
     }
 
     /// Removes (hides) a local workspace from the sidebar workspace list without deleting SQLite history (`WO-018`).
@@ -1457,6 +1952,10 @@ impl WorkbenchShell {
             self.last_turn_outcomes.remove(key);
         }
         crate::theme::clear_threads_unread_preference(&archived_keys, cx);
+        crate::theme::retain_session_tabs_preference(
+            |k| !archived_keys.iter().any(|ak| ak == k),
+            cx,
+        );
         if switched {
             self.pending_history_anchor = None;
             self.question_inputs.clear();
@@ -1983,6 +2482,7 @@ impl WorkbenchShell {
         let harness = self.resolved_default_harness_for(&target_ws_id, cx);
         self.store
             .start_new_thread_with_harness(workspace_id.as_deref(), harness);
+        self.draft_tab_open = true;
         self.enter_new_session_harness(harness, true, cx);
         crate::remember_active_thread_id(cx, None);
         self.question_inputs.clear();
@@ -2039,6 +2539,7 @@ impl WorkbenchShell {
         }
         self.store
             .start_new_thread_with_harness(workspace_id.as_deref(), harness);
+        self.draft_tab_open = true;
         self.enter_new_session_harness(harness, true, cx);
         crate::remember_active_thread_id(cx, None);
         self.question_inputs.clear();
@@ -2115,7 +2616,9 @@ impl WorkbenchShell {
             self.layout
                 .close_drawer_if_narrow(f32::from(window.viewport_size().width));
             crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
-            self.mark_thread_viewed_on_switch(&crate::theme::local_thread_pref_key(&thread_id), cx);
+            let local_key = crate::theme::local_thread_pref_key(&thread_id);
+            self.mark_thread_viewed_on_switch(&local_key, cx);
+            self.on_session_tab_opened_key(&local_key, cx);
             cx.notify();
         }
     }
@@ -2160,10 +2663,9 @@ impl WorkbenchShell {
             if same_thread && self.reveal_active_search_jump_target(cx) {
                 self.sync_composer_from_store_draft(window, cx);
                 crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
-                self.mark_thread_viewed_on_switch(
-                    &crate::theme::local_thread_pref_key(&thread_id),
-                    cx,
-                );
+                let local_key = crate::theme::local_thread_pref_key(&thread_id);
+                self.mark_thread_viewed_on_switch(&local_key, cx);
+                self.on_session_tab_opened_key(&local_key, cx);
                 cx.notify();
                 return;
             }
@@ -2191,7 +2693,9 @@ impl WorkbenchShell {
             self.layout
                 .close_drawer_if_narrow(f32::from(window.viewport_size().width));
             crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
-            self.mark_thread_viewed_on_switch(&crate::theme::local_thread_pref_key(&thread_id), cx);
+            let local_key = crate::theme::local_thread_pref_key(&thread_id);
+            self.mark_thread_viewed_on_switch(&local_key, cx);
+            self.on_session_tab_opened_key(&local_key, cx);
             cx.notify();
         }
     }
@@ -2905,6 +3409,7 @@ impl WorkbenchShell {
             PaletteCommandKind::ToggleTheme
                 | PaletteCommandKind::ToggleReduceMotion
                 | PaletteCommandKind::ToggleRightPanel
+                | PaletteCommandKind::ToggleSessionNavMode
         );
         self.close_command_palette(restores_previous_focus, window, cx);
 
@@ -3003,6 +3508,9 @@ impl WorkbenchShell {
             }
             PaletteCommandKind::ToggleRightPanel => {
                 self.toggle_right_panel(window, cx);
+            }
+            PaletteCommandKind::ToggleSessionNavMode => {
+                self.toggle_session_nav_mode(cx);
             }
         }
     }

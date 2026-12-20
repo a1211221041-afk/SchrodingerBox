@@ -7,7 +7,8 @@ use workbench_core::theme::{ColorPalette, ThemeMode};
 
 use crate::settings::SettingsWindow;
 use crate::theme::{
-    CodeFontSize, GpuiTheme, MotionPreference, ProseFontSize, UiDensity, current_ui_preferences,
+    CodeFontSize, GpuiTheme, MotionPreference, ProseFontSize, SessionNavMode, UiDensity,
+    current_ui_preferences,
 };
 
 use super::{render_choice_pill, render_field_label, render_kv_row, render_section_card};
@@ -61,6 +62,98 @@ pub fn render_page(
                             &fh_light,
                             theme,
                             cx,
+                        )),
+                ),
+        )
+        .child(
+            render_section_card(theme, "活跃会话导航位置")
+                .child(
+                    div()
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(theme.text_muted)
+                        .child("选择活跃会话默认展示在左侧栏还是主区域顶部标签页（进入顶部标签页模式时左侧栏将自动收成快捷栏，随时可展开作为目录）。"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .children(SessionNavMode::ALL.into_iter().enumerate().map(
+                            |(idx, nav_mode)| {
+                                let selected = prefs.session_nav_mode == nav_mode;
+                                let icon = match nav_mode {
+                                    SessionNavMode::Sidebar => IconName::PanelLeft,
+                                    SessionNavMode::Tabs => IconName::PanelTop,
+                                };
+                                div()
+                                    .id(("settings-session-nav-mode", idx))
+                                    .flex_1()
+                                    .min_w(px(210.))
+                                    .p(px(10.))
+                                    .rounded(theme.r_control)
+                                    .cursor_pointer()
+                                    .bg(if selected { theme.active } else { theme.inset })
+                                    .border_1()
+                                    .border_color(if selected {
+                                        theme.brand
+                                    } else {
+                                        theme.line
+                                    })
+                                    .hover(|s| s.bg(theme.hover))
+                                    .active(|s| s.bg(theme.active))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.select_session_nav_mode(nav_mode, window, cx);
+                                    }))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .child(
+                                                        svg()
+                                                            .path(icon.path())
+                                                            .size(px(14.))
+                                                            .text_color(if selected {
+                                                                theme.brand
+                                                            } else {
+                                                                theme.text_muted
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(theme.typo.ui_sm_size))
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(theme.text)
+                                                            .child(nav_mode.label()),
+                                                    ),
+                                            )
+                                            .when(selected, |row| {
+                                                row.child(
+                                                    svg()
+                                                        .path(IconName::Check.path())
+                                                        .size(px(14.))
+                                                        .text_color(theme.brand),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(theme.typo.caption_size))
+                                            .text_color(theme.text_muted)
+                                            .child(nav_mode.desc()),
+                                    )
+                            },
                         )),
                 ),
         )

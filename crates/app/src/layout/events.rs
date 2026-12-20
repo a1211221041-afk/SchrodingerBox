@@ -170,6 +170,7 @@ impl WorkbenchShell {
                 if let Some(active_key) = self.active_displayed_thread_pref_key() {
                     self.mark_thread_viewed_on_switch(&active_key, cx);
                 }
+                self.reconcile_session_tabs_after_initial_load(window, cx);
                 if self.is_new_session_draft() {
                     let harness = if let Some(explicit) = self.app_recent_harness {
                         explicit
@@ -220,9 +221,11 @@ impl WorkbenchShell {
             }
             CoreEvent::ThreadCreated { thread, tail_page } => {
                 self.cold_start_ignition.interrupt();
+                let created_tid = thread.id.clone();
                 let created_ws_id = thread.workspace_id.clone();
                 self.store.apply_thread_tail_page(thread, tail_page, None);
                 self.unhide_workspace_in_sidebar(&created_ws_id, cx);
+                self.on_session_tab_opened_key(&crate::theme::local_thread_pref_key(&created_tid), cx);
                 self.mention_pinned_loaded_key = None;
                 self.reset_transcript_for_thread_switch(None, window, cx);
                 self.ensure_question_inputs_for_active_thread(window, cx);
@@ -650,6 +653,10 @@ impl WorkbenchShell {
                 {
                     self.transcript.apply_tail_stream_update(res);
                 }
+                self.on_session_tab_background_activated(
+                    &crate::theme::local_thread_pref_key(&tid),
+                    cx,
+                );
                 if is_active {
                     // R-005: dynamically provision & subscribe InputState for newly pushed question cards.
                     self.ensure_question_inputs_for_active_thread(window, cx);
@@ -906,6 +913,11 @@ impl WorkbenchShell {
                             cx,
                         );
                     }
+                } else if state.is_running() {
+                    self.on_session_tab_background_activated(
+                        &crate::theme::local_thread_pref_key(&thread_id),
+                        cx,
+                    );
                 }
                 let has_queued = !self.queued_messages.is_empty_for(&thread_id);
                 let is_archived = self.store.is_thread_archived(&thread_id);
@@ -1131,6 +1143,16 @@ impl WorkbenchShell {
             } => {
                 if revoked {
                     self.remote_sync.mark_finished(&host_id);
+                    let prefix = format!("remote:{host_id}:");
+                    let removed =
+                        crate::theme::retain_session_tabs_preference(|k| !k.starts_with(&prefix), cx);
+                    if removed > 0 {
+                        self.show_toast(
+                            crate::theme::ToastTone::Info,
+                            format!("已移除 {removed} 个来自已吊销主机的标签"),
+                            cx,
+                        );
+                    }
                 }
                 self.store.set_paired_peers(peers);
                 self.peer_modal_feedback = Some(PeerModalFeedback::Success(if revoked {
@@ -1151,6 +1173,15 @@ impl WorkbenchShell {
                 self.queued_messages.clear_remote_host(&host_id);
                 let prefix = format!("remote:{host_id}:");
                 crate::theme::clear_unread_prefix_preference(&prefix, cx);
+                let removed_tabs =
+                    crate::theme::retain_session_tabs_preference(|k| !k.starts_with(&prefix), cx);
+                if removed_tabs > 0 {
+                    self.show_toast(
+                        crate::theme::ToastTone::Info,
+                        format!("已移除 {removed_tabs} 个来自已吊销主机的标签"),
+                        cx,
+                    );
+                }
                 self.last_turn_outcomes
                     .retain(|k, _| !k.starts_with(&prefix));
                 if self
@@ -1289,6 +1320,21 @@ impl WorkbenchShell {
                         }
                     })
                     .collect();
+                let incoming_bg_activations: Vec<String> = page
+                    .threads
+                    .iter()
+                    .filter_map(|t| {
+                        let (prev_running, _) = prev_remote_states
+                            .get(&t.thread_id)
+                            .copied()
+                            .unwrap_or((false, None));
+                        let now_active = t.state.is_running()
+                            || t.pending_interaction_count > 0
+                            || t.state == ThreadRunState::NeedsAttention;
+                        (!prev_running && now_active)
+                            .then(|| crate::theme::remote_thread_pref_key(&page.host_id, &t.thread_id))
+                    })
+                    .collect();
                 // B3: Verify scope before recording last_success_at so stale queries never
                 // overwrite host freshness or cross-pollute another host.
                 let query_matches = page
@@ -1308,6 +1354,9 @@ impl WorkbenchShell {
                 self.store.apply_remote_host_threads_loaded(page);
                 for (key, outcome) in incoming_transitions {
                     self.record_turn_finished_for_unread(key, outcome, cx);
+                }
+                for key in incoming_bg_activations {
+                    self.on_session_tab_background_activated(&key, cx);
                 }
                 true
             }
@@ -1350,6 +1399,7 @@ impl WorkbenchShell {
                 self.store
                     .apply_remote_thread_opened(host_id, thread, snapshot, subscription_id);
                 self.mark_thread_viewed_on_switch(&opened_key, cx);
+                self.on_session_tab_opened_key(&opened_key, cx);
                 self.composer_menu = None;
                 self.store.focused_interaction_id = focus_id.clone();
                 if !should_reveal_jump {
@@ -1693,6 +1743,10 @@ impl WorkbenchShell {
                     self.last_turn_outcomes.remove(key);
                 }
                 crate::theme::clear_threads_unread_preference(&archived_keys, cx);
+                crate::theme::retain_session_tabs_preference(
+                    |k| !archived_keys.iter().any(|ak| ak == k),
+                    cx,
+                );
                 let active_changed = self
                     .store
                     .apply_threads_archived(&archived_thread_ids, archived_threads);
