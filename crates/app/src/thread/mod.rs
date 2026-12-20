@@ -5311,6 +5311,7 @@ fn render_virtual_transcript_row(
 ) -> AnyElement {
     let leading = match item {
         TranscriptItem::ToolCall(_) => 32.,
+        TranscriptItem::Interaction { .. } => 32.,
         TranscriptItem::UserMessage { .. } if watch_notice.is_some() => 32.,
         TranscriptItem::UserMessage { .. } => 0.,
         _ => 0.,
