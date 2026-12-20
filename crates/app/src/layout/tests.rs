@@ -6223,3 +6223,29 @@ fn wo_005_r005_round3_lightbox_defaults_closed_and_guards_modal_keys() {
     let mod_src = include_str!("mod.rs");
     assert!(mod_src.contains("this.is_lightbox_open(cx)"));
 }
+
+#[test]
+fn wo_013_table_lightbox_defaults_closed_and_guards_modal_keys() {
+    use crate::thread::table::TableLightbox;
+
+    let lb = TableLightbox::default();
+    assert!(!lb.is_open());
+
+    let view_src = include_str!("view.rs");
+    assert!(view_src.contains("self.table_lightbox.read(cx).is_open()"));
+    assert!(view_src.contains("pub fn open_table_lightbox("));
+    assert!(view_src.contains(".child(self.table_lightbox.clone())"));
+
+    let compose_src = include_str!("compose.rs");
+    assert!(compose_src.contains("if self.is_table_lightbox_open(cx)"));
+
+    let transcript_src = include_str!("transcript.rs");
+    assert!(transcript_src.contains("self.table_lightbox.update(cx, |lb, cx| lb.close(cx))"));
+
+    let thread_src = include_str!("../thread/mod.rs");
+    assert!(thread_src.contains("transcript_table_markdown_extensions"));
+
+    let main_src = include_str!("../main.rs");
+    assert!(main_src.contains("Maximize2,"));
+    assert!(main_src.contains("Table,"));
+}

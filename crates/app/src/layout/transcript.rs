@@ -327,6 +327,7 @@ impl WorkbenchShell {
             .reset_for_thread(self.store.active_display_thread(), focused_interaction_id);
         self.right_files.evict_preview_on_thread_switch();
         self.right_files.lightbox.update(cx, |lb, cx| lb.close(cx));
+        self.table_lightbox.update(cx, |lb, cx| lb.close(cx));
         self.right_files.panel.focus_change_path = None;
         self.right_files.panel.presented_changes = None;
         self.right_files.panel.changes_revision =

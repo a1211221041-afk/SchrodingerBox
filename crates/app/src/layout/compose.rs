@@ -3690,13 +3690,29 @@ impl WorkbenchShell {
         }
         let mods = &event.keystroke.modifiers;
 
-        // F1/D5: While the full-window image Lightbox is open, trap Escape (close + restore focus),
-        // F6/Shift+F6, Enter, and global shell shortcuts; let lightbox zoom keys pass to lightbox.
+        // F1/D5 + WO-013: While either the image Lightbox or table Lightbox is open, trap Escape
+        // (close + restore focus), F6/Shift+F6, Enter, and global shell shortcuts; allow Ctrl/Cmd+C
+        // selection copy while the table Lightbox is active.
         if self.is_lightbox_open(cx) {
             if event.keystroke.key.eq_ignore_ascii_case("escape") {
                 self.close_lightbox_with_focus_restore(window, cx);
                 cx.stop_propagation();
                 return;
+            }
+            if self.is_table_lightbox_open(cx)
+                && (mods.control || mods.platform)
+                && !mods.alt
+                && !mods.shift
+                && event.keystroke.key.eq_ignore_ascii_case("c")
+                && gpui_base::TextSelection::has_selection(window, cx)
+            {
+                let selected = gpui_base::TextSelection::selected_text(window, cx);
+                if !selected.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                    self.show_toast(crate::theme::ToastTone::Success, "已复制所选文本", cx);
+                    cx.stop_propagation();
+                    return;
+                }
             }
             if event.keystroke.key.eq_ignore_ascii_case("f6")
                 || event.keystroke.key.eq_ignore_ascii_case("enter")

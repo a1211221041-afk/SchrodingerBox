@@ -69,6 +69,7 @@ use crate::AutomationConfig;
 use crate::composer::ComposerPopupMenu;
 use crate::right_panel::{InspectorPage, RightPanelViewTab};
 use crate::right_panel::files::RightPanelFilesState;
+use crate::thread::table::{ParsedTableBlock, TableLightbox};
 use crate::sidebar::{
     ArchiveThreadConfirmState, PeerHostGroupState, PeerModalFeedback, RenameThreadModalState,
     ThreadContextMenuState, ThreadDragThresholdTracker, WorkspaceContextMenuState,
@@ -1006,6 +1007,7 @@ pub struct WorkbenchShell {
     inspector_permanent_pref: InspectorPage,
     overlay_restore_focus: Option<gpui::WeakFocusHandle>,
     right_files: RightPanelFilesState,
+    table_lightbox: Entity<TableLightbox>,
     last_right_panel_visible: bool,
     last_viewport_width: f32,
     resizing_right: bool,
@@ -1208,6 +1210,7 @@ impl WorkbenchShell {
         });
         let right_panel_tab = RightPanelViewTab::from(config.initial_tab);
         let right_files = RightPanelFilesState::new(cx);
+        let table_lightbox = cx.new(|_| TableLightbox::default());
 
         let mut subscriptions = vec![
             cx.subscribe(
@@ -1887,6 +1890,7 @@ impl WorkbenchShell {
             },
             overlay_restore_focus: None,
             right_files,
+            table_lightbox,
             last_right_panel_visible,
             last_viewport_width: vw,
             resizing_right: false,

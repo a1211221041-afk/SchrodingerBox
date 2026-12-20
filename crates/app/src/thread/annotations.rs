@@ -2227,6 +2227,9 @@ mod tests {
             // 8. WO-015: Long Markdown table streaming across fragmented chunks + finalization.
             verify_wo_015_markdown_table_streaming_headless(cx);
 
+            // 9. WO-013: Inline table rendering style + TableLightbox headless lifecycle.
+            crate::thread::table::verify_wo_013_table_parsing_and_lightbox_headless(&theme, cx);
+
             *verified_flag.lock().unwrap() = true;
             cx.quit();
         });
