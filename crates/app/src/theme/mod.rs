@@ -811,6 +811,39 @@ impl UiPreferences {
             .collect()
     }
 
+    /// Returns all local thread IDs persisted in `session_tabs` (stripping `local:` prefix, `WO-026` / `R-031`).
+    pub fn session_tab_local_thread_ids(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for key in &self.session_tabs {
+            if let Some(id) = key.strip_prefix("local:").map(str::trim)
+                && !id.is_empty()
+                && seen.insert(id.to_string())
+            {
+                out.push(id.to_string());
+            }
+        }
+        out
+    }
+
+    /// Returns the deduplicated union of local thread IDs to hydrate via `HydratePinnedThreads`
+    /// on startup / resync (`session_tabs` first so all `<= 64` tabs stay well within the SQLite
+    /// hydration cap, followed by `pinned_threads`, `WO-018` / `WO-026` / `R-031`).
+    pub fn startup_hydrate_local_thread_ids(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for id in self
+            .session_tab_local_thread_ids()
+            .into_iter()
+            .chain(self.pinned_local_thread_ids())
+        {
+            if seen.insert(id.clone()) {
+                out.push(id);
+            }
+        }
+        out
+    }
+
     /// Returns all remote `(host_id, thread_id)` keys currently pinned in `pinned_threads` (`WO-018`).
     pub fn pinned_remote_thread_keys(&self) -> BTreeSet<(String, String)> {
         self.pinned_threads
@@ -2783,6 +2816,14 @@ pub fn retain_session_tabs_preference(
         removed > 0
     });
     removed
+}
+
+/// Atomically reconciles persisted session tabs & active tab key (`WO-026` / `R-031`).
+pub fn reconcile_session_tabs_preference(
+    reconcile: impl FnOnce(&mut UiPreferences) -> bool,
+    cx: &mut App,
+) -> bool {
+    update_ui_preferences_if_changed(cx, reconcile)
 }
 
 /// Seeds `session_tabs` in one atomic write when empty (`WO-026`).

@@ -914,6 +914,7 @@ pub struct WorkbenchShell {
     last_core_error: Option<String>,
     contextual_error: Option<crate::theme::ContextualError>,
     initial_state_loaded: bool,
+    pending_session_tab_reconcile_after_hydrate: bool,
     reclaim_reports_seen: u64,
     memory_reports_seen: u64,
     search_input: Entity<InputState>,
@@ -1118,6 +1119,8 @@ impl WorkbenchShell {
             initial_harness_defaults,
             initial_pinned_local_ids,
             initial_pinned_remote_keys,
+            initial_session_tab_local_ids,
+            initial_hydrate_local_ids,
             initial_bili_config,
         ) = if cx.has_global::<crate::theme::UiPreferencesState>() {
             let prefs = crate::theme::current_ui_preferences(cx);
@@ -1125,6 +1128,8 @@ impl WorkbenchShell {
                 prefs.to_core_harness_defaults(),
                 prefs.pinned_local_thread_ids(),
                 prefs.pinned_remote_thread_keys(),
+                prefs.session_tab_local_thread_ids(),
+                prefs.startup_hydrate_local_thread_ids(),
                 prefs.bili_config,
             )
         } else {
@@ -1132,14 +1137,20 @@ impl WorkbenchShell {
                 BTreeMap::new(),
                 Vec::new(),
                 BTreeSet::new(),
+                Vec::new(),
+                Vec::new(),
                 workbench_core::model::BiliConfig::default(),
             )
         };
+        let mut pending_session_tab_reconcile_after_hydrate = false;
         let (mut store, core_handle) = if let Some(handle) = shared_core_handle {
             let mut st = WorkbenchStore::empty_for_persistence();
             st.set_background_host_mode(initial_background_host_mode);
             st.set_pinned_sidebar_thread_ids(initial_pinned_local_ids.iter().cloned().collect());
             st.set_pinned_remote_thread_keys(initial_pinned_remote_keys);
+            st.set_session_tab_local_thread_ids(
+                initial_session_tab_local_ids.iter().cloned().collect(),
+            );
             st.apply_bili_config(initial_bili_config.clone());
             if !initial_harness_defaults.is_empty() {
                 let _ = handle.try_send(UiCommand::SyncAllHarnessDefaults {
@@ -1160,10 +1171,12 @@ impl WorkbenchShell {
             let _ = handle.try_send(UiCommand::LoadInitialState {
                 thread_page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
             });
-            if !initial_pinned_local_ids.is_empty() {
-                let _ = handle.try_send(UiCommand::HydratePinnedThreads {
-                    thread_ids: initial_pinned_local_ids,
-                });
+            if !initial_hydrate_local_ids.is_empty() {
+                pending_session_tab_reconcile_after_hydrate = handle
+                    .try_send(UiCommand::HydratePinnedThreads {
+                        thread_ids: initial_hydrate_local_ids,
+                    })
+                    .is_ok();
             }
             let _ = handle.try_send(UiCommand::ListArchivedThreads);
             if let Some(ref tid) = initial_active_thread_id {
@@ -1180,6 +1193,9 @@ impl WorkbenchShell {
             st.set_background_host_mode(initial_background_host_mode);
             st.set_pinned_sidebar_thread_ids(initial_pinned_local_ids.iter().cloned().collect());
             st.set_pinned_remote_thread_keys(initial_pinned_remote_keys);
+            st.set_session_tab_local_thread_ids(
+                initial_session_tab_local_ids.iter().cloned().collect(),
+            );
             st.apply_bili_config(initial_bili_config);
             (st, None)
         };
@@ -1813,12 +1829,14 @@ impl WorkbenchShell {
                                 let _ = handle.try_send(UiCommand::LoadInitialState {
                                     thread_page_size: DEFAULT_THREAD_SEARCH_PAGE_SIZE,
                                 });
-                                let pinned_ids = crate::theme::current_ui_preferences(cx)
-                                    .pinned_local_thread_ids();
-                                if !pinned_ids.is_empty() {
-                                    let _ = handle.try_send(UiCommand::HydratePinnedThreads {
-                                        thread_ids: pinned_ids,
-                                    });
+                                let hydrate_ids = crate::theme::current_ui_preferences(cx)
+                                    .startup_hydrate_local_thread_ids();
+                                if !hydrate_ids.is_empty() {
+                                    this.pending_session_tab_reconcile_after_hydrate = handle
+                                        .try_send(UiCommand::HydratePinnedThreads {
+                                            thread_ids: hydrate_ids,
+                                        })
+                                        .is_ok();
                                 }
                                 // R-018: also resynchronize the currently open thread's transcript stream.
                                 if let Some(active_tid) = this.store.active_thread_id.clone() {
@@ -1897,6 +1915,7 @@ impl WorkbenchShell {
             last_core_error: None,
             contextual_error: None,
             initial_state_loaded: false,
+            pending_session_tab_reconcile_after_hydrate,
             reclaim_reports_seen: 0,
             memory_reports_seen: 0,
             search_input,

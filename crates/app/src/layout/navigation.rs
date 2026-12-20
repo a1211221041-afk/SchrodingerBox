@@ -1219,14 +1219,26 @@ impl WorkbenchShell {
         cx.notify();
     }
 
-    /// Mirrors persisted pinned thread keys from `UiPreferences` into `WorkbenchStore` so
-    /// pagination and search refreshes never evict pinned sessions (`WO-018`).
+    /// Mirrors persisted pinned thread keys and local session tab IDs from `UiPreferences` into
+    /// `WorkbenchStore` so pagination and search refreshes never evict pinned sessions or open
+    /// local top session tabs (`WO-018` / `WO-026` / `R-031`).
     pub(super) fn sync_pinned_threads_to_store(&mut self, cx: &gpui::App) {
         let prefs = crate::theme::current_ui_preferences(cx);
         let local_ids: BTreeSet<String> = prefs.pinned_local_thread_ids().into_iter().collect();
         let remote_keys = prefs.pinned_remote_thread_keys();
+        let tab_local_ids: BTreeSet<String> =
+            prefs.session_tab_local_thread_ids().into_iter().collect();
         self.store.set_pinned_sidebar_thread_ids(local_ids);
         self.store.set_pinned_remote_thread_keys(remote_keys);
+        self.store.set_session_tab_local_thread_ids(tab_local_ids);
+    }
+
+    pub(super) fn sync_session_tabs_to_store(&mut self, cx: &gpui::App) {
+        let tab_local_ids: BTreeSet<String> = crate::theme::current_ui_preferences(cx)
+            .session_tab_local_thread_ids()
+            .into_iter()
+            .collect();
+        self.store.set_session_tab_local_thread_ids(tab_local_ids);
     }
 
     /// Toggles sidebar pinned state for a local or remote thread key and persists immediately (`WO-018`).
@@ -1267,6 +1279,7 @@ impl WorkbenchShell {
                 super::session_tabs::resolve_tab_root_key(&self.store, &pref_key, &detached);
             if ancestor_key != pref_key {
                 crate::theme::replace_session_tab_preference(&pref_key, ancestor_key, cx);
+                self.sync_session_tabs_to_store(cx);
             }
         }
         self.show_toast(
@@ -1308,6 +1321,7 @@ impl WorkbenchShell {
                         )
                     });
                     crate::theme::seed_session_tabs_preference(seeded, active, cx);
+                    self.sync_session_tabs_to_store(cx);
                 } else if let Some(active_key) = self.active_displayed_thread_pref_key() {
                     let root_key = super::session_tabs::resolve_tab_root_key(
                         &self.store,
@@ -1317,6 +1331,7 @@ impl WorkbenchShell {
                     self.closed_this_run.remove(&root_key);
                     crate::theme::open_session_tab_preference(root_key.clone(), None, cx);
                     crate::theme::set_session_tab_active_preference(Some(root_key), cx);
+                    self.sync_session_tabs_to_store(cx);
                 }
             }
             crate::theme::SessionNavMode::Sidebar => {
@@ -1357,6 +1372,7 @@ impl WorkbenchShell {
         self.draft_tab_open = false;
         crate::theme::open_session_tab_preference(root_key.clone(), None, cx);
         crate::theme::set_session_tab_active_preference(Some(root_key), cx);
+        self.sync_session_tabs_to_store(cx);
     }
 
     /// Background event auto-add (idle->running / new pending): adds top-level ancestor in `Tabs`
@@ -1379,50 +1395,20 @@ impl WorkbenchShell {
             return;
         }
         crate::theme::open_session_tab_preference(root_key, None, cx);
+        self.sync_session_tabs_to_store(cx);
     }
 
-    /// Reconciles persisted tabs after initial store hydration completes (`WO-026` §5.6).
+    /// Reconciles persisted tabs after initial store + cross-page SQLite hydration complete (`WO-026` / `R-031`).
     pub(super) fn reconcile_session_tabs_after_initial_load(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Prune deleted/missing local threads only after initial state is fully loaded.
-        let local_ids: BTreeSet<String> =
-            self.store.threads.iter().map(|t| t.id.clone()).collect();
-        let revoked_hosts: BTreeSet<String> = self
-            .store
-            .paired_peers
-            .iter()
-            .filter(|p| p.revoked)
-            .map(|p| p.host_id.clone())
-            .collect();
-        crate::theme::retain_session_tabs_preference(
-            |key| {
-                if let Some(lid) = key.strip_prefix("local:") {
-                    local_ids.contains(lid)
-                } else if let Some(rest) = key.strip_prefix("remote:")
-                    && let Some((hid, _)) = rest.split_once(':')
-                {
-                    !revoked_hosts.contains(hid)
-                } else {
-                    false
-                }
-            },
+        crate::theme::reconcile_session_tabs_preference(
+            |prefs| super::session_tabs::reconcile_persisted_session_tabs(&self.store, prefs),
             cx,
         );
-        // Normalize any persisted key that became a non-detached child back to its root.
-        let updated_prefs = crate::theme::current_ui_preferences(cx);
-        for key in updated_prefs.session_tabs.clone() {
-            let root = super::session_tabs::resolve_tab_root_key(
-                &self.store,
-                &key,
-                &updated_prefs.detached_threads,
-            );
-            if root != key {
-                crate::theme::replace_session_tab_preference(&key, root, cx);
-            }
-        }
+        self.sync_session_tabs_to_store(cx);
         // Restore active tab on startup when in Tabs mode and no thread is selected yet.
         let final_prefs = crate::theme::current_ui_preferences(cx);
         if final_prefs.session_nav_mode == crate::theme::SessionNavMode::Tabs
@@ -1496,6 +1482,7 @@ impl WorkbenchShell {
         }
 
         if let Some(prior_idx) = crate::theme::close_session_tab_preference(key, cx) {
+            self.sync_session_tabs_to_store(cx);
             self.closed_this_run.insert(key.to_string());
             self.closed_tabs_stack.push((key.to_string(), prior_idx));
             if self.closed_tabs_stack.len() > super::session_tabs::CLOSED_TABS_UNDO_CAP {
@@ -1539,6 +1526,7 @@ impl WorkbenchShell {
         if removed.is_empty() {
             return;
         }
+        self.sync_session_tabs_to_store(cx);
         let count = removed.len();
         for (k, pos) in removed {
             self.closed_this_run.insert(k.clone());
@@ -1589,6 +1577,7 @@ impl WorkbenchShell {
         };
         self.closed_this_run.remove(&key);
         crate::theme::open_session_tab_preference(key.clone(), None, cx);
+        self.sync_session_tabs_to_store(cx);
         self.activate_session_tab_by_key(&key, window, cx);
     }
 
@@ -1956,6 +1945,7 @@ impl WorkbenchShell {
             |k| !archived_keys.iter().any(|ak| ak == k),
             cx,
         );
+        self.sync_session_tabs_to_store(cx);
         if switched {
             self.pending_history_anchor = None;
             self.question_inputs.clear();

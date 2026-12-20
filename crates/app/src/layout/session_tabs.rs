@@ -219,6 +219,51 @@ pub fn resolve_tab_root_key(
     key.to_string()
 }
 
+/// Reconciles persisted `session_tabs` and `session_tab_active` after initial SQLite state +
+/// cross-page hydration complete (`WO-026` / `R-031`).
+///
+/// Prunes only local tabs confirmed absent or archived after `HydratePinnedThreads` finishes and
+/// remote tabs whose peer host has been revoked, then normalizes any non-detached child keys back
+/// to their top-level ancestor.
+pub fn reconcile_persisted_session_tabs(
+    store: &WorkbenchStore,
+    prefs: &mut UiPreferences,
+) -> bool {
+    let local_ids: BTreeSet<&str> = store
+        .threads
+        .iter()
+        .filter(|t| !store.is_thread_archived(&t.id))
+        .map(|t| t.id.as_str())
+        .collect();
+    let revoked_hosts: BTreeSet<&str> = store
+        .paired_peers
+        .iter()
+        .filter(|p| p.revoked)
+        .map(|p| p.host_id.as_str())
+        .collect();
+
+    let mut changed = prefs.retain_session_tabs(|key| {
+        if let Some(lid) = key.strip_prefix("local:") {
+            local_ids.contains(lid)
+        } else if let Some(rest) = key.strip_prefix("remote:")
+            && let Some((hid, _)) = rest.split_once(':')
+        {
+            !revoked_hosts.contains(hid)
+        } else {
+            false
+        }
+    }) > 0;
+
+    let detached = prefs.detached_threads.clone();
+    for key in prefs.session_tabs.clone() {
+        let root = resolve_tab_root_key(store, &key, &detached);
+        if root != key && prefs.replace_session_tab(&key, root) {
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Computes initial top-level tab keys on first entry into `Tabs` mode when `session_tabs` is empty:
 /// active root + all running/pending roots + pinned roots, sorted by latest activity DESC, capped at 8.
 pub fn seed_initial_session_tabs(store: &WorkbenchStore, prefs: &UiPreferences) -> Vec<String> {
@@ -2538,5 +2583,170 @@ mod tests {
         assert!(prod_src.contains("关闭此会话"));
         assert!(prod_src.contains("关闭其他"));
         assert!(prod_src.contains("关闭右侧"));
+    }
+
+    #[test]
+    fn wo_026_r031_cross_page_persisted_tabs_survive_hydration_restore_active_and_prune_dead() {
+        use workbench_core::model::ThreadSearchPage;
+        use workbench_core::peer::PairedPeerRecord;
+
+        let mut store = WorkbenchStore::empty_state();
+        store.workspaces = vec![WorkspaceProject::from_local_path("ws-1", "/tmp/w1")];
+        store.active_workspace_id = "ws-1".into();
+        store.paired_peers = vec![
+            PairedPeerRecord {
+                host_id: "h-ok".into(),
+                display_name: "Office".into(),
+                cert_sha256: "aa".into(),
+                endpoints: Vec::new(),
+                relay_url: None,
+                paired_at_ms: 1_000,
+                revoked: false,
+                updated_at_ms: 2_000,
+            },
+            PairedPeerRecord {
+                host_id: "h-revoked".into(),
+                display_name: "OldLaptop".into(),
+                cert_sha256: "bb".into(),
+                endpoints: Vec::new(),
+                relay_url: None,
+                paired_at_ms: 1_000,
+                revoked: true,
+                updated_at_ms: 1_500,
+            },
+        ];
+
+        // Persisted preferences before restart:
+        // - `t-51`: unpinned local tab beyond page 0 (rank #51), also `session_tab_active`
+        // - `t-52`: pinned local tab beyond page 0 (rank #52)
+        // - `t-deleted`: deleted local thread
+        // - `t-archived`: archived local thread
+        // - `remote:h-ok:r-1`: valid remote tab
+        // - `remote:h-revoked:r-2`: revoked remote host tab
+        let mut prefs = UiPreferences::default();
+        prefs.set_session_nav_mode(crate::theme::SessionNavMode::Tabs);
+        prefs.pinned_threads.insert("local:t-52".into());
+        prefs.open_session_tab("local:t-51".into(), None);
+        prefs.open_session_tab("local:t-52".into(), None);
+        prefs.open_session_tab("local:t-deleted".into(), None);
+        prefs.open_session_tab("local:t-archived".into(), None);
+        prefs.open_session_tab("remote:h-ok:r-1".into(), None);
+        prefs.open_session_tab("remote:h-revoked:r-2".into(), None);
+        prefs.set_session_tab_active(Some("local:t-51".into()));
+
+        // Startup hydration IDs merge session_tabs + pinned_threads without duplicates or remotes.
+        assert_eq!(
+            prefs.startup_hydrate_local_thread_ids(),
+            vec![
+                "t-51".to_string(),
+                "t-52".to_string(),
+                "t-deleted".to_string(),
+                "t-archived".to_string(),
+            ]
+        );
+
+        store.set_pinned_sidebar_thread_ids(prefs.pinned_local_thread_ids().into_iter().collect());
+        store.set_session_tab_local_thread_ids(
+            prefs.session_tab_local_thread_ids().into_iter().collect(),
+        );
+
+        // Step 1: InitialStateLoaded delivers only the 50 newest threads (`t-01`..`t-50`).
+        let page0_threads: Vec<ThreadSummary> = (1..=50)
+            .map(|i| {
+                make_local_thread(
+                    &format!("t-{i:02}"),
+                    None,
+                    100_000 - i as i64 * 100,
+                    ThreadRunState::Idle,
+                )
+            })
+            .collect();
+        store.apply_search_page(
+            ThreadSearchPage {
+                query: String::new(),
+                inbox_only: false,
+                page: 0,
+                page_size: 50,
+                total_matches: 52,
+                has_more: true,
+                threads: page0_threads.clone(),
+                results: Vec::new(),
+            },
+            false,
+        );
+        assert!(!store.threads.iter().any(|t| t.id == "t-51"));
+        assert!(!store.threads.iter().any(|t| t.id == "t-52"));
+
+        // Step 2: HydratePinnedThreads returns valid unarchived cross-page tabs + active child
+        // (`t-deleted` and `t-archived` are absent from Core SQLite results).
+        let t51 = make_local_thread("t-51", None, 4_000, ThreadRunState::Idle);
+        let t51_child = make_local_thread("t-51-child", Some("t-51"), 4_500, ThreadRunState::Completed);
+        let t52 = make_local_thread("t-52", None, 3_000, ThreadRunState::Idle);
+        store.apply_hydrated_pinned_threads(vec![t51, t51_child, t52]);
+
+        // Step 3: Deferred reconcile runs AFTER hydration finishes.
+        assert!(reconcile_persisted_session_tabs(&store, &mut prefs));
+        assert_eq!(
+            prefs.session_tabs,
+            vec![
+                "local:t-51".to_string(),
+                "local:t-52".to_string(),
+                "remote:h-ok:r-1".to_string(),
+            ]
+        );
+        assert_eq!(prefs.session_tab_active.as_deref(), Some("local:t-51"));
+
+        // Both cross-page tabs are visible in the rendered tab strip sorted newest-first,
+        // and `t-51` keeps its hydrated child list.
+        store.active_thread_id = Some("t-51".into());
+        let models = build_session_tab_models(&store, &prefs, &BTreeMap::new(), false);
+        let local_models: Vec<&SessionTabModel> = models.iter().filter(|m| !m.is_remote).collect();
+        assert_eq!(
+            local_models
+                .iter()
+                .map(|m| m.root_thread_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["t-51", "t-52"]
+        );
+        assert!(local_models[0].is_active);
+        assert_eq!(local_models[0].children.len(), 1);
+        assert_eq!(local_models[0].children[0].thread_id, "t-51-child");
+
+        // Page-0 refresh after syncing `session_tab_thread_ids` must NOT evict `t-51` or `t-52`.
+        store.set_session_tab_local_thread_ids(
+            prefs.session_tab_local_thread_ids().into_iter().collect(),
+        );
+        store.active_thread_id = Some("t-01".into());
+        store.apply_search_page(
+            ThreadSearchPage {
+                query: String::new(),
+                inbox_only: false,
+                page: 0,
+                page_size: 50,
+                total_matches: 52,
+                has_more: true,
+                threads: page0_threads,
+                results: Vec::new(),
+            },
+            false,
+        );
+        let after_refresh = build_session_tab_models(&store, &prefs, &BTreeMap::new(), false);
+        assert!(after_refresh.iter().any(|m| m.root_thread_id == "t-51"));
+        assert!(after_refresh.iter().any(|m| m.root_thread_id == "t-52"));
+
+        // When `session_tab_active` pointed to a deleted/archived tab, reconcile clears it cleanly.
+        let mut stale_prefs = UiPreferences::default();
+        stale_prefs.open_session_tab("local:t-deleted".into(), None);
+        stale_prefs.set_session_tab_active(Some("local:t-deleted".into()));
+        assert!(reconcile_persisted_session_tabs(&store, &mut stale_prefs));
+        assert!(stale_prefs.session_tabs.is_empty());
+        assert_eq!(stale_prefs.session_tab_active, None);
+
+        // Source wiring guard: startup & events must defer reconcile until HydratePinnedThreads lands.
+        let mod_src = include_str!("mod.rs");
+        let events_src = include_str!("events.rs");
+        assert!(mod_src.contains("startup_hydrate_local_thread_ids()"));
+        assert!(events_src.contains("if !self.pending_session_tab_reconcile_after_hydrate"));
+        assert!(events_src.contains("CoreEvent::PinnedThreadsHydrated"));
     }
 }

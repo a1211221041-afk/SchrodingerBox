@@ -170,7 +170,9 @@ impl WorkbenchShell {
                 if let Some(active_key) = self.active_displayed_thread_pref_key() {
                     self.mark_thread_viewed_on_switch(&active_key, cx);
                 }
-                self.reconcile_session_tabs_after_initial_load(window, cx);
+                if !self.pending_session_tab_reconcile_after_hydrate {
+                    self.reconcile_session_tabs_after_initial_load(window, cx);
+                }
                 if self.is_new_session_draft() {
                     let harness = if let Some(explicit) = self.app_recent_harness {
                         explicit
@@ -206,6 +208,10 @@ impl WorkbenchShell {
             }
             CoreEvent::PinnedThreadsHydrated { threads } => {
                 self.store.apply_hydrated_pinned_threads(threads);
+                if self.pending_session_tab_reconcile_after_hydrate && self.initial_state_loaded {
+                    self.pending_session_tab_reconcile_after_hydrate = false;
+                    self.reconcile_session_tabs_after_initial_load(window, cx);
+                }
                 true
             }
             CoreEvent::WorkspaceOpened { project, projects } => {
@@ -1747,6 +1753,7 @@ impl WorkbenchShell {
                     |k| !archived_keys.iter().any(|ak| ak == k),
                     cx,
                 );
+                self.sync_session_tabs_to_store(cx);
                 let active_changed = self
                     .store
                     .apply_threads_archived(&archived_thread_ids, archived_threads);
