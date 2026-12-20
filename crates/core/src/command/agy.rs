@@ -3455,8 +3455,11 @@ impl CoreWorker {
         // Reload tail page and push to UI so truncated suffix disappears immediately.
         if let (Ok(Some(mut refreshed_thread)), Ok(tail_page)) = (
             self.db.get_thread_metadata(tid, now),
-            self.db
-                .load_transcript_tail(tid, DEFAULT_TRANSCRIPT_PAGE_SIZE),
+            self.db.load_transcript_tail_to_latest_user(
+                tid,
+                DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                MAX_INITIAL_USER_BACKFILL_ITEMS,
+            ),
         ) {
             if let Ok(changes) = self.db.load_thread_turn_changes(tid) {
                 refreshed_thread.turn_changes = changes;

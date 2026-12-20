@@ -1773,3 +1773,238 @@ fn wo_002_remote_refresh_evicts_archived_hydrated_ancestor_and_rejects_view_open
     let _ = std::fs::remove_dir_all(&dir_a);
     let _ = std::fs::remove_dir_all(&dir_b);
 }
+
+#[test]
+fn wo014_open_remote_thread_backfills_tail_to_latest_user_prompt() {
+    let now = unix_epoch_ms();
+    let dir_a = std::env::temp_dir().join(format!(
+        "gpui-wb-wo014-remote-a-{}-{now}",
+        std::process::id()
+    ));
+    let dir_b = std::env::temp_dir().join(format!(
+        "gpui-wb-wo014-remote-b-{}-{now}",
+        std::process::id()
+    ));
+    let ws_b_dir = dir_b.join("ws-shared");
+    std::fs::create_dir_all(&ws_b_dir).unwrap();
+
+    let db_b_path = dir_b.join("b.db");
+    let cfg = CoreRuntimeConfig {
+        allow_loopback_peer_for_test: true,
+        ..CoreRuntimeConfig::default()
+    };
+    let host_a = CoreRuntime::spawn_file(dir_a.join("a.db"), cfg.clone());
+    let host_b = CoreRuntime::spawn_file(db_b_path.clone(), cfg);
+    let mut guard_a = EventSeqGuard::new();
+    let mut guard_b = EventSeqGuard::new();
+
+    let addr_loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    host_a
+        .try_send(UiCommand::StartPeerServer {
+            addr: addr_loopback,
+            allow_loopback_for_test: true,
+        })
+        .unwrap();
+    let (_host_a_id, listen_a) = loop {
+        if let CoreEvent::PeerServerStarted {
+            host_id,
+            listen_addr,
+        } = wait_event(&host_a, &mut guard_a).event
+        {
+            break (host_id, listen_addr);
+        }
+    };
+    host_b
+        .try_send(UiCommand::StartPeerServer {
+            addr: addr_loopback,
+            allow_loopback_for_test: true,
+        })
+        .unwrap();
+    let (host_b_id, listen_b) = loop {
+        if let CoreEvent::PeerServerStarted {
+            host_id,
+            listen_addr,
+        } = wait_event(&host_b, &mut guard_b).event
+        {
+            break (host_id, listen_addr);
+        }
+    };
+
+    host_a
+        .try_send(UiCommand::GeneratePairingCode {
+            display_name: "Host-A".into(),
+            endpoints: vec![listen_a],
+            relay_url: None,
+            ttl_ms: None,
+        })
+        .unwrap();
+    let code_a = loop {
+        if let CoreEvent::PairingCodeGenerated(issued) = wait_event(&host_a, &mut guard_a).event
+        {
+            break issued.code;
+        }
+    };
+    host_b
+        .try_send(UiCommand::GeneratePairingCode {
+            display_name: "Host-B".into(),
+            endpoints: vec![listen_b],
+            relay_url: None,
+            ttl_ms: None,
+        })
+        .unwrap();
+    let code_b = loop {
+        if let CoreEvent::PairingCodeGenerated(issued) = wait_event(&host_b, &mut guard_b).event
+        {
+            break issued.code;
+        }
+    };
+    host_a
+        .try_send(UiCommand::ConsumePairingCode { code: code_b })
+        .unwrap();
+    loop {
+        if matches!(
+            wait_event(&host_a, &mut guard_a).event,
+            CoreEvent::PeerPaired { .. }
+        ) {
+            break;
+        }
+    }
+    host_b
+        .try_send(UiCommand::ConsumePairingCode { code: code_a })
+        .unwrap();
+    loop {
+        if matches!(
+            wait_event(&host_b, &mut guard_b).event,
+            CoreEvent::PeerPaired { .. }
+        ) {
+            break;
+        }
+    }
+
+    host_b
+        .try_send(UiCommand::OpenWorkspace {
+            path: ws_b_dir.to_string_lossy().to_string(),
+        })
+        .unwrap();
+    let ws_shared = loop {
+        if let CoreEvent::WorkspaceOpened { project, .. } = wait_event(&host_b, &mut guard_b).event
+        {
+            break project;
+        }
+    };
+    host_b
+        .try_send(UiCommand::SetSharedWorkspaceEnabled {
+            project_id: ws_shared.id.clone(),
+            shared_workspace_id: Some("sws-wo014".into()),
+            enabled: true,
+        })
+        .unwrap();
+    loop {
+        if matches!(
+            wait_event(&host_b, &mut guard_b).event,
+            CoreEvent::SharedWorkspaceUpdated { .. }
+        ) {
+            break;
+        }
+    }
+
+    // Seed remote thread on Host B: seq 1..=6 older history, seq 7 latest user prompt,
+    // seq 8..=59 (52 tool calls), seq 60 final assistant reply.
+    let remote_tid = {
+        let mut db = WorkbenchDb::open(&db_b_path).expect("open Host B DB");
+        let thr = db
+            .create_thread(
+                &ws_shared.id,
+                "远端多工具冷会话",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                now - 10_000,
+            )
+            .unwrap();
+        let mut items = Vec::new();
+        for i in 1..=3 {
+            items.push(TranscriptItem::user(
+                format!("r-old-u-{i}"),
+                format!("远端旧提问 #{i}"),
+                "09:00",
+            ));
+            items.push(TranscriptItem::assistant(
+                format!("r-old-a-{i}"),
+                format!("远端旧回答 #{i}"),
+                "09:01",
+                false,
+            ));
+        }
+        items.push(TranscriptItem::user(
+            "r-latest-user-7",
+            "远端主会话任务：排查高负载编译",
+            "09:10",
+        ));
+        for i in 1..=52 {
+            items.push(TranscriptItem::tool_call(ToolCallRecord {
+                id: format!("r-tool-{i:02}"),
+                category: crate::theme::ToolCategory::Exec,
+                tool_name: "bash".into(),
+                summary: format!("远端工具 #{i}"),
+                status: ToolStatus::Succeeded,
+                line_count: Some(1),
+                duration_ms: Some(12),
+                payload: ToolPayload::Command {
+                    command: format!("remote-step {i}"),
+                    output: String::new(),
+                    exit_code: Some(0),
+                    cwd: None,
+                },
+                expanded: false,
+            }));
+        }
+        items.push(TranscriptItem::assistant(
+            "r-final-60",
+            "远端排查已完成。",
+            "09:15",
+            false,
+        ));
+        db.append_transcript_items_batch(&thr.id, &items, now - 5_000)
+            .unwrap();
+        thr.id
+    };
+
+    host_a
+        .try_send(UiCommand::OpenRemoteThread {
+            host_id: host_b_id.clone(),
+            thread_id: remote_tid.clone(),
+            shared_workspace_id: Some("sws-wo014".into()),
+            tail_limit: 40,
+            stream_queue_capacity: None,
+        })
+        .unwrap();
+
+    let snapshot = loop {
+        if let CoreEvent::RemoteThreadOpened {
+            host_id,
+            thread,
+            snapshot,
+            ..
+        } = wait_event(&host_a, &mut guard_a).event
+            && host_id == host_b_id
+            && thread.thread_id == remote_tid
+        {
+            break snapshot;
+        }
+    };
+
+    assert_eq!(snapshot.total_items, 60);
+    assert_eq!(snapshot.items.len(), 54);
+    assert_eq!(snapshot.earliest_seq, Some(7));
+    assert_eq!(snapshot.latest_seq, Some(60));
+    assert!(snapshot.has_more);
+    assert_eq!(snapshot.items.first().unwrap().item.id(), "r-latest-user-7");
+    assert_eq!(snapshot.items.last().unwrap().item.id(), "r-final-60");
+
+    host_a.shutdown_sync();
+    host_b.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}

@@ -2245,7 +2245,11 @@ impl CoreWorker {
                     Some(seq) => self
                         .db
                         .load_transcript_window_covering_seq(&thread_id, seq, tail_limit),
-                    None => self.db.load_transcript_tail(&thread_id, tail_limit),
+                    None => self.db.load_transcript_tail_to_latest_user(
+                        &thread_id,
+                        tail_limit,
+                        MAX_INITIAL_USER_BACKFILL_ITEMS,
+                    ),
                 };
                 page_res
                     .and_then(|tail_page| {

@@ -2,7 +2,7 @@
 //! direct-first with automatic Relay WSS fallback, cross-host watch callbacks, and live remote
 //! thread view streaming (`M6-04` / `M6-05` / `M7-03`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -27,13 +27,56 @@ use super::rpc::{
 use super::service::{PeerRpcBackend, PeerRpcClient, PeerRpcServer, PeerRpcServerMetrics};
 use super::tailnet::is_tailnet_ip;
 use super::PeerError;
-use crate::model::{PeerTransportKind, TranscriptPage};
+use crate::model::{
+    DEFAULT_TRANSCRIPT_PAGE_SIZE, MAX_INITIAL_USER_BACKFILL_ITEMS, MIN_INITIAL_TRANSCRIPT_ITEMS,
+    PeerTransportKind, SequencedTranscriptItem, TranscriptPage, is_user_or_parent_prompt_item,
+};
 
 const DIRECT_ENDPOINT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const REMOTE_STREAM_RECONNECT_INITIAL_DELAY: Duration = Duration::from_millis(60);
 const REMOTE_STREAM_RECONNECT_MAX_DELAY: Duration = Duration::from_millis(500);
 const REMOTE_STREAM_MAX_RECONNECT_ATTEMPTS: usize = 30;
 const REMOTE_RESYNC_SNAPSHOT_LIMIT: usize = 200;
+const MAX_REMOTE_INITIAL_BACKFILL_PAGES: usize = 10;
+
+/// Prepends an older transcript page fetched via `before_seq` ahead of `snapshot`, preserving
+/// ascending `item_seq` order, deduplicating items and payload blob metadata, and updating
+/// `earliest_seq`, `latest_seq`, `total_items`, and `has_more` (`WO-014`).
+pub fn prepend_older_page_into_snapshot(
+    snapshot: &mut TranscriptPage,
+    older: TranscriptPage,
+) -> usize {
+    let existing_seqs: BTreeSet<i64> = snapshot.items.iter().map(|entry| entry.item_seq).collect();
+    let mut merged: Vec<SequencedTranscriptItem> = older
+        .items
+        .into_iter()
+        .filter(|entry| !existing_seqs.contains(&entry.item_seq))
+        .collect();
+    let added = merged.len();
+    merged.append(&mut snapshot.items);
+    merged.sort_by_key(|entry| entry.item_seq);
+    snapshot.items = merged;
+
+    snapshot.earliest_seq = snapshot.items.first().map(|entry| entry.item_seq);
+    snapshot.latest_seq = snapshot.items.last().map(|entry| entry.item_seq);
+    snapshot.total_items = snapshot
+        .total_items
+        .max(older.total_items)
+        .max(snapshot.items.len());
+    snapshot.has_more = older.has_more;
+
+    let mut existing_blobs: BTreeSet<String> = snapshot
+        .payload_blobs
+        .iter()
+        .map(|meta| meta.item_id.clone())
+        .collect();
+    for meta in older.payload_blobs {
+        if existing_blobs.insert(meta.item_id.clone()) {
+            snapshot.payload_blobs.push(meta);
+        }
+    }
+    added
+}
 
 /// Connection target describing both direct TCP endpoints (Tailscale / LAN) and optional
 /// outbound WSS Relay fallback for a paired remote peer (`M7-03`).
@@ -618,12 +661,14 @@ where
         let mut client = connected.client;
         let initial_transport = connected.transport;
 
-        let sub_resp = match client
+        let effective_tail_limit = tail_limit.clamp(MIN_INITIAL_TRANSCRIPT_ITEMS, 500);
+        let max_backfill_items = effective_tail_limit.max(MAX_INITIAL_USER_BACKFILL_ITEMS);
+        let mut sub_resp = match client
             .subscribe_thread_view(&SubscribeThreadViewParams {
                 shared_workspace_id: shared_workspace_id.clone(),
                 thread_id: thread_id.clone(),
                 after_seq: None,
-                tail_limit: Some(tail_limit),
+                tail_limit: Some(effective_tail_limit),
                 queue_capacity,
             })
             .await
@@ -639,6 +684,46 @@ where
                 return;
             }
         };
+
+        // Backward-compatibility backfill for older remote peers that only returned the raw tail
+        // page without expanding back to the most recent user / parent-session prompt (`WO-014`).
+        let mut backfill_pages = 0usize;
+        while sub_resp.snapshot.has_more
+            && sub_resp.snapshot.items.len() < max_backfill_items
+            && backfill_pages < MAX_REMOTE_INITIAL_BACKFILL_PAGES
+            && !sub_resp
+                .snapshot
+                .items
+                .iter()
+                .any(|entry| is_user_or_parent_prompt_item(&entry.item))
+        {
+            let Some(before_seq) = sub_resp.snapshot.earliest_seq else {
+                break;
+            };
+            let remaining_budget = max_backfill_items.saturating_sub(sub_resp.snapshot.items.len());
+            let page_limit = remaining_budget.min(DEFAULT_TRANSCRIPT_PAGE_SIZE).max(1);
+            match client
+                .thread_transcript_snapshot(&ThreadTranscriptSnapshotParams {
+                    shared_workspace_id: shared_workspace_id.clone(),
+                    thread_id: thread_id.clone(),
+                    after_seq: None,
+                    before_seq: Some(before_seq),
+                    limit: Some(page_limit),
+                    ack_subscription_id: None,
+                })
+                .await
+            {
+                Ok(older_page) => {
+                    backfill_pages += 1;
+                    let added =
+                        prepend_older_page_into_snapshot(&mut sub_resp.snapshot, older_page);
+                    if added == 0 {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
 
         if let Some(latest) = sub_resp.snapshot.latest_seq {
             record_seq(latest);
@@ -799,5 +884,91 @@ where
         host_id: host_for_handle,
         thread_id: thread_for_handle,
         cancel_tx: Some(cancel_tx),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{PayloadBlobKind, PayloadBlobMeta, TranscriptItem};
+
+    #[test]
+    fn wo014_prepend_older_page_into_snapshot_dedups_and_preserves_order() {
+        let mut snapshot = TranscriptPage {
+            thread_id: "rthr-1".into(),
+            items: vec![
+                SequencedTranscriptItem {
+                    item_seq: 11,
+                    item: TranscriptItem::assistant("a-11", "步骤 11", "10:01", false),
+                },
+                SequencedTranscriptItem {
+                    item_seq: 12,
+                    item: TranscriptItem::assistant("a-12", "步骤 12", "10:02", false),
+                },
+            ],
+            earliest_seq: Some(11),
+            latest_seq: Some(12),
+            total_items: 12,
+            has_more: true,
+            payload_blobs: vec![PayloadBlobMeta {
+                thread_id: "rthr-1".into(),
+                item_id: "blob-11".into(),
+                kind: PayloadBlobKind::CommandOutput,
+                byte_len: 100,
+                line_count: 5,
+            }],
+        };
+
+        // Older page includes an overlapping seq 11 + duplicate blob meta plus seq 9..=10.
+        let older = TranscriptPage {
+            thread_id: "rthr-1".into(),
+            items: vec![
+                SequencedTranscriptItem {
+                    item_seq: 9,
+                    item: TranscriptItem::user("u-9", "远端最近用户消息", "10:00"),
+                },
+                SequencedTranscriptItem {
+                    item_seq: 10,
+                    item: TranscriptItem::assistant("a-10", "步骤 10", "10:00", false),
+                },
+                SequencedTranscriptItem {
+                    item_seq: 11,
+                    item: TranscriptItem::assistant("a-11", "步骤 11", "10:01", false),
+                },
+            ],
+            earliest_seq: Some(9),
+            latest_seq: Some(11),
+            total_items: 12,
+            has_more: true,
+            payload_blobs: vec![
+                PayloadBlobMeta {
+                    thread_id: "rthr-1".into(),
+                    item_id: "blob-11".into(),
+                    kind: PayloadBlobKind::CommandOutput,
+                    byte_len: 100,
+                    line_count: 5,
+                },
+                PayloadBlobMeta {
+                    thread_id: "rthr-1".into(),
+                    item_id: "blob-9".into(),
+                    kind: PayloadBlobKind::CommandOutput,
+                    byte_len: 50,
+                    line_count: 2,
+                },
+            ],
+        };
+
+        let added = prepend_older_page_into_snapshot(&mut snapshot, older);
+        assert_eq!(added, 2);
+        let seqs: Vec<i64> = snapshot.items.iter().map(|e| e.item_seq).collect();
+        assert_eq!(seqs, vec![9, 10, 11, 12]);
+        assert_eq!(snapshot.earliest_seq, Some(9));
+        assert_eq!(snapshot.latest_seq, Some(12));
+        assert!(snapshot.has_more);
+        assert_eq!(snapshot.payload_blobs.len(), 2);
+        assert!(snapshot
+            .items
+            .iter()
+            .any(|e| is_user_or_parent_prompt_item(&e.item)));
     }
 }

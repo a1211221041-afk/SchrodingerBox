@@ -1339,11 +1339,18 @@ impl CoreWorker {
                     Ok(pair) => pair,
                     Err(reply) => return *reply,
                 };
-                let limit = req.tail_limit.unwrap_or(40).clamp(1, 500);
+                let limit = req
+                    .tail_limit
+                    .unwrap_or(DEFAULT_TRANSCRIPT_PAGE_SIZE)
+                    .clamp(1, 500);
                 let snapshot_res = if let Some(after) = req.after_seq {
                     self.db.load_transcript_after(&meta.id, after, limit)
                 } else {
-                    self.db.load_transcript_tail(&meta.id, limit)
+                    self.db.load_transcript_tail_to_latest_user(
+                        &meta.id,
+                        limit,
+                        MAX_INITIAL_USER_BACKFILL_ITEMS,
+                    )
                 };
                 match snapshot_res {
                     Ok(snapshot) => {

@@ -89,7 +89,8 @@ use crate::lifecycle::{
 use crate::model::{
     AgyBackgroundStatus, DEFAULT_FORK_EXCERPT_MAX_BYTES, DEFAULT_FORK_EXCERPT_MAX_MESSAGES,
     DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftPayload, ForkMode,
-    HarnessKind, REMOTE_FORK_UNSUPPORTED_MESSAGE, ThreadForkInfo,
+    HarnessKind, MAX_INITIAL_USER_BACKFILL_ITEMS, MIN_INITIAL_TRANSCRIPT_ITEMS,
+    REMOTE_FORK_UNSUPPORTED_MESSAGE, ThreadForkInfo,
     build_fork_excerpt_context_prefix, ImageAttachment, MAX_MANUAL_EXCERPT_BYTES, ModelOption,
     PeerTransportKind, SequencedTranscriptItem, SubmitOrigin, ThinkingLevel, ThreadReference,
     ThreadReferenceExcerpt, ThreadRunState, ThreadSummary, ToolCallRecord, ToolPayload,
