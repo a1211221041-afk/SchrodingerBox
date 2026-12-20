@@ -5825,7 +5825,7 @@ fn wo_005_r005_p1_wiring_e4_c5_e6_f3_d5_d6() {
     assert!(events_src.contains("self.set_submit_contextual_error_for_scope("));
 
     // D6: Empty state passes real `has_core_error` instead of hardcoded `false`.
-    let thread_src = include_str!("../thread/mod.rs");
+    let thread_src = include_str!("../thread/mod.rs").replace("\r\n", "\n");
     assert!(thread_src.contains("derive_quick_start_mode(\n                        !store.workspaces.is_empty(),\n                        has_any_draft,\n                        has_core_error,"));
 }
 

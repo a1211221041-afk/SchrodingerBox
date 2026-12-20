@@ -65,17 +65,42 @@ impl Default for ImportSessionsModalState {
     }
 }
 
-fn workspace_paths_match(session_path: &str, target_workspace: &str) -> bool {
-    let a = normalize_local_workspace_path(session_path);
-    let b = normalize_local_workspace_path(target_workspace);
+fn normalize_workspace_path_for_match(raw: &str, windows_semantics: bool) -> String {
+    let normalized = normalize_local_workspace_path(raw);
+    if !windows_semantics || normalized.is_empty() {
+        return normalized;
+    }
+    let unified = normalized.replace('/', "\\");
+    let trimmed = unified.trim_end_matches('\\');
+    if trimmed.is_empty() {
+        return "\\".to_string();
+    }
+    if trimmed.len() == 2 && trimmed.ends_with(':') {
+        format!("{trimmed}\\")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn workspace_paths_match_with_platform(
+    session_path: &str,
+    target_workspace: &str,
+    windows_semantics: bool,
+) -> bool {
+    let a = normalize_workspace_path_for_match(session_path, windows_semantics);
+    let b = normalize_workspace_path_for_match(target_workspace, windows_semantics);
     if a.is_empty() || b.is_empty() {
         return false;
     }
-    if cfg!(windows) {
+    if windows_semantics {
         a.eq_ignore_ascii_case(&b)
     } else {
         a == b
     }
+}
+
+fn workspace_paths_match(session_path: &str, target_workspace: &str) -> bool {
+    workspace_paths_match_with_platform(session_path, target_workspace, cfg!(windows))
 }
 
 impl ImportSessionsModalState {
@@ -1531,5 +1556,69 @@ mod tests {
             decide_global_shell_shortcut("n", &ctrl, guard),
             GlobalShortcutDecision::Blocked
         );
+    }
+
+    #[test]
+    fn wo053_workspace_paths_match_normalizes_windows_separators_and_case() {
+        // Windows semantics: `/` vs `\`, trailing separator, and ASCII drive/dir casing all match.
+        assert!(workspace_paths_match_with_platform(
+            "C:/Users/me/repo",
+            r"c:\Users\me\repo\",
+            true
+        ));
+        assert!(workspace_paths_match_with_platform(
+            "C:/Users/me/repo/",
+            r"C:\users\ME\Repo",
+            true
+        ));
+        assert!(workspace_paths_match_with_platform("C:/", r"c:\", true));
+        assert!(!workspace_paths_match_with_platform(
+            "C:/Users/me/repo",
+            r"C:\Users\me\repo2",
+            true
+        ));
+        assert!(!workspace_paths_match_with_platform("", r"C:\Users\me\repo", true));
+
+        // Unix semantics: case-sensitive and no slash rewriting.
+        assert!(workspace_paths_match_with_platform(
+            "/workspace/alpha/",
+            "/workspace/alpha",
+            false
+        ));
+        assert!(!workspace_paths_match_with_platform(
+            "/workspace/Alpha",
+            "/workspace/alpha",
+            false
+        ));
+
+        #[cfg(windows)]
+        {
+            let mut state = ImportSessionsModalState::default();
+            state.current_workspace_path = Some(r"c:\Users\me\repo\".to_string());
+            state.only_current_workspace = true;
+            state.apply_scan_summary(LocalSessionScanSummary {
+                sessions: vec![
+                    sample_discovered(
+                        HarnessKind::Agy,
+                        "agy-win-slash",
+                        "正斜杠工作区会话",
+                        "C:/Users/me/repo",
+                        false,
+                        None,
+                    ),
+                    sample_discovered(
+                        HarnessKind::Agy,
+                        "agy-win-other",
+                        "其他工作区会话",
+                        "C:/Users/me/repo2",
+                        false,
+                        None,
+                    ),
+                ],
+                skipped_count: 0,
+                skipped_samples: Vec::new(),
+            });
+            assert_eq!(state.filtered_indices(), vec![0]);
+        }
     }
 }

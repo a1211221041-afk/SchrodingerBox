@@ -2560,7 +2560,7 @@ mod tests {
             .filter(|s| !s.is_empty())
             .collect();
 
-        let src = include_str!("session_tabs.rs");
+        let src = include_str!("session_tabs.rs").replace("\r\n", "\n");
         let (prod_src, _) = src
             .split_once("\n#[cfg(test)]\nmod tests {")
             .expect("session_tabs.rs must have tests module");

@@ -884,6 +884,7 @@ pub fn file_cache_fingerprint(path: &Path) -> Option<(u64, u32, u64)> {
 
 /// Converts a local filesystem path into a properly encoded `file:///` URL.
 pub fn file_path_to_file_url(path: &Path) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let abs = std::fs::canonicalize(path)
         .map(strip_windows_verbatim_prefix)
         .unwrap_or_else(|_| strip_windows_verbatim_prefix(path.to_path_buf()));
@@ -896,14 +897,24 @@ pub fn file_path_to_file_url(path: &Path) -> String {
     }
     for b in raw.bytes() {
         match b {
-            b' ' => encoded.push_str("%20"),
-            b'#' => encoded.push_str("%23"),
-            b'?' => encoded.push_str("%3F"),
-            b'%' => encoded.push_str("%25"),
-            b'"' => encoded.push_str("%22"),
-            b'<' => encoded.push_str("%3C"),
-            b'>' => encoded.push_str("%3E"),
-            _ => encoded.push(b as char),
+            // RFC 3986 unreserved (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`) plus path
+            // delimiter `/` and drive-letter `:`; percent-encode all other bytes
+            // (including spaces, `#`, `?`, `%`, `"`, `<`, `>`, `` ` ``, control chars,
+            // and non-ASCII UTF-8 sequences such as Chinese paths).
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'.'
+            | b'_'
+            | b'~'
+            | b'/'
+            | b':' => encoded.push(b as char),
+            _ => {
+                encoded.push('%');
+                encoded.push(HEX[(b >> 4) as usize] as char);
+                encoded.push(HEX[(b & 0x0F) as usize] as char);
+            }
         }
     }
     encoded
@@ -1128,10 +1139,25 @@ pub fn build_reveal_command_spec(path: &Path, is_windows: bool) -> (String, Vec<
     if is_windows {
         let cleaned = strip_windows_verbatim_prefix(path.to_path_buf());
         let win_path = cleaned.to_string_lossy().replace('/', "\\");
-        (
-            "explorer.exe".to_string(),
-            vec![format!("/select,{win_path}")],
-        )
+        if win_path.contains(',') {
+            // `explorer.exe /select,<path>` splits on literal commas; fall back to opening
+            // the directory directly so paths containing commas never fail or mis-target.
+            let fallback = if cleaned.is_dir() {
+                win_path
+            } else {
+                cleaned
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| p.to_string_lossy().replace('/', "\\"))
+                    .unwrap_or(win_path)
+            };
+            ("explorer.exe".to_string(), vec![fallback])
+        } else {
+            (
+                "explorer.exe".to_string(),
+                vec![format!("/select,{win_path}")],
+            )
+        }
     } else {
         let parent = if path.is_dir() {
             path.to_path_buf()
@@ -1339,6 +1365,23 @@ fn looks_like_file_path(raw: &str) -> bool {
     (1..=12).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
+fn strip_workspace_prefix<'a>(
+    abs_norm: &'a str,
+    root_trim: &str,
+    ignore_ascii_case: bool,
+) -> Option<&'a str> {
+    let prefix = abs_norm.get(..root_trim.len())?;
+    let matches = if ignore_ascii_case {
+        prefix.eq_ignore_ascii_case(root_trim)
+    } else {
+        prefix == root_trim
+    };
+    if !matches {
+        return None;
+    }
+    abs_norm[root_trim.len()..].strip_prefix('/')
+}
+
 fn normalize_asset_path_and_resolve(
     raw: &str,
     workspace_root: Option<&str>,
@@ -1367,13 +1410,12 @@ fn normalize_asset_path_and_resolve(
         workspace_root.filter(|r| !r.trim().is_empty()),
         resolved.as_ref(),
     ) {
-        let root_norm = root.replace('\\', "/");
+        let root_clean = strip_windows_verbatim_prefix(PathBuf::from(root));
+        let root_norm = root_clean.to_string_lossy().replace('\\', "/");
         let root_trim = root_norm.trim_end_matches('/');
-        let abs_norm = abs.to_string_lossy().replace('\\', "/");
-        if let Some(rel) = abs_norm
-            .strip_prefix(root_trim)
-            .and_then(|s| s.strip_prefix('/'))
-        {
+        let abs_clean = strip_windows_verbatim_prefix(abs.clone());
+        let abs_norm = abs_clean.to_string_lossy().replace('\\', "/");
+        if let Some(rel) = strip_workspace_prefix(&abs_norm, root_trim, cfg!(windows)) {
             normalize_workspace_relative_path(Path::new(rel)).unwrap_or_else(|| rel.to_string())
         } else if !path_obj.is_absolute() {
             normalize_workspace_relative_path(Path::new(trimmed))
@@ -5963,5 +6005,89 @@ mod tests {
                 "asset {path} must contain valid SVG markup"
             );
         }
+    }
+
+    #[test]
+    fn wo053_strip_workspace_prefix_handles_windows_case_and_boundary() {
+        // Case-insensitive match on Windows drive letter & directory casing.
+        assert_eq!(
+            strip_workspace_prefix("c:/repo/src/a.rs", "C:/Repo", true),
+            Some("src/a.rs")
+        );
+        // Must respect `/` boundary so `C:/repo` never matches sibling `C:/repo2`.
+        assert_eq!(
+            strip_workspace_prefix("c:/repo2/src/a.rs", "C:/repo", true),
+            None
+        );
+        // Exact root with no child path returns None.
+        assert_eq!(strip_workspace_prefix("c:/repo", "C:/repo", true), None);
+        // Drive root (`C:\` -> `C:`).
+        assert_eq!(
+            strip_workspace_prefix("c:/src/a.rs", "C:", true),
+            Some("src/a.rs")
+        );
+        // Multi-byte UTF-8 boundary must never panic.
+        assert_eq!(
+            strip_workspace_prefix("c:/测a/b.rs", "C:/测试", true),
+            None
+        );
+        // Unix mode stays case-sensitive.
+        assert_eq!(
+            strip_workspace_prefix("/repo/src/a.rs", "/Repo", false),
+            None
+        );
+        assert_eq!(
+            strip_workspace_prefix("/Repo/src/a.rs", "/Repo", false),
+            Some("src/a.rs")
+        );
+
+        #[cfg(windows)]
+        {
+            let (_, display, resolved) =
+                normalize_asset_path_and_resolve(r"c:\repo\src\a.rs", Some(r"C:\Repo"), false)
+                    .expect("normalized asset");
+            assert_eq!(display, "src/a.rs");
+            assert_eq!(resolved, Some(PathBuf::from(r"c:\repo\src\a.rs")));
+            let asset = make_test_asset(&display, AssetOrigin::Modified, false);
+            assert!(asset.is_workspace_relative());
+
+            let (_, outside_display, _) =
+                normalize_asset_path_and_resolve(r"c:\repo2\src\a.rs", Some(r"C:\Repo"), false)
+                    .expect("outside asset");
+            assert_eq!(outside_display, "c:/repo2/src/a.rs");
+            let outside_asset = make_test_asset(&outside_display, AssetOrigin::Modified, false);
+            assert!(!outside_asset.is_workspace_relative());
+        }
+    }
+
+    #[test]
+    fn wo053_file_path_to_file_url_percent_encodes_utf8_and_reserved_chars() {
+        let win_url = file_path_to_file_url(Path::new(
+            r#"C:\Users\张三\my proj\a#b?c%d"e<f>g`h.html"#,
+        ));
+        assert_eq!(
+            win_url,
+            "file:///C:/Users/%E5%BC%A0%E4%B8%89/my%20proj/a%23b%3Fc%25d%22e%3Cf%3Eg%60h.html"
+        );
+        assert!(win_url.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~' | '/' | '%' | ':')
+        }));
+
+        let unix_url = file_path_to_file_url(Path::new("/home/张三/demo report/index.html"));
+        assert_eq!(
+            unix_url,
+            "file:///home/%E5%BC%A0%E4%B8%89/demo%20report/index.html"
+        );
+        assert!(unix_url.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~' | '/' | '%' | ':')
+        }));
+    }
+
+    #[test]
+    fn wo053_reveal_command_spec_falls_back_to_parent_on_windows_comma_path() {
+        let (bin, args) =
+            build_reveal_command_spec(Path::new("C:/Work/a,b/report.html"), true);
+        assert_eq!(bin, "explorer.exe");
+        assert_eq!(args, vec![r"C:\Work\a,b"]);
     }
 }
