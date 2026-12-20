@@ -4789,7 +4789,7 @@ fn render_tree_status(theme: &GpuiTheme, status: TreeStatus) -> AnyElement {
     }
 }
 
-fn render_harness_icon(
+pub(crate) fn render_harness_icon(
     theme: &GpuiTheme,
     icon: SidebarHarnessIcon,
     size_px: f32,

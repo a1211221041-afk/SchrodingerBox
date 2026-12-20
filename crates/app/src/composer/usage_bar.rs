@@ -382,9 +382,9 @@ fn bar_fill_color(theme: &GpuiTheme, tone: UsageMetricTone) -> gpui::Hsla {
 
 /// Renders the low-profile session-bottom status bar directly below the composer box with two
 /// independent popover triggers:
-/// 1. **Quota trigger** (`agy` local only) — toggles `UsagePopoverKind::Quota`;
-/// 2. **Context & session metrics trigger** — toggles `UsagePopoverKind::Context`;
-/// plus the standalone right-hand `刷新额度` action button.
+/// 1. **Quota trigger** (`agy` local only) — toggles `UsagePopoverKind::Quota` (which houses the
+///    manual `刷新额度` button);
+/// 2. **Context & session metrics trigger** — toggles `UsagePopoverKind::Context`.
 ///
 /// Trigger clicks are handled in `capture_any_mouse_down` (left button only) with
 /// `cx.stop_propagation()`, and the usage bar is mounted before the usage popover in
@@ -399,8 +399,6 @@ pub fn render_usage_metrics_bar(
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     let summary = build_usage_strip_summary(state);
-    let show_refresh_btn = state.supports_agy_quota();
-    let refreshing = state.agy_quota_refreshing;
     let quota_open = open_popover == Some(UsagePopoverKind::Quota);
     let context_open = open_popover == Some(UsagePopoverKind::Context);
     let show_chevron = host_width >= 380.0;
@@ -554,34 +552,6 @@ pub fn render_usage_metrics_bar(
                         }),
                 ),
         )
-        .when(show_refresh_btn, |bar| {
-            bar.child(
-                div()
-                    .id("btn-composer-refresh-agy-quota")
-                    .flex_shrink_0()
-                    .px(px(8.))
-                    .py(px(3.))
-                    .rounded(theme.r_control)
-                    .text_size(theme.fonts.meta())
-                    .text_color(if refreshing {
-                        theme.text_faint
-                    } else {
-                        theme.text_muted
-                    })
-                    .when(!refreshing, |btn| {
-                        btn.cursor_pointer()
-                            .hover(|s| s.bg(theme.hover).text_color(theme.text))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_agy_quota(true, cx);
-                            }))
-                    })
-                    .tooltip(|window, cx| {
-                        Tooltip::new("手动刷新 agy 账户额度（agy --print=/usage）")
-                            .build(window, cx)
-                    })
-                    .child(if refreshing { "刷新中…" } else { "刷新额度" }),
-            )
-        })
 }
 
 fn detail_section_heading(theme: &GpuiTheme, title: &'static str) -> impl IntoElement {
@@ -1410,8 +1380,24 @@ mod tests {
 
         assert!(quota_body.contains("render_quota_bucket_card"));
         assert!(quota_body.contains("btn-popover-refresh-agy-quota"));
+        assert!(quota_body.contains("this.refresh_agy_quota(true, cx)"));
         assert!(!quota_body.contains("上下文用量"));
         assert!(!quota_body.contains("Token 与费用估算"));
+
+        // WO-016: The session-bottom status bar must NOT render the external right-hand
+        // `刷新额度` button; manual refresh lives exclusively inside the quota popover.
+        let bar_fn_start = prod
+            .find("pub fn render_usage_metrics_bar(")
+            .expect("render_usage_metrics_bar");
+        let bar_body = &prod[bar_fn_start..quota_fn_start];
+        assert!(
+            !bar_body.contains("btn-composer-refresh-agy-quota"),
+            "status bar must not render external btn-composer-refresh-agy-quota button"
+        );
+        assert!(
+            !prod.contains("btn-composer-refresh-agy-quota"),
+            "external btn-composer-refresh-agy-quota button must be removed from production source"
+        );
 
         assert!(context_body.contains("上下文用量"));
         assert!(context_body.contains("性能指标"));
