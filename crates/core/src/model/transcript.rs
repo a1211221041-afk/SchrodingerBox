@@ -28,10 +28,25 @@ pub const DEFAULT_STREAM_FLUSH_INTERVAL_MS: u64 = 32;
 pub const DEFAULT_STREAM_MAX_BUFFERED_BYTES: usize = 256;
 /// Prefix identifying system-generated `[workbench thread watch]` wake user messages (`WO-029`).
 pub const WORKBENCH_WATCH_WAKE_PREFIX: &str = "[workbench thread watch]";
+/// Prefix identifying system-generated `[workbench child stall check]` parent inspection prompts (`WO-028`).
+pub const WORKBENCH_CHILD_STALL_CHECK_PREFIX: &str = "[workbench child stall check]";
 
 /// Returns `true` when `content` is a system-generated `[workbench thread watch]` wake message.
 pub fn is_watch_wake_user_message(content: &str) -> bool {
     content.trim_start().starts_with(WORKBENCH_WATCH_WAKE_PREFIX)
+}
+
+/// Returns `true` when `content` is a system-generated `[workbench child stall check]` message.
+pub fn is_child_stall_check_user_message(content: &str) -> bool {
+    let trimmed = content.trim_start();
+    trimmed
+        .get(..WORKBENCH_CHILD_STALL_CHECK_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(WORKBENCH_CHILD_STALL_CHECK_PREFIX))
+}
+
+/// Returns `true` when `content` is a system-generated watch wake or child stall check message.
+pub fn is_system_watch_wake_message(content: &str) -> bool {
+    is_watch_wake_user_message(content) || is_child_stall_check_user_message(content)
 }
 
 /// Inline styling classification for a rendered span inside prose blocks.

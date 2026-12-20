@@ -20,6 +20,7 @@ use crate::harness::pi::{PiClient, PiLaunchConfig};
 use crate::lifecycle::{
     DEFAULT_AGY_IDLE_RECLAIM_TIMEOUT, DEFAULT_PI_IDLE_RECLAIM_TIMEOUT, ProcessReclaimReport,
 };
+use crate::watch::DEFAULT_CHILD_STALL_CHECK_TIMEOUT;
 use crate::model::{
     AgyBackgroundStatus, AgyModeOption, AgyPlanSnapshot, AgyQuotaSnapshot, AgySlashCommand,
     ArchivedThreadRecord, DraftAnnotation, DraftPayload, HarnessDefaultConfig, HarnessKind,
@@ -131,6 +132,11 @@ pub struct CoreRuntimeConfig {
     /// Defaults to 5 minutes (`DEFAULT_AGY_IDLE_RECLAIM_TIMEOUT`); set `None` to disable auto reclaim
     /// or a short duration in deterministic tests.
     pub agy_idle_reclaim_timeout: Option<Duration>,
+    /// Optional inactivity threshold after which a running non-listening child session triggers a
+    /// non-preemptive stall-inspection request to its parent session (`WO-028`).
+    /// Defaults to 60 seconds (`DEFAULT_CHILD_STALL_CHECK_TIMEOUT`); set `None` to disable or a
+    /// short duration in deterministic tests.
+    pub child_stall_check_timeout: Option<Duration>,
     /// Optional override for agy's native home directory containing `.gemini/antigravity-cli`
     /// (`conversation_summaries.db`, `brain/<sid>/.system_generated/logs/transcript.jsonl`).
     pub agy_native_home: Option<PathBuf>,
@@ -167,6 +173,7 @@ impl Default for CoreRuntimeConfig {
             agy_mode: CoreAgyMode::Disabled,
             pi_idle_reclaim_timeout: Some(DEFAULT_PI_IDLE_RECLAIM_TIMEOUT),
             agy_idle_reclaim_timeout: Some(DEFAULT_AGY_IDLE_RECLAIM_TIMEOUT),
+            child_stall_check_timeout: Some(DEFAULT_CHILD_STALL_CHECK_TIMEOUT),
             agy_native_home: None,
             agy_wake_poll_interval: DEFAULT_AGY_WAKE_POLL_INTERVAL,
             agy_wake_expect_timeout: DEFAULT_AGY_WAKE_EXPECT_TIMEOUT,
@@ -219,6 +226,11 @@ impl CoreRuntimeConfig {
 
     pub fn with_agy_idle_reclaim_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.agy_idle_reclaim_timeout = timeout;
+        self
+    }
+
+    pub fn with_child_stall_check_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.child_stall_check_timeout = timeout;
         self
     }
 

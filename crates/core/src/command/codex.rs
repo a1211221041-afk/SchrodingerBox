@@ -82,12 +82,16 @@ impl CoreWorker {
         }
         self.codex_lifecycle.finish_reclaim();
         self.codex_lifecycle.mark_stopped();
+        let active_codex_tids: Vec<String> = self.active_turns.keys().cloned().collect();
         self.codex_hosted_threads.clear();
         self.compacting_threads.clear();
         self.interrupting_turns.clear();
         self.active_background_tasks.clear();
         self.attached_native_threads.clear();
         self.active_turns.clear();
+        for tid in active_codex_tids {
+            self.clear_child_turn_activity(&tid);
+        }
         self.cancelled_codex_turns.clear();
         self.codex_cancelled_unconfirmed_launches.clear();
         self.pending_server_requests.clear();
@@ -426,6 +430,7 @@ impl CoreWorker {
                 confirmed_file_changes: Vec::new(),
             },
         );
+        self.record_child_turn_activity(&thread.id);
 
         let result_tx = self.async_result_tx.clone();
         if let Some(wake) = self.in_flight_watch_wakes.get_mut(&thread.id)
@@ -473,6 +478,7 @@ impl CoreWorker {
         err: HarnessError,
         now: i64,
     ) {
+        self.clear_child_turn_activity(&thread.id);
         let idle = ThreadRunState::Idle;
         let _ = self.db.update_thread_state_and_metrics(
             &thread.id,
@@ -633,6 +639,7 @@ impl CoreWorker {
         let mut pending_checks_to_emit = Vec::new();
 
         for local_tid in affected_threads {
+            self.clear_child_turn_activity(&local_tid);
             let settled_ids =
                 self.settle_thread_pending_interactions(&local_tid, "已随进程断开结清", now);
             self.settle_running_tools_for_thread(&local_tid, now);
@@ -983,6 +990,7 @@ impl CoreWorker {
     ) -> bool {
         let _ = self.pending_turn_launches.cancel(local_tid);
         let active_turn = self.active_turns.remove(local_tid);
+        self.clear_child_turn_activity(local_tid);
         if let Some(ref turn) = active_turn {
             if !turn.turn_id.trim().is_empty() {
                 self.cancelled_codex_turns

@@ -18,6 +18,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -25,8 +26,14 @@ use serde::{Deserialize, Serialize};
 use crate::delegation::{DelegationPhase, NativeAcceptanceEvidence};
 use crate::harness::agy_background::{AgyNativeStatus, evaluate_agy_background_gate};
 use crate::lifecycle::BackgroundTasksState;
-use crate::model::{HarnessKind, sanitize_reference_short_label};
+use crate::model::{
+    HarnessKind, WORKBENCH_CHILD_STALL_CHECK_PREFIX, sanitize_reference_short_label,
+};
 use crate::store::WorkbenchDb;
+
+/// Default inactivity threshold after which a running non-listening child session triggers a
+/// non-preemptive stall-inspection prompt to its parent session (`WO-028`).
+pub const DEFAULT_CHILD_STALL_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Default Watch observation TTL (`29` minutes in milliseconds), retained for remote watch
 /// subscriber heartbeats and legacy callers. Local `delegation_watches` registered without an
@@ -431,6 +438,46 @@ pub fn format_watch_wake_message(items: &[(WatchRecord, Option<String>)]) -> Str
     out.trim_end().to_string()
 }
 
+/// Formats a single non-preemptive parent inspection prompt when a running non-listening child
+/// session has had no observable activity beyond the configured stall threshold (`WO-028`).
+pub fn format_child_stall_check_message(
+    child_thread_id: &str,
+    child_title: Option<&str>,
+    stalled_secs: u64,
+) -> String {
+    let raw_label = child_title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(child_thread_id);
+    let label = sanitize_reference_short_label(raw_label);
+    format!(
+        "{WORKBENCH_CHILD_STALL_CHECK_PREFIX} 子会话 [{label}](thread://{child_thread_id}) 已超过 {stalled_secs}s 无任何动作（非监听态），请通过 thread_read 检查其最新状态与进程，判断是否卡死并处理。"
+    )
+}
+
+/// Formats one or more stalled child sessions queued for the same parent into a single concise
+/// non-preemptive inspection prompt (`WO-028`).
+pub fn format_child_stall_check_batch_message(items: &[(String, Option<String>, u64)]) -> String {
+    if let [(child_id, child_title, stalled_secs)] = items {
+        return format_child_stall_check_message(child_id, child_title.as_deref(), *stalled_secs);
+    }
+    let mut out = format!(
+        "{WORKBENCH_CHILD_STALL_CHECK_PREFIX} 以下子会话已长时间无任何动作（非监听态），请通过 thread_read 检查各自最新状态与进程，判断是否卡死并处理：\n"
+    );
+    for (child_id, child_title, stalled_secs) in items {
+        let raw_label = child_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(child_id.as_str());
+        let label = sanitize_reference_short_label(raw_label);
+        out.push_str(&format!(
+            "- [{label}](thread://{child_id}) 已超过 {stalled_secs}s 无任何动作\n"
+        ));
+    }
+    out.trim_end().to_string()
+}
+
 fn sanitize_brief_reason(raw: &str) -> String {
     let single_line: String = raw
         .split_whitespace()
@@ -649,6 +696,45 @@ pub fn count_active_watches_for_notify_thread(db: &WorkbenchDb, notify_thread_id
         )
         .unwrap_or(0)
         .max(0) as usize
+}
+
+/// Counts `Armed`, `PendingDelivery`, or `Delivering` watches waiting to notify `notify_thread_id`
+/// (indicating that `notify_thread_id` is currently listening for its own sub-session, `WO-028`).
+pub fn count_undelivered_watches_for_notify_thread(
+    db: &WorkbenchDb,
+    notify_thread_id: &str,
+) -> usize {
+    db.conn()
+        .query_row(
+            "SELECT COUNT(*) FROM delegation_watches
+             WHERE notify_thread_id = ?1 AND state IN ('armed', 'pending_delivery', 'delivering')",
+            params![notify_thread_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as usize
+}
+
+/// Lists distinct local `notify_thread_id` values currently holding an `Armed` watch on
+/// `target_thread_id` (`WO-028`).
+pub fn list_armed_watch_notify_thread_ids_for_target(
+    db: &WorkbenchDb,
+    target_thread_id: &str,
+) -> Vec<String> {
+    let Ok(mut stmt) = db.conn().prepare(
+        "SELECT DISTINCT notify_thread_id
+         FROM delegation_watches
+         WHERE target_thread_id = ?1
+           AND (target_host_id IS NULL OR TRIM(target_host_id) = '' OR LOWER(TRIM(target_host_id)) = 'local')
+           AND state = 'armed'
+         ORDER BY notify_thread_id ASC",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map(params![target_thread_id], |row| row.get::<_, String>(0)) else {
+        return Vec::new();
+    };
+    rows.filter_map(Result::ok).collect()
 }
 
 /// Lists distinct `notify_thread_id` values that currently have `PendingDelivery` watches.

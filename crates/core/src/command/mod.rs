@@ -130,13 +130,17 @@ use crate::watch::{
     InitialTerminalSnapshot, MAX_WATCH_DELIVERY_FAILURES, RegisterWatchRequest,
     TargetSettlementContext, WatchListFilter, WatchState, WatchTerminalOutcome,
     can_settle_watch_for_target, cancel_undelivered_watches_for_target,
-    claim_pending_watches_for_parent, expire_timed_out_watches, format_watch_wake_message,
+    claim_pending_watches_for_parent, count_undelivered_watches_for_notify_thread,
+    expire_timed_out_watches, format_child_stall_check_batch_message, format_watch_wake_message,
     get_watch, get_watch_delivery_retry_state, has_active_or_pending_watches,
-    has_armed_watch_for_target, list_ready_pending_notify_thread_ids, list_watches,
-    mark_watches_delivered, mark_watches_undeliverable, normalize_watch_timeout_ms,
-    reconcile_watches_on_startup, record_watch_delivery_failure, register_watch,
-    settle_armed_watches_for_remote_target, settle_armed_watches_for_target,
+    has_armed_watch_for_target, list_armed_watch_notify_thread_ids_for_target,
+    list_ready_pending_notify_thread_ids, list_watches, mark_watches_delivered,
+    mark_watches_undeliverable, normalize_watch_timeout_ms, reconcile_watches_on_startup,
+    record_watch_delivery_failure, register_watch, settle_armed_watches_for_remote_target,
+    settle_armed_watches_for_target,
 };
+#[cfg(test)]
+use crate::watch::DEFAULT_CHILD_STALL_CHECK_TIMEOUT;
 
 /// Default bounded capacity for UI -> Core commands.
 pub const DEFAULT_COMMAND_CHANNEL_CAPACITY: usize = 256;
@@ -724,6 +728,7 @@ impl CoreRuntime {
         let ev_cap = config.event_channel_capacity.max(1);
         let pi_idle_reclaim_timeout = config.pi_idle_reclaim_timeout;
         let agy_idle_reclaim_timeout = config.agy_idle_reclaim_timeout;
+        let child_stall_check_timeout = config.child_stall_check_timeout;
         let agy_wake_poll_interval = config.agy_wake_poll_interval;
         let agy_wake_expect_timeout = config.agy_wake_expect_timeout;
         let peer_identity_dir = config.peer_identity_dir.clone();
@@ -777,6 +782,7 @@ impl CoreRuntime {
                     agy_factory,
                     pi_idle_reclaim_timeout,
                     agy_idle_reclaim_timeout,
+                    child_stall_check_timeout,
                     agy_native_home,
                     agy_quota_mode,
                     agy_native_reader,
@@ -1399,6 +1405,16 @@ struct CoreWorker {
     /// Tracks in-flight `SubmitOrigin::WatchWake` dispatches keyed by parent `notify_thread_id`
     /// awaiting native Harness acceptance proof before transitioning `Delivering -> Delivered` (`M5-02`).
     in_flight_watch_wakes: HashMap<String, InFlightWatchWake>,
+    /// Inactivity threshold after which a stalled running non-listening child triggers a parent
+    /// inspection prompt (`WO-028`).
+    child_stall_check_timeout: Option<Duration>,
+    /// Most recent observed genuine activity timestamp for each locally running thread (`WO-028`).
+    child_turn_last_activity_at: HashMap<String, Instant>,
+    /// Anti-spam latch recording when a stall check was already fired/queued for `child_thread_id`
+    /// during the current inactivity episode (cleared once genuine new activity arrives, `WO-028`).
+    child_stall_notified_at: HashMap<String, Instant>,
+    /// Non-preemptive stall check prompts queued while the target parent thread is busy (`WO-028`).
+    pending_child_stall_checks: HashMap<String, Vec<PendingChildStallCheck>>,
     /// Local host Ed25519 identity + self-signed X.509 certificate (`M6-01`).
     host_identity: HostIdentity,
     /// Single-use pairing nonce registry preventing replay/expired pairing consumption (`M6-01`).
@@ -1443,6 +1459,13 @@ struct InFlightWatchWake {
     codex_launch_id: Option<u64>,
     dispatch_attempted: bool,
     wake_digest: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingChildStallCheck {
+    child_thread_id: String,
+    child_title: Option<String>,
+    stalled_secs: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

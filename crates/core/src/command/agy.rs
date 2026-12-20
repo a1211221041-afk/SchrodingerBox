@@ -444,6 +444,7 @@ impl CoreWorker {
             queue.finish_reclaim();
             queue.mark_stopped();
         }
+        let active_agy_tids: Vec<String> = self.active_agy_turns.keys().cloned().collect();
         self.agy_lifecycles.clear();
         self.agy_last_activity_at.clear();
         self.agy_auto_reclaim_blocked_kinds.clear();
@@ -459,6 +460,9 @@ impl CoreWorker {
         self.agy_background_trackers.clear();
         self.agy_wake_observers.clear();
         self.agy_last_emitted_bg_status.clear();
+        for tid in active_agy_tids {
+            self.clear_child_turn_activity(&tid);
+        }
     }
 
     pub(super) fn emit_agy_catalog(
@@ -1159,6 +1163,8 @@ impl CoreWorker {
             };
             match client.session_prompt_with_images_async(&sid, &effective_content, &agy_images) {
                 Ok(req_id) => {
+                    self.touch_agy_activity(&thread.id);
+                    self.record_child_turn_activity(&thread.id);
                     if let Some(turn) = self.active_agy_turns.get_mut(&thread.id) {
                         turn.in_flight_prompt_ids.insert(req_id);
                         turn.active_text_item_id = None;
@@ -1311,6 +1317,7 @@ impl CoreWorker {
                         confirmed_file_changes: Vec::new(),
                     },
                 );
+                self.record_child_turn_activity(&thread.id);
                 let has_pending_interactions = self
                     .pending_agy_interactions
                     .values()
@@ -1338,6 +1345,7 @@ impl CoreWorker {
                 });
             }
             Err((err, attempted)) => {
+                self.clear_child_turn_activity(&thread.id);
                 let idle = ThreadRunState::Idle;
                 let _ = self.db.update_thread_state_and_metrics(
                     &thread.id,
@@ -1519,6 +1527,7 @@ impl CoreWorker {
         self.flush_agy_thought_block(&local_tid, now);
         self.flush_agy_text_block(&local_tid, now);
         let turn_opt = self.active_agy_turns.remove(&local_tid);
+        self.clear_child_turn_activity(&local_tid);
         let had_active_agy_turn = turn_opt.is_some();
         self.handle_in_flight_watch_wake_on_disconnect(&local_tid, "agy", &reason, now);
         self.pending_agy_interactions
@@ -1717,6 +1726,7 @@ impl CoreWorker {
                         }
                         return;
                     }
+                    self.record_child_turn_activity(&local_tid);
                     let fallback_id = if self
                         .active_agy_turns
                         .get(&local_tid)
@@ -1779,6 +1789,7 @@ impl CoreWorker {
                         }
                         return;
                     }
+                    self.record_child_turn_activity(&local_tid);
                     self.flush_agy_thought_block(&local_tid, now);
                     let split_by_message_id = match (
                         self.active_agy_turns
@@ -1833,6 +1844,9 @@ impl CoreWorker {
                         return;
                     }
                     self.touch_agy_activity(&local_tid);
+                    if self.active_agy_turns.contains_key(&local_tid) {
+                        self.record_child_turn_activity(&local_tid);
+                    }
 
                     // V3-12: Real `agy.EXE v1.5.30` emits `update_steps` as `tool_call`/`tool_call_update`.
                     // Project it as a single overwritten plan snapshot without spawning transcript
@@ -2146,6 +2160,9 @@ impl CoreWorker {
                     }
                 }
                 AgySessionUpdate::UsageContext { used, size } => {
+                    if self.active_agy_turns.contains_key(&local_tid) {
+                        self.record_child_turn_activity(&local_tid);
+                    }
                     let (metrics, host_ttft_ms) =
                         if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
                             turn.turn_metrics.context_used_tokens = Some(used);
@@ -2290,6 +2307,9 @@ impl CoreWorker {
                         return;
                     }
                     self.touch_agy_activity(&local_tid);
+                    if self.active_agy_turns.contains_key(&local_tid) {
+                        self.record_child_turn_activity(&local_tid);
+                    }
                     self.emit(CoreEvent::AgyPlanUpdated {
                         thread_id: local_tid,
                         plan: AgyPlanSnapshot { entries },
@@ -2387,6 +2407,9 @@ impl CoreWorker {
                 }
                 self.flush_agy_thought_block(&local_tid, now);
                 self.flush_agy_text_block(&local_tid, now);
+                if self.active_agy_turns.contains_key(&local_tid) {
+                    self.record_child_turn_activity(&local_tid);
+                }
                 let related_tool_id = req.tool_call_id.as_deref().and_then(|wid| {
                     self.active_agy_turns
                         .get(&local_tid)
@@ -2452,6 +2475,9 @@ impl CoreWorker {
                 }
                 self.flush_agy_thought_block(&local_tid, now);
                 self.flush_agy_text_block(&local_tid, now);
+                if self.active_agy_turns.contains_key(&local_tid) {
+                    self.record_child_turn_activity(&local_tid);
+                }
                 let related_tool_id = req.tool_call_id.as_deref().and_then(|wid| {
                     self.active_agy_turns
                         .get(&local_tid)
@@ -2597,6 +2623,7 @@ impl CoreWorker {
                                 });
                             }
                         }
+                        self.record_child_turn_activity(&local_tid);
                         return;
                     }
                 }
@@ -2604,6 +2631,7 @@ impl CoreWorker {
                 self.flush_agy_thought_block(&local_tid, now);
                 self.flush_agy_text_block(&local_tid, now);
                 let finished_turn = self.active_agy_turns.remove(&local_tid);
+                self.clear_child_turn_activity(&local_tid);
                 if let (Some(msg_id), Some(item_id)) = (
                     message_id.as_deref(),
                     finished_turn
@@ -3144,6 +3172,7 @@ impl CoreWorker {
         self.flush_agy_thought_block(local_tid, now);
         self.flush_agy_text_block(local_tid, now);
         let active_turn = self.active_agy_turns.remove(local_tid);
+        self.clear_child_turn_activity(local_tid);
         if let Some(ref stopped) = active_turn {
             let aborted = self
                 .agy_aborted_prompt_ids
