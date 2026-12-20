@@ -6488,3 +6488,319 @@ fn wo001_live_agy_refresh_models_succeeds_without_shell_proxy_env() {
         "real agy acp RefreshModels must return available models"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn wo_007_agy_quota_refresh_and_usage_persistence_end_to_end() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // 1. Mock agy CLI script for `--print=/usage --output-format stream-json`
+    let tmp = std::env::temp_dir().join(format!(
+        "wb-wo007-e2e-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mock_agy = tmp.join("mock-agy.sh");
+    let script = r#"#!/bin/sh
+echo '{"event":"command_result","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.92,"reset_time":"2026-12-20T09:00:00Z"},{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.85,"reset_time":"2026-12-26T00:00:00Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-5h","window":"5h","remaining_fraction":0.75}]}]}}}'
+"#;
+    std::fs::write(&mock_agy, script).unwrap();
+    let mut perms = std::fs::metadata(&mock_agy).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&mock_agy, perms).unwrap();
+
+    // 2. In-process ACP mock emitting usage_update, agent_message_chunk, and PromptResponse.usage
+    let factory: AgyClientFactory = Arc::new(|_req: &AgySessionLaunchRequest| {
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, mut s2c_write) = std::io::pipe().unwrap();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(c2s_read);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    line.clear();
+                    continue;
+                };
+                let method = msg
+                    .get("method")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                let resp = match method {
+                    "initialize" => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": 1,
+                            "agentInfo": { "name": "mock-agy", "version": "1.0" },
+                            "agentCapabilities": {}
+                        }
+                    }),
+                    "session/new" => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "sessionId": "agy-wo007-sid",
+                            "configOptions": [{
+                                "id": "model",
+                                "name": "Model",
+                                "category": "model",
+                                "type": "select",
+                                "currentValue": "gemini-4-neon-high",
+                                "options": [{ "value": "gemini-4-neon-high", "name": "Gemini Neon High" }]
+                            }]
+                        }
+                    }),
+                    "session/prompt" => {
+                        let chunk = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "agy-wo007-sid",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": "Hello from agy!" }
+                                }
+                            }
+                        });
+                        let _ = writeln!(s2c_write, "{chunk}");
+                        let usage_upd = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "agy-wo007-sid",
+                                "update": {
+                                    "sessionUpdate": "usage_update",
+                                    "used": 100000,
+                                    "size": 1000000
+                                }
+                            }
+                        });
+                        let _ = writeln!(s2c_write, "{usage_upd}");
+                        let _ = s2c_write.flush();
+                        thread::sleep(Duration::from_millis(15));
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "stopReason": "end_turn",
+                                "usage": {
+                                    "inputTokens": 20000,
+                                    "cachedReadTokens": 80000,
+                                    "outputTokens": 1000,
+                                    "thoughtTokens": 200
+                                }
+                            }
+                        })
+                    }
+                    _ => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                };
+                let _ = writeln!(s2c_write, "{resp}");
+                let _ = s2c_write.flush();
+                line.clear();
+            }
+        });
+        Ok(AgyClient::from_io(s2c_read, c2s_write))
+    });
+
+    let db_path = tmp.join("workbench.sqlite");
+    let config = CoreRuntimeConfig::default()
+        .with_agy_launch(AgyLaunchConfig::for_binary(mock_agy.clone()))
+        .with_agy_native_home(Some(tmp.clone()))
+        .with_agy_idle_reclaim_timeout(None)
+        .with_control_pipe(false);
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        config.clone(),
+        None,
+        None,
+        Some(factory),
+    );
+    let mut guard = EventSeqGuard::new();
+
+    // Test manual RefreshAgyQuota { force: true }
+    handle
+        .try_send(UiCommand::RefreshAgyQuota { force: true })
+        .unwrap();
+    let mut saw_refreshing = false;
+    let mut quota_snap = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let CoreEvent::AgyQuotaUpdated {
+            quota,
+            refreshing,
+            error,
+        } = wait_event(&handle, &mut guard).event
+        {
+            if refreshing {
+                saw_refreshing = true;
+            } else {
+                assert!(error.is_none(), "unexpected quota error: {error:?}");
+                quota_snap = quota;
+                break;
+            }
+        }
+    }
+    assert!(saw_refreshing);
+    let quota_snap = quota_snap.expect("quota snapshot");
+    assert_eq!(quota_snap.buckets.len(), 3);
+    assert_eq!(
+        quota_snap
+            .leading_bucket_for_model(Some("gemini-4-neon-high"))
+            .unwrap()
+            .remaining_percent,
+        92
+    );
+
+    // Run one agy prompt and verify ThreadUsageUpdated + SQLite persistence
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: tmp.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: None,
+            content: "check metrics".into(),
+            harness: HarnessKind::Agy,
+            model_id: Some("gemini-4-neon-high".into()),
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut thread_id = String::new();
+    let mut latest_usage = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } => {
+                thread_id = thread.id;
+            }
+            CoreEvent::ThreadUsageUpdated { usage, .. } => {
+                latest_usage = Some(usage);
+            }
+            CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    let usage = latest_usage.expect("expected ThreadUsageUpdated");
+    assert_eq!(usage.context_used_tokens, Some(100_000));
+    assert_eq!(usage.context_window_tokens, Some(1_000_000));
+    assert_eq!(usage.context_usage_permille, Some(100));
+    assert_eq!(usage.input_tokens, Some(100_000));
+    assert_eq!(usage.cached_read_tokens, Some(80_000));
+    assert_eq!(usage.latest_cache_hit_permille, Some(800));
+    assert_eq!(usage.output_tokens, Some(1_000));
+    assert_eq!(usage.reasoning_output_tokens, Some(200));
+    assert!(usage.ttft_ms.is_some());
+    assert!(usage.turn_duration_ms.is_some());
+    // Cost for gemini-4-neon: 20k * $3/M ($0.060) + 80k * $0.15/M ($0.012) + 1k * $15/M ($0.015) = $0.087 (87_000 micros)
+    assert_eq!(usage.estimated_cost_micros, Some(87_000));
+    handle.shutdown();
+
+    // Reopen SQLite from disk and verify SelectThread restores persisted usage metrics
+    let handle2 = CoreRuntime::spawn_file_with_all_factories(
+        db_path,
+        CoreRuntimeConfig::default()
+            .with_agy_native_home(Some(tmp.clone()))
+            .with_control_pipe(false),
+        None,
+        None,
+        None,
+    );
+    let mut guard2 = EventSeqGuard::new();
+    handle2
+        .try_send(UiCommand::SelectThread {
+            thread_id: thread_id.clone(),
+            tail_limit: 20,
+        })
+        .unwrap();
+    let mut restored_usage = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let CoreEvent::ThreadSelected { thread, usage, .. } = wait_event(&handle2, &mut guard2).event
+            && thread.id == thread_id
+        {
+            restored_usage = usage;
+            break;
+        }
+    }
+    let restored = restored_usage.expect("persisted usage restored on SelectThread");
+    assert_eq!(restored.estimated_cost_micros, Some(87_000));
+    assert_eq!(restored.latest_cache_hit_permille, Some(800));
+    handle2.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+#[ignore = "live real-machine agy --print=/usage and models-dev.json probe"]
+fn wo_007_live_agy_quota_and_models_dev_probe() {
+    let pricing = crate::harness::pricing::ModelPriceCatalog::load_default();
+    let neon = pricing
+        .find("gemini-4-neon-high", None)
+        .expect("gemini-4-neon price in catalog");
+    println!(
+        "[LIVE-WO007] pricing source={} gemini-4-neon={:?}",
+        pricing.source_label(),
+        neon
+    );
+
+    let handle = CoreRuntime::spawn_in_memory(
+        CoreRuntimeConfig::default()
+            .with_agy_auto(None)
+            .with_control_pipe(false),
+    );
+    let mut guard = EventSeqGuard::new();
+    handle
+        .try_send(UiCommand::RefreshAgyQuota { force: true })
+        .unwrap();
+    let mut snapshot = None;
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < deadline {
+        let Some(raw) = handle.recv_event_timeout(Duration::from_millis(250)) else {
+            continue;
+        };
+        let Some(ev) = guard.accept(raw) else {
+            continue;
+        };
+        if let CoreEvent::AgyQuotaUpdated {
+            quota,
+            refreshing: false,
+            error,
+        } = ev.event
+        {
+            assert!(error.is_none(), "live agy quota error: {error:?}");
+            snapshot = quota;
+            break;
+        }
+    }
+    handle.shutdown();
+
+    let snap = snapshot.expect("live agy quota snapshot");
+    println!(
+        "[LIVE-WO007] fetched {} buckets from {}:",
+        snap.buckets.len(),
+        snap.source
+    );
+    for b in &snap.buckets {
+        println!(
+            "  - {} ({:?} / {:?}): remaining={}% used={}% reset={:?}",
+            b.id, b.group_name, b.window, b.remaining_percent, b.used_percent, b.reset_time
+        );
+    }
+    assert!(!snap.buckets.is_empty());
+}

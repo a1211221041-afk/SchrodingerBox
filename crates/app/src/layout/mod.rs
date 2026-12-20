@@ -2526,6 +2526,13 @@ impl WorkbenchShell {
         self.store.set_new_thread_harness(harness);
         self.apply_new_session_defaults(harness, cx);
         let _ = self.auto_sync_new_session_harness_models(harness, cx);
+        if harness == HarnessKind::Agy
+            && !self.is_one_shot_automation
+            && self.store.agy_quota.is_none()
+            && !self.store.agy_quota_refreshing
+        {
+            self.refresh_agy_quota(false, cx);
+        }
     }
 
     pub fn refresh_active_harness_models(&mut self, harness: HarnessKind, cx: &mut Context<Self>) {

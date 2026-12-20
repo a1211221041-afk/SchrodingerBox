@@ -2144,6 +2144,13 @@ pub enum CodexEvent {
         context_used_tokens: Option<u64>,
         total_tokens: Option<u64>,
         context_window_tokens: Option<u64>,
+        total_input_tokens: Option<u64>,
+        total_cached_input_tokens: Option<u64>,
+        total_output_tokens: Option<u64>,
+        total_reasoning_output_tokens: Option<u64>,
+        last_input_tokens: Option<u64>,
+        last_cached_input_tokens: Option<u64>,
+        last_output_tokens: Option<u64>,
     },
     ThreadStatusChanged {
         thread_id: String,
@@ -3608,21 +3615,23 @@ pub fn parse_codex_notification(method: &str, params: &Value) -> Option<CodexEve
             let thread_id = str_field(params, "threadId")?;
             let turn_id = str_field(params, "turnId").unwrap_or_default();
             let usage = params.get("tokenUsage")?;
-            let last_total = usage
-                .get("last")
-                .and_then(|l| l.get("totalTokens"))
-                .and_then(Value::as_i64)
-                .and_then(|v| u64::try_from(v).ok());
-            let last_input = usage
-                .get("last")
-                .and_then(|l| l.get("inputTokens"))
-                .and_then(Value::as_i64)
-                .and_then(|v| u64::try_from(v).ok());
-            let total_tokens = usage
-                .get("total")
-                .and_then(|t| t.get("totalTokens"))
-                .and_then(Value::as_i64)
-                .and_then(|v| u64::try_from(v).ok());
+            let opt_u64 = |parent: Option<&Value>, key: &str| {
+                parent
+                    .and_then(|obj| obj.get(key))
+                    .and_then(Value::as_i64)
+                    .and_then(|v| u64::try_from(v).ok())
+            };
+            let last_obj = usage.get("last");
+            let total_obj = usage.get("total");
+            let last_total = opt_u64(last_obj, "totalTokens");
+            let last_input = opt_u64(last_obj, "inputTokens");
+            let last_cached_input = opt_u64(last_obj, "cachedInputTokens");
+            let last_output = opt_u64(last_obj, "outputTokens");
+            let total_tokens = opt_u64(total_obj, "totalTokens");
+            let total_input_tokens = opt_u64(total_obj, "inputTokens");
+            let total_cached_input_tokens = opt_u64(total_obj, "cachedInputTokens");
+            let total_output_tokens = opt_u64(total_obj, "outputTokens");
+            let total_reasoning_output_tokens = opt_u64(total_obj, "reasoningOutputTokens");
             let context_used_tokens = last_total
                 .filter(|&v| v > 0)
                 .or_else(|| last_input.filter(|&v| v > 0))
@@ -3637,6 +3646,13 @@ pub fn parse_codex_notification(method: &str, params: &Value) -> Option<CodexEve
                 context_used_tokens,
                 total_tokens,
                 context_window_tokens,
+                total_input_tokens,
+                total_cached_input_tokens,
+                total_output_tokens,
+                total_reasoning_output_tokens,
+                last_input_tokens: last_input,
+                last_cached_input_tokens: last_cached_input,
+                last_output_tokens: last_output,
             })
         }
         "thread/status/changed" => {

@@ -737,6 +737,7 @@ impl CoreWorker {
                         turn_token,
                         agent_started: false,
                         started_at: Instant::now(),
+                        first_output_at: None,
                         last_elapsed_secs: 0,
                         last_action_summary: initial_summary.clone(),
                         turn_metrics: metrics.clone(),
@@ -1023,6 +1024,7 @@ impl CoreWorker {
                             turn_token,
                             agent_started: true,
                             started_at: Instant::now(),
+                            first_output_at: None,
                             last_elapsed_secs: 0,
                             last_action_summary: "Pi 正在执行回合…".to_string(),
                             turn_metrics: TurnMetrics {
@@ -1059,6 +1061,9 @@ impl CoreWorker {
                 }
                 self.touch_pi_activity(&local_tid);
                 if let Some(turn) = self.active_pi_turns.get_mut(&local_tid) {
+                    if turn.first_output_at.is_none() && !delta.is_empty() {
+                        turn.first_output_at = Some(Instant::now());
+                    }
                     turn.active_message_id = Some(message_id.clone());
                     turn.in_flight_text
                         .entry(message_id.clone())
@@ -1091,6 +1096,9 @@ impl CoreWorker {
                 self.touch_pi_activity(&local_tid);
                 let reasoning_id = format!("{message_id}-thinking");
                 if let Some(turn) = self.active_pi_turns.get_mut(&local_tid) {
+                    if turn.first_output_at.is_none() && !delta.is_empty() {
+                        turn.first_output_at = Some(Instant::now());
+                    }
                     turn.in_flight_thinking
                         .entry(reasoning_id.clone())
                         .or_default()
@@ -1492,6 +1500,8 @@ impl CoreWorker {
                 self.touch_pi_activity(&local_tid);
                 let turn_opt = self.active_pi_turns.remove(&local_tid);
                 let mut had_error = false;
+                let mut turn_duration_ms: Option<u64> = None;
+                let mut turn_ttft_ms: Option<u64> = None;
                 let mut metrics = self
                     .db
                     .get_thread_metadata(&local_tid, now)
@@ -1503,6 +1513,10 @@ impl CoreWorker {
                 if let Some(turn) = turn_opt {
                     had_error = turn.had_error;
                     metrics = turn.turn_metrics;
+                    turn_duration_ms = Some(turn.started_at.elapsed().as_millis() as u64);
+                    turn_ttft_ms = turn.first_output_at.map(|t| {
+                        t.saturating_duration_since(turn.started_at).as_millis() as u64
+                    });
                     metrics.elapsed_secs = Some(turn.started_at.elapsed().as_secs());
 
                     for (think_id, think_text) in turn.in_flight_thinking {
@@ -1626,6 +1640,37 @@ impl CoreWorker {
                 let _ = self
                     .db
                     .update_thread_state_and_metrics(&local_tid, &final_state, &metrics, now);
+                if turn_duration_ms.is_some()
+                    || turn_ttft_ms.is_some()
+                    || metrics.context_used_tokens.is_some()
+                    || metrics.context_window_tokens.is_some()
+                {
+                    let mut snap = self
+                        .db
+                        .load_thread_usage_metrics(&local_tid)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    if metrics.context_used_tokens.is_some() {
+                        snap.context_used_tokens = metrics.context_used_tokens;
+                    }
+                    if metrics.context_window_tokens.is_some() {
+                        snap.context_window_tokens = metrics.context_window_tokens;
+                    }
+                    snap.recompute_context_permille();
+                    if let Some(ttft) = turn_ttft_ms {
+                        snap.ttft_ms = Some(ttft);
+                    }
+                    if let Some(dur) = turn_duration_ms {
+                        snap.turn_duration_ms = Some(dur);
+                    }
+                    snap.data_source = Some("Pi contextUsage".to_string());
+                    let _ = self.db.update_thread_usage_metrics(&local_tid, &snap, now);
+                    self.emit(CoreEvent::ThreadUsageUpdated {
+                        thread_id: local_tid.clone(),
+                        usage: snap,
+                    });
+                }
                 if !has_pending {
                     let (del_phase, watch_outcome, del_err) = if had_error
                         || matches!(stop_reason.as_deref(), Some("error"))

@@ -404,6 +404,37 @@ impl WorkbenchShell {
         ComposerAgyModeState::from_view(view, pending)
     }
 
+    pub(super) fn build_composer_usage_metrics_state(
+        &self,
+    ) -> crate::composer::ComposerUsageMetricsState {
+        let is_remote = self.store.active_remote_thread.is_some();
+        let harness = self.store.active_harness();
+        let model_id = self
+            .store
+            .selected_model()
+            .map(|m| m.id.clone())
+            .or_else(|| {
+                self.store
+                    .active_thread()
+                    .and_then(|t| t.model_id.clone())
+            });
+        let usage = if is_remote {
+            None
+        } else {
+            self.store.active_thread_usage().cloned()
+        };
+        crate::composer::ComposerUsageMetricsState {
+            harness,
+            model_id,
+            is_remote,
+            turn_metrics: self.store.active_turn_metrics(),
+            usage,
+            agy_quota: self.store.agy_quota.clone(),
+            agy_quota_refreshing: self.store.agy_quota_refreshing,
+            agy_quota_error: self.store.agy_quota_error.clone(),
+        }
+    }
+
     pub(super) fn is_lightbox_open(&self, cx: &gpui::App) -> bool {
         self.right_files.lightbox.read(cx).is_open()
     }
@@ -2951,6 +2982,8 @@ impl Render for WorkbenchShell {
         }
         // Synchronize the local-`agy`-only execution mode snapshot for `render_composer_card` (`V3-09`).
         cx.set_global(self.build_composer_agy_mode_state());
+        // Synchronize the session-bottom usage/quota/perf/cache/cost snapshot (`WO-007`).
+        cx.set_global(self.build_composer_usage_metrics_state());
         let active_harness = self.store.active_harness();
         cx.set_global(ComposerModelSyncState {
             syncing_harness: self

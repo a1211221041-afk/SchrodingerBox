@@ -2397,6 +2397,44 @@ impl WorkbenchDb {
         Ok(rows > 0)
     }
 
+    /// Persists a thread's rich usage/performance/cache/cost snapshot in SQLite (`Schema v15`).
+    pub fn update_thread_usage_metrics(
+        &mut self,
+        thread_id: &str,
+        usage: &crate::model::SessionUsageSnapshot,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let json = serde_json::to_string(usage)?;
+        let rows = self.conn.execute(
+            "UPDATE threads
+             SET usage_metrics_json = ?1,
+                 updated_at_ms = ?2
+             WHERE id = ?3",
+            params![json, now_ms, thread_id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Loads a thread's persisted rich usage snapshot from SQLite (`Schema v15`).
+    pub fn load_thread_usage_metrics(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<crate::model::SessionUsageSnapshot>, StoreError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT usage_metrics_json FROM threads WHERE id = ?1",
+                params![thread_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(raw
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| serde_json::from_str::<crate::model::SessionUsageSnapshot>(s).ok()))
+    }
+
     /// Appends one transcript item to `thread_id`, assigning the next monotonic per-thread
     /// `item_seq`. Oversized tool outputs/Diffs are automatically offloaded to `payload_blobs`.
     pub fn append_transcript_item(

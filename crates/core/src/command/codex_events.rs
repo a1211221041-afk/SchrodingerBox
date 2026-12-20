@@ -329,6 +329,9 @@ impl CoreWorker {
                     return;
                 };
                 if let Some(turn) = self.active_turns.get_mut(&local_tid) {
+                    if turn.first_output_at.is_none() && !delta.is_empty() {
+                        turn.first_output_at = Some(Instant::now());
+                    }
                     turn.in_flight_text
                         .entry(item_id.clone())
                         .or_default()
@@ -379,6 +382,9 @@ impl CoreWorker {
                     return;
                 };
                 if let Some(turn) = self.active_turns.get_mut(&local_tid) {
+                    if turn.first_output_at.is_none() && !delta.is_empty() {
+                        turn.first_output_at = Some(Instant::now());
+                    }
                     turn.in_flight_reasoning
                         .entry(item_id.clone())
                         .or_default()
@@ -583,41 +589,132 @@ impl CoreWorker {
             CodexEvent::TokenUsageUpdated {
                 thread_id: native_tid,
                 context_used_tokens,
+                total_tokens,
                 context_window_tokens,
+                total_input_tokens,
+                total_cached_input_tokens,
+                total_output_tokens,
+                total_reasoning_output_tokens,
+                last_input_tokens,
+                last_cached_input_tokens,
+                last_output_tokens,
                 ..
             } => {
                 let Some(local_tid) = self.resolve_local_thread_id(&native_tid) else {
                     return;
                 };
-                let metrics = if let Some(turn) = self.active_turns.get_mut(&local_tid) {
-                    if let Some(used) = context_used_tokens {
-                        turn.turn_metrics.context_used_tokens = Some(used);
-                    }
-                    if let Some(win) = context_window_tokens {
-                        turn.turn_metrics.context_window_tokens = Some(win);
-                    }
-                    turn.turn_metrics.clone()
-                } else {
-                    let mut existing = self
-                        .db
+                let (metrics, turn_model, turn_ttft_ms, turn_stream_ms) =
+                    if let Some(turn) = self.active_turns.get_mut(&local_tid) {
+                        if let Some(used) = context_used_tokens {
+                            turn.turn_metrics.context_used_tokens = Some(used);
+                        }
+                        if let Some(win) = context_window_tokens {
+                            turn.turn_metrics.context_window_tokens = Some(win);
+                        }
+                        let ttft = turn.first_output_at.map(|t| {
+                            t.saturating_duration_since(turn.started_at).as_millis() as u64
+                        });
+                        let stream = turn.first_output_at.map(|t| {
+                            Instant::now().saturating_duration_since(t).as_millis() as u64
+                        });
+                        (
+                            turn.turn_metrics.clone(),
+                            turn.model_id.clone(),
+                            ttft,
+                            stream,
+                        )
+                    } else {
+                        let mut existing = self
+                            .db
+                            .get_thread_metadata(&local_tid, now)
+                            .ok()
+                            .flatten()
+                            .map(|t| t.turn_metrics)
+                            .unwrap_or_else(TurnMetrics::empty);
+                        if let Some(used) = context_used_tokens {
+                            existing.context_used_tokens = Some(used);
+                        }
+                        if let Some(win) = context_window_tokens {
+                            existing.context_window_tokens = Some(win);
+                        }
+                        (existing, None, None, None)
+                    };
+                let _ = self.db.update_thread_turn_metrics(&local_tid, &metrics, now);
+                self.emit(CoreEvent::TurnMetricsUpdated {
+                    thread_id: local_tid.clone(),
+                    turn_metrics: metrics.clone(),
+                });
+
+                let mut snap = self
+                    .db
+                    .load_thread_usage_metrics(&local_tid)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let model_id = turn_model.or_else(|| {
+                    self.db
                         .get_thread_metadata(&local_tid, now)
                         .ok()
                         .flatten()
-                        .map(|t| t.turn_metrics)
-                        .unwrap_or_else(TurnMetrics::empty);
-                    if let Some(used) = context_used_tokens {
-                        existing.context_used_tokens = Some(used);
-                    }
-                    if let Some(win) = context_window_tokens {
-                        existing.context_window_tokens = Some(win);
-                    }
-                    existing
-                };
-                let _ = self.db.update_thread_turn_metrics(&local_tid, &metrics, now);
-                self.emit(CoreEvent::TurnMetricsUpdated {
-                    thread_id: local_tid,
-                    turn_metrics: metrics,
+                        .and_then(|t| t.model_id)
                 });
+                snap.context_used_tokens = metrics.context_used_tokens;
+                snap.context_window_tokens = metrics.context_window_tokens;
+                snap.recompute_context_permille();
+                if let Some(inp) = total_input_tokens {
+                    snap.input_tokens = Some(inp);
+                    if let Some(cached) = total_cached_input_tokens {
+                        snap.cached_read_tokens = Some(cached);
+                        snap.uncached_input_tokens = Some(inp.saturating_sub(cached));
+                        snap.session_cache_hit_permille =
+                            crate::model::SessionUsageSnapshot::ratio_permille(cached, inp);
+                    }
+                }
+                if let (Some(li), Some(lc)) = (last_input_tokens, last_cached_input_tokens) {
+                    snap.latest_cache_hit_permille =
+                        crate::model::SessionUsageSnapshot::ratio_permille(lc, li);
+                }
+                if let Some(out) = total_output_tokens {
+                    snap.output_tokens = Some(out);
+                }
+                if let Some(reason) = total_reasoning_output_tokens {
+                    snap.reasoning_output_tokens = Some(reason);
+                }
+                if let Some(tot) = total_tokens {
+                    snap.total_tokens = Some(tot);
+                } else if let (Some(i), Some(o)) = (snap.input_tokens, snap.output_tokens) {
+                    snap.total_tokens = Some(i.saturating_add(o));
+                }
+                if let Some(ttft) = turn_ttft_ms {
+                    snap.ttft_ms = Some(ttft);
+                }
+                if let (Some(out), Some(dur)) = (last_output_tokens, turn_stream_ms)
+                    && let Some(speed) = crate::model::SessionUsageSnapshot::speed_x10(out, dur)
+                {
+                    snap.output_tokens_per_sec_x10 = Some(speed);
+                }
+                if let Some(ref mid) = model_id {
+                    snap.last_model_id = Some(mid.clone());
+                }
+                if let (Some(inp), Some(out)) = (snap.input_tokens, snap.output_tokens) {
+                    let cost = self.price_catalog.estimate_requests(&[PricedUsageRequest {
+                        model: model_id.clone(),
+                        provider: Some("openai".to_string()),
+                        input_tokens: inp,
+                        cached_read_tokens: snap.cached_read_tokens,
+                        cached_write_tokens: Some(0),
+                        output_tokens: out,
+                    }]);
+                    apply_cost_estimate(&mut snap, cost);
+                }
+                snap.data_source = Some("Codex tokenUsage".to_string());
+                if !snap.is_empty() {
+                    let _ = self.db.update_thread_usage_metrics(&local_tid, &snap, now);
+                    self.emit(CoreEvent::ThreadUsageUpdated {
+                        thread_id: local_tid,
+                        usage: snap,
+                    });
+                }
             }
             CodexEvent::ThreadStatusChanged {
                 thread_id: native_tid,
@@ -740,6 +837,39 @@ impl CoreWorker {
                     metrics.elapsed_secs = Some(ms.div_ceil(1000));
                 } else if let Some(ref turn) = finished_turn {
                     metrics.elapsed_secs = Some(turn.started_at.elapsed().as_secs());
+                }
+
+                if let Some(ref turn) = finished_turn {
+                    let total_ms = duration_ms
+                        .unwrap_or_else(|| turn.started_at.elapsed().as_millis() as u64);
+                    let ttft_ms = turn.first_output_at.map(|t| {
+                        t.saturating_duration_since(turn.started_at).as_millis() as u64
+                    });
+                    let mut snap = self
+                        .db
+                        .load_thread_usage_metrics(&local_tid)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    snap.turn_duration_ms = Some(total_ms);
+                    if let Some(ttft) = ttft_ms {
+                        snap.ttft_ms = Some(ttft);
+                    }
+                    if metrics.context_used_tokens.is_some() {
+                        snap.context_used_tokens = metrics.context_used_tokens;
+                    }
+                    if metrics.context_window_tokens.is_some() {
+                        snap.context_window_tokens = metrics.context_window_tokens;
+                    }
+                    snap.recompute_context_permille();
+                    if snap.data_source.is_none() {
+                        snap.data_source = Some("Codex".to_string());
+                    }
+                    let _ = self.db.update_thread_usage_metrics(&local_tid, &snap, now);
+                    self.emit(CoreEvent::ThreadUsageUpdated {
+                        thread_id: local_tid.clone(),
+                        usage: snap,
+                    });
                 }
 
                 // Flush any partial streamed assistant messages not yet closed by item/completed.

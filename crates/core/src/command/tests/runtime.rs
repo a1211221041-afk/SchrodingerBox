@@ -327,6 +327,7 @@ fn core_runtime_round_trip_persists_across_restart_and_evicts_cached_threads_on_
                 thread,
                 tail_page,
                 draft,
+                ..
             } => {
                 assert_eq!(thread.native_session_id.as_deref(), Some("codex-native-A"));
                 assert_eq!(tail_page.items.len(), 40);
@@ -389,6 +390,7 @@ fn core_runtime_round_trip_persists_across_restart_and_evicts_cached_threads_on_
                 thread,
                 tail_page,
                 draft,
+                ..
             } => {
                 let evicted = store.apply_thread_tail_page(thread, tail_page, draft);
                 assert_eq!(evicted.evicted_threads, 1);
@@ -416,6 +418,7 @@ fn core_runtime_round_trip_persists_across_restart_and_evicts_cached_threads_on_
                 thread,
                 tail_page,
                 draft,
+                ..
             } => {
                 store.apply_thread_tail_page(thread, tail_page, draft);
             }
@@ -2153,6 +2156,7 @@ fn v3_16_core_runtime_fts5_search_and_select_thread_at_seq_jump() {
             thread,
             tail_page,
             draft,
+            ..
         } => (thread, tail_page, draft),
         other => panic!("expected ThreadSelected, got {other:?}"),
     };
@@ -2266,6 +2270,7 @@ fn wo028_core_runtime_loads_prompt_anchors_and_loads_until_seq() {
             thread,
             tail_page,
             draft,
+            ..
         } => (thread, tail_page, draft),
         other => panic!("expected ThreadSelected, got {other:?}"),
     };

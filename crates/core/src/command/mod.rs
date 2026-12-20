@@ -57,6 +57,11 @@ use crate::harness::agy_background::{
 use crate::harness::agy_rollback::{
     agy_conversations_dir, clone_and_truncate_agy_native_db, remove_derived_agy_db,
 };
+use crate::harness::agy_usage::{
+    AgyQuotaFetchError, AgyTurnObservation, DEFAULT_AGY_QUOTA_TIMEOUT, apply_cost_estimate,
+    collect_agy_session_usage, fetch_agy_quota,
+};
+use crate::harness::pricing::{ModelPriceCatalog, PricedUsageRequest};
 use crate::harness::codex::{
     CodexClient, CodexDynamicToolCallRequest, CodexDynamicToolCallResponse,
     CodexDynamicToolOutputItem, CodexEvent, CodexLaunchConfig, CodexModelInfo, CodexRpcHandle,
@@ -727,6 +732,7 @@ impl CoreRuntime {
         let peer_relay_tls = config.peer_relay_tls.clone();
         let peer_disable_direct_for_test = config.peer_disable_direct_for_test;
         let agy_native_home = config.agy_native_home.clone();
+        let agy_quota_mode = config.agy_mode.clone();
         let agy_native_reader = agy_native_reader
             .unwrap_or_else(|| Arc::new(FsAgyNativeStateReader::new(config.agy_native_home)));
         let (cmd_tx, cmd_rx) = flume::bounded::<UiCommand>(cmd_cap);
@@ -771,6 +777,7 @@ impl CoreRuntime {
                     pi_idle_reclaim_timeout,
                     agy_idle_reclaim_timeout,
                     agy_native_home,
+                    agy_quota_mode,
                     agy_native_reader,
                     agy_wake_poll_interval,
                     agy_wake_expect_timeout,
@@ -964,6 +971,7 @@ struct ActiveCodexTurn {
     model_id: Option<String>,
     thinking_level: Option<ThinkingLevel>,
     started_at: Instant,
+    first_output_at: Option<Instant>,
     last_elapsed_secs: u64,
     last_action_summary: String,
     turn_metrics: TurnMetrics,
@@ -1009,6 +1017,7 @@ struct ActivePiTurn {
     /// Becomes `true` once the matching `AgentStart` frame arrives on stdout.
     agent_started: bool,
     started_at: Instant,
+    first_output_at: Option<Instant>,
     last_elapsed_secs: u64,
     last_action_summary: String,
     turn_metrics: TurnMetrics,
@@ -1059,6 +1068,7 @@ struct ActiveAgyToolState {
 struct ActiveAgyTurn {
     in_flight_prompt_ids: HashSet<i64>,
     started_at: Instant,
+    first_output_at: Option<Instant>,
     last_elapsed_secs: u64,
     last_action_summary: String,
     turn_metrics: TurnMetrics,
@@ -1192,6 +1202,11 @@ enum WorkerAsyncResult {
     },
     /// Host-side Relay `/register` daemon state transition (`M7-03`).
     PeerRelayStateChanged(RelayRegistrationState),
+    /// Completed non-blocking `agy --print=/usage --output-format stream-json` query (`WO-007`).
+    AgyQuotaFetched {
+        result: Result<crate::model::AgyQuotaSnapshot, AgyQuotaFetchError>,
+        force: bool,
+    },
 }
 
 enum RemoteToolReplyTarget {
@@ -1259,6 +1274,12 @@ struct CoreWorker {
     pi_factory: Option<PiClientFactory>,
     agy_factory: Option<AgyClientFactory>,
     agy_native_home: Option<PathBuf>,
+    agy_quota_mode: CoreAgyMode,
+    agy_quota: Option<crate::model::AgyQuotaSnapshot>,
+    agy_quota_in_flight: bool,
+    agy_quota_last_fetched_at: Option<Instant>,
+    agy_quota_failure_count: u32,
+    price_catalog: ModelPriceCatalog,
     agy_native_reader: Arc<dyn AgyNativeStateReader>,
     agy_idle_reclaim_timeout: Option<Duration>,
     agy_wake_poll_interval: Duration,

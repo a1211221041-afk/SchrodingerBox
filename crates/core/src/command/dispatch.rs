@@ -2017,6 +2017,10 @@ impl CoreWorker {
                 .list_archived_threads(now)
                 .map(|list| Some(CoreEvent::ArchivedThreadsLoaded(list)))
                 .map_err(|e| e.to_string()),
+            UiCommand::RefreshAgyQuota { force } => {
+                self.trigger_agy_quota_refresh(force);
+                Ok(None)
+            }
             UiCommand::SubmitPrompt { .. }
             | UiCommand::SubmitAnnotatedPrompt { .. }
             | UiCommand::SubmitMediaPrompt { .. }
@@ -2088,6 +2092,50 @@ impl CoreWorker {
                         mode_id: confirmed_mode,
                     });
                 }
+                let persisted_usage = self
+                    .db
+                    .load_thread_usage_metrics(&thread_id)
+                    .ok()
+                    .flatten();
+                let mut post_select_usage: Option<crate::model::SessionUsageSnapshot> = None;
+                let mut should_refresh_agy_quota = false;
+                if thread.harness == HarnessKind::Agy {
+                    let obs = AgyTurnObservation {
+                        active_model_id: thread.model_id.clone(),
+                        acp_context_used: thread.turn_metrics.context_used_tokens,
+                        acp_context_window: thread.turn_metrics.context_window_tokens,
+                        prompt_usage: None,
+                        host_ttft_ms: None,
+                        host_stream_duration_ms: None,
+                        turn_duration_ms: None,
+                        previous_usage: persisted_usage,
+                    };
+                    let native_sid = self
+                        .agy_session_ids
+                        .get(&thread_id)
+                        .cloned()
+                        .or_else(|| thread.native_session_id.clone());
+                    let usage_snap = collect_agy_session_usage(
+                        native_sid.as_deref(),
+                        self.agy_native_home.as_deref(),
+                        &obs,
+                        &self.price_catalog,
+                    );
+                    if let Some(native_win) = usage_snap.context_window_tokens.filter(|&w| w > 0)
+                        && thread.turn_metrics.context_window_tokens != Some(native_win)
+                    {
+                        thread.turn_metrics.context_window_tokens = Some(native_win);
+                    }
+                    if !usage_snap.is_empty() {
+                        let _ = self
+                            .db
+                            .update_thread_usage_metrics(&thread_id, &usage_snap, now);
+                        post_select_usage = Some(usage_snap);
+                    }
+                    should_refresh_agy_quota = true;
+                } else if let Some(usage) = persisted_usage {
+                    post_select_usage = Some(usage);
+                }
                 let page_res = match target_seq {
                     Some(seq) => self
                         .db
@@ -2098,11 +2146,16 @@ impl CoreWorker {
                     .and_then(|tail_page| {
                         let draft = self.db.load_draft(Some(&thread_id))?;
                         thread.turn_changes = self.db.load_thread_turn_changes(&thread_id)?;
-                        Ok(Some(CoreEvent::ThreadSelected {
+                        self.emit(CoreEvent::ThreadSelected {
                             thread,
                             tail_page,
                             draft,
-                        }))
+                            usage: post_select_usage,
+                        });
+                        if should_refresh_agy_quota {
+                            self.trigger_agy_quota_refresh(false);
+                        }
+                        Ok(None)
                     })
                     .map_err(|e| e.to_string())
             }

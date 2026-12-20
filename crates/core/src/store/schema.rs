@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 
 /// Current SQLite schema migration version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 14;
+pub const CURRENT_SCHEMA_VERSION: i64 = 15;
 
 const MIGRATION_001_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -518,6 +518,31 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         )?;
         tx.commit()?;
         current = 14;
+    }
+
+    if current < 15 {
+        let tx = conn.transaction()?;
+        let has_usage_metrics_json: bool = {
+            let mut stmt = tx.prepare("PRAGMA table_info(threads)")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            let mut found = false;
+            for name in rows {
+                if name?.eq_ignore_ascii_case("usage_metrics_json") {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_usage_metrics_json {
+            tx.execute_batch("ALTER TABLE threads ADD COLUMN usage_metrics_json TEXT;")?;
+        }
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![15_i64, "015_thread_usage_metrics_json", now_ms],
+        )?;
+        tx.commit()?;
+        current = 15;
     }
 
     Ok(current)

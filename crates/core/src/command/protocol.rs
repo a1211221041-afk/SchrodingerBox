@@ -21,14 +21,15 @@ use crate::lifecycle::{
     DEFAULT_AGY_IDLE_RECLAIM_TIMEOUT, DEFAULT_PI_IDLE_RECLAIM_TIMEOUT, ProcessReclaimReport,
 };
 use crate::model::{
-    AgyBackgroundStatus, AgyModeOption, AgyPlanSnapshot, AgySlashCommand, ArchivedThreadRecord,
-    DraftAnnotation, DraftPayload, HarnessDefaultConfig, HarnessKind, InitialStoreSnapshot,
-    InteractionResolution, ModelOption, PayloadBlobKind, PayloadBlobMeta, PayloadSlice,
-    PayloadSliceRange, PeerTransportKind, PendingInteractionRef, PinnedMessageCandidate,
-    QuestionPromptAnswer, SequencedTranscriptItem, SlashPromptTemplate, StopTurnOutcome,
-    SubmitOrigin, ThinkingLevel, ThreadForkInfo, ThreadPromptAnchor, ThreadReference,
-    ThreadReferenceExcerpt, ThreadRunState, ThreadSearchPage, ThreadSummary, ThreadWorktreeInfo,
-    TranscriptItem, TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject, WorktreePolicy,
+    AgyBackgroundStatus, AgyModeOption, AgyPlanSnapshot, AgyQuotaSnapshot, AgySlashCommand,
+    ArchivedThreadRecord, DraftAnnotation, DraftPayload, HarnessDefaultConfig, HarnessKind,
+    InitialStoreSnapshot, InteractionResolution, ModelOption, PayloadBlobKind, PayloadBlobMeta,
+    PayloadSlice, PayloadSliceRange, PeerTransportKind, PendingInteractionRef,
+    PinnedMessageCandidate, QuestionPromptAnswer, SequencedTranscriptItem, SessionUsageSnapshot,
+    SlashPromptTemplate, StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadForkInfo,
+    ThreadPromptAnchor, ThreadReference, ThreadReferenceExcerpt, ThreadRunState, ThreadSearchPage,
+    ThreadSummary, ThreadWorktreeInfo, TranscriptItem, TranscriptPage, TurnMetrics,
+    UnifiedDiffFile, WorkspaceProject, WorktreePolicy,
 };
 use crate::peer::{
     HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, RelayTlsConfig,
@@ -648,6 +649,11 @@ pub enum UiCommand {
     },
     /// Loads all persisted archived local threads for the Settings "已归档" view (`WO-007`).
     ListArchivedThreads,
+    /// Asynchronously queries `agy --print=/usage --output-format stream-json` for account quota
+    /// without blocking `CoreWorker` (respects cooldown unless `force == true`).
+    RefreshAgyQuota {
+        force: bool,
+    },
     Shutdown,
 }
 
@@ -723,6 +729,7 @@ impl UiCommand {
             Self::ArchiveThread { .. } => "ArchiveThread",
             Self::UnarchiveThread { .. } => "UnarchiveThread",
             Self::ListArchivedThreads => "ListArchivedThreads",
+            Self::RefreshAgyQuota { .. } => "RefreshAgyQuota",
             Self::Shutdown => "Shutdown",
         }
     }
@@ -744,6 +751,7 @@ pub enum CoreEvent {
         thread: ThreadSummary,
         tail_page: TranscriptPage,
         draft: Option<DraftPayload>,
+        usage: Option<SessionUsageSnapshot>,
     },
     /// Refreshed transcript tail page emitted after an in-place thread rollback/truncation (`WO-029`).
     ThreadTailPageLoaded {
@@ -900,6 +908,17 @@ pub enum CoreEvent {
     TurnMetricsUpdated {
         thread_id: String,
         turn_metrics: TurnMetrics,
+    },
+    /// Per-thread rich usage, performance (TTFT / tok/s / duration), cache, and cost snapshot.
+    ThreadUsageUpdated {
+        thread_id: String,
+        usage: SessionUsageSnapshot,
+    },
+    /// Cached `agy` account quota snapshot and refresh status.
+    AgyQuotaUpdated {
+        quota: Option<AgyQuotaSnapshot>,
+        refreshing: bool,
+        error: Option<String>,
     },
     /// Started or completed transcript item persisted/upserted in SQLite.
     TranscriptItemUpserted {

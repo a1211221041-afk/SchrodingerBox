@@ -184,6 +184,13 @@ impl WorkbenchShell {
                     }
                     self.apply_new_session_default_mode_policy(harness, cx);
                     let _ = self.auto_sync_new_session_harness_models(harness, cx);
+                    if harness == HarnessKind::Agy
+                        && !self.is_one_shot_automation
+                        && self.store.agy_quota.is_none()
+                        && !self.store.agy_quota_refreshing
+                    {
+                        self.refresh_agy_quota(false, cx);
+                    }
                 }
                 self.sync_composer_from_store_draft(window, cx);
                 self.sync_right_files_workspace_state(cx);
@@ -214,11 +221,15 @@ impl WorkbenchShell {
                 thread,
                 tail_page,
                 draft,
+                usage,
             } => {
                 if self.store.active_thread_id.as_deref() != Some(thread.id.as_str()) {
                     return false;
                 }
                 let selected_tid = thread.id.clone();
+                if let Some(usage_snap) = usage {
+                    self.store.apply_thread_usage_updated(&selected_tid, usage_snap);
+                }
                 self.cold_start_ignition.interrupt();
                 self.store.apply_thread_tail_page(thread, tail_page, draft);
                 self.mention_pinned_loaded_key = None;
@@ -861,6 +872,19 @@ impl WorkbenchShell {
             } => {
                 self.store
                     .apply_turn_metrics_updated(&thread_id, turn_metrics);
+                true
+            }
+            CoreEvent::ThreadUsageUpdated { thread_id, usage } => {
+                self.store.apply_thread_usage_updated(&thread_id, usage);
+                true
+            }
+            CoreEvent::AgyQuotaUpdated {
+                quota,
+                refreshing,
+                error,
+            } => {
+                self.store
+                    .apply_agy_quota_updated(quota, refreshing, error);
                 true
             }
             CoreEvent::TranscriptItemUpserted { thread_id, item } => {

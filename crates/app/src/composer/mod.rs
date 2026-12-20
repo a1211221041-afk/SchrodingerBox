@@ -4,6 +4,9 @@
 
 pub mod mention;
 pub mod slash;
+pub mod usage_bar;
+
+pub use usage_bar::ComposerUsageMetricsState;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -531,6 +534,7 @@ pub enum ComposerPopupMenu {
     Model,
     Thinking,
     AgyMode,
+    UsageMetrics,
 }
 
 /// Default composer placeholder when idle with no queued messages.
@@ -823,6 +827,7 @@ fn menu_button(
     let tip = match menu {
         ComposerPopupMenu::Plus => "插入上下文与指令".to_string(),
         ComposerPopupMenu::More => "更多".to_string(),
+        ComposerPopupMenu::UsageMetrics => "查看额度、性能与费用明细".to_string(),
         _ => label.to_string(),
     };
     div()
@@ -997,6 +1002,17 @@ pub fn render_composer_card(
     let thinking_open = props.open_menu == Some(ComposerPopupMenu::Thinking);
     let agy_mode_open =
         agy_mode_state.is_some() && props.open_menu == Some(ComposerPopupMenu::AgyMode);
+    let usage_metrics_open = props.open_menu == Some(ComposerPopupMenu::UsageMetrics);
+    let usage_metrics_state = cx
+        .try_global::<ComposerUsageMetricsState>()
+        .cloned()
+        .unwrap_or_else(|| ComposerUsageMetricsState {
+            harness: props.active_harness,
+            model_id: props.selected_model.map(|m| m.id.clone()),
+            is_remote: props.is_remote,
+            turn_metrics: props.turn_metrics.clone(),
+            ..Default::default()
+        });
     let popover_viewport = cx
         .try_global::<ComposerPopoverViewportState>()
         .copied()
@@ -1248,6 +1264,16 @@ pub fn render_composer_card(
             } else {
                 wrap
             }
+        })
+        .when(usage_metrics_open, |wrap| {
+            wrap.child(usage_bar::render_usage_metrics_popover(
+                theme,
+                &usage_metrics_state,
+                host_width,
+                model_list_max_h,
+                window,
+                cx,
+            ))
         })
         .when(more_open, |wrap| {
             let width = host_width.min(304.);
@@ -2084,6 +2110,13 @@ pub fn render_composer_card(
                         ),
                 )
         })
+        .child(usage_bar::render_usage_metrics_bar(
+            theme,
+            &usage_metrics_state,
+            usage_metrics_open,
+            host_width,
+            cx,
+        ))
 }
 
 /// Renders the v7.2 collapsible `执行计划 n/m` progress bar directly above the main composer

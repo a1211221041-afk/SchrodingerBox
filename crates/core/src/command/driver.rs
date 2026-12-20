@@ -560,6 +560,43 @@ impl CoreWorker {
                     message,
                 });
             }
+            WorkerAsyncResult::AgyQuotaFetched { result, force } => {
+                self.agy_quota_in_flight = false;
+                self.agy_quota_last_fetched_at = Some(Instant::now());
+                match result {
+                    Ok(snapshot) => {
+                        self.agy_quota_failure_count = 0;
+                        self.agy_quota = Some(snapshot.clone());
+                        self.emit(CoreEvent::AgyQuotaUpdated {
+                            quota: Some(snapshot),
+                            refreshing: false,
+                            error: None,
+                        });
+                    }
+                    Err(err) => {
+                        let bump = if err.severe { 2 } else { 1 };
+                        self.agy_quota_failure_count =
+                            self.agy_quota_failure_count.saturating_add(bump).min(4);
+                        if force {
+                            self.emit(CoreEvent::AgyQuotaUpdated {
+                                quota: self.agy_quota.clone(),
+                                refreshing: false,
+                                error: Some(err.message),
+                            });
+                        } else {
+                            self.emit(CoreEvent::AgyQuotaUpdated {
+                                quota: self.agy_quota.clone(),
+                                refreshing: false,
+                                error: if self.agy_quota.is_none() {
+                                    Some(err.message)
+                                } else {
+                                    None
+                                },
+                            });
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -578,6 +615,7 @@ pub(super) fn run_worker_loop(
     pi_idle_reclaim_timeout: Option<Duration>,
     agy_idle_reclaim_timeout: Option<Duration>,
     agy_native_home: Option<PathBuf>,
+    agy_quota_mode: CoreAgyMode,
     agy_native_reader: Arc<dyn AgyNativeStateReader>,
     agy_wake_poll_interval: Duration,
     agy_wake_expect_timeout: Duration,
@@ -667,6 +705,12 @@ pub(super) fn run_worker_loop(
         pi_factory,
         agy_factory,
         agy_native_home,
+        agy_quota_mode,
+        agy_quota: None,
+        agy_quota_in_flight: false,
+        agy_quota_last_fetched_at: None,
+        agy_quota_failure_count: 0,
+        price_catalog: ModelPriceCatalog::load_default(),
         agy_native_reader,
         agy_idle_reclaim_timeout,
         agy_wake_poll_interval,
