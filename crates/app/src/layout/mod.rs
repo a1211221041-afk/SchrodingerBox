@@ -71,7 +71,8 @@ use crate::right_panel::{InspectorPage, RightPanelViewTab};
 use crate::right_panel::files::RightPanelFilesState;
 use crate::sidebar::{
     ArchiveThreadConfirmState, PeerHostGroupState, PeerModalFeedback, RenameThreadModalState,
-    ThreadContextMenuState, ThreadDragThresholdTracker, WorkspaceContextMenuState,
+    SidebarHostFilter, ThreadContextMenuState, ThreadDragThresholdTracker,
+    WorkspaceContextMenuState,
 };
 use navigation::WorkspaceEmptyDraftCache;
 #[cfg(test)]
@@ -960,6 +961,7 @@ pub struct WorkbenchShell {
     collapsed_parent_threads: BTreeSet<String>,
     collapsed_workspaces: BTreeSet<String>,
     peer_host_groups: PeerHostGroupState,
+    sidebar_host_filter: SidebarHostFilter,
     remote_sync: RemoteHostSyncTracker,
     window_is_active: bool,
     pending_remote_focus_interaction: Option<(String, String, String)>,
@@ -1851,6 +1853,7 @@ impl WorkbenchShell {
             collapsed_parent_threads: BTreeSet::new(),
             collapsed_workspaces: BTreeSet::new(),
             peer_host_groups: PeerHostGroupState::new(),
+            sidebar_host_filter: SidebarHostFilter::Local,
             remote_sync: RemoteHostSyncTracker::new(initial_window_active),
             window_is_active: initial_window_active,
             pending_remote_focus_interaction: None,

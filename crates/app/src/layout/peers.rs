@@ -7,7 +7,7 @@ use workbench_core::model::{DEFAULT_TRANSCRIPT_PAGE_SIZE, PeerConnectionStatus};
 use workbench_core::peer::PairedPeerRecord;
 use workbench_core::store::unix_epoch_ms;
 
-use crate::sidebar::PeerModalFeedback;
+use crate::sidebar::{PeerModalFeedback, SidebarHostFilter, resolve_sidebar_host_filter};
 
 use super::WorkbenchShell;
 
@@ -124,6 +124,21 @@ impl WorkbenchShell {
 
     fn sync_expanded_remote_hosts_silent(&mut self) {
         let mut target_hosts = self.peer_host_groups.expanded_remote_host_ids();
+        match &self.sidebar_host_filter {
+            SidebarHostFilter::Local => {}
+            SidebarHostFilter::Remote(host_id) => {
+                if !target_hosts.iter().any(|h| h == host_id) {
+                    target_hosts.push(host_id.clone());
+                }
+            }
+            SidebarHostFilter::All => {
+                for peer in &self.store.paired_peers {
+                    if !peer.revoked && !target_hosts.iter().any(|h| h == &peer.host_id) {
+                        target_hosts.push(peer.host_id.clone());
+                    }
+                }
+            }
+        }
         if self.store.filter.inbox_only {
             for peer in &self.store.paired_peers {
                 if !peer.revoked && !target_hosts.iter().any(|h| h == &peer.host_id) {
@@ -199,8 +214,78 @@ impl WorkbenchShell {
     }
 
     // -------------------------------------------------------------------------
-    // M6-06: Multi-host sidebar grouping, pairing modal & remote thread views
+    // M6-06 & WO-015: Multi-host sidebar tab switcher, pairing & remote thread views
     // -------------------------------------------------------------------------
+
+    pub(super) fn reconcile_sidebar_host_filter(&mut self) {
+        self.sidebar_host_filter =
+            resolve_sidebar_host_filter(&self.sidebar_host_filter, &self.store.paired_peers);
+    }
+
+    pub fn select_sidebar_host_filter(
+        &mut self,
+        filter: SidebarHostFilter,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved = resolve_sidebar_host_filter(&filter, &self.store.paired_peers);
+        self.sidebar_host_filter = resolved.clone();
+
+        match resolved {
+            SidebarHostFilter::Local => {
+                cx.notify();
+            }
+            SidebarHostFilter::Remote(host_id) => {
+                self.peer_host_groups.mark_remote_expanded(&host_id);
+                let peer_opt = self
+                    .store
+                    .paired_peers
+                    .iter()
+                    .find(|p| p.host_id == host_id)
+                    .cloned();
+                if let Some(peer) = peer_opt
+                    && !peer.revoked
+                {
+                    let status = self.store.peer_connection_status(&peer);
+                    let host_state = self.store.remote_host_states.get(&host_id);
+                    let loading = host_state.is_some_and(|s| s.loading);
+                    let needs_initial_or_retry = host_state.is_none()
+                        || host_state.is_some_and(|s| s.last_error.is_some())
+                        || status != PeerConnectionStatus::Online;
+                    if !loading && needs_initial_or_retry {
+                        self.refresh_remote_host_threads(host_id, cx);
+                        return;
+                    }
+                    if !loading {
+                        self.sync_expanded_remote_hosts_silent();
+                    }
+                }
+                cx.notify();
+            }
+            SidebarHostFilter::All => {
+                let mut hosts_to_fetch: Vec<String> = Vec::new();
+                for peer in &self.store.paired_peers {
+                    if peer.revoked {
+                        continue;
+                    }
+                    self.peer_host_groups.mark_remote_expanded(&peer.host_id);
+                    let status = self.store.peer_connection_status(peer);
+                    let host_state = self.store.remote_host_states.get(&peer.host_id);
+                    let loading = host_state.is_some_and(|s| s.loading);
+                    let needs_fetch = host_state.is_none()
+                        || (status == PeerConnectionStatus::Idle
+                            && host_state.is_some_and(|s| s.threads.is_empty()));
+                    if !loading && needs_fetch {
+                        hosts_to_fetch.push(peer.host_id.clone());
+                    }
+                }
+                for host_id in hosts_to_fetch {
+                    self.refresh_remote_host_threads(host_id, cx);
+                }
+                self.sync_expanded_remote_hosts_silent();
+                cx.notify();
+            }
+        }
+    }
 
     pub fn toggle_local_host_group(&mut self, cx: &mut Context<Self>) {
         self.peer_host_groups.toggle_local();
@@ -511,6 +596,7 @@ impl WorkbenchShell {
                 .cloned()
                 .collect();
             self.store.apply_paired_peer_removed(&host_id, remaining);
+            self.reconcile_sidebar_host_filter();
         }
         cx.notify();
     }
@@ -542,6 +628,7 @@ impl WorkbenchShell {
             .cloned()
             .collect();
         self.store.apply_paired_peer_removed(peer_id, remaining);
+        self.reconcile_sidebar_host_filter();
         if was_viewing {
             self.reset_transcript_for_thread_switch(None, window, cx);
             self.sync_composer_from_store_draft(window, cx);

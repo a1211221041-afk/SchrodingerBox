@@ -3470,6 +3470,7 @@ impl Render for WorkbenchShell {
         let collapsed_workspaces = &self.collapsed_workspaces;
         let collapsed_parent_threads = &self.collapsed_parent_threads;
         let peer_host_groups = &self.peer_host_groups;
+        let sidebar_host_filter = &self.sidebar_host_filter;
         let sidebar_scroll = &self.sidebar_scroll;
         let focus_rings = &self.focus_rings;
         let workspace_path_input = &self.workspace_path_input;
@@ -3555,6 +3556,7 @@ impl Render for WorkbenchShell {
             stashed_empty_draft_workspaces: &stashed_empty_draft_workspaces,
             collapsed_parent_threads,
             peer_host_groups,
+            host_filter: sidebar_host_filter,
             workspace_path_input,
             sidebar_scroll,
             focus_rings,

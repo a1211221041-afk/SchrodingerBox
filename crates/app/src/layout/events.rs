@@ -1006,6 +1006,7 @@ impl WorkbenchShell {
             }
             CoreEvent::PairedPeersLoaded(peers) => {
                 self.store.set_paired_peers(peers);
+                self.reconcile_sidebar_host_filter();
                 true
             }
             CoreEvent::PairedPeerRevocationUpdated {
@@ -1034,6 +1035,7 @@ impl WorkbenchShell {
                 self.peer_host_groups.remove_remote_host(&host_id);
                 self.queued_messages.clear_remote_host(&host_id);
                 self.store.apply_paired_peer_removed(&host_id, peers);
+                self.reconcile_sidebar_host_filter();
                 if was_viewing {
                     self.reset_transcript_for_thread_switch(None, window, cx);
                     self.sync_composer_from_store_draft(window, cx);
