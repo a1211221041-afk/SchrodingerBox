@@ -6,7 +6,7 @@ pub mod mention;
 pub mod slash;
 pub mod usage_bar;
 
-pub use usage_bar::{COMPOSER_USAGE_BAR_HEIGHT, ComposerUsageMetricsState};
+pub use usage_bar::{COMPOSER_USAGE_BAR_HEIGHT, ComposerUsageMetricsState, UsagePopoverKind};
 
 /// Fixed vertical chrome height (DIP) of the composer toolbar + padding + session-bottom usage bar.
 pub const COMPOSER_FIXED_CHROME_HEIGHT: f32 = 64.0 + COMPOSER_USAGE_BAR_HEIGHT;
@@ -549,7 +549,7 @@ pub enum ComposerPopupMenu {
     Model,
     Thinking,
     AgyMode,
-    UsageMetrics,
+    Usage(UsagePopoverKind),
 }
 
 /// Default composer placeholder when idle with no queued messages.
@@ -977,7 +977,10 @@ fn menu_button(
     let tip = match menu {
         ComposerPopupMenu::Plus => "插入上下文与指令".to_string(),
         ComposerPopupMenu::More => "更多".to_string(),
-        ComposerPopupMenu::UsageMetrics => "查看额度、性能与费用明细".to_string(),
+        ComposerPopupMenu::Usage(UsagePopoverKind::Quota) => "查看账户额度（agy）".to_string(),
+        ComposerPopupMenu::Usage(UsagePopoverKind::Context) => {
+            "查看上下文与会话明细".to_string()
+        }
         _ => label.to_string(),
     };
     div()
@@ -1107,7 +1110,6 @@ pub fn render_composer_card(
     let thinking_open = props.open_menu == Some(ComposerPopupMenu::Thinking);
     let agy_mode_open =
         agy_mode_state.is_some() && props.open_menu == Some(ComposerPopupMenu::AgyMode);
-    let usage_metrics_open = props.open_menu == Some(ComposerPopupMenu::UsageMetrics);
     let usage_metrics_state = cx
         .try_global::<ComposerUsageMetricsState>()
         .cloned()
@@ -1118,6 +1120,10 @@ pub fn render_composer_card(
             turn_metrics: props.turn_metrics.clone(),
             ..Default::default()
         });
+    let active_usage_popover = usage_bar::resolve_active_usage_popover(
+        props.open_menu,
+        usage_metrics_state.supports_agy_quota(),
+    );
     let popover_viewport = cx
         .try_global::<ComposerPopoverViewportState>()
         .copied()
@@ -1399,16 +1405,6 @@ pub fn render_composer_card(
             } else {
                 wrap
             }
-        })
-        .when(usage_metrics_open, |wrap| {
-            wrap.child(usage_bar::render_usage_metrics_popover(
-                theme,
-                &usage_metrics_state,
-                host_width,
-                model_list_max_h,
-                window,
-                cx,
-            ))
         })
         .when(more_open, |wrap| {
             let width = host_width.min(304.);
@@ -2318,10 +2314,24 @@ pub fn render_composer_card(
         .child(usage_bar::render_usage_metrics_bar(
             theme,
             &usage_metrics_state,
-            usage_metrics_open,
+            active_usage_popover,
             host_width,
             cx,
         ))
+        // Mount the usage popover AFTER the usage metrics bar so GPUI capture-phase dispatch
+        // runs the trigger's `capture_any_mouse_down` BEFORE the popover's `on_mouse_down_out`,
+        // preventing any close-then-reopen race or switch flicker while keeping top z-order.
+        .when_some(active_usage_popover, |wrap, kind| {
+            wrap.child(usage_bar::render_usage_metrics_popover(
+                theme,
+                &usage_metrics_state,
+                kind,
+                host_width,
+                model_list_max_h,
+                window,
+                cx,
+            ))
+        })
 }
 
 /// Renders the v7.2 collapsible `执行计划 n/m` progress bar directly above the main composer

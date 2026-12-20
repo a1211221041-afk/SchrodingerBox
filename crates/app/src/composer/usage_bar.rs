@@ -12,8 +12,8 @@
 //! (passing `wo_003_app_source_contains_no_sub_15px_font_sizes`).
 
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
-    Styled, Window, div, prelude::FluentBuilder, px,
+    Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_component::tooltip::Tooltip;
 use workbench_core::model::{
@@ -26,8 +26,17 @@ use crate::composer::ComposerPopupMenu;
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
 
+/// Which session-bottom detail popover is currently open (`WO-010`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsagePopoverKind {
+    /// `agy` account quota breakdown across model groups.
+    Quota,
+    /// Context window, performance, cache hit rate, and token/cost breakdown.
+    Context,
+}
+
 /// Per-render snapshot synchronized via `cx.set_global` from `WorkbenchShell::render` for the
-/// session-bottom metrics strip and its detail popover.
+/// session-bottom metrics strip and its detail popovers.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ComposerUsageMetricsState {
     pub harness: HarnessKind,
@@ -38,6 +47,13 @@ pub struct ComposerUsageMetricsState {
     pub agy_quota: Option<AgyQuotaSnapshot>,
     pub agy_quota_refreshing: bool,
     pub agy_quota_error: Option<String>,
+}
+
+impl ComposerUsageMetricsState {
+    /// Returns whether the active session supports `agy` account quota display & popover.
+    pub fn supports_agy_quota(&self) -> bool {
+        self.harness == HarnessKind::Agy && !self.is_remote
+    }
 }
 
 impl gpui::Global for ComposerUsageMetricsState {}
@@ -58,9 +74,14 @@ pub struct UsageStripItem {
     pub tone: UsageMetricTone,
 }
 
-/// Pure, GPUI-free projection of the 5 session-bottom telemetry indicators.
+/// Pure, GPUI-free projection of the 5 session-bottom telemetry indicators split into the
+/// independent quota trigger segment (`agy` local only) and context/session metrics segment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageStripSummary {
+    pub quota_item: Option<UsageStripItem>,
+    pub quota_tooltip_text: Option<String>,
+    pub context_items: Vec<UsageStripItem>,
+    pub context_tooltip_text: String,
     pub items: Vec<UsageStripItem>,
     pub compact_text: String,
     pub tooltip_text: String,
@@ -70,10 +91,75 @@ pub struct UsageStripSummary {
 /// (`pt(5) + py(3)*2 + ~19 DIP caption line`), incorporated into `ComposerGeometry` (R-007 P1-7).
 pub const COMPOSER_USAGE_BAR_HEIGHT: f32 = 30.0;
 
-/// Computes bounded `(width, max_height)` for the usage detail popover without ever overflowing
-/// narrow or short viewports (R-007 P1-7).
-pub fn compute_usage_popover_bounds(host_width: f32, max_height: f32) -> (f32, f32) {
-    let w = host_width.min(440.0).max(0.0);
+/// Resolves the currently visible usage popover kind, auto-suppressing `Quota` on sessions
+/// that do not support `agy` account quota (`WO-010`).
+pub fn resolve_active_usage_popover(
+    open_menu: Option<ComposerPopupMenu>,
+    supports_agy_quota: bool,
+) -> Option<UsagePopoverKind> {
+    match open_menu {
+        Some(ComposerPopupMenu::Usage(UsagePopoverKind::Quota)) if supports_agy_quota => {
+            Some(UsagePopoverKind::Quota)
+        }
+        Some(ComposerPopupMenu::Usage(UsagePopoverKind::Context)) => {
+            Some(UsagePopoverKind::Context)
+        }
+        _ => None,
+    }
+}
+
+/// Pure state transition for clicking either the quota or context trigger segment on the
+/// session-bottom strip:
+/// - clicking the trigger of the already-open popover closes it;
+/// - clicking the other trigger switches atomically (mutual exclusion);
+/// - requesting `Quota` on a non-`agy` or remote session always resolves to closed (`None`).
+pub fn next_menu_after_usage_trigger(
+    current: Option<ComposerPopupMenu>,
+    target: UsagePopoverKind,
+    supports_agy_quota: bool,
+) -> Option<ComposerPopupMenu> {
+    if target == UsagePopoverKind::Quota && !supports_agy_quota {
+        return None;
+    }
+    let desired = ComposerPopupMenu::Usage(target);
+    if current == Some(desired) {
+        None
+    } else {
+        Some(desired)
+    }
+}
+
+/// Pure state transition for an outside mouse-down (`on_mouse_down_out`) on a usage popover:
+/// closes any open usage popover without disturbing unrelated composer menus.
+pub fn next_menu_after_usage_popover_mouse_down_out(
+    current: Option<ComposerPopupMenu>,
+) -> Option<ComposerPopupMenu> {
+    match current {
+        Some(ComposerPopupMenu::Usage(_)) => None,
+        other => other,
+    }
+}
+
+/// Header title displayed at the top of each independent usage popover.
+pub const fn usage_popover_title(kind: UsagePopoverKind) -> &'static str {
+    match kind {
+        UsagePopoverKind::Quota => "账户额度（agy）",
+        UsagePopoverKind::Context => "上下文与会话明细",
+    }
+}
+
+/// Computes bounded `(width, max_height)` for a specific usage detail popover without ever
+/// overflowing narrow or short viewports (`R-007 P1-7` / `WO-010`).
+pub fn compute_usage_popover_bounds(
+    kind: UsagePopoverKind,
+    host_width: f32,
+    max_height: f32,
+) -> (f32, f32) {
+    let max_width = match kind {
+        UsagePopoverKind::Quota => 400.0,
+        UsagePopoverKind::Context => 440.0,
+    };
+    let w = host_width.min(max_width).max(0.0);
     let h = max_height.max(0.0);
     (w, h)
 }
@@ -123,17 +209,17 @@ fn context_tone(permille: Option<u16>) -> UsageMetricTone {
     }
 }
 
-/// Builds the truthful compact summary items for the session-bottom status bar.
+/// Builds the truthful compact summary items for the session-bottom status bar, separated into
+/// the independent `agy` quota segment and the context/performance/cache/cost segment.
 ///
-/// - For `agy` (local), renders all 5 dimensions: `额度 · 上下文 · 性能 · 缓存 · 费用`.
-/// - For `Codex` / `Pi` (or remote), renders `上下文 · 性能 · 缓存 · 费用`.
+/// - For `agy` (local), renders all 5 dimensions across 2 triggers: `额度` | `上下文 · 性能 · 缓存 · 费用`.
+/// - For `Codex` / `Pi` (or remote), omits the quota trigger and renders `上下文 · 性能 · 缓存 · 费用`.
 /// - Any unmeasured dimension explicitly renders `—` rather than fabricating zeroes.
 pub fn build_usage_strip_summary(state: &ComposerUsageMetricsState) -> UsageStripSummary {
     let usage = state.usage.as_ref();
-    let mut items = Vec::with_capacity(5);
 
     // 1. Quota (agy local)
-    if state.harness == HarnessKind::Agy && !state.is_remote {
+    let quota_item = if state.supports_agy_quota() {
         let (quota_text, tone) = if let Some(ref snap) = state.agy_quota
             && let Some(bucket) = snap.leading_bucket_for_model(state.model_id.as_deref())
         {
@@ -152,12 +238,16 @@ pub fn build_usage_strip_summary(state: &ComposerUsageMetricsState) -> UsageStri
         } else {
             ("额度 —".to_string(), UsageMetricTone::Muted)
         };
-        items.push(UsageStripItem {
+        Some(UsageStripItem {
             id: "usage-strip-quota",
             text: quota_text,
             tone,
-        });
-    }
+        })
+    } else {
+        None
+    };
+
+    let mut context_items = Vec::with_capacity(4);
 
     // 2. Context window
     let ctx_used = usage
@@ -183,7 +273,7 @@ pub fn build_usage_strip_summary(state: &ComposerUsageMetricsState) -> UsageStri
         (Some(used), None, _) => format!("上下文 {}", format_compact_tokens(used)),
         _ => "上下文 —".to_string(),
     };
-    items.push(UsageStripItem {
+    context_items.push(UsageStripItem {
         id: "usage-strip-context",
         text: ctx_text,
         tone: context_tone(ctx_permille),
@@ -210,7 +300,7 @@ pub fn build_usage_strip_summary(state: &ComposerUsageMetricsState) -> UsageStri
     } else {
         perf_parts.join(" · ")
     };
-    items.push(UsageStripItem {
+    context_items.push(UsageStripItem {
         id: "usage-strip-perf",
         text: perf_text,
         tone: UsageMetricTone::Muted,
@@ -221,7 +311,7 @@ pub fn build_usage_strip_summary(state: &ComposerUsageMetricsState) -> UsageStri
         Some(pm) => format!("缓存 {}", format_permille_percent(pm)),
         None => "缓存 —".to_string(),
     };
-    items.push(UsageStripItem {
+    context_items.push(UsageStripItem {
         id: "usage-strip-cache",
         text: cache_text,
         tone: UsageMetricTone::Muted,
@@ -235,12 +325,27 @@ pub fn build_usage_strip_summary(state: &ComposerUsageMetricsState) -> UsageStri
         }
         None => "费用 —".to_string(),
     };
-    items.push(UsageStripItem {
+    context_items.push(UsageStripItem {
         id: "usage-strip-cost",
         text: cost_text,
         tone: UsageMetricTone::Muted,
     });
 
+    let mut items = Vec::with_capacity(context_items.len() + usize::from(quota_item.is_some()));
+    if let Some(ref quota) = quota_item {
+        items.push(quota.clone());
+    }
+    items.extend(context_items.iter().cloned());
+
+    let quota_tooltip_text = quota_item
+        .as_ref()
+        .map(|item| format!("{}（点击展开账户额度）", item.text));
+    let context_compact = context_items
+        .iter()
+        .map(|i| i.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let context_tooltip_text = format!("{context_compact}（点击展开上下文与会话明细）");
     let compact_text = items
         .iter()
         .map(|i| i.text.as_str())
@@ -249,6 +354,10 @@ pub fn build_usage_strip_summary(state: &ComposerUsageMetricsState) -> UsageStri
     let tooltip_text = format!("{compact_text}（点击展开额度与明细）");
 
     UsageStripSummary {
+        quota_item,
+        quota_tooltip_text,
+        context_items,
+        context_tooltip_text,
         items,
         compact_text,
         tooltip_text,
@@ -271,19 +380,34 @@ fn bar_fill_color(theme: &GpuiTheme, tone: UsageMetricTone) -> gpui::Hsla {
     }
 }
 
-/// Renders the low-profile 5-metric status bar directly below the composer box.
+/// Renders the low-profile session-bottom status bar directly below the composer box with two
+/// independent popover triggers:
+/// 1. **Quota trigger** (`agy` local only) — toggles `UsagePopoverKind::Quota`;
+/// 2. **Context & session metrics trigger** — toggles `UsagePopoverKind::Context`;
+/// plus the standalone right-hand `刷新额度` action button.
+///
+/// Trigger clicks are handled in `capture_any_mouse_down` (left button only) with
+/// `cx.stop_propagation()`, and the usage bar is mounted before the usage popover in
+/// `render_composer_card`. Consequently, GPUI's capture-phase dispatch invokes the trigger handler
+/// BEFORE the popover's `on_mouse_down_out`, eliminating any close-then-reopen race or switch
+/// flicker when toggling or switching directly between the two popovers.
 pub fn render_usage_metrics_bar(
     theme: &GpuiTheme,
     state: &ComposerUsageMetricsState,
-    popover_open: bool,
+    open_popover: Option<UsagePopoverKind>,
     host_width: f32,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     let summary = build_usage_strip_summary(state);
-    let show_refresh_btn = state.harness == HarnessKind::Agy && !state.is_remote;
+    let show_refresh_btn = state.supports_agy_quota();
     let refreshing = state.agy_quota_refreshing;
-    let tooltip = summary.tooltip_text.clone();
+    let quota_open = open_popover == Some(UsagePopoverKind::Quota);
+    let context_open = open_popover == Some(UsagePopoverKind::Context);
     let show_chevron = host_width >= 380.0;
+    let quota_item = summary.quota_item;
+    let quota_tooltip = summary.quota_tooltip_text;
+    let has_quota_trigger = quota_item.is_some();
+    let context_tooltip = summary.context_tooltip_text;
 
     div()
         .id("composer-usage-metrics-bar")
@@ -296,57 +420,139 @@ pub fn render_usage_metrics_bar(
         .gap(px(8.))
         .child(
             div()
-                .id("btn-composer-usage-metrics-toggle")
                 .flex_1()
                 .min_w(px(0.))
-                .px(px(8.))
-                .py(px(3.))
-                .rounded(theme.r_control)
-                .when(popover_open, |el| el.bg(theme.active))
-                .cursor_pointer()
-                .hover(|s| s.bg(theme.hover))
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(4.))
                 .overflow_hidden()
-                .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_composer_menu(ComposerPopupMenu::UsageMetrics, cx);
-                }))
-                .children(summary.items.into_iter().enumerate().flat_map(|(idx, item)| {
-                    let mut nodes: Vec<gpui::AnyElement> = Vec::with_capacity(2);
-                    if idx > 0 {
-                        nodes.push(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(theme.fonts.meta())
-                                .text_color(theme.text_faint)
-                                .child("·")
-                                .into_any_element(),
-                        );
-                    }
-                    nodes.push(
-                        div()
-                            .id(SharedString::from(item.id))
-                            .flex_shrink_0()
-                            .text_size(theme.fonts.meta())
-                            .text_color(tone_color(theme, item.tone))
-                            .whitespace_nowrap()
-                            .child(item.text)
-                            .into_any_element(),
-                    );
-                    nodes
-                }))
-                .when(show_chevron, |row| {
+                .when_some(quota_item, |row, item| {
+                    let tip = quota_tooltip
+                        .clone()
+                        .unwrap_or_else(|| format!("{}（点击展开账户额度）", item.text));
                     row.child(
                         div()
-                            .ml(px(2.))
+                            .id("btn-composer-usage-quota-toggle")
                             .flex_shrink_0()
-                            .text_size(theme.fonts.meta())
-                            .text_color(theme.text_faint)
-                            .child(if popover_open { "▴" } else { "▾" }),
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(theme.r_control)
+                            .when(quota_open, |el| el.bg(theme.active))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .capture_any_mouse_down(cx.listener(
+                                |this, event: &MouseDownEvent, window, cx| {
+                                    if event.button == MouseButton::Left
+                                        && !window.has_active_prompt()
+                                    {
+                                        this.toggle_usage_popover(UsagePopoverKind::Quota, cx);
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .id(SharedString::from(item.id))
+                                    .flex_shrink_0()
+                                    .text_size(theme.fonts.meta())
+                                    .text_color(tone_color(theme, item.tone))
+                                    .whitespace_nowrap()
+                                    .child(item.text),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(theme.fonts.meta())
+                                    .text_color(if quota_open {
+                                        theme.text_muted
+                                    } else {
+                                        theme.text_faint
+                                    })
+                                    .child(if quota_open { "▴" } else { "▾" }),
+                            ),
                     )
-                }),
+                })
+                .when(has_quota_trigger, |row| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(1.))
+                            .h(px(12.))
+                            .bg(theme.line),
+                    )
+                })
+                .child(
+                    div()
+                        .id("btn-composer-usage-context-toggle")
+                        .flex_1()
+                        .min_w(px(0.))
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(theme.r_control)
+                        .when(context_open, |el| el.bg(theme.active))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .overflow_hidden()
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(context_tooltip.clone()).build(window, cx)
+                        })
+                        .capture_any_mouse_down(cx.listener(
+                            |this, event: &MouseDownEvent, window, cx| {
+                                if event.button == MouseButton::Left && !window.has_active_prompt()
+                                {
+                                    this.toggle_usage_popover(UsagePopoverKind::Context, cx);
+                                    cx.stop_propagation();
+                                }
+                            },
+                        ))
+                        .children(summary.context_items.into_iter().enumerate().flat_map(
+                            |(idx, item)| {
+                                let mut nodes: Vec<gpui::AnyElement> = Vec::with_capacity(2);
+                                if idx > 0 {
+                                    nodes.push(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(theme.fonts.meta())
+                                            .text_color(theme.text_faint)
+                                            .child("·")
+                                            .into_any_element(),
+                                    );
+                                }
+                                nodes.push(
+                                    div()
+                                        .id(SharedString::from(item.id))
+                                        .flex_shrink_0()
+                                        .text_size(theme.fonts.meta())
+                                        .text_color(tone_color(theme, item.tone))
+                                        .whitespace_nowrap()
+                                        .child(item.text)
+                                        .into_any_element(),
+                                );
+                                nodes
+                            },
+                        ))
+                        .when(show_chevron, |row| {
+                            row.child(
+                                div()
+                                    .ml(px(2.))
+                                    .flex_shrink_0()
+                                    .text_size(theme.fonts.meta())
+                                    .text_color(if context_open {
+                                        theme.text_muted
+                                    } else {
+                                        theme.text_faint
+                                    })
+                                    .child(if context_open { "▴" } else { "▾" }),
+                            )
+                        }),
+                ),
         )
         .when(show_refresh_btn, |bar| {
             bar.child(
@@ -506,16 +712,195 @@ fn render_quota_bucket_card(
         )
 }
 
-/// Renders the floating usage/quota/performance/cache/cost detail popover above the composer card.
+/// Renders the floating account-quota or context/session-metrics detail popover above the composer
+/// card (`WO-010`). Clicking anywhere outside the popover closes it immediately via
+/// `on_mouse_down_out`; clicking inside (including scroll or the in-popover refresh button) keeps
+/// it open.
 pub fn render_usage_metrics_popover(
     theme: &GpuiTheme,
     state: &ComposerUsageMetricsState,
+    kind: UsagePopoverKind,
     host_width: f32,
     max_height: f32,
     _window: &Window,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
-    let (popover_w, popover_max_h) = compute_usage_popover_bounds(host_width, max_height);
+    let (popover_w, popover_max_h) = compute_usage_popover_bounds(kind, host_width, max_height);
+    let popover_id = match kind {
+        UsagePopoverKind::Quota => "composer-usage-quota-popover",
+        UsagePopoverKind::Context => "composer-usage-context-popover",
+    };
+
+    let mut card = div()
+        .id(popover_id)
+        .absolute()
+        .bottom_full()
+        .left_0()
+        .mb(px(6.))
+        .occlude()
+        .w(px(popover_w))
+        .max_h(px(popover_max_h))
+        .overflow_y_scroll()
+        .p(px(12.))
+        .rounded(theme.r_shell)
+        .bg(theme.floating)
+        .border_1()
+        .border_color(theme.line_strong)
+        .shadow(theme.sh_floating.clone())
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+            this.dismiss_usage_popover(cx);
+        }));
+
+    card = match kind {
+        UsagePopoverKind::Quota => card.child(render_quota_popover_body(theme, state, cx)),
+        UsagePopoverKind::Context => card.child(render_context_popover_body(theme, state)),
+    };
+
+    card
+}
+
+/// Renders the dedicated `agy` account quota popover body (quota cards, refresh button, status,
+/// and error notice — strictly without context/performance/cache/cost details).
+fn render_quota_popover_body(
+    theme: &GpuiTheme,
+    state: &ComposerUsageMetricsState,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let ordered_buckets: Vec<QuotaBucket> = state
+        .agy_quota
+        .as_ref()
+        .map(|snap| {
+            snap.ordered_buckets_for_model(state.model_id.as_deref())
+                .into_iter()
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let is_agy_local = state.supports_agy_quota();
+    let refreshing = state.agy_quota_refreshing;
+    let quota_error = state.agy_quota_error.clone();
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(
+            div()
+                .w_full()
+                .pb(px(4.))
+                .border_b_1()
+                .border_color(theme.line)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(theme.fonts.ui_sm())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .child(usage_popover_title(UsagePopoverKind::Quota)),
+                )
+                .when(is_agy_local, |hdr| {
+                    hdr.child(
+                        div()
+                            .id("btn-popover-refresh-agy-quota")
+                            .px(px(8.))
+                            .py(px(2.))
+                            .rounded(theme.r_control)
+                            .bg(theme.inset)
+                            .border_1()
+                            .border_color(theme.line)
+                            .text_size(theme.fonts.meta())
+                            .text_color(if refreshing {
+                                theme.text_faint
+                            } else {
+                                theme.text
+                            })
+                            .when(!refreshing, |btn| {
+                                btn.cursor_pointer()
+                                    .hover(|s| s.bg(theme.hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_agy_quota(true, cx);
+                                    }))
+                            })
+                            .child(if refreshing { "刷新中…" } else { "刷新额度" }),
+                    )
+                }),
+        )
+        .when(!is_agy_local, |col| {
+            col.child(
+                div()
+                    .text_size(theme.fonts.caption())
+                    .text_color(theme.text_muted)
+                    .child(format!(
+                        "当前引擎（{}）暂未提供账户额度查询",
+                        state.harness.label()
+                    )),
+            )
+        })
+        .when(is_agy_local && !ordered_buckets.is_empty(), |col| {
+            col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .children(
+                        ordered_buckets
+                            .iter()
+                            .enumerate()
+                            .map(|(i, bucket)| render_quota_bucket_card(theme, bucket, i == 0)),
+                    ),
+            )
+        })
+        .when(is_agy_local && ordered_buckets.is_empty() && refreshing, |col| {
+            col.child(
+                div()
+                    .text_size(theme.fonts.caption())
+                    .text_color(theme.text_muted)
+                    .child("正在通过 agy --print=/usage 查询账户额度…"),
+            )
+        })
+        .when(
+            is_agy_local && ordered_buckets.is_empty() && !refreshing && quota_error.is_none(),
+            |col| {
+                col.child(
+                    div()
+                        .text_size(theme.fonts.caption())
+                        .text_color(theme.text_muted)
+                        .child("尚未获取额度数据，可点击右上角「刷新额度」立即查询"),
+                )
+            },
+        )
+        .when_some(
+            is_agy_local.then_some(quota_error).flatten(),
+            |col, err| {
+                col.child(
+                    div()
+                        .p(px(6.))
+                        .rounded(theme.r_control)
+                        .bg(theme.signal_pending.opacity(0.14))
+                        .text_size(theme.fonts.meta())
+                        .text_color(theme.signal_pending_ink)
+                        .child(format!("额度查询异常：{err}")),
+                )
+            },
+        )
+}
+
+/// Renders the dedicated context/performance/cache/token-cost detail popover body (strictly
+/// without account quota cards).
+fn render_context_popover_body(
+    theme: &GpuiTheme,
+    state: &ComposerUsageMetricsState,
+) -> impl IntoElement {
     let usage = state.usage.as_ref();
 
     // Context metrics
@@ -667,36 +1052,8 @@ pub fn render_usage_metrics_popover(
         (!parts.is_empty()).then(|| parts.join(" · "))
     };
 
-    let ordered_buckets: Vec<QuotaBucket> = state
-        .agy_quota
-        .as_ref()
-        .map(|snap| {
-            snap.ordered_buckets_for_model(state.model_id.as_deref())
-                .into_iter()
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
-    let is_agy_local = state.harness == HarnessKind::Agy && !state.is_remote;
-    let refreshing = state.agy_quota_refreshing;
-    let quota_error = state.agy_quota_error.clone();
-
     div()
-        .id("composer-usage-metrics-popover")
-        .absolute()
-        .bottom_full()
-        .left_0()
-        .mb(px(6.))
-        .occlude()
-        .w(px(popover_w))
-        .max_h(px(popover_max_h))
-        .overflow_y_scroll()
-        .p(px(12.))
-        .rounded(theme.r_shell)
-        .bg(theme.floating)
-        .border_1()
-        .border_color(theme.line_strong)
-        .shadow(theme.sh_floating.clone())
+        .w_full()
         .flex()
         .flex_col()
         .gap(px(4.))
@@ -716,96 +1073,10 @@ pub fn render_usage_metrics_popover(
                         .text_size(theme.fonts.ui_sm())
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.text)
-                        .child("会话额度、性能与费用明细"),
-                )
-                .when(is_agy_local, |hdr| {
-                    hdr.child(
-                        div()
-                            .id("btn-popover-refresh-agy-quota")
-                            .px(px(8.))
-                            .py(px(2.))
-                            .rounded(theme.r_control)
-                            .bg(theme.inset)
-                            .border_1()
-                            .border_color(theme.line)
-                            .text_size(theme.fonts.meta())
-                            .text_color(if refreshing {
-                                theme.text_faint
-                            } else {
-                                theme.text
-                            })
-                            .when(!refreshing, |btn| {
-                                btn.cursor_pointer()
-                                    .hover(|s| s.bg(theme.hover))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.refresh_agy_quota(true, cx);
-                                    }))
-                            })
-                            .child(if refreshing { "刷新中…" } else { "刷新额度" }),
-                    )
-                }),
+                        .child(usage_popover_title(UsagePopoverKind::Context)),
+                ),
         )
-        // 1. Account Quota section
-        .child(detail_section_heading(theme, "账户额度（agy）"))
-        .when(!is_agy_local, |col| {
-            col.child(
-                div()
-                    .text_size(theme.fonts.caption())
-                    .text_color(theme.text_muted)
-                    .child(format!(
-                        "当前引擎（{}）暂未提供账户额度查询",
-                        state.harness.label()
-                    )),
-            )
-        })
-        .when(is_agy_local && !ordered_buckets.is_empty(), |col| {
-            col.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .children(
-                        ordered_buckets
-                            .iter()
-                            .enumerate()
-                            .map(|(i, bucket)| render_quota_bucket_card(theme, bucket, i == 0)),
-                    ),
-            )
-        })
-        .when(is_agy_local && ordered_buckets.is_empty() && refreshing, |col| {
-            col.child(
-                div()
-                    .text_size(theme.fonts.caption())
-                    .text_color(theme.text_muted)
-                    .child("正在通过 agy --print=/usage 查询账户额度…"),
-            )
-        })
-        .when(
-            is_agy_local && ordered_buckets.is_empty() && !refreshing && quota_error.is_none(),
-            |col| {
-                col.child(
-                    div()
-                        .text_size(theme.fonts.caption())
-                        .text_color(theme.text_muted)
-                        .child("尚未获取额度数据，可点击右上角「刷新额度」立即查询"),
-                )
-            },
-        )
-        .when_some(
-            is_agy_local.then_some(quota_error).flatten(),
-            |col, err| {
-                col.child(
-                    div()
-                        .p(px(6.))
-                        .rounded(theme.r_control)
-                        .bg(theme.signal_pending.opacity(0.14))
-                        .text_size(theme.fonts.meta())
-                        .text_color(theme.signal_pending_ink)
-                        .child(format!("额度查询异常：{err}")),
-                )
-            },
-        )
-        // 2. Context window section
+        // 1. Context window section
         .child(detail_section_heading(theme, "上下文用量"))
         .child(detail_row(theme, "已用 / 上限", ctx_value))
         .when_some(ctx_permille, |col, pm| {
@@ -815,16 +1086,16 @@ pub fn render_usage_metrics_popover(
                 context_tone(Some(pm)),
             ))
         })
-        // 3. Performance section
+        // 2. Performance section
         .child(detail_section_heading(theme, "性能指标"))
         .child(detail_row(theme, "首字延迟 (TTFT)", ttft_value))
         .child(detail_row(theme, "输出速率", speed_value))
         .child(detail_row(theme, "回合耗时", duration_value))
-        // 4. Cache section
+        // 3. Cache section
         .child(detail_section_heading(theme, "缓存指标"))
         .child(detail_row(theme, "缓存命中率", cache_hit_value))
         .child(detail_row(theme, "缓存读 / 写", cache_tokens_value))
-        // 5. Tokens & Cost section
+        // 4. Tokens & Cost section
         .child(detail_section_heading(theme, "Token 与费用估算"))
         .child(detail_row(theme, "输入 / 输出", in_out_value))
         .child(detail_row(theme, "累计总 Token", total_tokens_value))
@@ -871,6 +1142,18 @@ mod tests {
             ..Default::default()
         };
         let summary = build_usage_strip_summary(&agy_empty);
+        assert!(agy_empty.supports_agy_quota());
+        assert_eq!(summary.quota_item.as_ref().map(|i| i.text.as_str()), Some("额度 —"));
+        assert_eq!(
+            summary.quota_tooltip_text.as_deref(),
+            Some("额度 —（点击展开账户额度）")
+        );
+        assert_eq!(summary.context_items.len(), 4);
+        assert_eq!(summary.context_items[0].text, "上下文 —");
+        assert_eq!(summary.context_items[1].text, "性能 —");
+        assert_eq!(summary.context_items[2].text, "缓存 —");
+        assert_eq!(summary.context_items[3].text, "费用 —");
+        assert!(summary.context_tooltip_text.contains("点击展开上下文与会话明细"));
         assert_eq!(summary.items.len(), 5);
         assert_eq!(summary.items[0].text, "额度 —");
         assert_eq!(summary.items[1].text, "上下文 —");
@@ -883,9 +1166,21 @@ mod tests {
             ..Default::default()
         };
         let codex_summary = build_usage_strip_summary(&codex_empty);
+        assert!(!codex_empty.supports_agy_quota());
+        assert!(codex_summary.quota_item.is_none());
+        assert!(codex_summary.quota_tooltip_text.is_none());
+        assert_eq!(codex_summary.context_items.len(), 4);
         assert_eq!(codex_summary.items.len(), 4);
         assert_eq!(codex_summary.items[0].text, "上下文 —");
         assert_eq!(codex_summary.items[3].text, "费用 —");
+
+        let remote_agy_empty = ComposerUsageMetricsState {
+            harness: HarnessKind::Agy,
+            is_remote: true,
+            ..Default::default()
+        };
+        assert!(!remote_agy_empty.supports_agy_quota());
+        assert!(build_usage_strip_summary(&remote_agy_empty).quota_item.is_none());
     }
 
     #[test]
@@ -967,10 +1262,14 @@ mod tests {
         let summary = build_usage_strip_summary(&state);
         assert_eq!(summary.items[0].text, "额度 24% (5h)");
         assert_eq!(summary.items[0].tone, UsageMetricTone::Caution);
-        assert_eq!(summary.items[1].text, "上下文 10% (100k/1.0M)");
-        assert_eq!(summary.items[2].text, "首字 1.1s · 84.5 tok/s · 12s");
-        assert_eq!(summary.items[3].text, "缓存 80%");
-        assert_eq!(summary.items[4].text, "费用 $0.095");
+        assert_eq!(
+            summary.quota_item.as_ref().map(|i| i.text.as_str()),
+            Some("额度 24% (5h)")
+        );
+        assert_eq!(summary.context_items[0].text, "上下文 10% (100k/1.0M)");
+        assert_eq!(summary.context_items[1].text, "首字 1.1s · 84.5 tok/s · 12s");
+        assert_eq!(summary.context_items[2].text, "缓存 80%");
+        assert_eq!(summary.context_items[3].text, "费用 $0.095");
         assert_eq!(
             format_reset_time_display(Some("2026-12-20T04:41:26Z")),
             "12-20 04:41 UTC"
@@ -981,12 +1280,172 @@ mod tests {
             format_reset_time_display(Some("2026年12月20日T上午04时")),
             "2026年12月20日 上午04时"
         );
-        // P1-7: Narrow / short viewport popover bounds must strictly honor viewport limits.
-        let (nw, nh) = compute_usage_popover_bounds(240.0, 160.0);
+        // P1-7 / WO-010: Narrow / short viewport popover bounds must strictly honor viewport limits
+        // for both independent popovers.
+        let (nw, nh) = compute_usage_popover_bounds(UsagePopoverKind::Context, 240.0, 160.0);
         assert_eq!(nw, 240.0);
         assert_eq!(nh, 160.0);
-        let (ww, wh) = compute_usage_popover_bounds(720.0, 320.0);
+        let (ww, wh) = compute_usage_popover_bounds(UsagePopoverKind::Context, 720.0, 320.0);
         assert_eq!(ww, 440.0);
         assert_eq!(wh, 320.0);
+        assert_eq!(
+            compute_usage_popover_bounds(UsagePopoverKind::Quota, 720.0, 320.0),
+            (400.0, 320.0)
+        );
+        assert_eq!(
+            compute_usage_popover_bounds(UsagePopoverKind::Quota, 240.0, 160.0),
+            (240.0, 160.0)
+        );
+        assert_eq!(
+            compute_usage_popover_bounds(UsagePopoverKind::Context, -10.0, -5.0),
+            (0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn usage_popover_kind_toggle_mutual_exclusion_and_unsupported_session_guard() {
+        // Opening Quota from closed state on local agy.
+        let m1 = next_menu_after_usage_trigger(None, UsagePopoverKind::Quota, true);
+        assert_eq!(m1, Some(ComposerPopupMenu::Usage(UsagePopoverKind::Quota)));
+        assert_eq!(
+            resolve_active_usage_popover(m1, true),
+            Some(UsagePopoverKind::Quota)
+        );
+
+        // Switching directly from Quota to Context (mutually exclusive).
+        let m2 = next_menu_after_usage_trigger(m1, UsagePopoverKind::Context, true);
+        assert_eq!(
+            m2,
+            Some(ComposerPopupMenu::Usage(UsagePopoverKind::Context))
+        );
+        assert_eq!(
+            resolve_active_usage_popover(m2, true),
+            Some(UsagePopoverKind::Context)
+        );
+
+        // Switching back from Context to Quota.
+        let m3 = next_menu_after_usage_trigger(m2, UsagePopoverKind::Quota, true);
+        assert_eq!(m3, Some(ComposerPopupMenu::Usage(UsagePopoverKind::Quota)));
+
+        // Clicking the same active trigger closes cleanly.
+        assert_eq!(
+            next_menu_after_usage_trigger(m3, UsagePopoverKind::Quota, true),
+            None
+        );
+        assert_eq!(
+            next_menu_after_usage_trigger(m2, UsagePopoverKind::Context, true),
+            None
+        );
+
+        // Switching from another composer menu (e.g. Model) opens the requested usage popover.
+        assert_eq!(
+            next_menu_after_usage_trigger(
+                Some(ComposerPopupMenu::Model),
+                UsagePopoverKind::Context,
+                false
+            ),
+            Some(ComposerPopupMenu::Usage(UsagePopoverKind::Context))
+        );
+
+        // Non-agy / remote sessions cannot open Quota, and an already-open Quota resolves to None.
+        assert_eq!(
+            next_menu_after_usage_trigger(None, UsagePopoverKind::Quota, false),
+            None
+        );
+        assert_eq!(resolve_active_usage_popover(m1, false), None);
+        // Context popover remains fully available on non-agy / remote sessions.
+        assert_eq!(
+            resolve_active_usage_popover(m2, false),
+            Some(UsagePopoverKind::Context)
+        );
+    }
+
+    #[test]
+    fn usage_popover_mouse_down_out_dismisses_only_usage_popovers() {
+        assert_eq!(
+            next_menu_after_usage_popover_mouse_down_out(Some(ComposerPopupMenu::Usage(
+                UsagePopoverKind::Quota
+            ))),
+            None
+        );
+        assert_eq!(
+            next_menu_after_usage_popover_mouse_down_out(Some(ComposerPopupMenu::Usage(
+                UsagePopoverKind::Context
+            ))),
+            None
+        );
+        assert_eq!(
+            next_menu_after_usage_popover_mouse_down_out(Some(ComposerPopupMenu::Model)),
+            Some(ComposerPopupMenu::Model)
+        );
+        assert_eq!(next_menu_after_usage_popover_mouse_down_out(None), None);
+    }
+
+    #[test]
+    fn usage_popovers_are_distinct_isolated_and_capture_ordered_against_reopen_race() {
+        assert_eq!(usage_popover_title(UsagePopoverKind::Quota), "账户额度（agy）");
+        assert_eq!(
+            usage_popover_title(UsagePopoverKind::Context),
+            "上下文与会话明细"
+        );
+        assert_ne!(
+            usage_popover_title(UsagePopoverKind::Quota),
+            usage_popover_title(UsagePopoverKind::Context)
+        );
+
+        // Verify the two popover bodies stay strictly isolated from each other.
+        let usage_bar_src = include_str!("usage_bar.rs");
+        let prod_end = usage_bar_src
+            .find("#[cfg(test)]")
+            .expect("usage_bar.rs test module");
+        let prod = &usage_bar_src[..prod_end];
+        let quota_fn_start = prod
+            .find("fn render_quota_popover_body(")
+            .expect("render_quota_popover_body");
+        let context_fn_start = prod
+            .find("fn render_context_popover_body(")
+            .expect("render_context_popover_body");
+        let quota_body = &prod[quota_fn_start..context_fn_start];
+        let context_body = &prod[context_fn_start..];
+
+        assert!(quota_body.contains("render_quota_bucket_card"));
+        assert!(quota_body.contains("btn-popover-refresh-agy-quota"));
+        assert!(!quota_body.contains("上下文用量"));
+        assert!(!quota_body.contains("Token 与费用估算"));
+
+        assert!(context_body.contains("上下文用量"));
+        assert!(context_body.contains("性能指标"));
+        assert!(context_body.contains("缓存指标"));
+        assert!(context_body.contains("Token 与费用估算"));
+        assert!(!context_body.contains("render_quota_bucket_card"));
+        assert!(!context_body.contains("btn-popover-refresh-agy-quota"));
+
+        // Verify outside-click dismiss + anti-reopen capture ordering invariant:
+        // 1. Both triggers intercept left mouse-down in capture phase with `stop_propagation()`.
+        // 2. Popover mounts `on_mouse_down_out` calling `dismiss_usage_popover`.
+        // 3. `render_usage_metrics_bar` is mounted BEFORE `render_usage_metrics_popover` in
+        //    `composer/mod.rs` so GPUI capture dispatch always hits the trigger before
+        //    `on_mouse_down_out`.
+        assert!(prod.contains("btn-composer-usage-quota-toggle"));
+        assert!(prod.contains("btn-composer-usage-context-toggle"));
+        assert!(prod.contains(".capture_any_mouse_down("));
+        assert!(prod.contains(".on_mouse_down_out("));
+        assert!(prod.contains("this.dismiss_usage_popover(cx)"));
+
+        let composer_src = include_str!("mod.rs");
+        let composer_prod_end = composer_src
+            .find("#[cfg(test)]")
+            .unwrap_or(composer_src.len());
+        let composer_prod = &composer_src[..composer_prod_end];
+        let bar_pos = composer_prod
+            .find("usage_bar::render_usage_metrics_bar(")
+            .expect("render_usage_metrics_bar call");
+        let popover_pos = composer_prod
+            .find("usage_bar::render_usage_metrics_popover(")
+            .expect("render_usage_metrics_popover call");
+        assert!(
+            bar_pos < popover_pos,
+            "usage metrics bar must mount before popover so trigger capture runs before on_mouse_down_out"
+        );
     }
 }

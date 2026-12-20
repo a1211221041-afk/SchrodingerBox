@@ -1359,6 +1359,7 @@ impl WorkbenchShell {
                         // F1/D3/D5: Self-clear an empty Tray menu first; never submit/queue the
                         // composer draft while any visible Composer picker popover is open.
                         this.close_empty_tray_menu_if_needed();
+                        this.close_unsupported_usage_quota_popover_if_needed();
                         if this.composer_menu.is_some() {
                             return;
                         }
