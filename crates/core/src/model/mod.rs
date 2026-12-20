@@ -37,19 +37,21 @@ pub const DEFAULT_THREAD_SEARCH_PAGE_SIZE: usize = 50;
 
 pub use annotations::{
     AnchorLinkifiedMarkdown, AnnotationSourceSpan, DraftAnnotation, WORKBENCH_ANCHOR_URL_PREFIX,
-    decode_draft_attachments_json, encode_draft_attachments_json, escape_annotation_field,
-    extract_annotation_anchor_indices, format_prompt_with_annotations,
+    decode_draft_attachments_json, decode_draft_attachments_with_files_json,
+    encode_draft_attachments_json, encode_draft_attachments_with_files_json,
+    escape_annotation_field, extract_annotation_anchor_indices, format_prompt_with_annotations,
     is_draft_attachments_json_empty, linkify_annotation_anchors_markdown,
     parse_workbench_anchor_url, resolve_assistant_annotation_context,
 };
 pub use attachments::{
-    ImageAttachment, MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGE_ATTACHMENT_DIMENSION,
-    MAX_IMAGE_ATTACHMENT_PIXELS, MAX_IMAGES_PER_MESSAGE, MAX_TOTAL_IMAGE_ATTACHMENT_BYTES,
-    THUMBNAIL_MAX_EDGE, attachments_dir_for_db_path, encode_bounded_thumbnail_png,
-    format_byte_size, ingest_image_bytes, is_supported_image_file_extension,
-    load_thumbnail_png_bytes, normalize_supported_mime_type, resolve_attachment_path, sha256_hex,
-    sha256_hex_file, validate_draft_image_addition, validate_image_attachments_batch,
-    validate_image_dimensions, validate_relative_attachment_path,
+    FilePathAttachment, ImageAttachment, MAX_IMAGE_ATTACHMENT_BYTES,
+    MAX_IMAGE_ATTACHMENT_DIMENSION, MAX_IMAGE_ATTACHMENT_PIXELS, MAX_IMAGES_PER_MESSAGE,
+    MAX_TOTAL_IMAGE_ATTACHMENT_BYTES, THUMBNAIL_MAX_EDGE, attachments_dir_for_db_path,
+    compose_prompt_with_file_paths, encode_bounded_thumbnail_png, format_byte_size,
+    ingest_image_bytes, is_supported_image_file_extension, load_thumbnail_png_bytes,
+    normalize_supported_mime_type, resolve_attachment_path, sha256_hex, sha256_hex_file,
+    validate_draft_image_addition, validate_image_attachments_batch, validate_image_dimensions,
+    validate_relative_attachment_path,
 };
 pub use cards::{
     ApprovalDetail, ApprovalTargetKind, DiffHunk, DiffLine, DiffLineKind, InteractionCard,
@@ -6760,8 +6762,62 @@ impl WorkbenchStore {
         Some(entry.clone())
     }
 
-    /// Clears text, references, annotations, and images for `thread_id` ONLY when the current local
-    /// `version` is `<= expected_version` (guards against late submit receipts wiping newer edits, `M4-06`/`V3-14`).
+    /// Returns attached local [`FilePathAttachment`]s for `thread_id`'s draft (`WO-012`).
+    pub fn draft_files_for(&self, thread_id: Option<&str>) -> &[FilePathAttachment] {
+        self.drafts
+            .get(&thread_id.map(str::to_string))
+            .map(|d| d.files.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Attaches one deduplicated [`FilePathAttachment`] to `thread_id`'s draft, incrementing the
+    /// shared `draft_version` lock (`WO-012`). Returns `None` when an identical path is already
+    /// attached.
+    pub fn attach_draft_file(
+        &mut self,
+        thread_id: Option<&str>,
+        file: FilePathAttachment,
+    ) -> Option<DraftPayload> {
+        let key = thread_id.map(str::to_string);
+        let entry = self
+            .drafts
+            .entry(key)
+            .or_insert_with(|| DraftPayload::empty_for(thread_id, 0));
+        if entry
+            .files
+            .iter()
+            .any(|existing| existing.matches_same_path(&file))
+        {
+            return None;
+        }
+        entry.files.push(file);
+        entry.version = entry.version.saturating_add(1);
+        Some(entry.clone())
+    }
+
+    /// Removes one [`FilePathAttachment`] by path from `thread_id`'s draft, incrementing the
+    /// shared `draft_version` lock (`WO-012`).
+    pub fn remove_draft_file(
+        &mut self,
+        thread_id: Option<&str>,
+        path: &str,
+    ) -> Option<DraftPayload> {
+        let key = thread_id.map(str::to_string);
+        let entry = self.drafts.get_mut(&key)?;
+        let before = entry.files.len();
+        entry
+            .files
+            .retain(|f| !FilePathAttachment::matches_path_str(&f.path, path));
+        if entry.files.len() == before {
+            return None;
+        }
+        entry.version = entry.version.saturating_add(1);
+        Some(entry.clone())
+    }
+
+    /// Clears text, references, annotations, images, and files for `thread_id` ONLY when the
+    /// current local `version` is `<= expected_version` (guards against late submit receipts wiping
+    /// newer edits, `M4-06`/`V3-14`/`WO-012`).
     pub fn clear_draft_if_version_matches(
         &mut self,
         thread_id: Option<&str>,
@@ -6778,6 +6834,7 @@ impl WorkbenchStore {
         entry.references.clear();
         entry.annotations.clear();
         entry.images.clear();
+        entry.files.clear();
         entry.version = expected_version;
         true
     }
@@ -6824,6 +6881,7 @@ impl WorkbenchStore {
                 references: Vec::new(),
                 annotations: Vec::new(),
                 images: Vec::new(),
+                files: Vec::new(),
                 version: 0,
             };
             self.hydrate_draft_from_db(key.as_deref(), Some(payload));
@@ -7370,7 +7428,9 @@ impl WorkbenchStore {
             let references = self.draft_references_for(Some(&thread_id)).to_vec();
             let annotations = self.draft_annotations_for(Some(&thread_id)).to_vec();
             let images = self.draft_images_for(Some(&thread_id)).to_vec();
-            if content.is_empty() && annotations.is_empty() && images.is_empty() {
+            let files = self.draft_files_for(Some(&thread_id)).to_vec();
+            let composed = compose_prompt_with_file_paths(content, &files);
+            if composed.trim().is_empty() && annotations.is_empty() && images.is_empty() {
                 return None;
             }
             let thread = self
@@ -7381,7 +7441,7 @@ impl WorkbenchStore {
             let msg_id = format!("{}-msg-{}", thread.id, thread.transcript.len() + 1);
             thread.transcript.push(TranscriptItem::user_with_media(
                 msg_id,
-                content,
+                composed,
                 "刚刚",
                 references,
                 annotations,
@@ -7403,13 +7463,21 @@ impl WorkbenchStore {
         }
 
         let images = self.draft_images_for(None).to_vec();
-        if content.is_empty() && images.is_empty() {
+        let files = self.draft_files_for(None).to_vec();
+        let composed = compose_prompt_with_file_paths(content, &files);
+        if composed.trim().is_empty() && images.is_empty() {
             return None;
         }
         let thread_id = format!("thr-new-{}", self.next_thread_seq);
         self.next_thread_seq += 1;
         let title_source = if !content.is_empty() {
             content.to_string()
+        } else if !files.is_empty() {
+            if files.len() == 1 {
+                files[0].display_name()
+            } else {
+                format!("文件（{} 个）", files.len())
+            }
         } else if images.len() == 1 {
             format!("截图 · {}", images[0].display_name())
         } else {
@@ -7440,7 +7508,7 @@ impl WorkbenchStore {
             pending_interactions: Vec::new(),
             transcript: vec![TranscriptItem::user_with_media(
                 format!("{thread_id}-msg-1"),
-                content,
+                composed,
                 "刚刚",
                 references,
                 Vec::new(),

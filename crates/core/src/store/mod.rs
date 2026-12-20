@@ -33,8 +33,10 @@ use crate::model::{
     SubmitOrigin, ThinkingLevel, ThreadForkInfo, ThreadPromptAnchor, ThreadReference,
     ThreadRunState, ThreadSummary, ThreadWorktreeInfo, ToolPayload, ToolStatus, TranscriptItem,
     TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject, WorktreePolicy,
-    attachments_dir_for_db_path, build_prompt_anchors_from_items, compact_pinned_message_preview, decode_draft_attachments_json, detect_unity_project,
-    encode_draft_attachments_json, format_fork_thread_title, is_draft_attachments_json_empty,
+    attachments_dir_for_db_path, build_prompt_anchors_from_items, compact_pinned_message_preview,
+    decode_draft_attachments_with_files_json, detect_unity_project,
+    encode_draft_attachments_with_files_json, format_fork_thread_title,
+    is_draft_attachments_json_empty,
     normalize_agy_slash_commands, normalize_slash_command_name, snap_to_char_boundary,
     validate_image_attachments_batch,
 };
@@ -3753,7 +3755,11 @@ impl WorkbenchDb {
         }
         let key = payload.thread_id().unwrap_or("");
         let version = payload.version as i64;
-        let refs_json = encode_draft_attachments_json(&payload.references, &payload.annotations)?;
+        let refs_json = encode_draft_attachments_with_files_json(
+            &payload.references,
+            &payload.annotations,
+            &payload.files,
+        )?;
         let refs = if refs_json.trim().is_empty() {
             "[]"
         } else {
@@ -3761,7 +3767,8 @@ impl WorkbenchDb {
         };
         let is_empty_draft = payload.text.is_empty()
             && is_draft_attachments_json_empty(refs)
-            && payload.images.is_empty();
+            && payload.images.is_empty()
+            && payload.files.is_empty();
 
         let tx = self.conn.transaction()?;
         if is_empty_draft {
@@ -3881,7 +3888,8 @@ impl WorkbenchDb {
         let Some(rec) = self.load_draft_record(thread_id)? else {
             return Ok(None);
         };
-        let (references, annotations) = decode_draft_attachments_json(&rec.references_json);
+        let (references, annotations, files) =
+            decode_draft_attachments_with_files_json(&rec.references_json);
         let images = self.list_draft_attachments(&rec.draft_key)?;
         Ok(Some(DraftPayload {
             draft_key: rec.draft_key,
@@ -3889,6 +3897,7 @@ impl WorkbenchDb {
             references,
             annotations,
             images,
+            files,
             version: u64::try_from(rec.version).unwrap_or(0),
         }))
     }
@@ -3930,7 +3939,8 @@ impl WorkbenchDb {
         let mut payloads = BTreeMap::new();
         for row in rows {
             let (draft_key, text, version, references_json) = row?;
-            let (references, annotations) = decode_draft_attachments_json(&references_json);
+            let (references, annotations, files) =
+                decode_draft_attachments_with_files_json(&references_json);
             let images = self.list_draft_attachments(&draft_key)?;
             let map_key = if draft_key.is_empty() {
                 None
@@ -3945,6 +3955,7 @@ impl WorkbenchDb {
                     references,
                     annotations,
                     images,
+                    files,
                     version: u64::try_from(version).unwrap_or(0),
                 },
             );
@@ -6396,6 +6407,7 @@ mod tests {
                     references: Vec::new(),
                     annotations: Vec::new(),
                     images: Vec::new(),
+                    files: Vec::new(),
                     version: 1,
                 },
                 t0 + 2300,
@@ -6408,6 +6420,7 @@ mod tests {
                     references: Vec::new(),
                     annotations: Vec::new(),
                     images: Vec::new(),
+                    files: Vec::new(),
                     version: 1,
                 },
                 t0 + 2400,
@@ -6920,6 +6933,7 @@ mod tests {
                         references: Vec::new(),
                         annotations: Vec::new(),
                         images: Vec::new(),
+                        files: Vec::new(),
                         version: 1,
                     },
                     t0 + 30,
@@ -6998,6 +7012,7 @@ mod tests {
             references: vec![ref_chip.clone()],
             annotations: Vec::new(),
             images: Vec::new(),
+            files: Vec::new(),
             version: 2,
         };
         assert!(db.save_draft(&v2, t0 + 20).unwrap());
@@ -7008,6 +7023,7 @@ mod tests {
             references: Vec::new(),
             annotations: Vec::new(),
             images: Vec::new(),
+            files: Vec::new(),
             version: 1,
         };
         assert!(!db.save_draft(&stale_v1, t0 + 25).unwrap());
@@ -7025,6 +7041,7 @@ mod tests {
             references: vec![ref_chip.clone()],
             annotations: Vec::new(),
             images: Vec::new(),
+            files: Vec::new(),
             version: 3,
         };
         assert!(db.save_draft(&empty_v3, t0 + 30).unwrap());
@@ -8233,6 +8250,7 @@ mod tests {
             references: vec![ref_chip.clone()],
             annotations: vec![ann1.clone(), ann2.clone()],
             images: Vec::new(),
+            files: Vec::new(),
             version: 2,
         };
         assert!(db.save_draft(&draft_v2, t0 + 20).unwrap());
@@ -8244,6 +8262,7 @@ mod tests {
             references: Vec::new(),
             annotations: Vec::new(),
             images: Vec::new(),
+            files: Vec::new(),
             version: 1,
         };
         assert!(!db.save_draft(&stale_v1, t0 + 25).unwrap());
@@ -8687,6 +8706,7 @@ mod tests {
                 references: Vec::new(),
                 annotations: Vec::new(),
                 images: vec![att.clone()],
+                files: Vec::new(),
                 version: 2,
             };
             assert!(db.save_draft(&draft_v2, t0 + 20).unwrap());
@@ -8697,6 +8717,7 @@ mod tests {
                 references: Vec::new(),
                 annotations: Vec::new(),
                 images: Vec::new(),
+                files: Vec::new(),
                 version: 1,
             };
             assert!(!db.save_draft(&stale_v1, t0 + 25).unwrap());
@@ -9911,5 +9932,47 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wo012_draft_file_path_attachments_persist_and_restore_without_schema_bump() {
+        use crate::model::FilePathAttachment;
+
+        let mut db = WorkbenchDb::open_in_memory().expect("open in-memory db");
+        let t0 = 1_700_000_000_000_i64;
+        let f1 = FilePathAttachment {
+            path: "/home/user/文档/design spec.md".into(),
+            is_dir: false,
+        };
+        let f2 = FilePathAttachment {
+            path: "/home/user/repo/src".into(),
+            is_dir: true,
+        };
+
+        // File-only draft (empty text) must persist and round-trip via load_draft & load_all_draft_payloads.
+        let v1 = DraftPayload {
+            draft_key: "thr-files-1".into(),
+            text: String::new(),
+            references: Vec::new(),
+            annotations: Vec::new(),
+            images: Vec::new(),
+            files: vec![f1.clone(), f2.clone()],
+            version: 1,
+        };
+        assert!(db.save_draft(&v1, t0).unwrap());
+
+        let loaded = db
+            .load_draft(Some("thr-files-1"))
+            .unwrap()
+            .expect("file-only draft must be persisted");
+        assert_eq!(loaded, v1);
+
+        let all = db.load_all_draft_payloads().unwrap();
+        assert_eq!(all.get(&Some("thr-files-1".to_string())), Some(&v1));
+
+        // Clearing files + text at higher version deletes the draft row cleanly.
+        let cleared = DraftPayload::empty_for(Some("thr-files-1"), 2);
+        assert!(db.save_draft(&cleared, t0 + 10).unwrap());
+        assert!(db.load_draft(Some("thr-files-1")).unwrap().is_none());
     }
 }

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::HarnessKind;
 use super::annotations::DraftAnnotation;
-use super::attachments::ImageAttachment;
+use super::attachments::{FilePathAttachment, ImageAttachment};
 
 /// Selectable LLM model option presented in the floating composer dock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -533,6 +533,8 @@ pub struct DraftPayload {
     pub annotations: Vec<DraftAnnotation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FilePathAttachment>,
     #[serde(default)]
     pub version: u64,
 }
@@ -549,6 +551,7 @@ impl DraftPayload {
             references: Vec::new(),
             annotations: Vec::new(),
             images: Vec::new(),
+            files: Vec::new(),
             version,
         }
     }
@@ -558,6 +561,7 @@ impl DraftPayload {
             && self.references.is_empty()
             && self.annotations.is_empty()
             && self.images.is_empty()
+            && self.files.is_empty()
     }
 
     pub fn thread_id(&self) -> Option<&str> {

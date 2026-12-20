@@ -24,8 +24,8 @@ use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
 use workbench_core::model::{
     AgyActiveModeView, AgyModeOption, AgyPlanSnapshot, AgyPlanStepStatus, DraftAnnotation,
-    HarnessKind, ImageAttachment, ModelOption, ThinkingLevel, ThreadReference, TurnMetrics,
-    agy_mode_label, format_compact_tokens,
+    FilePathAttachment, HarnessKind, ImageAttachment, ModelOption, ThinkingLevel, ThreadReference,
+    TurnMetrics, agy_mode_label, format_compact_tokens,
 };
 
 use crate::layout::WorkbenchShell;
@@ -710,6 +710,7 @@ pub struct ComposerCardProps<'a> {
     pub references: &'a [ThreadReference],
     pub annotations: &'a [DraftAnnotation],
     pub images: &'a [ImageAttachment],
+    pub files: &'a [FilePathAttachment],
     pub image_thumbnails: &'a BTreeMap<String, Arc<Image>>,
     pub paired_peers: &'a [workbench_core::peer::PairedPeerRecord],
     pub turn_metrics: &'a TurnMetrics,
@@ -1147,7 +1148,8 @@ pub fn render_composer_card(
     );
     let more_open = props.open_menu == Some(ComposerPopupMenu::More);
     let has_tray_chips = !chips.is_empty();
-    let tray_open = props.open_menu == Some(ComposerPopupMenu::Tray) && has_tray_chips;
+    let has_tray_content = has_tray_chips || !props.images.is_empty() || !props.files.is_empty();
+    let tray_open = props.open_menu == Some(ComposerPopupMenu::Tray) && has_tray_content;
     let execution_plan = if !is_empty_placement {
         queue_state
             .execution_plan
@@ -1436,6 +1438,7 @@ pub fn render_composer_card(
                                 props.image_thumbnails,
                                 cx,
                             ))
+                            .child(render_file_chips_slot(theme, props.files, cx))
                             .child(render_reference_chips_slot(
                                 theme,
                                 props.references,
@@ -1490,6 +1493,7 @@ pub fn render_composer_card(
         })
         .child({
             let drop_border = theme.line_strong;
+            let drop_file_border = theme.brand;
             let drop_bg = theme.active;
             let drop_id = match props.placement {
                 ComposerPlacement::CenteredEmpty => "composer-drop-zone-empty",
@@ -1526,12 +1530,20 @@ pub fn render_composer_card(
                 } else {
                     theme.sh_dock.clone()
                 })
-                .can_drop(|value, _, _| value.is::<DraggedThreadRef>())
+                .can_drop(|value, _, _| {
+                    value.is::<DraggedThreadRef>() || value.is::<gpui::ExternalPaths>()
+                })
                 .drag_over::<DraggedThreadRef>(move |style, _, _, _| {
                     style.border_color(drop_border).bg(drop_bg)
                 })
+                .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| {
+                    style.border_color(drop_file_border).bg(drop_bg)
+                })
                 .on_drop(cx.listener(|this, dragged: &DraggedThreadRef, _, cx| {
                     this.drop_thread_reference_into_composer(dragged.0.clone(), cx);
+                }))
+                .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
+                    this.drop_external_paths_into_composer(paths.paths(), cx);
                 }))
                 .flex()
                 .flex_col()
@@ -1595,12 +1607,13 @@ pub fn render_composer_card(
                         .child(
                             div()
                                 .id("composer-tray")
-                                .when(!has_tray_chips && props.images.is_empty(), |el| el.h(px(0.)))
-                                .when(has_tray_chips || !props.images.is_empty(), |el| {
-                                    el.h(px(30.)).mb(px(2.))
+                                .when(!has_tray_content, |el| el.h(px(0.)))
+                                .when(has_tray_content, |el| {
+                                    el.min_h(px(30.)).py(px(2.)).mb(px(2.))
                                 })
                                 .flex_shrink_0()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .gap(px(6.))
                                 .overflow_hidden()
@@ -1671,6 +1684,89 @@ pub fn render_composer_card(
                                         )
                                     })
                                 })
+                                // WO-012: Inline file/directory path attachment chips with icon,
+                                // basename, hover full-path tooltip, and one-click `×` removal.
+                                .when(!props.files.is_empty(), |tray| {
+                                    tray.children(props.files.iter().enumerate().map(
+                                        |(idx, file)| {
+                                            let full_path = file.path.clone();
+                                            let remove_path = file.path.clone();
+                                            let display_name = file.display_name();
+                                            let icon_path = if file.is_dir {
+                                                IconName::Folder.path()
+                                            } else {
+                                                IconName::FileText.path()
+                                            };
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "composer-file-chip-{idx}"
+                                                )))
+                                                .h(px(24.))
+                                                .pl(px(6.))
+                                                .pr(px(4.))
+                                                .max_w(px(220.))
+                                                .rounded(theme.r_chip)
+                                                .bg(theme.inset)
+                                                .border_1()
+                                                .border_color(theme.line)
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(5.))
+                                                .tooltip(move |window, cx| {
+                                                    Tooltip::new(full_path.clone())
+                                                        .build(window, cx)
+                                                })
+                                                .child(
+                                                    svg()
+                                                        .path(icon_path)
+                                                        .size(px(12.))
+                                                        .flex_shrink_0()
+                                                        .text_color(theme.text_muted),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.))
+                                                        .text_size(theme.fonts.caption())
+                                                        .text_color(theme.text)
+                                                        .truncate()
+                                                        .child(display_name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "btn-remove-file-{idx}"
+                                                        )))
+                                                        .w(px(16.))
+                                                        .h(px(16.))
+                                                        .rounded(theme.r_chip)
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(theme.hover))
+                                                        .active(|s| s.bg(theme.active))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .flex_shrink_0()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.remove_draft_file(
+                                                                    remove_path.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            svg()
+                                                                .path(IconName::X.path())
+                                                                .size(px(10.))
+                                                                .text_color(theme.text_faint),
+                                                        ),
+                                                )
+                                        },
+                                    ))
+                                })
                                 .children(chips.into_iter().enumerate().map(|(idx, label)| {
                                     let stale = idx == 0 && !queue_state.stale.is_empty();
                                     div()
@@ -1707,7 +1803,7 @@ pub fn render_composer_card(
                                 execution_plan.is_some(),
                                 queue_state.items.len(),
                                 props.annotations.len(),
-                                has_tray_chips,
+                                has_tray_content,
                                 is_empty_placement,
                             );
                             let geom = cx
@@ -3056,6 +3152,106 @@ fn render_image_chips_slot(
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.remove_draft_image(remove_id.clone(), cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path(IconName::X.path())
+                                        .size(px(11.))
+                                        .text_color(theme.text_faint),
+                                ),
+                        )
+                }))
+        })
+}
+
+fn render_file_chips_slot(
+    theme: &GpuiTheme,
+    files: &[FilePathAttachment],
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    div()
+        .id("composer-file-chips-slot")
+        .w_full()
+        .when(!files.is_empty(), |slot| {
+            slot.flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .children(files.iter().enumerate().map(|(idx, file)| {
+                    let remove_path = file.path.clone();
+                    let full_path = file.path.clone();
+                    let name = file.display_name();
+                    let icon_path = if file.is_dir {
+                        IconName::Folder.path()
+                    } else {
+                        IconName::FileText.path()
+                    };
+
+                    div()
+                        .id(SharedString::from(format!("composer-tray-file-chip-{idx}")))
+                        .p(px(5.))
+                        .pl(px(8.))
+                        .pr(px(6.))
+                        .max_w(px(340.))
+                        .rounded(theme.r_control)
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(full_path.clone()).build(window, cx)
+                        })
+                        .child(
+                            svg()
+                                .path(icon_path)
+                                .size(px(14.))
+                                .flex_shrink_0()
+                                .text_color(theme.text_muted),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text)
+                                        .truncate()
+                                        .child(name),
+                                )
+                                .child(
+                                    div()
+                                        .font(theme.fonts.mono_font.clone())
+                                        .text_size(theme.fonts.meta())
+                                        .text_color(theme.text_faint)
+                                        .truncate()
+                                        .child(file.path.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("btn-remove-tray-file-{idx}")))
+                                .w(px(20.))
+                                .h(px(20.))
+                                .rounded(theme.r_chip)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.remove_draft_file(remove_path.clone(), cx);
                                 }))
                                 .child(
                                     svg()

@@ -9,14 +9,15 @@ use gpui_component::input::{Backspace, Enter, Escape, IndentInline, MoveDown, Mo
 use workbench_core::command::UiCommand;
 use workbench_core::model::{
     DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DEFAULT_MAX_WORKSPACE_SCAN_FILES, DraftAnnotation,
-    DraftPayload, HarnessKind, ImageAttachment, MentionKeyAction, MentionMenuItem, SlashKeyAction,
-    SlashMenuItem, SlashPromptTemplate, SlashSkillEntry, SubmitOrigin, ThinkingLevel,
-    ThreadReference, ThreadReferenceExcerpt, ThreadRunState, ThreadSummary, TranscriptItem,
-    WorkbenchStore, append_excerpt_to_draft_text, decide_mention_key_action,
-    decide_slash_key_action, detect_mention_trigger, detect_slash_trigger,
-    format_file_mention_token, format_manual_thread_excerpt_block, ingest_image_bytes,
-    is_supported_image_file_extension, parse_slash_template_markdown, remove_mention_trigger,
-    replace_mention_trigger, scan_installed_skills, scan_workspace_files,
+    DraftPayload, FilePathAttachment, HarnessKind, ImageAttachment, MentionKeyAction,
+    MentionMenuItem, SlashKeyAction, SlashMenuItem, SlashPromptTemplate, SlashSkillEntry,
+    SubmitOrigin, ThinkingLevel, ThreadReference, ThreadReferenceExcerpt, ThreadRunState,
+    ThreadSummary, TranscriptItem, WorkbenchStore, append_excerpt_to_draft_text,
+    compose_prompt_with_file_paths, decide_mention_key_action, decide_slash_key_action,
+    detect_mention_trigger, detect_slash_trigger, format_file_mention_token,
+    format_manual_thread_excerpt_block, ingest_image_bytes, is_supported_image_file_extension,
+    parse_slash_template_markdown, remove_mention_trigger, replace_mention_trigger,
+    scan_installed_skills, scan_workspace_files,
 };
 use workbench_core::store::{truncate_utf8_bytes, unix_epoch_ms};
 
@@ -92,6 +93,7 @@ pub(super) struct QueuedMessage {
     pub references: Vec<ThreadReference>,
     pub annotations: Vec<DraftAnnotation>,
     pub images: Vec<ImageAttachment>,
+    pub files: Vec<FilePathAttachment>,
     pub confirmed_slash: Option<ConfirmedSlashCommand>,
 }
 
@@ -100,19 +102,33 @@ impl QueuedMessage {
         self.text.trim().is_empty()
             && self.annotations.is_empty()
             && self.images.is_empty()
+            && self.files.is_empty()
             && self.confirmed_slash.is_none()
     }
 
     pub(super) fn to_preview(&self) -> QueuedMessagePreview {
+        let mut summary = format_queued_message_preview(
+            &self.text,
+            self.confirmed_slash.as_ref(),
+            self.images.len(),
+            self.references.len(),
+            self.annotations.len(),
+        );
+        if !self.files.is_empty() && self.text.trim().is_empty() && self.confirmed_slash.is_none() {
+            let file_part = if self.files.len() == 1 {
+                self.files[0].display_name()
+            } else {
+                format!("{} 个文件", self.files.len())
+            };
+            if summary == "排队消息" {
+                summary = file_part;
+            } else {
+                summary = format!("{summary} · {file_part}");
+            }
+        }
         QueuedMessagePreview {
             id: self.id,
-            summary: format_queued_message_preview(
-                &self.text,
-                self.confirmed_slash.as_ref(),
-                self.images.len(),
-                self.references.len(),
-                self.annotations.len(),
-            ),
+            summary,
             image_count: self.images.len(),
             reference_count: self.references.len(),
             annotation_count: self.annotations.len(),
@@ -146,6 +162,7 @@ pub(super) fn merge_queued_messages_for_steer(
             Some(ref chip) => chip.compose_submit_text_for_harness(harness, &item.text),
             None => item.text.clone(),
         };
+        let composed = compose_prompt_with_file_paths(&composed, &item.files);
         let trimmed = composed.trim();
         if !trimmed.is_empty() {
             text_parts.push(trimmed.to_string());
@@ -224,6 +241,7 @@ impl ThreadMessageQueueState {
         Some(restore)
     }
 
+    #[allow(dead_code)]
     pub(super) fn enqueue(
         &mut self,
         thread_key: &str,
@@ -231,6 +249,28 @@ impl ThreadMessageQueueState {
         references: Vec<ThreadReference>,
         annotations: Vec<DraftAnnotation>,
         images: Vec<ImageAttachment>,
+        confirmed_slash: Option<ConfirmedSlashCommand>,
+    ) -> Option<QueuedMessage> {
+        self.enqueue_with_files(
+            thread_key,
+            text,
+            references,
+            annotations,
+            images,
+            Vec::new(),
+            confirmed_slash,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn enqueue_with_files(
+        &mut self,
+        thread_key: &str,
+        text: String,
+        references: Vec<ThreadReference>,
+        annotations: Vec<DraftAnnotation>,
+        images: Vec<ImageAttachment>,
+        files: Vec<FilePathAttachment>,
         confirmed_slash: Option<ConfirmedSlashCommand>,
     ) -> Option<QueuedMessage> {
         if thread_key.trim().is_empty() {
@@ -242,6 +282,7 @@ impl ThreadMessageQueueState {
             references,
             annotations,
             images,
+            files,
             confirmed_slash,
         };
         if candidate.is_empty() {
@@ -397,12 +438,13 @@ pub(super) fn enqueue_draft_into_queue(
     let confirmed_slash = confirmed_slash_commands
         .get(&Some(thread_key.to_string()))
         .cloned();
-    let queued = queue.enqueue(
+    let queued = queue.enqueue_with_files(
         thread_key,
         textarea_text,
         draft_payload.references,
         draft_payload.annotations,
         draft_payload.images,
+        draft_payload.files,
         confirmed_slash,
     )?;
     let ver = store.draft_version_for(Some(thread_key));
@@ -427,6 +469,7 @@ pub(super) fn restore_queued_message_to_store_draft(
         references: item.references,
         annotations: item.annotations,
         images: item.images,
+        files: item.files,
         version: next_ver,
     };
     store.hydrate_draft_from_db(Some(thread_key), Some(restored_payload.clone()));
@@ -480,6 +523,7 @@ pub(super) struct OptimisticRollbackPayload {
     pub saved_draft_references: Vec<ThreadReference>,
     pub saved_draft_annotations: Vec<DraftAnnotation>,
     pub saved_draft_images: Vec<ImageAttachment>,
+    pub saved_draft_files: Vec<FilePathAttachment>,
     pub saved_confirmed_slash: Option<ConfirmedSlashCommand>,
 }
 
@@ -553,6 +597,7 @@ pub(super) enum PendingSubmitKind {
         saved_draft_references: Vec<ThreadReference>,
         saved_draft_annotations: Vec<DraftAnnotation>,
         saved_draft_images: Vec<ImageAttachment>,
+        saved_draft_files: Vec<FilePathAttachment>,
         saved_confirmed_slash: Option<ConfirmedSlashCommand>,
     },
     ExistingLocal {
@@ -691,6 +736,7 @@ impl SubmitGuardState {
                     saved_draft_references,
                     saved_draft_annotations,
                     saved_draft_images,
+                    saved_draft_files,
                     saved_confirmed_slash,
                 } = kind
                 else {
@@ -705,6 +751,7 @@ impl SubmitGuardState {
                         saved_draft_references,
                         saved_draft_annotations,
                         saved_draft_images,
+                        saved_draft_files,
                         saved_confirmed_slash,
                     }),
                 })
@@ -811,6 +858,7 @@ pub(super) fn apply_optimistic_rollback_scoped(
     recovered.references = payload.saved_draft_references;
     recovered.annotations = payload.saved_draft_annotations;
     recovered.images = payload.saved_draft_images;
+    recovered.files = payload.saved_draft_files;
     recovered.version = store.draft_version_for(None).saturating_add(1);
 
     let current_none = store.draft_payload_for(None);
@@ -818,6 +866,7 @@ pub(super) fn apply_optimistic_rollback_scoped(
         && current_none.references.is_empty()
         && current_none.annotations.is_empty()
         && current_none.images.is_empty()
+        && current_none.files.is_empty()
         && !confirmed_slash_commands.contains_key(&None);
     let same_workspace = !payload.saved_workspace_id.is_empty()
         && store.active_workspace_id == payload.saved_workspace_id;
@@ -919,7 +968,8 @@ impl WorkbenchShell {
             .iter()
             .any(|ann| self.annotation_is_stale(key.as_deref(), ann));
         let has_slash = self.active_confirmed_slash_command().is_some();
-        let has_images = !self.store.draft_images_for(key.as_deref()).is_empty();
+        let has_images = !self.store.draft_images_for(key.as_deref()).is_empty()
+            || !self.store.draft_files_for(key.as_deref()).is_empty();
         let has_refs = !self.store.draft_references_for(key.as_deref()).is_empty();
         if should_close_empty_tray_menu(
             self.composer_menu,
@@ -989,6 +1039,7 @@ impl WorkbenchShell {
                     saved_draft_references,
                     saved_draft_annotations,
                     saved_draft_images,
+                    saved_draft_files,
                     saved_confirmed_slash,
                 } = expired.kind
                 {
@@ -1000,6 +1051,7 @@ impl WorkbenchShell {
                             saved_draft_references,
                             saved_draft_annotations,
                             saved_draft_images,
+                            saved_draft_files,
                             saved_confirmed_slash,
                         },
                         window,
@@ -1212,6 +1264,44 @@ impl WorkbenchShell {
     ) {
         self.drag_tracker.mark_dropped();
         self.attach_reference_to_active_composer(reference, cx);
+    }
+
+    /// Handles a GPUI `.on_drop::<gpui::ExternalPaths>` onto the composer or thread sheet (`WO-012`).
+    ///
+    /// Supported image files reuse the existing image attachment pipeline; any non-image file or
+    /// directory is attached as a lightweight [`FilePathAttachment`] without reading file contents.
+    pub fn drop_external_paths_into_composer(
+        &mut self,
+        paths: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        self.thread_context_menu = None;
+        self.cold_start_ignition.interrupt();
+        let outcome = ingest_external_paths_into_store(
+            paths,
+            &mut self.store,
+            &self.attachments_dir,
+            &mut self.last_core_error,
+        );
+        if let Some(payload) = outcome.draft_payload
+            && self.core_handle.is_some()
+        {
+            self.schedule_draft_save(payload, cx);
+        }
+        cx.notify();
+    }
+
+    /// Removes one attached local file path chip from the active composer draft (`WO-012`)
+    /// without touching `composer_textarea` or interrupting IME composition.
+    pub fn remove_draft_file(&mut self, path: String, cx: &mut Context<Self>) {
+        let active_key = self.store.active_composer_draft_key();
+        if let Some(payload) = self.store.remove_draft_file(active_key.as_deref(), &path)
+            && self.core_handle.is_some()
+        {
+            self.schedule_draft_save(payload, cx);
+        }
+        self.close_empty_tray_menu_if_needed();
+        cx.notify();
     }
 
     /// Removes one Thread Reference Chip by URI from the active composer draft (`M4-08`/`M6-06`)
@@ -1742,6 +1832,7 @@ impl WorkbenchShell {
                 saved_draft_references,
                 saved_draft_annotations,
                 saved_draft_images,
+                saved_draft_files,
                 saved_confirmed_slash,
             } = expired.kind
             {
@@ -1753,6 +1844,7 @@ impl WorkbenchShell {
                         saved_draft_references,
                         saved_draft_annotations,
                         saved_draft_images,
+                        saved_draft_files,
                         saved_confirmed_slash,
                     },
                     window,
@@ -1794,10 +1886,15 @@ impl WorkbenchShell {
             .confirmed_slash_commands
             .get(&active_draft_key)
             .cloned();
-        let raw = match confirmed_slash {
+        let raw_without_files = match confirmed_slash {
             Some(ref chip) => chip.compose_submit_text_for_harness(active_harness, &textarea_text),
             None => textarea_text.clone(),
         };
+        let draft_files = self
+            .store
+            .draft_files_for(active_draft_key.as_deref())
+            .to_vec();
+        let raw = compose_prompt_with_file_paths(&raw_without_files, &draft_files);
         let annotations = self
             .store
             .draft_annotations_for(active_draft_key.as_deref());
@@ -1946,6 +2043,7 @@ impl WorkbenchShell {
             let references = draft_payload.references;
             let annotations = draft_payload.annotations;
             let images = draft_payload.images;
+            let files = draft_payload.files;
 
             if thread_id.is_none() {
                 let new_session_mode =
@@ -1977,6 +2075,7 @@ impl WorkbenchShell {
                         saved_draft_references: references.clone(),
                         saved_draft_annotations: annotations.clone(),
                         saved_draft_images: images.clone(),
+                        saved_draft_files: files.clone(),
                         saved_confirmed_slash: saved_confirmed_slash.clone(),
                     },
                     Instant::now(),
@@ -1992,6 +2091,7 @@ impl WorkbenchShell {
                             saved_draft_references: references,
                             saved_draft_annotations: annotations,
                             saved_draft_images: images,
+                            saved_draft_files: files,
                             saved_confirmed_slash,
                         },
                     );
@@ -2056,6 +2156,7 @@ impl WorkbenchShell {
                                     saved_draft_references,
                                     saved_draft_annotations,
                                     saved_draft_images,
+                                    saved_draft_files,
                                     saved_confirmed_slash,
                                 },
                             ..
@@ -2069,6 +2170,7 @@ impl WorkbenchShell {
                                     saved_draft_references,
                                     saved_draft_annotations,
                                     saved_draft_images,
+                                    saved_draft_files,
                                     saved_confirmed_slash,
                                 },
                                 window,
@@ -2161,7 +2263,7 @@ impl WorkbenchShell {
                 super::resolve_draft_new_session_mode_for_record(&self.store, new_session_harness)
             })
             .flatten();
-        if let Some(new_tid) = self.store.submit_message(&raw) {
+        if let Some(new_tid) = self.store.submit_message(&raw_without_files) {
             if was_new_session {
                 crate::theme::record_last_used_model_preference(
                     new_session_harness,
@@ -2264,10 +2366,12 @@ impl WorkbenchShell {
             None => !self.store.draft_for(key.as_deref()).trim().is_empty(),
         };
         let has_images = !self.store.draft_images_for(key.as_deref()).is_empty();
+        let has_files = !self.store.draft_files_for(key.as_deref()).is_empty();
         let has_annotations = !self.store.draft_annotations_for(key.as_deref()).is_empty();
         let has_refs = !self.store.draft_references_for(key.as_deref()).is_empty();
         let has_slash = self.active_confirmed_slash_command().is_some();
-        let has_valid_draft = draft_text_non_empty || has_images || has_annotations || has_slash;
+        let has_valid_draft =
+            draft_text_non_empty || has_images || has_files || has_annotations || has_slash;
         let has_only_references = has_refs && !has_valid_draft;
         // D1: Local threads in `NeedsAttention` (awaiting approval/question) remain stoppable so
         // users never lose the Stop affordance while blocked on an active interaction.
@@ -2414,6 +2518,7 @@ impl WorkbenchShell {
         let key = Some(thread_key.as_str());
         if !self.store.draft_for(key).is_empty()
             || !self.store.draft_images_for(key).is_empty()
+            || !self.store.draft_files_for(key).is_empty()
             || !self.store.draft_references_for(key).is_empty()
             || !self.store.draft_annotations_for(key).is_empty()
             || self.active_confirmed_slash_command().is_some()
@@ -2589,6 +2694,7 @@ impl WorkbenchShell {
             references: draft_payload.references.clone(),
             annotations: draft_payload.annotations.clone(),
             images: draft_payload.images.clone(),
+            files: draft_payload.files.clone(),
             confirmed_slash: confirmed_slash.clone(),
         };
         let has_composer_input = !composer_item.is_empty();
@@ -4384,6 +4490,106 @@ pub(super) fn should_clear_confirmed_slash_on_backspace(
     has_confirmed_slash: bool,
 ) -> bool {
     has_confirmed_slash && cursor == 0 && selection_empty
+}
+
+pub(super) struct ExternalPathsDropOutcome {
+    pub attached_images: usize,
+    pub attached_files: usize,
+    pub draft_payload: Option<DraftPayload>,
+}
+
+/// Pure external file/directory drop ingestion pipeline (`WO-012`).
+///
+/// - Supported local image files keep existing `ImageAttachment` visual ingestion behavior
+///   (thumbnails + multimodal image attachment, rejecting remote image drops cleanly).
+/// - Any non-image file or directory is attached as a lightweight [`FilePathAttachment`] carrying
+///   its verbatim full path (never reading file contents into memory, automatically deduplicated).
+pub(super) fn ingest_external_paths_into_store(
+    paths: &[PathBuf],
+    store: &mut WorkbenchStore,
+    attachments_dir: &Path,
+    last_error: &mut Option<String>,
+) -> ExternalPathsDropOutcome {
+    let active_key = store.active_composer_draft_key();
+    let is_remote = store.active_remote_thread.is_some();
+    let now_ms = unix_epoch_ms();
+
+    let mut attached_images = 0usize;
+    let mut attached_files = 0usize;
+    let mut last_payload: Option<DraftPayload> = None;
+    let mut first_error: Option<String> = None;
+
+    for path in paths {
+        if path.is_file() && is_supported_image_file_extension(path) {
+            if is_remote {
+                if first_error.is_none() {
+                    first_error = Some(
+                        "跨电脑远端会话不支持拖入或发送图片附件，请切换至本机会话".to_string(),
+                    );
+                }
+                continue;
+            }
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string);
+            match std::fs::read(path) {
+                Ok(bytes) => {
+                    match ingest_image_bytes(
+                        attachments_dir,
+                        &bytes,
+                        None,
+                        file_name.as_deref(),
+                        now_ms,
+                    ) {
+                        Ok(att) => match store.attach_draft_image(active_key.as_deref(), att) {
+                            Ok(payload) => {
+                                attached_images += 1;
+                                last_payload = Some(payload);
+                            }
+                            Err(err) => {
+                                if first_error.is_none() {
+                                    first_error = Some(err);
+                                }
+                            }
+                        },
+                        Err(err) => {
+                            if first_error.is_none() {
+                                first_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error =
+                            Some(format!("读取拖入图片文件失败（{}）：{err}", path.display()));
+                    }
+                }
+            }
+            continue;
+        }
+
+        if let Some(file_att) = FilePathAttachment::from_path(path)
+            && let Some(payload) = store.attach_draft_file(active_key.as_deref(), file_att)
+        {
+            attached_files += 1;
+            last_payload = Some(payload);
+        }
+    }
+
+    if (attached_images > 0 || attached_files > 0) && first_error.is_none() {
+        *last_error = None;
+    }
+    if let Some(err) = first_error {
+        *last_error = Some(err);
+    }
+
+    ExternalPathsDropOutcome {
+        attached_images,
+        attached_files,
+        draft_payload: last_payload,
+    }
 }
 
 pub(super) struct ClipboardPasteOutcome {

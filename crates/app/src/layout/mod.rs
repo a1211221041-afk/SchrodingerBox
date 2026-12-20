@@ -1395,11 +1395,19 @@ impl WorkbenchShell {
                             .store
                             .draft_images_for(active_draft_key.as_deref())
                             .is_empty();
+                        let has_files = !this
+                            .store
+                            .draft_files_for(active_draft_key.as_deref())
+                            .is_empty();
                         let has_confirmed_slash = this.active_confirmed_slash_command().is_some();
                         let action = decide_composer_enter_action(
                             is_composing,
                             *shift,
-                            has_text || has_annotations || has_images || has_confirmed_slash,
+                            has_text
+                                || has_annotations
+                                || has_images
+                                || has_files
+                                || has_confirmed_slash,
                         );
                         if action == ComposerEnterAction::Submit {
                             this.submit_composer(window, cx);

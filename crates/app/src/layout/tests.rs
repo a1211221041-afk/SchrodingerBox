@@ -665,6 +665,7 @@ fn wo_033_optimistic_new_thread_commit_rollback_and_background_isolation() {
                     saved_draft_references: draft_before.references.clone(),
                     saved_draft_annotations: Vec::new(),
                     saved_draft_images: Vec::new(),
+                    saved_draft_files: Vec::new(),
                     saved_confirmed_slash: None,
                 },
                 Instant::now(),
@@ -858,6 +859,7 @@ fn wo_033_optimistic_new_thread_commit_rollback_and_background_isolation() {
                     saved_draft_references: draft_fail.references.clone(),
                     saved_draft_annotations: Vec::new(),
                     saved_draft_images: Vec::new(),
+                    saved_draft_files: Vec::new(),
                     saved_confirmed_slash: None,
                 },
                 Instant::now(),
@@ -1608,6 +1610,7 @@ fn v3_14_image_only_composer_bypass_and_optimistic_rollback_restores_images() {
                     saved_draft_references: Vec::new(),
                     saved_draft_annotations: Vec::new(),
                     saved_draft_images: vec![sample_img.clone()],
+                    saved_draft_files: Vec::new(),
                     saved_confirmed_slash: None,
                 },
                 Instant::now(),
@@ -4363,6 +4366,7 @@ fn wo_014_edit_delete_single_steer_and_ctrl_enter_steer_all() {
         references: vec![ref_a.clone(), ref_b.clone()],
         annotations: vec![],
         images: vec![],
+        files: vec![],
         confirmed_slash: Some(slash_cmd),
     });
     let merged = merge_queued_messages_for_steer(&batch, HarnessKind::Agy).expect("merge steer all");
@@ -5541,6 +5545,7 @@ fn wo_005_r005_optimistic_rollback_preserves_annotations_and_isolates_workspace(
             saved_draft_references: Vec::new(),
             saved_draft_annotations: vec![ann.clone()],
             saved_draft_images: Vec::new(),
+            saved_draft_files: Vec::new(),
             saved_confirmed_slash: None,
         },
     );
@@ -5577,6 +5582,7 @@ fn wo_005_r005_optimistic_rollback_preserves_annotations_and_isolates_workspace(
             saved_draft_references: Vec::new(),
             saved_draft_annotations: vec![ann.clone()],
             saved_draft_images: Vec::new(),
+            saved_draft_files: Vec::new(),
             saved_confirmed_slash: None,
         },
     );
@@ -5967,6 +5973,7 @@ fn wo_005_r005_round2_cross_workspace_optimistic_rollback_preserves_draft_on_ret
             saved_draft_references: Vec::new(),
             saved_draft_annotations: vec![ann.clone()],
             saved_draft_images: Vec::new(),
+            saved_draft_files: Vec::new(),
             saved_confirmed_slash: None,
         },
     );
@@ -6062,6 +6069,7 @@ fn wo_005_r005_round2_empty_tray_self_clears_and_scoped_submit_errors_isolate_th
                     saved_draft_references: Vec::new(),
                     saved_draft_annotations: Vec::new(),
                     saved_draft_images: Vec::new(),
+                    saved_draft_files: Vec::new(),
                     saved_confirmed_slash: None,
                 },
                 Instant::now(),
@@ -6222,4 +6230,205 @@ fn wo_005_r005_round3_lightbox_defaults_closed_and_guards_modal_keys() {
     assert!(compose_src.contains("if self.is_lightbox_open(cx)"));
     let mod_src = include_str!("mod.rs");
     assert!(mod_src.contains("this.is_lightbox_open(cx)"));
+}
+
+#[test]
+fn wo_012_drop_external_paths_supports_arbitrary_files_dirs_images_dedup_and_remove() {
+    use super::compose::{
+        ThreadMessageQueueState, enqueue_draft_into_queue, ingest_external_paths_into_store,
+        merge_queued_messages_for_steer, restore_queued_message_to_store_draft,
+    };
+    use super::navigation::WorkspaceEmptyDraftCache;
+    use std::collections::BTreeMap;
+    use workbench_core::model::{
+        FilePathAttachment, TranscriptItem, compose_prompt_with_file_paths,
+    };
+
+    fn tiny_2x2_bmp_bytes() -> Vec<u8> {
+        let mut bmp = Vec::with_capacity(70);
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&70u32.to_le_bytes());
+        bmp.extend_from_slice(&[0u8; 4]);
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&2i32.to_le_bytes());
+        bmp.extend_from_slice(&2i32.to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&16u32.to_le_bytes());
+        bmp.extend_from_slice(&[0u8; 16]);
+        bmp.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0]);
+        bmp.extend_from_slice(&[0, 0, 255, 255, 255, 255, 0, 0]);
+        bmp
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo012-drop-{}-{}",
+        std::process::id(),
+        workbench_core::store::unix_epoch_ms()
+    ));
+    let attachments_dir = dir.join("attachments");
+    let sub_dir = dir.join("中文 目录");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+
+    let rs_file = sub_dir.join("main sample.rs");
+    let archive_file = dir.join("release v1.tar.gz");
+    let bmp_file = dir.join("diagram.bmp");
+    std::fs::write(&rs_file, "fn main() {}").unwrap();
+    std::fs::write(&archive_file, b"not-parsed-binary-payload").unwrap();
+    std::fs::write(&bmp_file, tiny_2x2_bmp_bytes()).unwrap();
+
+    let mut store = WorkbenchStore::with_demo_data();
+    let tid = store.active_thread_id.clone().expect("active demo thread");
+    let mut last_error: Option<String> = None;
+
+    // 1. Drop mixed files (code, archive, directory, image) + duplicate path.
+    let outcome = ingest_external_paths_into_store(
+        &[
+            rs_file.clone(),
+            archive_file.clone(),
+            sub_dir.clone(),
+            rs_file.clone(), // duplicate should be ignored
+            bmp_file.clone(),
+        ],
+        &mut store,
+        &attachments_dir,
+        &mut last_error,
+    );
+    assert!(last_error.is_none());
+    assert_eq!(outcome.attached_files, 3);
+    assert_eq!(outcome.attached_images, 1);
+    assert!(outcome.draft_payload.is_some());
+
+    let files = store.draft_files_for(Some(&tid)).to_vec();
+    assert_eq!(files.len(), 3);
+    assert_eq!(files[0].path, rs_file.to_string_lossy());
+    assert_eq!(files[0].display_name(), "main sample.rs");
+    assert!(!files[0].is_dir);
+    assert_eq!(files[1].path, archive_file.to_string_lossy());
+    assert_eq!(files[1].display_name(), "release v1.tar.gz");
+    assert_eq!(files[2].path, sub_dir.to_string_lossy());
+    assert_eq!(files[2].display_name(), "中文 目录");
+    assert!(files[2].is_dir);
+    assert_eq!(store.draft_images_for(Some(&tid)).len(), 1);
+
+    // 2. Dropping the exact same paths again produces no duplicates.
+    let dup_out = ingest_external_paths_into_store(
+        &[rs_file.clone(), sub_dir.clone()],
+        &mut store,
+        &attachments_dir,
+        &mut last_error,
+    );
+    assert_eq!(dup_out.attached_files, 0);
+    assert_eq!(store.draft_files_for(Some(&tid)).len(), 3);
+
+    // 3. Removing one file chip keeps the remaining files and bumps draft_version.
+    let ver_before = store.draft_version_for(Some(&tid));
+    let removed = store
+        .remove_draft_file(Some(&tid), &archive_file.to_string_lossy())
+        .expect("archive file removed");
+    assert!(removed.version > ver_before);
+    assert_eq!(store.draft_files_for(Some(&tid)).len(), 2);
+
+    // 4. Queueing preserves files, edit restores them, and steer composes full paths into content.
+    let mut queue = ThreadMessageQueueState::default();
+    let mut slashes = BTreeMap::new();
+    let (queued, cleared) =
+        enqueue_draft_into_queue(&mut store, &mut slashes, &mut queue, &tid, String::new())
+            .expect("file-only draft can be enqueued");
+    assert!(cleared.files.is_empty());
+    assert!(store.draft_files_for(Some(&tid)).is_empty());
+    assert_eq!(queued.files.len(), 2);
+
+    let merged_only_files =
+        merge_queued_messages_for_steer(std::slice::from_ref(&queued), store.active_harness())
+            .expect("queued file-only message merges");
+    assert_eq!(
+        merged_only_files.content,
+        format!("{}\n{}", rs_file.to_string_lossy(), sub_dir.to_string_lossy())
+    );
+
+    let restored = restore_queued_message_to_store_draft(&mut store, &mut slashes, &tid, queued);
+    assert_eq!(restored.files.len(), 2);
+    assert_eq!(store.draft_files_for(Some(&tid)).len(), 2);
+
+    // 5. Direct file-only submission (empty body) succeeds, sends full paths, and clears files.
+    let _ = store.remove_draft_image(Some(&tid), &store.draft_images_for(Some(&tid))[0].id.clone());
+    assert!(store.draft_images_for(Some(&tid)).is_empty());
+    let submitted_tid = store
+        .submit_message("   ")
+        .expect("file-only draft must be submittable");
+    assert_eq!(submitted_tid, tid);
+    assert!(store.draft_files_for(Some(&tid)).is_empty());
+    let last_msg = store
+        .active_thread()
+        .unwrap()
+        .transcript
+        .last()
+        .expect("appended user message");
+    match last_msg {
+        TranscriptItem::UserMessage { content, .. } => {
+            assert_eq!(
+                content,
+                &format!("{}\n{}", rs_file.to_string_lossy(), sub_dir.to_string_lossy())
+            );
+        }
+        other => panic!("expected UserMessage, got {other:?}"),
+    }
+
+    // 6. Body + file attachments composes both text and verbatim full paths.
+    let composed = compose_prompt_with_file_paths(
+        "请分析这个文件和目录",
+        &[
+            FilePathAttachment::from_path(&rs_file).unwrap(),
+            FilePathAttachment::from_path(&sub_dir).unwrap(),
+        ],
+    );
+    assert_eq!(
+        composed,
+        format!(
+            "请分析这个文件和目录\n\n{}\n{}",
+            rs_file.to_string_lossy(),
+            sub_dir.to_string_lossy()
+        )
+    );
+
+    // 7. Workspace empty-state draft switching preserves and restores file path attachments.
+    store.active_thread_id = None;
+    let ws1 = store.active_workspace_id.clone();
+    let ws2 = store
+        .workspaces
+        .iter()
+        .find(|w| w.id != ws1)
+        .map(|w| w.id.clone())
+        .unwrap_or_else(|| "ws-wo012-2".to_string());
+    let mut cache = WorkspaceEmptyDraftCache {
+        owner_workspace_id: Some(ws1.clone()),
+        stashed: BTreeMap::new(),
+    };
+    store
+        .attach_draft_file(None, FilePathAttachment::from_path(&rs_file).unwrap())
+        .expect("attach empty draft file");
+    assert!(cache.switch_empty_workspace(&mut store, &mut slashes, &ws1, &ws2));
+    assert!(store.draft_files_for(None).is_empty());
+    assert!(cache.switch_empty_workspace(&mut store, &mut slashes, &ws2, &ws1));
+    assert_eq!(store.draft_files_for(None).len(), 1);
+    assert_eq!(
+        store.draft_files_for(None)[0].path,
+        rs_file.to_string_lossy()
+    );
+
+    // 8. Verify UI wiring keeps DraggedThreadRef intact and wires ExternalPaths on both zones.
+    let composer_src = include_str!("../composer/mod.rs");
+    let thread_src = include_str!("../thread/mod.rs");
+    assert!(composer_src.contains("value.is::<DraggedThreadRef>() || value.is::<gpui::ExternalPaths>()"));
+    assert!(composer_src.contains("drop_external_paths_into_composer"));
+    assert!(composer_src.contains("composer-file-chip-"));
+    assert!(composer_src.contains("btn-remove-file-"));
+    assert!(composer_src.contains("composer-file-chips-slot"));
+    assert!(thread_src.contains("value.is::<gpui::ExternalPaths>()"));
+    assert!(thread_src.contains("drop_external_paths_into_composer"));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

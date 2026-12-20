@@ -7,6 +7,7 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
+use super::attachments::FilePathAttachment;
 use super::composer::ThreadReference;
 use super::transcript::TranscriptItem;
 
@@ -455,13 +456,16 @@ pub fn resolve_assistant_annotation_context<'a>(
     &[]
 }
 
-/// V8-compatible JSON envelope stored in `drafts.references_json` when annotations are present.
+/// V8-compatible JSON envelope stored in `drafts.references_json` when annotations or file path
+/// attachments are present.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct DraftAttachmentsEnvelope {
     #[serde(default)]
     references: Vec<ThreadReference>,
     #[serde(default)]
     annotations: Vec<DraftAnnotation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    files: Vec<FilePathAttachment>,
 }
 
 /// Encodes draft `references` and `annotations` into the existing SQLite v8 `references_json`
@@ -473,37 +477,60 @@ pub fn encode_draft_attachments_json(
     references: &[ThreadReference],
     annotations: &[DraftAnnotation],
 ) -> Result<String, serde_json::Error> {
-    if annotations.is_empty() {
+    encode_draft_attachments_with_files_json(references, annotations, &[])
+}
+
+/// Encodes draft `references`, `annotations`, and `files` into the existing SQLite v8
+/// `references_json` column without requiring a schema version bump (`WO-012`).
+pub fn encode_draft_attachments_with_files_json(
+    references: &[ThreadReference],
+    annotations: &[DraftAnnotation],
+    files: &[FilePathAttachment],
+) -> Result<String, serde_json::Error> {
+    if annotations.is_empty() && files.is_empty() {
         serde_json::to_string(references)
     } else {
         serde_json::to_string(&DraftAttachmentsEnvelope {
             references: references.to_vec(),
             annotations: annotations.to_vec(),
+            files: files.to_vec(),
         })
     }
 }
 
 /// Decodes either the legacy JSON array (`[ThreadReference, ...]`) or the v8-compatible envelope
-/// (`{"references": [...], "annotations": [...]}`) from `drafts.references_json`.
+/// (`{"references": [...], "annotations": [...], "files": [...]}`) from `drafts.references_json`.
 pub fn decode_draft_attachments_json(raw: &str) -> (Vec<ThreadReference>, Vec<DraftAnnotation>) {
+    let (refs, anns, _) = decode_draft_attachments_with_files_json(raw);
+    (refs, anns)
+}
+
+/// Decodes `references`, `annotations`, and `files` from `drafts.references_json` (`WO-012`).
+pub fn decode_draft_attachments_with_files_json(
+    raw: &str,
+) -> (
+    Vec<ThreadReference>,
+    Vec<DraftAnnotation>,
+    Vec<FilePathAttachment>,
+) {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "[]" {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     }
     if trimmed.starts_with('[') {
         let refs = serde_json::from_str::<Vec<ThreadReference>>(trimmed).unwrap_or_default();
-        return (refs, Vec::new());
+        return (refs, Vec::new(), Vec::new());
     }
     if let Ok(env) = serde_json::from_str::<DraftAttachmentsEnvelope>(trimmed) {
-        return (env.references, env.annotations);
+        return (env.references, env.annotations, env.files);
     }
-    (Vec::new(), Vec::new())
+    (Vec::new(), Vec::new(), Vec::new())
 }
 
-/// Returns `true` when `raw` represents zero references and zero annotations.
+/// Returns `true` when `raw` represents zero references, zero annotations, and zero files.
 pub fn is_draft_attachments_json_empty(raw: &str) -> bool {
-    let (refs, anns) = decode_draft_attachments_json(raw);
-    refs.is_empty() && anns.is_empty()
+    let (refs, anns, files) = decode_draft_attachments_with_files_json(raw);
+    refs.is_empty() && anns.is_empty() && files.is_empty()
 }
 
 #[cfg(test)]

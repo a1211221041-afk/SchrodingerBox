@@ -917,6 +917,7 @@ impl WorkspaceEmptyDraftCache {
             || !payload.references.is_empty()
             || !payload.annotations.is_empty()
             || !payload.images.is_empty()
+            || !payload.files.is_empty()
             || slash.is_some()
     }
 

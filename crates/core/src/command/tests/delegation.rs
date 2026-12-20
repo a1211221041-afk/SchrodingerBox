@@ -94,6 +94,7 @@ fn m4_01_explicit_event_subscriptions_isolate_consumers_and_resync_after_lag() {
                 references: Vec::new(),
                 annotations: Vec::new(),
                 images: Vec::new(),
+                files: Vec::new(),
                 version: 1,
             },
         })
@@ -1958,6 +1959,7 @@ fn m4_06_core_runtime_versioned_drafts_and_non_user_submit_origins_end_to_end() 
         references: vec![ref_chip.clone()],
         annotations: Vec::new(),
         images: Vec::new(),
+        files: Vec::new(),
         version: 2,
     };
     handle
@@ -1987,6 +1989,7 @@ fn m4_06_core_runtime_versioned_drafts_and_non_user_submit_origins_end_to_end() 
                 references: Vec::new(),
                 annotations: Vec::new(),
                 images: Vec::new(),
+                files: Vec::new(),
                 version: 1,
             },
         })
