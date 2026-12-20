@@ -407,6 +407,14 @@ impl WorkbenchShell {
             .close_drawer_if_narrow(f32::from(window.viewport_size().width));
         self.flush_pending_draft_save();
         self.pending_history_anchor = None;
+        let pending_jump_matches = self
+            .pending_library_asset_jump
+            .as_ref()
+            .is_some_and(|p| p.matches_remote(&host_id, &thread_id));
+        if !pending_jump_matches {
+            self.pending_library_asset_jump = None;
+            self.store.set_active_search_jump(None);
+        }
         self.pending_remote_focus_interaction = focus_interaction_id
             .clone()
             .map(|iid| (host_id.clone(), thread_id.clone(), iid));
@@ -434,10 +442,27 @@ impl WorkbenchShell {
                 has_more: false,
                 payload_blobs: Vec::new(),
             };
+            let matched_pending_jump = self
+                .pending_library_asset_jump
+                .take()
+                .filter(|p| p.matches_remote(&host_id, &thread_id));
+            let should_reveal_jump = matched_pending_jump.as_ref().is_some_and(|p| {
+                p.item_id.as_deref().is_some_and(|expected_iid| {
+                    self.store.active_search_jump.as_ref().is_some_and(|j| {
+                        j.thread_id == thread_id && j.item_id == expected_iid
+                    })
+                })
+            });
             self.store
                 .apply_remote_thread_opened(host_id, summary, empty_page, 1);
             self.store.focused_interaction_id = focus_interaction_id.clone();
+            if !should_reveal_jump {
+                self.store.set_active_search_jump(None);
+            }
             self.reset_transcript_for_thread_switch(focus_interaction_id.as_deref(), window, cx);
+            if should_reveal_jump {
+                let _ = self.reveal_active_search_jump_target(cx);
+            }
             self.ensure_question_inputs_for_active_thread(window, cx);
             self.sync_composer_from_store_draft(window, cx);
         }

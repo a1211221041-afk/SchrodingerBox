@@ -317,6 +317,7 @@ impl WorkbenchShell {
         self.editing_user_message_submitting = false;
         self.hovered_prompt_anchor_index = None;
         self.pending_prompt_anchor_jump = None;
+        self.pending_library_asset_jump = None;
         self.anchor_jump_highlight = None;
         self.anchor_jump_highlight_task = None;
         self.expanded_watch_notice_raw_ids.clear();
@@ -966,6 +967,8 @@ impl WorkbenchShell {
         if let Some(thread) = self.store.active_display_thread() {
             self.transcript
                 .scroll_to_transcript_item_in_thread(thread, row_ix, true);
+            self.transcript
+                .remeasure_transcript_item_in_thread(thread, row_ix);
         } else {
             self.transcript.scroll_to_item(row_ix);
         }

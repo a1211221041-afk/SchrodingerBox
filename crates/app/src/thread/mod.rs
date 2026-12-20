@@ -210,6 +210,101 @@ impl TranscriptDisplayProjection {
     }
 }
 
+const INTRA_ROW_HEADER_PX: f32 = crate::cards::CARD_RAIL_ROW_MIN_HEIGHT + 2.0; // 26px min-h + 2px gap = 28px
+const INTRA_ROW_COLLAPSED_TOOL_PX: f32 = crate::cards::CARD_RAIL_ROW_MIN_HEIGHT + 2.0; // 28px per collapsed tool row
+const INTRA_ROW_EXPANDED_TOOL_PX: f32 = 120.0;
+const INTRA_ROW_CONTEXT_MARGIN_PX: f32 = 56.0;
+
+fn estimate_process_item_height_px(item: Option<&TranscriptItem>) -> f32 {
+    match item {
+        Some(TranscriptItem::ToolCall(rec)) => {
+            if rec.expanded {
+                INTRA_ROW_EXPANDED_TOOL_PX
+            } else {
+                INTRA_ROW_COLLAPSED_TOOL_PX
+            }
+        }
+        Some(TranscriptItem::AssistantMessage { content, .. }) => {
+            let lines = content.lines().count().clamp(1, 12) as f32;
+            48.0 + lines * 20.0
+        }
+        Some(TranscriptItem::Interaction { .. }) => 120.0,
+        Some(TranscriptItem::SystemNotice { .. }) => 36.0,
+        Some(TranscriptItem::UserMessage { .. }) | None => INTRA_ROW_COLLAPSED_TOOL_PX,
+    }
+}
+
+/// Estimates the vertical pixel offset (`offset_in_item`) inside an expanded `ToolGroup` or
+/// `TurnProcess` row so jumping to an item deep inside a long collapsed group scrolls the target
+/// into the visible viewport rather than landing at `offset_in_item = 0` (`WO-030`).
+pub(crate) fn estimate_intra_row_offset_for_display_row(
+    row: &TranscriptDisplayRow,
+    thread: &ThreadSummary,
+    transcript_index: usize,
+    is_group_expanded: impl Fn(&str) -> bool,
+) -> f32 {
+    match row {
+        TranscriptDisplayRow::Single { .. } => 0.0,
+        TranscriptDisplayRow::ToolGroup { range, .. } => {
+            if transcript_index <= range.start || !range.contains(&transcript_index) {
+                return 0.0;
+            }
+            let mut y = INTRA_ROW_HEADER_PX;
+            for idx in range.start..transcript_index {
+                y += estimate_process_item_height_px(thread.transcript.get(idx));
+            }
+            (y - INTRA_ROW_CONTEXT_MARGIN_PX).max(0.0)
+        }
+        TranscriptDisplayRow::TurnProcess { range, items, .. } => {
+            if !range.contains(&transcript_index) {
+                return 0.0;
+            }
+            let mut y = INTRA_ROW_HEADER_PX + 4.0;
+            for sub in items {
+                match sub {
+                    ProcessDisplayItem::Single {
+                        transcript_index: idx,
+                    } => {
+                        if *idx == transcript_index {
+                            break;
+                        }
+                        y += estimate_process_item_height_px(thread.transcript.get(*idx)) + 6.0;
+                    }
+                    ProcessDisplayItem::ToolGroup {
+                        group_key,
+                        range: grp_range,
+                    } => {
+                        if grp_range.contains(&transcript_index) {
+                            y += INTRA_ROW_HEADER_PX;
+                            for idx in grp_range.start..transcript_index {
+                                y += estimate_process_item_height_px(thread.transcript.get(idx));
+                            }
+                            break;
+                        }
+                        if is_group_expanded(group_key) {
+                            y += INTRA_ROW_HEADER_PX;
+                            for idx in grp_range.clone() {
+                                y += estimate_process_item_height_px(thread.transcript.get(idx));
+                            }
+                            if grp_range.len() >= 5 {
+                                y += INTRA_ROW_HEADER_PX;
+                            }
+                            y += 6.0;
+                        } else {
+                            y += INTRA_ROW_COLLAPSED_TOOL_PX + 6.0;
+                        }
+                    }
+                }
+            }
+            if y <= INTRA_ROW_CONTEXT_MARGIN_PX {
+                0.0
+            } else {
+                (y - INTRA_ROW_CONTEXT_MARGIN_PX).max(0.0)
+            }
+        }
+    }
+}
+
 /// Identifies the final assistant reply index for a single turn body `body_start..turn_end`
 /// when that turn also has at least one preceding process item ready to fold (`WO-006`).
 ///
@@ -912,6 +1007,9 @@ impl ToolGroupViewState {
                 cache
                     .projection
                     .enclosing_groups_for_transcript_index(raw_idx)
+                    .map(|(display_ix, turn_key, group_key)| {
+                        (raw_idx, display_ix, turn_key, group_key)
+                    })
             });
 
             (
@@ -929,7 +1027,8 @@ impl ToolGroupViewState {
             }
         }
 
-        if let Some((display_ix, turn_to_expand, group_to_expand)) = target_display_scroll {
+        if let Some((raw_idx, display_ix, turn_to_expand, group_to_expand)) = target_display_scroll
+        {
             self.expand_enclosing_for_jump(
                 list_state,
                 &thread.id,
@@ -937,10 +1036,11 @@ impl ToolGroupViewState {
                 turn_to_expand.as_deref(),
                 group_to_expand.as_deref(),
             );
+            let offset_px = self.estimate_intra_row_jump_offset_px(thread, display_ix, raw_idx);
             list_state.pause_following_tail();
             list_state.scroll_to(ListOffset {
                 item_ix: display_ix,
-                offset_in_item: px(0.),
+                offset_in_item: px(offset_px),
             });
             return;
         }
@@ -1122,6 +1222,27 @@ impl ToolGroupViewState {
         now_expanded
     }
 
+    /// Estimates a reasonable positive pixel offset within an expanded `ToolGroup` or
+    /// `TurnProcess` display row so jumping to a target item near the tail of a long collapsed
+    /// group scrolls it into view instead of landing at `offset_in_item = 0` (`WO-030`).
+    fn estimate_intra_row_jump_offset_px(
+        &self,
+        thread: &ThreadSummary,
+        display_ix: usize,
+        transcript_index: usize,
+    ) -> f32 {
+        let row = {
+            let cache = self.cache.borrow();
+            cache.projection.rows.get(display_ix).cloned()
+        };
+        let Some(row) = row else {
+            return 0.0;
+        };
+        estimate_intra_row_offset_for_display_row(&row, thread, transcript_index, |group_key| {
+            self.is_tool_group_expanded(&thread.id, group_key)
+        })
+    }
+
     fn scroll_to_transcript_item_in_thread(
         &self,
         list_state: &ListState,
@@ -1146,17 +1267,22 @@ impl ToolGroupViewState {
                 group_to_expand.as_deref(),
             );
         }
+        let offset_px = if expand_group {
+            self.estimate_intra_row_jump_offset_px(thread, display_ix, transcript_index)
+        } else {
+            0.0
+        };
         if let Some(anchor_id) = thread
             .transcript
             .get(transcript_index)
             .map(TranscriptItem::id)
         {
-            scroll_anchor.on_user_scroll(false, Some(anchor_id), 0.0);
+            scroll_anchor.on_user_scroll(false, Some(anchor_id), offset_px);
         }
         list_state.pause_following_tail();
         list_state.scroll_to(ListOffset {
             item_ix: display_ix,
-            offset_in_item: px(0.),
+            offset_in_item: px(offset_px),
         });
         Some(display_ix)
     }
@@ -5423,7 +5549,18 @@ fn render_transcript_item(
         )
         .into_any_element(),
         TranscriptItem::ToolCall(record) => {
-            render_tool_call_card(theme, thread_id, record, shell).into_any_element()
+            let card = render_tool_call_card(theme, thread_id, record, shell);
+            if is_search_target {
+                div()
+                    .w_full()
+                    .rounded(theme.r_shell)
+                    .border_1()
+                    .border_color(theme.search_match_border())
+                    .child(card)
+                    .into_any_element()
+            } else {
+                card.into_any_element()
+            }
         }
         TranscriptItem::Interaction { card, .. } => {
             let is_focused = focused_interaction_id == Some(card.id.as_str());
@@ -7915,6 +8052,135 @@ mod tests {
         assert_eq!(landed_tool, Some(1));
         assert!(state.is_turn_process_expanded("thr-search", "turn:u1"));
         assert!(state.is_tool_group_expanded("thr-search", "t1"));
+    }
+
+    #[test]
+    fn wo_030_jump_into_long_collapsed_tool_group_and_turn_process_sets_positive_intra_row_offset()
+    {
+        // 1. Standalone live long ToolGroup (16 tools)
+        let mut live_items = vec![TranscriptItem::user("u-live", "执行批量检查", "10:00")];
+        for i in 0..16 {
+            live_items.push(make_tool(
+                &format!("t-{i}"),
+                ToolCategory::Read,
+                "read_file",
+            ));
+        }
+        let live_thread = make_thread("thr-long-live", live_items);
+        let live_state = ToolGroupViewState::new(Some("thr-long-live".into()));
+        let live_list = ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX));
+        let mut live_anchor = ScrollAnchorState::AtBottom;
+        live_state.reset_for_thread(&live_list, &mut live_anchor, Some(&live_thread), None);
+        assert_eq!(live_list.item_count(), 2);
+
+        // Jumping to first tool in group (raw index 1) lands at top of the group row.
+        assert_eq!(
+            live_state.scroll_to_transcript_item_in_thread(
+                &live_list,
+                &mut live_anchor,
+                &live_thread,
+                1,
+                true
+            ),
+            Some(1)
+        );
+        assert!(live_state.is_tool_group_expanded("thr-long-live", "t-0"));
+        assert_eq!(live_list.logical_scroll_top().item_ix, 1);
+        assert_eq!(live_list.logical_scroll_top().offset_in_item, px(0.));
+
+        // Jumping to tool #14 near tail of the 16-tool group (raw index 15) sets positive intra-row offset
+        // calibrated against `CARD_RAIL_ROW_MIN_HEIGHT + 2px` (28px/row): target top Y = 28 + 14*28 = 420px.
+        assert_eq!(
+            live_state.scroll_to_transcript_item_in_thread(
+                &live_list,
+                &mut live_anchor,
+                &live_thread,
+                15,
+                true
+            ),
+            Some(1)
+        );
+        let tail_offset = live_list.logical_scroll_top();
+        let expected_live_target_y = px(28.0 + 14.0 * 28.0);
+        assert_eq!(tail_offset.item_ix, 1);
+        assert!(
+            tail_offset.offset_in_item > px(0.)
+                && tail_offset.offset_in_item < expected_live_target_y
+                && expected_live_target_y - tail_offset.offset_in_item <= px(80.),
+            "expected intra-row offset strictly above target Y ({expected_live_target_y:?}) and within 80px, got {:?}",
+            tail_offset.offset_in_item
+        );
+
+        // 2. Folded TurnProcess containing a 16-tool nested ToolGroup + intermediate note + final reply.
+        let mut folded_items = vec![TranscriptItem::user("u-fold", "长工具回合", "10:01")];
+        for i in 0..16 {
+            folded_items.push(make_tool(
+                &format!("ft-{i}"),
+                ToolCategory::Edit,
+                "edit_file",
+            ));
+        }
+        folded_items.push(TranscriptItem::assistant(
+            "mid-note",
+            "中间阶段小结",
+            "10:02",
+            false,
+        ));
+        folded_items.push(TranscriptItem::assistant(
+            "final-reply",
+            "全部完成",
+            "10:03",
+            false,
+        ));
+        let folded_thread = make_thread("thr-long-folded", folded_items);
+        let folded_state = ToolGroupViewState::new(Some("thr-long-folded".into()));
+        let folded_list = ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX));
+        let mut folded_anchor = ScrollAnchorState::AtBottom;
+        folded_state.reset_for_thread(
+            &folded_list,
+            &mut folded_anchor,
+            Some(&folded_thread),
+            None,
+        );
+        assert_eq!(folded_list.item_count(), 3);
+
+        // Jump to nested tool #14 (raw index 15): auto-expands TurnProcess + nested ToolGroup + positive offset.
+        assert_eq!(
+            folded_state.scroll_to_transcript_item_in_thread(
+                &folded_list,
+                &mut folded_anchor,
+                &folded_thread,
+                15,
+                true
+            ),
+            Some(1)
+        );
+        assert!(folded_state.is_turn_process_expanded("thr-long-folded", "turn:u-fold"));
+        assert!(folded_state.is_tool_group_expanded("thr-long-folded", "ft-0"));
+        let folded_offset = folded_list.logical_scroll_top();
+        let expected_folded_target_y = px(32.0 + 28.0 + 14.0 * 28.0);
+        assert_eq!(folded_offset.item_ix, 1);
+        assert!(
+            folded_offset.offset_in_item > px(0.)
+                && folded_offset.offset_in_item < expected_folded_target_y
+                && expected_folded_target_y - folded_offset.offset_in_item <= px(80.),
+            "expected intra-row offset inside folded TurnProcess strictly above target Y ({expected_folded_target_y:?}) and within 80px, got {:?}",
+            folded_offset.offset_in_item
+        );
+
+        // Jump to final reply (Single row index 2): offset resets to 0.
+        assert_eq!(
+            folded_state.scroll_to_transcript_item_in_thread(
+                &folded_list,
+                &mut folded_anchor,
+                &folded_thread,
+                18,
+                true
+            ),
+            Some(2)
+        );
+        assert_eq!(folded_list.logical_scroll_top().item_ix, 2);
+        assert_eq!(folded_list.logical_scroll_top().offset_in_item, px(0.));
     }
 
     #[test]
