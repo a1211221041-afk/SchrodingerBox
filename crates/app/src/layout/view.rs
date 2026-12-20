@@ -16,7 +16,10 @@ use gpui_component::input::Input;
 use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
 use workbench_core::command::UiCommand;
-use workbench_core::layout::{LayoutMetrics, LayoutState, WindowChromeMode, WindowControlsSlot};
+use workbench_core::layout::{
+    LayoutMetrics, LayoutState, MainContentResizeSide, WindowChromeMode, WindowControlsSlot,
+    effective_main_content_width, main_content_resizable, symmetric_drag_main_content_width,
+};
 use workbench_core::lifecycle::ReclaimPhase;
 use workbench_core::model::{
     FORK_DISK_DISCLAIMER, HarnessKind, PeerConnectionStatus, WorkbenchStore,
@@ -83,6 +86,9 @@ pub(super) fn shell_metrics(layout: &LayoutState, vw: f32, vh: f32) -> LayoutMet
             RAIL_WIDTH
         };
     frame.main_width = vw - docked - frame.sidebar_width;
+    frame.main_content_width =
+        effective_main_content_width(layout.main_content_desired_width, frame.main_width);
+    frame.main_content_resizable = main_content_resizable(frame.main_width);
     frame
 }
 
@@ -754,6 +760,75 @@ impl WorkbenchShell {
         cx.notify();
     }
 
+    pub(crate) fn reset_main_content_width(&mut self, _window: &Window, cx: &mut Context<Self>) {
+        let anchor_before = self
+            .store
+            .active_display_thread()
+            .and_then(|t| self.transcript.top_anchor_snapshot(t));
+        self.resizing_main_content = None;
+        self.layout.reset_main_content_width();
+        crate::theme::set_main_content_width_preference(None, cx);
+        if let Some(t) = self.store.active_display_thread() {
+            self.transcript.restore_top_anchor_snapshot(t, anchor_before);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn nudge_main_content_width(
+        &mut self,
+        delta: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let vw = f32::from(window.viewport_size().width);
+        let vh = f32::from(window.viewport_size().height);
+        let metrics = shell_metrics(&self.layout, vw, vh);
+        if !metrics.main_content_resizable {
+            return;
+        }
+        let anchor_before = self
+            .store
+            .active_display_thread()
+            .and_then(|t| self.transcript.top_anchor_snapshot(t));
+        let next = symmetric_drag_main_content_width(
+            metrics.main_content_width,
+            delta * 0.5,
+            MainContentResizeSide::Right,
+            metrics.main_width,
+        );
+        self.layout.set_main_content_width(Some(next));
+        crate::theme::set_main_content_width_preference(self.layout.main_content_desired_width, cx);
+        if let Some(t) = self.store.active_display_thread() {
+            self.transcript.restore_top_anchor_snapshot(t, anchor_before);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn on_main_content_resizer_mouse_down(
+        &mut self,
+        side: MainContentResizeSide,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        if event.click_count >= 2 {
+            self.reset_main_content_width(window, cx);
+            return;
+        }
+        let vw = f32::from(window.viewport_size().width);
+        let vh = f32::from(window.viewport_size().height);
+        let metrics = shell_metrics(&self.layout, vw, vh);
+        if !metrics.main_content_resizable {
+            return;
+        }
+        self.main_content_resize_start_x = f32::from(event.position.x);
+        self.main_content_resize_start_width = metrics.main_content_width;
+        self.main_content_resize_start_desired = self.layout.main_content_desired_width;
+        self.resizing_main_content = Some(side);
+        cx.notify();
+    }
+
     pub fn toggle_right_panel_diff_file(&mut self, path: String, cx: &mut Context<Self>) {
         if !self.collapsed_diff_files.remove(&path) {
             self.collapsed_diff_files.insert(path);
@@ -896,6 +971,19 @@ impl WorkbenchShell {
             if self.resizing_right {
                 self.resizing_right = false;
                 self.layout.right_panel_desired_width = self.resize_start_width;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if self.resizing_main_content.take().is_some() {
+                let anchor_before = self
+                    .store
+                    .active_display_thread()
+                    .and_then(|t| self.transcript.top_anchor_snapshot(t));
+                self.layout.main_content_desired_width = self.main_content_resize_start_desired;
+                if let Some(t) = self.store.active_display_thread() {
+                    self.transcript.restore_top_anchor_snapshot(t, anchor_before);
+                }
                 cx.stop_propagation();
                 cx.notify();
                 return;
@@ -1079,6 +1167,27 @@ impl WorkbenchShell {
     ) {
         self.drag_tracker
             .record_move(f32::from(event.position.x), f32::from(event.position.y));
+        if let Some(side) = self.resizing_main_content {
+            let vw = f32::from(window.viewport_size().width);
+            let vh = f32::from(window.viewport_size().height);
+            let main_width = shell_metrics(&self.layout, vw, vh).main_width;
+            let pointer_x = f32::from(event.position.x);
+            let anchor_before = self
+                .store
+                .active_display_thread()
+                .and_then(|t| self.transcript.top_anchor_snapshot(t));
+            self.layout.drag_main_content_width(
+                self.main_content_resize_start_width,
+                pointer_x - self.main_content_resize_start_x,
+                side,
+                main_width,
+            );
+            if let Some(t) = self.store.active_display_thread() {
+                self.transcript.restore_top_anchor_snapshot(t, anchor_before);
+            }
+            cx.notify();
+            return;
+        }
         if !self.resizing_right {
             return;
         }
@@ -1144,6 +1253,13 @@ impl WorkbenchShell {
         }
         if self.resizing_right {
             self.resizing_right = false;
+            changed = true;
+        }
+        if self.resizing_main_content.take().is_some() {
+            crate::theme::set_main_content_width_preference(
+                self.layout.main_content_desired_width,
+                cx,
+            );
             changed = true;
         }
         // Trigger one re-render after mouse-up so the floating "添加批注" button appears
@@ -3016,11 +3132,13 @@ impl Render for WorkbenchShell {
         });
         cx.set_global(ComposerPopoverViewportState {
             main_width: metrics.main_width,
+            content_width: metrics.main_content_width,
             viewport_height: vh,
             is_drawer_mode: metrics.is_drawer_mode,
         });
         let chrome_mode = effective_chrome_mode(self.layout.chrome_mode, window);
-        let resizing = self.resizing_right;
+        let resizing = self.resizing_right || self.resizing_main_content.is_some();
+        let main_content_resizing_side = self.resizing_main_content;
         // Isolate modal dialogs from background transcript TextView selection via `TextSelectionScopeId`.
         let active_scope = if self.peer_manager_open
             || self.slash_template_modal_open
@@ -3562,6 +3680,7 @@ impl Render for WorkbenchShell {
                     hovered_prompt_anchor_index,
                     pending_prompt_anchor_jump_item_id,
                     prompt_rail_scroll,
+                    main_content_resizing_side,
                     shell: weak_shell.clone(),
                 },
                 window,

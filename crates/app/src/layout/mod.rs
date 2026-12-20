@@ -48,7 +48,7 @@ use workbench_core::command::{
     CoreHandle, DEFAULT_EVENT_CHANNEL_CAPACITY, EventSeqGuard, UiCommand,
 };
 use workbench_core::control::SubscriberFrame;
-use workbench_core::layout::LayoutState;
+use workbench_core::layout::{LayoutState, MainContentResizeSide};
 use workbench_core::lifecycle::{ProcessReclaimReport, ReclaimPhase};
 #[cfg(test)]
 use workbench_core::model::SubmitOrigin;
@@ -1011,6 +1011,10 @@ pub struct WorkbenchShell {
     resizing_right: bool,
     resize_grab_offset: f32,
     resize_start_width: f32,
+    resizing_main_content: Option<MainContentResizeSide>,
+    main_content_resize_start_x: f32,
+    main_content_resize_start_width: f32,
+    main_content_resize_start_desired: Option<f32>,
     cold_start_ignition: ColdStartIgnitionState,
     button_sweep: BottomEdgeSweepState,
     turn_start_sweep: TurnStartSweepState,
@@ -1054,6 +1058,11 @@ impl WorkbenchShell {
         layout.right_panel_user_open.get_or_insert(false);
         layout.right_panel_desired_width = view::DRAWER_WIDTH;
         layout.right_panel_tab = config.initial_tab;
+        if cx.has_global::<crate::theme::UiPreferencesState>() {
+            layout.set_main_content_width(
+                crate::theme::current_ui_preferences(cx).main_content_width_dip(),
+            );
+        }
 
         let resolved_db_path = automation.resolved_db_path();
         let attachments_dir = resolved_db_path
@@ -1900,6 +1909,10 @@ impl WorkbenchShell {
             resizing_right: false,
             resize_grab_offset: 0.0,
             resize_start_width: view::DRAWER_WIDTH,
+            resizing_main_content: None,
+            main_content_resize_start_x: 0.0,
+            main_content_resize_start_width: workbench_core::layout::MAIN_CONTENT_DEFAULT_WIDTH,
+            main_content_resize_start_desired: None,
             cold_start_ignition,
             button_sweep: BottomEdgeSweepState::default(),
             turn_start_sweep: TurnStartSweepState::default(),

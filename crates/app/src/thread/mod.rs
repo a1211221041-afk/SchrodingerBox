@@ -14,18 +14,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, FocusHandle, FollowMode, Hsla, Image,
-    InteractiveElement, IntoElement, ListAlignment, ListOffset, ListState, MouseButton, ObjectFit,
-    ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage as _, Task, WeakEntity, Window, div, img, list, prelude::FluentBuilder as _, px,
-    svg,
+    AnyElement, AppContext as _, Context, CursorStyle, Entity, FocusHandle, FollowMode, Hsla,
+    Image, InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListOffset, ListState,
+    MouseButton, ObjectFit, ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, StyledImage as _, Task, WeakEntity, Window, div, img, list,
+    prelude::FluentBuilder as _, px, svg,
 };
 use gpui_base::{GlobalState, TextSelectionScopeId};
 use gpui_component::input::{InputState, Textarea, TextareaState};
 use gpui_component::text::{TextView, TextViewState};
 use gpui_kit_assets::IconName;
 use workbench_core::layout::{
-    LayoutMetrics, THREAD_HEADER_HEIGHT, WINDOW_CONTROL_SIZE, WindowChromeMode, WindowControlsSlot,
+    LayoutMetrics, MAIN_CONTENT_COMPOSER_EXTRA, MainContentResizeSide, THREAD_HEADER_HEIGHT,
+    WINDOW_CONTROL_SIZE, WindowChromeMode, WindowControlsSlot,
 };
 use workbench_core::lifecycle::DisconnectBannerState;
 use workbench_core::model::{
@@ -1971,6 +1972,7 @@ pub struct ThreadSheetProps<'a> {
     pub pending_prompt_anchor_jump_item_id: Option<&'a str>,
     #[allow(dead_code)]
     pub prompt_rail_scroll: &'a ScrollHandle,
+    pub main_content_resizing_side: Option<MainContentResizeSide>,
     pub shell: WeakEntity<WorkbenchShell>,
 }
 
@@ -2104,27 +2106,43 @@ pub fn render_thread_sheet(
         .children(props.shell_context)
         // Either centered empty state (M0-05) or virtualized active thread transcript (M0-06/07)
         .when(active_thread.is_none(), |sheet| {
-            sheet.child(render_empty_state(
-                theme,
-                store,
-                props.composer,
-                props.can_send,
-                props.draft_image_thumbnails,
-                props.is_submitting,
-                props.is_composing,
-                props.open_composer_menu,
-                &turn_metrics,
-                workspace_name,
-                active_harness,
-                &active_models,
-                &active_thinking_levels,
-                props.workspace_quick_menu == Some(WorkspaceQuickMenuTarget::EmptyState),
-                props.core_error.is_some(),
-                status_left.clone(),
-                status_right.clone(),
-                window,
-                cx,
-            ))
+            sheet.child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(render_empty_state(
+                        theme,
+                        store,
+                        props.composer,
+                        props.can_send,
+                        props.draft_image_thumbnails,
+                        props.is_submitting,
+                        props.is_composing,
+                        props.open_composer_menu,
+                        &turn_metrics,
+                        workspace_name,
+                        active_harness,
+                        &active_models,
+                        &active_thinking_levels,
+                        props.workspace_quick_menu == Some(WorkspaceQuickMenuTarget::EmptyState),
+                        props.core_error.is_some(),
+                        metrics.main_content_width,
+                        status_left.clone(),
+                        status_right.clone(),
+                        window,
+                        cx,
+                    ))
+                    .children(render_main_content_resizers(
+                        theme,
+                        metrics,
+                        props.main_content_resizing_side,
+                        props.focus_rings,
+                        cx,
+                    )),
+            )
         })
         .when_some(active_thread, |sheet, thread| {
             let disconnect_banner = if active_remote.is_none() {
@@ -2160,7 +2178,9 @@ pub fn render_thread_sheet(
                     props.archived_pages_remaining,
                     props.viewport_width,
                     props.viewport_height,
-                    metrics.main_width,
+                    metrics,
+                    props.main_content_resizing_side,
+                    props.focus_rings,
                     props.prompt_anchors,
                     props.active_prompt_anchor_id,
                     window,
@@ -2185,7 +2205,9 @@ pub fn render_thread_sheet(
                         .child(
                             div()
                                 .w_full()
-                                .max_w(theme.reading_width + px(32.))
+                                .max_w(px(
+                                    metrics.main_content_width + MAIN_CONTENT_COMPOSER_EXTRA,
+                                ))
                                 .flex()
                                 .flex_col()
                                 .gap(px(8.))
@@ -2921,6 +2943,7 @@ fn render_empty_state(
     active_thinking_levels: &[workbench_core::model::ThinkingLevel],
     workspace_menu_open: bool,
     has_core_error: bool,
+    content_width: f32,
     status_left: String,
     status_right: String,
     window: &mut Window,
@@ -2972,7 +2995,7 @@ fn render_empty_state(
         .child(
             div()
                 .w_full()
-                .max_w(px(680.))
+                .max_w(px(content_width))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -4086,7 +4109,9 @@ fn render_thread_transcript_body(
     archived_pages_remaining: usize,
     viewport_width: f32,
     viewport_height: f32,
-    main_width: f32,
+    metrics: &LayoutMetrics,
+    main_content_resizing_side: Option<MainContentResizeSide>,
+    focus_rings: &crate::theme::FocusRingRegistry,
     prompt_anchors: &[ThreadPromptAnchor],
     active_prompt_anchor_id: Option<&str>,
     window: &mut Window,
@@ -4094,6 +4119,8 @@ fn render_thread_transcript_body(
     shell_weak: WeakEntity<WorkbenchShell>,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
+    let main_width = metrics.main_width;
+    let content_width = metrics.main_content_width;
     let list_shell = shell_weak.clone();
     let viewer = window.use_keyed_state(
         SharedString::from(format!("image-viewer-{}", thread.id)),
@@ -4133,9 +4160,17 @@ fn render_thread_transcript_body(
             pending_jump_item_id: pending_prompt_anchor_jump_item_id,
             viewport_width,
             main_width,
+            content_width,
             transcript_viewport_height,
         },
         window,
+        cx,
+    );
+    let main_content_resizers = render_main_content_resizers(
+        theme,
+        metrics,
+        main_content_resizing_side,
+        focus_rings,
         cx,
     );
 
@@ -4159,43 +4194,49 @@ fn render_thread_transcript_body(
             };
             shell_div.child(
                 div()
-                    .id("fork-empty-origin-card")
-                    .mx_auto()
-                    .mt(px(28.))
-                    .px(px(16.))
-                    .py(px(12.))
                     .w_full()
-                    .max_w(px(640.))
-                    .rounded(theme.r_shell)
-                    .bg(theme.inset)
-                    .border_1()
-                    .border_color(theme.line)
+                    .px(px(32.))
+                    .pt(px(28.))
                     .flex()
-                    .flex_col()
-                    .gap(px(5.))
+                    .justify_center()
                     .child(
                         div()
-                            .text_size(px(theme.typo.ui_sm_size))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.text)
-                            .child(format!(
-                                "{} · {}",
-                                fork.fork_mode.label(),
-                                format_fork_origin_summary(fork)
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(theme.typo.caption_size))
-                            .text_color(theme.text_muted)
-                            .child(mode_desc),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(theme.typo.ui_sm_size))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.signal_pending_ink)
-                            .child(format!("注意：{FORK_DISK_DISCLAIMER}。")),
+                            .id("fork-empty-origin-card")
+                            .px(px(16.))
+                            .py(px(12.))
+                            .w_full()
+                            .max_w(px(content_width))
+                            .rounded(theme.r_shell)
+                            .bg(theme.inset)
+                            .border_1()
+                            .border_color(theme.line)
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.ui_sm_size))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.text)
+                                    .child(format!(
+                                        "{} · {}",
+                                        fork.fork_mode.label(),
+                                        format_fork_origin_summary(fork)
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .text_color(theme.text_muted)
+                                    .child(mode_desc),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.ui_sm_size))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.signal_pending_ink)
+                                    .child(format!("注意：{FORK_DISK_DISCLAIMER}。")),
+                            ),
                     ),
             )
         })
@@ -4769,7 +4810,7 @@ fn render_thread_transcript_body(
                             .flex()
                             .justify_center()
                             .child(
-                                reading_lane(&theme, 32.,
+                                reading_lane(content_width, 32.,
                                     render_turn_process_card(
                                         &theme,
                                         &thread_id,
@@ -4803,7 +4844,7 @@ fn render_thread_transcript_body(
                             .flex()
                             .justify_center()
                             .child(
-                                reading_lane(&theme, 32.,
+                                reading_lane(content_width, 32.,
                                     render_tool_call_group_card(
                                         &theme,
                                         &thread_id,
@@ -4923,6 +4964,7 @@ fn render_thread_transcript_body(
                             user_edit_state,
                             watch_notice,
                             approve_sweep,
+                            content_width,
                             is_first,
                             is_last,
                             list_shell.clone(),
@@ -4942,7 +4984,7 @@ fn render_thread_transcript_body(
                 );
                 div().w_full().flex().flex_col().child(row)
                     .child(div().w_full().px(px(32.)).pb(px(12.)).flex().justify_center()
-                        .child(reading_lane(&theme, 32., deck)))
+                        .child(reading_lane(content_width, 32., deck)))
                     .into_any_element()
             })
             .flex_1()
@@ -4962,7 +5004,7 @@ fn render_thread_transcript_body(
                     .child(
                         div()
                             .w_full()
-                            .max_w(theme.reading_width)
+                            .max_w(px(content_width))
                             .when_some(running_elapsed_secs, |strip, elapsed_secs| {
                                 strip.child(render_running_footer(theme, elapsed_secs))
                             })
@@ -5067,16 +5109,160 @@ fn render_thread_transcript_body(
                     ),
             )
         })
+        .children(main_content_resizers)
         .when_some(prompt_rail_overlay, |container, rail| container.child(rail))
         .child(viewer)
 }
 
-// Keep the 720 DIP prose track fixed. Card borders, branch lines and tool
-// glyphs hang into the reserved 32 DIP left gutter, never into the rail.
-fn reading_lane(theme: &GpuiTheme, leading: f32, body: impl IntoElement) -> gpui::Div {
+/// Computes `(left_offset, right_offset)` (DIP) for the 8 DIP symmetric main-content resize
+/// handles so their center lines match the centered reading column edges and stay clear of the
+/// Prompt Anchor Rail in the right gutter.
+pub(crate) fn main_content_resizer_offsets(main_width: f32, content_width: f32) -> (f32, f32) {
+    let side_gutter = ((main_width - content_width) * 0.5).max(0.0);
+    let inset = (side_gutter - 4.0).max(0.0);
+    (inset, inset)
+}
+
+fn render_main_content_resizers(
+    theme: &GpuiTheme,
+    metrics: &LayoutMetrics,
+    resizing_side: Option<MainContentResizeSide>,
+    focus_rings: &crate::theme::FocusRingRegistry,
+    cx: &mut Context<WorkbenchShell>,
+) -> Vec<AnyElement> {
+    if !metrics.main_content_resizable {
+        return Vec::new();
+    }
+    let (left_offset, right_offset) =
+        main_content_resizer_offsets(metrics.main_width, metrics.main_content_width);
+    let live_width = metrics.main_content_width.round() as i32;
+    let is_dragging = resizing_side.is_some();
+
+    let build_handle = |side: MainContentResizeSide,
+                        id: &'static str,
+                        group_name: &'static str,
+                        offset: f32,
+                        cx: &mut Context<WorkbenchShell>| {
+        let fh = focus_rings.handle(id, cx);
+        let is_active = resizing_side == Some(side);
+        let handle = div()
+            .id(id)
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .w(px(8.))
+            .when(side == MainContentResizeSide::Left, |el| {
+                el.left(px(offset))
+            })
+            .when(side == MainContentResizeSide::Right, |el| {
+                el.right(px(offset))
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .group(group_name)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event, window, cx| {
+                    this.on_main_content_resizer_mouse_down(side, event, window, cx);
+                }),
+            )
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                match (side, event.keystroke.key.as_str()) {
+                    (MainContentResizeSide::Left, "left")
+                    | (MainContentResizeSide::Right, "right") => {
+                        this.nudge_main_content_width(24.0, window, cx);
+                        cx.stop_propagation();
+                    }
+                    (MainContentResizeSide::Left, "right")
+                    | (MainContentResizeSide::Right, "left") => {
+                        this.nudge_main_content_width(-24.0, window, cx);
+                        cx.stop_propagation();
+                    }
+                    (_, "home") => {
+                        this.reset_main_content_width(window, cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(1.))
+                    .when(is_dragging, |el| {
+                        el.bg(theme.brand.opacity(if is_active { 0.62 } else { 0.34 }))
+                    })
+                    .group_hover(group_name, |s| s.bg(theme.brand.opacity(0.32))),
+            )
+            .child(
+                div()
+                    .w(px(2.))
+                    .h(px(if is_active { 56. } else { 48. }))
+                    .rounded_full()
+                    .when(is_dragging, |el| {
+                        el.bg(if is_active {
+                            theme.brand
+                        } else {
+                            theme.brand.opacity(0.55)
+                        })
+                    })
+                    .group_hover(group_name, |s| s.bg(theme.brand.opacity(0.75))),
+            )
+            .when(is_active, |el| {
+                el.child(
+                    div()
+                        .id("main-content-resizer-width-pill")
+                        .absolute()
+                        .when(side == MainContentResizeSide::Left, |p| p.left(px(14.)))
+                        .when(side == MainContentResizeSide::Right, |p| p.right(px(14.)))
+                        .px(px(8.))
+                        .h(px(24.))
+                        .rounded(theme.r_control)
+                        .bg(theme.floating)
+                        .border_1()
+                        .border_color(theme.brand)
+                        .shadow(theme.sh_floating.clone())
+                        .flex()
+                        .items_center()
+                        .font(theme.fonts.mono_font.clone())
+                        .font_features(theme.tabular_nums())
+                        .text_size(theme.fonts.meta())
+                        .text_color(theme.text)
+                        .whitespace_nowrap()
+                        .child(format!("{live_width} DIP")),
+                )
+            });
+        crate::theme::with_neutral_focus(handle, &fh, theme).into_any_element()
+    };
+
+    vec![
+        build_handle(
+            MainContentResizeSide::Left,
+            "main-content-resizer-left",
+            "main-resizer-left",
+            left_offset,
+            cx,
+        ),
+        build_handle(
+            MainContentResizeSide::Right,
+            "main-content-resizer-right",
+            "main-resizer-right",
+            right_offset,
+            cx,
+        ),
+    ]
+}
+
+// Keep the centered prose track aligned with the effective main content width. Card borders,
+// branch lines and tool glyphs hang into the reserved 32 DIP left gutter, never into the rail.
+fn reading_lane(content_width: f32, leading: f32, body: impl IntoElement) -> gpui::Div {
     div()
         .w_full()
-        .max_w(theme.reading_width)
+        .max_w(px(content_width))
         .flex()
         .flex_col()
         .items_stretch()
@@ -5106,6 +5292,7 @@ fn render_virtual_transcript_row(
     user_edit_state: UserMessageEditRenderState,
     watch_notice: Option<WatchNoticeRenderState>,
     approve_sweep: Option<f32>,
+    content_width: f32,
     is_first: bool,
     is_last: bool,
     shell: WeakEntity<WorkbenchShell>,
@@ -5133,7 +5320,7 @@ fn render_virtual_transcript_row(
         .flex()
         .justify_center()
         .child(reading_lane(
-            theme,
+            content_width,
             leading,
             render_transcript_item(
                 theme,
