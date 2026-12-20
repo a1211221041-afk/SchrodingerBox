@@ -564,10 +564,11 @@ impl CoreWorker {
             now,
         );
         if watch_failure_action == WatchWakeFailureAction::NotAWatchWake {
+            let ts = crate::store::format_transcript_timestamp_label(now, now);
             let notice = TranscriptItem::system_notice(
                 self.next_notice_id("codex-err"),
                 format!("Codex 启动/派发失败：{}", err.message),
-                "刚刚",
+                ts,
             );
             if let Ok(item_seq) = self.db.append_transcript_item(&thread.id, &notice, now) {
                 self.emit(CoreEvent::TranscriptItemAppended {

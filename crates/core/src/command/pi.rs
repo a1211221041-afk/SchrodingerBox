@@ -1207,8 +1207,8 @@ impl CoreWorker {
                     .or(streamed)
                     .unwrap_or_default();
                 if !final_text.is_empty() {
-                    let item =
-                        TranscriptItem::assistant(message_id, final_text, "刚刚", false);
+                    let ts = crate::store::format_transcript_timestamp_label(now, now);
+                    let item = TranscriptItem::assistant(message_id, final_text, ts, false);
                     if let Ok((seq_item, _)) =
                         self.db.upsert_transcript_item(&local_tid, &item, now)
                     {
@@ -1548,8 +1548,8 @@ impl CoreWorker {
                     for (msg_id, text) in turn.in_flight_text {
                         if !text.is_empty() {
                             flushed_any_text = true;
-                            let item =
-                                TranscriptItem::assistant(msg_id, text, "刚刚", false);
+                            let ts = crate::store::format_transcript_timestamp_label(now, now);
+                            let item = TranscriptItem::assistant(msg_id, text, ts, false);
                             if let Ok((seq_item, _)) =
                                 self.db.upsert_transcript_item(&local_tid, &item, now)
                             {
@@ -1564,7 +1564,8 @@ impl CoreWorker {
                         && let Some(auth_text) = authoritative_text.filter(|s| !s.is_empty())
                         && let Some(msg_id) = turn.active_message_id
                     {
-                        let item = TranscriptItem::assistant(msg_id, auth_text, "刚刚", false);
+                        let ts = crate::store::format_transcript_timestamp_label(now, now);
+                        let item = TranscriptItem::assistant(msg_id, auth_text, ts, false);
                         if let Ok((seq_item, _)) =
                             self.db.upsert_transcript_item(&local_tid, &item, now)
                         {

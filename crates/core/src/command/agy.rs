@@ -1463,7 +1463,8 @@ impl CoreWorker {
             (!text.is_empty()).then_some((item_id, native_message_id, text))
         });
         if let Some((item_id, native_message_id, text)) = pending {
-            let item = TranscriptItem::assistant(item_id.clone(), text, "刚刚", false);
+            let ts = crate::store::format_transcript_timestamp_label(now, now);
+            let item = TranscriptItem::assistant(item_id.clone(), text, ts, false);
             if let Ok((seq_item, _)) = self.db.upsert_transcript_item(local_tid, &item, now) {
                 if let Some(msg_id) = native_message_id.as_deref() {
                     let _ = self.db.set_transcript_item_native_message_id(
@@ -2988,7 +2989,8 @@ impl CoreWorker {
                         format!("后台任务 {} 已取消（cancelled）", settlement.task_id)
                     }
                 };
-                let notice = TranscriptItem::system_notice(notice_id, summary_text, "刚刚");
+                let ts = crate::store::format_transcript_timestamp_label(now, now);
+                let notice = TranscriptItem::system_notice(notice_id, summary_text, ts);
                 if let Ok((seq_item, _)) = self.db.upsert_transcript_item(&local_tid, &notice, now)
                 {
                     self.emit(CoreEvent::TranscriptItemUpserted {
@@ -3042,7 +3044,8 @@ impl CoreWorker {
                     }
                 }
                 let reply_id = wake_reply_item_id(&native_sid, reply.step_index);
-                let msg = TranscriptItem::assistant(reply_id, reply.content.clone(), "刚刚", false);
+                let ts = crate::store::format_transcript_timestamp_label(now, now);
+                let msg = TranscriptItem::assistant(reply_id, reply.content.clone(), ts, false);
                 if let Ok((seq_item, _)) = self.db.upsert_transcript_item(&local_tid, &msg, now) {
                     self.emit(CoreEvent::TranscriptItemUpserted {
                         thread_id: local_tid.clone(),

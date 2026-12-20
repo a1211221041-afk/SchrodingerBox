@@ -262,6 +262,108 @@ pub fn format_relative_time_label(updated_at_ms: i64, now_ms: i64) -> String {
     }
 }
 
+#[cfg(unix)]
+fn calendar_parts_for_epoch_ms(epoch_ms: i64) -> Option<(i32, u32, u32, u32, u32)> {
+    let secs = epoch_ms.div_euclid(1000) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ptr = unsafe { libc::localtime_r(&secs, &mut tm) };
+    if ptr.is_null() {
+        return None;
+    }
+    Some((
+        tm.tm_year + 1900,
+        (tm.tm_mon + 1) as u32,
+        tm.tm_mday as u32,
+        tm.tm_hour as u32,
+        tm.tm_min as u32,
+    ))
+}
+
+#[cfg(not(unix))]
+fn calendar_parts_for_epoch_ms(epoch_ms: i64) -> Option<(i32, u32, u32, u32, u32)> {
+    let secs = epoch_ms.div_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let hour = (sod / 3600) as u32;
+    let min = ((sod % 3600) / 60) as u32;
+    // Howard Hinnant civil-from-days algorithm (UTC fallback on non-Unix).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
+    Some((year, m, d, hour, min))
+}
+
+/// Formats a transcript message timestamp from its persisted `created_at_ms`:
+/// - Same local calendar day as `now_ms`: `HH:MM`
+/// - Same year, different day: `MM-DD HH:MM`
+/// - Different year: `YYYY-MM-DD HH:MM`
+pub fn format_transcript_timestamp_label(created_at_ms: i64, now_ms: i64) -> String {
+    if created_at_ms <= 0 {
+        return format_relative_time_label(created_at_ms, now_ms);
+    }
+    let Some((y, m, d, hh, mm)) = calendar_parts_for_epoch_ms(created_at_ms) else {
+        return format_relative_time_label(created_at_ms, now_ms);
+    };
+    if let Some((ny, nm, nd, _, _)) = calendar_parts_for_epoch_ms(now_ms) {
+        if y == ny && m == nm && d == nd {
+            return format!("{hh:02}:{mm:02}");
+        }
+        if y == ny {
+            return format!("{m:02}-{d:02} {hh:02}:{mm:02}");
+        }
+    }
+    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
+}
+
+fn current_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Replaces legacy hardcoded `"刚刚"` / empty placeholder timestamps with the real formatted
+/// `created_at_ms` stored in `transcript_items`, while preserving explicit custom labels.
+fn hydrate_transcript_item_timestamp(
+    mut item: TranscriptItem,
+    created_at_ms: i64,
+    now_ms: i64,
+) -> TranscriptItem {
+    if created_at_ms <= 0 {
+        return item;
+    }
+    let should_replace = |ts: &str| {
+        let trimmed = ts.trim();
+        trimmed.is_empty() || trimmed == "刚刚"
+    };
+    match &mut item {
+        TranscriptItem::UserMessage { timestamp, .. }
+        | TranscriptItem::AssistantMessage { timestamp, .. }
+        | TranscriptItem::SystemNotice { timestamp, .. } => {
+            if should_replace(timestamp) {
+                *timestamp = format_transcript_timestamp_label(created_at_ms, now_ms);
+            }
+        }
+        TranscriptItem::ToolCall(_) | TranscriptItem::Interaction { .. } => {}
+    }
+    item
+}
+
+fn parse_transcript_item_with_timestamp(
+    payload_json: &str,
+    created_at_ms: i64,
+    now_ms: i64,
+) -> Result<TranscriptItem, serde_json::Error> {
+    let item: TranscriptItem = serde_json::from_str(payload_json)?;
+    Ok(hydrate_transcript_item_timestamp(item, created_at_ms, now_ms))
+}
+
 fn next_unique_id(prefix: &str, now_ms: i64) -> String {
     let n = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("{prefix}-{now_ms:x}-{n}")
@@ -2947,21 +3049,26 @@ impl WorkbenchDb {
             |r| Ok(r.get::<_, i64>(0)? as usize),
         )?;
 
+        let now_ms = current_epoch_ms();
         let mut stmt = self.conn.prepare(
-            "SELECT item_seq, payload_json
+            "SELECT item_seq, payload_json, created_at_ms
              FROM transcript_items
              WHERE thread_id = ?1
              ORDER BY item_seq DESC
              LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![thread_id, limit as i64], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
         })?;
 
         let mut items = Vec::new();
         for row in rows {
-            let (item_seq, json) = row?;
-            let item: TranscriptItem = serde_json::from_str(&json)?;
+            let (item_seq, json, created_at_ms) = row?;
+            let item = parse_transcript_item_with_timestamp(&json, created_at_ms, now_ms)?;
             items.push(SequencedTranscriptItem { item_seq, item });
         }
         items.reverse();
@@ -3058,21 +3165,26 @@ impl WorkbenchDb {
             |r| Ok(r.get::<_, i64>(0)? as usize),
         )?;
 
+        let now_ms = current_epoch_ms();
         let mut stmt = self.conn.prepare(
-            "SELECT item_seq, payload_json
+            "SELECT item_seq, payload_json, created_at_ms
              FROM transcript_items
              WHERE thread_id = ?1 AND item_seq < ?2
              ORDER BY item_seq DESC
              LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![thread_id, before_seq, limit as i64], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
         })?;
 
         let mut items = Vec::new();
         for row in rows {
-            let (item_seq, json) = row?;
-            let item: TranscriptItem = serde_json::from_str(&json)?;
+            let (item_seq, json, created_at_ms) = row?;
+            let item = parse_transcript_item_with_timestamp(&json, created_at_ms, now_ms)?;
             items.push(SequencedTranscriptItem { item_seq, item });
         }
         items.reverse();
@@ -3115,20 +3227,25 @@ impl WorkbenchDb {
             });
         }
 
+        let now_ms = current_epoch_ms();
         let mut stmt = self.conn.prepare(
-            "SELECT item_seq, payload_json
+            "SELECT item_seq, payload_json, created_at_ms
              FROM transcript_items
              WHERE thread_id = ?1 AND item_seq >= ?2 AND item_seq < ?3
              ORDER BY item_seq ASC",
         )?;
         let rows = stmt.query_map(params![thread_id, target_seq, before_seq], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
         })?;
 
         let mut items = Vec::new();
         for row in rows {
-            let (item_seq, json) = row?;
-            let item: TranscriptItem = serde_json::from_str(&json)?;
+            let (item_seq, json, created_at_ms) = row?;
+            let item = parse_transcript_item_with_timestamp(&json, created_at_ms, now_ms)?;
             items.push(SequencedTranscriptItem { item_seq, item });
         }
 
@@ -3153,21 +3270,26 @@ impl WorkbenchDb {
         &self,
         thread_id: &str,
     ) -> Result<Vec<ThreadPromptAnchor>, StoreError> {
+        let now_ms = current_epoch_ms();
         let mut stmt = self.conn.prepare(
-            "SELECT item_seq, payload_json
+            "SELECT item_seq, payload_json, created_at_ms
              FROM transcript_items
              WHERE thread_id = ?1
                AND item_kind IN ('user', 'assistant')
              ORDER BY item_seq ASC",
         )?;
         let rows = stmt.query_map(params![thread_id], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
         })?;
 
         let mut parsed: Vec<(i64, TranscriptItem)> = Vec::new();
         for row in rows {
-            let (item_seq, json) = row?;
-            let item: TranscriptItem = serde_json::from_str(&json)?;
+            let (item_seq, json, created_at_ms) = row?;
+            let item = parse_transcript_item_with_timestamp(&json, created_at_ms, now_ms)?;
             parsed.push((item_seq, item));
         }
 
@@ -3191,26 +3313,31 @@ impl WorkbenchDb {
             |r| Ok(r.get::<_, i64>(0)? as usize),
         )?;
 
+        let now_ms = current_epoch_ms();
         let mut stmt = self.conn.prepare(
-            "SELECT item_seq, payload_json
+            "SELECT item_seq, payload_json, created_at_ms
              FROM transcript_items
              WHERE thread_id = ?1 AND item_seq > ?2
              ORDER BY item_seq ASC
              LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![thread_id, after_seq, (limit + 1) as i64], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
         })?;
 
         let mut items = Vec::new();
         let mut has_more_after = false;
         for row in rows {
-            let (item_seq, json) = row?;
+            let (item_seq, json, created_at_ms) = row?;
             if items.len() >= limit {
                 has_more_after = true;
                 break;
             }
-            let item: TranscriptItem = serde_json::from_str(&json)?;
+            let item = parse_transcript_item_with_timestamp(&json, created_at_ms, now_ms)?;
             items.push(SequencedTranscriptItem { item_seq, item });
         }
 
@@ -3273,8 +3400,9 @@ impl WorkbenchDb {
             |row| row.get(0),
         )?;
 
+        let now_ms = current_epoch_ms();
         let mut stmt = self.conn.prepare(
-            "SELECT item_seq, payload_json
+            "SELECT item_seq, payload_json, created_at_ms
              FROM transcript_items
              WHERE thread_id = ?1 AND item_kind = 'assistant'
              ORDER BY item_seq DESC",
@@ -3284,7 +3412,8 @@ impl WorkbenchDb {
         while let Some(row) = rows.next()? {
             let item_seq: i64 = row.get(0)?;
             let payload_json: String = row.get(1)?;
-            let item: TranscriptItem = serde_json::from_str(&payload_json)?;
+            let created_at_ms: i64 = row.get(2)?;
+            let item = parse_transcript_item_with_timestamp(&payload_json, created_at_ms, now_ms)?;
             if let TranscriptItem::AssistantMessage {
                 id,
                 content,
@@ -3334,18 +3463,19 @@ impl WorkbenchDb {
             |row| row.get(0),
         )?;
 
-        let row_opt: Option<(i64, String)> = self
+        let now_ms = current_epoch_ms();
+        let row_opt: Option<(i64, String, i64)> = self
             .conn
             .query_row(
-                "SELECT item_seq, payload_json
+                "SELECT item_seq, payload_json, created_at_ms
                  FROM transcript_items
                  WHERE thread_id = ?1 AND item_seq = ?2",
                 params![thread_id, item_seq],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
 
-        let Some((seq, payload_json)) = row_opt else {
+        let Some((seq, payload_json, created_at_ms)) = row_opt else {
             return Ok(ThreadReadPinnedView {
                 requested_seq: item_seq,
                 latest_seq,
@@ -3354,7 +3484,7 @@ impl WorkbenchDb {
             });
         };
 
-        let parsed: TranscriptItem = serde_json::from_str(&payload_json)?;
+        let parsed = parse_transcript_item_with_timestamp(&payload_json, created_at_ms, now_ms)?;
         let (id, role, content, timestamp) = match parsed {
             TranscriptItem::UserMessage {
                 id,
@@ -3500,8 +3630,11 @@ impl WorkbenchDb {
         let mut has_more = false;
         let mut view_truncated = false;
 
-        let mut push_candidate = |item_seq: i64, payload_json: &str| -> Result<bool, StoreError> {
-            let item: TranscriptItem = serde_json::from_str(payload_json)?;
+        let now_ms = current_epoch_ms();
+        let mut push_candidate =
+            |item_seq: i64, payload_json: &str, created_at_ms: i64| -> Result<bool, StoreError> {
+                let item =
+                    parse_transcript_item_with_timestamp(payload_json, created_at_ms, now_ms)?;
             let (id, role, content, timestamp) = match item {
                 TranscriptItem::UserMessage {
                     id,
@@ -3572,7 +3705,7 @@ impl WorkbenchDb {
 
         if let Some(after) = after_seq {
             let mut stmt = self.conn.prepare(
-                "SELECT item_seq, payload_json
+                "SELECT item_seq, payload_json, created_at_ms
                  FROM transcript_items
                  WHERE thread_id = ?1
                    AND item_kind IN ('user', 'assistant')
@@ -3583,13 +3716,14 @@ impl WorkbenchDb {
             while let Some(row) = rows.next()? {
                 let item_seq: i64 = row.get(0)?;
                 let payload_json: String = row.get(1)?;
-                if !push_candidate(item_seq, &payload_json)? {
+                let created_at_ms: i64 = row.get(2)?;
+                if !push_candidate(item_seq, &payload_json, created_at_ms)? {
                     break;
                 }
             }
         } else if let Some(before) = before_seq {
             let mut stmt = self.conn.prepare(
-                "SELECT item_seq, payload_json
+                "SELECT item_seq, payload_json, created_at_ms
                  FROM transcript_items
                  WHERE thread_id = ?1
                    AND item_kind IN ('user', 'assistant')
@@ -3600,14 +3734,15 @@ impl WorkbenchDb {
             while let Some(row) = rows.next()? {
                 let item_seq: i64 = row.get(0)?;
                 let payload_json: String = row.get(1)?;
-                if !push_candidate(item_seq, &payload_json)? {
+                let created_at_ms: i64 = row.get(2)?;
+                if !push_candidate(item_seq, &payload_json, created_at_ms)? {
                     break;
                 }
             }
             messages.reverse();
         } else {
             let mut stmt = self.conn.prepare(
-                "SELECT item_seq, payload_json
+                "SELECT item_seq, payload_json, created_at_ms
                  FROM transcript_items
                  WHERE thread_id = ?1
                    AND item_kind IN ('user', 'assistant')
@@ -3617,7 +3752,8 @@ impl WorkbenchDb {
             while let Some(row) = rows.next()? {
                 let item_seq: i64 = row.get(0)?;
                 let payload_json: String = row.get(1)?;
-                if !push_candidate(item_seq, &payload_json)? {
+                let created_at_ms: i64 = row.get(2)?;
+                if !push_candidate(item_seq, &payload_json, created_at_ms)? {
                     break;
                 }
             }
@@ -5263,10 +5399,11 @@ impl WorkbenchDb {
         }
 
         let msg_id = next_unique_id("msg-u", now_ms);
+        let ts = format_transcript_timestamp_label(now_ms, now_ms);
         let user_item = TranscriptItem::user_with_media(
             msg_id.clone(),
             content,
-            "刚刚",
+            ts,
             references.to_vec(),
             annotations.to_vec(),
             images.to_vec(),
@@ -10301,5 +10438,89 @@ mod tests {
         assert_eq!(older.items.len(), 40);
         assert_eq!(older.earliest_seq, Some(11));
         assert!(older.has_more);
+    }
+
+    #[test]
+    fn transcript_timestamp_formats_real_time_and_hydrates_legacy_ganggang() {
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let now_ms: i64 = 1_797_760_000_000; // 2026-12-20
+        let prev_day_ms = now_ms - 25 * 3_600 * 1_000;
+        let prev_year_ms = now_ms - 400 * 86_400 * 1_000;
+
+        let same_day = format_transcript_timestamp_label(now_ms, now_ms);
+        assert_eq!(same_day.len(), 5, "same-day label should be HH:MM: {same_day}");
+        assert!(same_day.contains(':'));
+
+        let diff_day = format_transcript_timestamp_label(prev_day_ms, now_ms);
+        assert!(
+            diff_day.contains('-') && diff_day.contains(':'),
+            "same-year different-day label should be MM-DD HH:MM: {diff_day}"
+        );
+
+        let diff_year = format_transcript_timestamp_label(prev_year_ms, now_ms);
+        assert!(
+            diff_year.len() == 16 && diff_year.contains('-'),
+            "different-year label should be YYYY-MM-DD HH:MM: {diff_year}"
+        );
+
+        let ws = db.open_or_create_project("/tmp/ts-test", now_ms).unwrap();
+        let thread = db
+            .create_thread(
+                &ws.id,
+                "时间戳测试",
+                HarnessKind::Agy,
+                None,
+                None,
+                None,
+                now_ms,
+            )
+            .unwrap();
+
+        // Legacy persisted items carrying hardcoded "刚刚" must hydrate from created_at_ms on read.
+        let legacy_user = TranscriptItem::user("u-legacy", "老消息", "刚刚");
+        let legacy_asst = TranscriptItem::assistant("a-legacy", "老回复", "刚刚", false);
+        let custom_user = TranscriptItem::user("u-custom", "自定义时间", "09:42");
+        let s1 = db
+            .append_transcript_item(&thread.id, &legacy_user, prev_day_ms)
+            .unwrap();
+        let s2 = db
+            .append_transcript_item(&thread.id, &legacy_asst, prev_day_ms + 60_000)
+            .unwrap();
+        let _s3 = db
+            .append_transcript_item(&thread.id, &custom_user, now_ms)
+            .unwrap();
+
+        let tail = db.load_transcript_tail(&thread.id, 10).unwrap();
+        assert_eq!(tail.items.len(), 3);
+        let ts1 = match &tail.items[0].item {
+            TranscriptItem::UserMessage { timestamp, .. } => timestamp.as_str(),
+            _ => panic!("expected user message"),
+        };
+        let ts2 = match &tail.items[1].item {
+            TranscriptItem::AssistantMessage { timestamp, .. } => timestamp.as_str(),
+            _ => panic!("expected assistant message"),
+        };
+        let ts3 = match &tail.items[2].item {
+            TranscriptItem::UserMessage { timestamp, .. } => timestamp.as_str(),
+            _ => panic!("expected user message"),
+        };
+        assert_ne!(ts1, "刚刚");
+        assert!(ts1.contains(':'));
+        assert_ne!(ts2, "刚刚");
+        assert!(ts2.contains(':'));
+        assert_eq!(ts3, "09:42", "explicit custom timestamps must be preserved");
+
+        let pinned = db.read_thread_item_at_seq(&thread.id, s1, 4096).unwrap();
+        assert_ne!(pinned.item.as_ref().unwrap().timestamp, "刚刚");
+        let res = db.read_thread_result(&thread.id, 4096).unwrap();
+        assert_ne!(res.result.as_ref().unwrap().timestamp, "刚刚");
+        let msgs = db
+            .read_thread_messages(&thread.id, None, None, 10, 4096)
+            .unwrap();
+        assert_eq!(msgs.messages.len(), 3);
+        assert_ne!(msgs.messages[0].timestamp, "刚刚");
+        assert_eq!(msgs.messages[1].item_seq, s2);
+        assert_ne!(msgs.messages[1].timestamp, "刚刚");
+        assert_eq!(msgs.messages[2].timestamp, "09:42");
     }
 }

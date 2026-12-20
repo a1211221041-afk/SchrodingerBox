@@ -1197,6 +1197,24 @@ fn parse_delegation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DelegationR
     })
 }
 
+/// Counts non-terminal child delegations (`registered` / `dispatching` / `accepted`) owned by
+/// `parent_thread_id` whose child thread is actually running, so idle-reclaim never kills a
+/// parent session while delegated child sessions are actively executing.
+pub fn count_active_delegations_for_parent(db: &WorkbenchDb, parent_thread_id: &str) -> usize {
+    db.conn()
+        .query_row(
+            "SELECT COUNT(*) FROM delegation_requests d
+             INNER JOIN threads t ON t.id = d.child_thread_id
+             WHERE d.parent_thread_id = ?1
+               AND d.phase IN ('registered', 'dispatching', 'accepted')
+               AND t.status_kind = 'running'",
+            params![parent_thread_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as usize
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

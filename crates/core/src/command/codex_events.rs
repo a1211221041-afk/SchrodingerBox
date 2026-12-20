@@ -952,8 +952,9 @@ impl CoreWorker {
                         if partial_text.is_empty() {
                             continue;
                         }
+                        let ts = crate::store::format_transcript_timestamp_label(now, now);
                         let finalized =
-                            TranscriptItem::assistant(item_id, partial_text, "刚刚", false);
+                            TranscriptItem::assistant(item_id, partial_text, ts, false);
                         if let Ok((seq_item, _)) =
                             self.db.upsert_transcript_item(&local_tid, &finalized, now)
                         {

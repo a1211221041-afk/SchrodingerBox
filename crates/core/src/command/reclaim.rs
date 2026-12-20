@@ -121,6 +121,32 @@ impl CoreWorker {
         }));
     }
 
+    /// Counts active child delegations and `armed`/`pending_delivery` watches waiting to notify
+    /// `local_tid`, returning `(count, detail)` so idle-reclaim never kills a parent session while
+    /// delegated child sessions are still running or waiting to deliver results.
+    fn active_delegation_or_watch_blocker_for_thread(
+        &self,
+        local_tid: &str,
+    ) -> (usize, Option<String>) {
+        let active_watches =
+            crate::watch::count_active_watches_for_notify_thread(&self.db, local_tid);
+        let active_delegations =
+            crate::delegation::count_active_delegations_for_parent(&self.db, local_tid);
+        let total = active_watches.saturating_add(active_delegations);
+        if total == 0 {
+            return (0, None);
+        }
+        let detail = match (active_delegations, active_watches) {
+            (d, w) if d > 0 && w > 0 => {
+                format!("存在 {d} 个运行中子会话委派与 {w} 个活跃子会话监听")
+            }
+            (d, 0) => format!("存在 {d} 个运行中子会话委派"),
+            (0, w) => format!("存在 {w} 个活跃子会话监听"),
+            _ => unreachable!(),
+        };
+        (total, Some(detail))
+    }
+
     pub(super) fn collect_codex_reclaim_snapshots(&self, now: i64) -> Vec<SessionReclaimSnapshot> {
         let mut thread_ids: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
@@ -184,10 +210,13 @@ impl CoreWorker {
                 .filter(|p| p.local_thread_id == tid)
                 .count();
             mapped_server_reqs = mapped_server_reqs.saturating_add(pending_srv);
+            let (delegation_bg, delegation_detail) =
+                self.active_delegation_or_watch_blocker_for_thread(&tid);
             let bg_count = self
                 .active_background_tasks
                 .get(&tid)
-                .map_or(0, HashSet::len);
+                .map_or(0, HashSet::len)
+                .saturating_add(delegation_bg);
             let queued_messages = self
                 .codex_lifecycle
                 .queued_prompt_count_matching(|p| p.thread.id == tid);
@@ -205,7 +234,7 @@ impl CoreWorker {
                 pending_interactions,
                 pending_server_requests: pending_srv,
                 background_tasks: BackgroundTasksState::Known(bg_count),
-                background_detail: None,
+                background_detail: delegation_detail,
                 queued_messages,
                 pending_steers: 0,
             });
@@ -277,6 +306,8 @@ impl CoreWorker {
             .get(local_tid)
             .is_some_and(|q| !q.is_empty());
 
+        let (delegation_bg, delegation_detail) =
+            self.active_delegation_or_watch_blocker_for_thread(local_tid);
         SessionReclaimSnapshot {
             thread_id: local_tid.to_string(),
             thread_title: title,
@@ -287,8 +318,8 @@ impl CoreWorker {
             is_interrupting,
             pending_interactions: db_pending_interactions.max(pending_pi_local),
             pending_server_requests: transport_pending.max(pending_pi_local),
-            background_tasks: BackgroundTasksState::Known(0),
-            background_detail: None,
+            background_tasks: BackgroundTasksState::Known(delegation_bg),
+            background_detail: delegation_detail,
             queued_messages,
             pending_steers: 0,
         }
@@ -681,12 +712,27 @@ impl CoreWorker {
             .map_or(AgyNativeStatus::Unknown, |sid| {
                 self.agy_native_reader.read_conversation_status(sid)
             });
-        let (background_tasks, background_detail) = evaluate_agy_background_gate(
+        let (mut background_tasks, mut background_detail) = evaluate_agy_background_gate(
             detached_tasks,
             running_subagents,
             wake_observing,
             native_status,
         );
+        let (delegation_bg, delegation_detail) =
+            self.active_delegation_or_watch_blocker_for_thread(local_tid);
+        if delegation_bg > 0 {
+            background_tasks = match background_tasks {
+                BackgroundTasksState::Known(n) => {
+                    BackgroundTasksState::Known(n.saturating_add(delegation_bg))
+                }
+                BackgroundTasksState::Unknown => BackgroundTasksState::Unknown,
+            };
+            background_detail = match (background_detail, delegation_detail) {
+                (Some(existing), Some(extra)) => Some(format!("{existing}；{extra}")),
+                (None, Some(extra)) => Some(extra),
+                (existing, None) => existing,
+            };
+        }
 
         let snapshot = SessionReclaimSnapshot {
             thread_id: local_tid.to_string(),

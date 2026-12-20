@@ -635,6 +635,22 @@ pub fn has_armed_watch_for_target(db: &WorkbenchDb, target_thread_id: &str) -> b
         != 0
 }
 
+/// Counts `Armed` or `PendingDelivery` watches waiting to notify `notify_thread_id`.
+///
+/// Uses `idx_delegation_watches_notify_state` so idle-reclaim checks stay O(log N) and never
+/// reclaim a parent session that is actively waiting on child delegations.
+pub fn count_active_watches_for_notify_thread(db: &WorkbenchDb, notify_thread_id: &str) -> usize {
+    db.conn()
+        .query_row(
+            "SELECT COUNT(*) FROM delegation_watches
+             WHERE notify_thread_id = ?1 AND state IN ('armed', 'pending_delivery')",
+            params![notify_thread_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as usize
+}
+
 /// Lists distinct `notify_thread_id` values that currently have `PendingDelivery` watches.
 pub fn list_pending_notify_thread_ids(db: &WorkbenchDb) -> Result<Vec<String>, WatchError> {
     let mut stmt = db.conn().prepare(
@@ -2598,5 +2614,108 @@ mod tests {
             Some(WatchTerminalOutcome::Interrupted)
         );
         assert_eq!(report.pending_notify_thread_ids, vec![parent.id]);
+    }
+
+    #[test]
+    fn active_watch_and_running_delegation_counts_track_parent_reclaim_blocker() {
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let t0 = 1_797_760_000_000_i64;
+        let ws = db
+            .open_or_create_project("/tmp/watch-reclaim-gate", t0)
+            .unwrap();
+        let parent = db
+            .create_thread(&ws.id, "主会话", HarnessKind::Agy, None, None, None, t0)
+            .unwrap();
+        let child = db
+            .create_thread(
+                &ws.id,
+                "子会话",
+                HarnessKind::Agy,
+                None,
+                None,
+                None,
+                t0 + 1,
+            )
+            .unwrap();
+
+        assert_eq!(count_active_watches_for_notify_thread(&db, &parent.id), 0);
+        assert_eq!(
+            crate::delegation::count_active_delegations_for_parent(&db, &parent.id),
+            0
+        );
+
+        let _reg = register_watch(
+            &mut db,
+            &RegisterWatchRequest {
+                delegation_request_id: None,
+                target_thread_id: child.id.clone(),
+                target_host_id: None,
+                notify_thread_id: parent.id.clone(),
+                timeout_ms: None,
+            },
+            None,
+            t0 + 2,
+        )
+        .unwrap();
+        assert_eq!(count_active_watches_for_notify_thread(&db, &parent.id), 1);
+
+        cancel_undelivered_watches_for_target(&mut db, &child.id, "done", t0 + 3).unwrap();
+        assert_eq!(count_active_watches_for_notify_thread(&db, &parent.id), 0);
+
+        let del = crate::delegation::register_delegation(
+            &mut db,
+            &crate::delegation::RegisterDelegationRequest {
+                caller_principal: format!("agy:{}", parent.id),
+                request_id: "req-reclaim-gate-1".into(),
+                payload_hash: "fnv1a128:test".into(),
+                parent_thread_id: Some(parent.id.clone()),
+                target_host_id: None,
+                workspace_id: ws.id.clone(),
+                harness: HarnessKind::Agy,
+                worktree_branch: None,
+                worktree_base_ref: None,
+            },
+            t0 + 4,
+        )
+        .unwrap();
+        crate::delegation::mark_dispatching(
+            &mut db,
+            &del.record().id,
+            Some(&child.id),
+            t0 + 4,
+        )
+        .unwrap();
+
+        // Child thread is idle -> does not block parent reclaim when no watch is armed.
+        assert_eq!(
+            crate::delegation::count_active_delegations_for_parent(&db, &parent.id),
+            0
+        );
+        // Once child thread transitions to running -> blocks parent reclaim.
+        db.update_thread_state_and_metrics(
+            &child.id,
+            &ThreadRunState::Running {
+                action_summary: "工作中".into(),
+            },
+            &TurnMetrics::empty(),
+            t0 + 5,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::delegation::count_active_delegations_for_parent(&db, &parent.id),
+            1
+        );
+        // Settling child thread back to completed clears the blocker.
+        db.update_thread_state_and_metrics(
+            &child.id,
+            &ThreadRunState::Completed,
+            &TurnMetrics::empty(),
+            t0 + 6,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::delegation::count_active_delegations_for_parent(&db, &parent.id),
+            0
+        );
     }
 }

@@ -491,12 +491,16 @@ pub(super) fn apply_queued_message_to_store_in_memory(
     if store.is_thread_archived(thread_id) {
         return None;
     }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    let ts = workbench_core::store::format_transcript_timestamp_label(now_ms, now_ms);
     let thread = store.threads.iter_mut().find(|t| t.id == thread_id)?;
     let msg_id = format!("{}-msg-{}", thread.id, thread.transcript.len() + 1);
     thread.transcript.push(TranscriptItem::user_with_media(
         msg_id,
         resolved.content,
-        "刚刚",
+        ts,
         resolved.references,
         resolved.annotations,
         resolved.images,

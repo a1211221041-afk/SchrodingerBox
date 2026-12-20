@@ -330,7 +330,8 @@ impl CoreWorker {
     }
 
     pub(super) fn persist_and_emit_notice(&mut self, local_tid: &str, prefix: &str, text: String, now: i64) {
-        let notice = TranscriptItem::system_notice(self.next_notice_id(prefix), text, "刚刚");
+        let ts = crate::store::format_transcript_timestamp_label(now, now);
+        let notice = TranscriptItem::system_notice(self.next_notice_id(prefix), text, ts);
         if let Ok(item_seq) = self.db.append_transcript_item(local_tid, &notice, now) {
             self.emit(CoreEvent::TranscriptItemAppended {
                 thread_id: local_tid.to_string(),

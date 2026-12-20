@@ -3400,10 +3400,14 @@ impl WorkbenchStore {
             .format_elapsed()
             .map(|e| format!("（运行 {e}）"))
             .unwrap_or_default();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        let ts = crate::store::format_transcript_timestamp_label(now_ms, now_ms);
         thread.transcript.push(TranscriptItem::system_notice(
             notice_id.clone(),
             format!("已手动停止当前回合{elapsed_suffix}，保留已生成内容。"),
-            "刚刚",
+            ts,
         ));
 
         Some(StopTurnOutcome {
@@ -5407,7 +5411,12 @@ impl WorkbenchStore {
             transcript: vec![TranscriptItem::user_with_media(
                 format!("{temp_id}-msg-1"),
                 content,
-                "刚刚",
+                {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis() as i64);
+                    crate::store::format_transcript_timestamp_label(now_ms, now_ms)
+                },
                 references,
                 Vec::new(),
                 images,
