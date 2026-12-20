@@ -6,6 +6,7 @@ pub mod annotations;
 pub mod attachments;
 pub mod cards;
 pub mod composer;
+pub mod context_offload;
 pub mod files;
 pub mod fork;
 pub mod import;
@@ -71,6 +72,16 @@ pub use composer::{
     ThreadReference, ThreadReferenceExcerpt, TurnMetrics, append_excerpt_to_draft_text,
     decide_composer_enter_action, format_compact_tokens, format_manual_thread_excerpt_block,
     sanitize_reference_short_label,
+};
+pub use context_offload::{
+    BILI_COMBINED_CA_FILENAME, BILI_INSTALL_COMMAND_UNIX, BILI_INSTALL_COMMAND_WINDOWS,
+    BILI_ROOT_CA_FILENAME, BiliActionFeedback, BiliActionKind, BiliBinarySource, BiliConfig,
+    BiliEnvFingerprint, BiliHarnessStrategy, BiliOffloadStats, BiliPiPluginStatus, BiliRouteState,
+    BiliRunMode, BiliRuntimeSnapshot, BiliServiceStatus, BiliSessionOffload,
+    DEFAULT_BILI_EXTERNAL_ENDPOINT, DEFAULT_BILI_MANAGED_PORT, DEFAULT_CLOUD_CODE_UPSTREAM_URL,
+    DiscoveredBiliBinary, default_bili_harness_enabled, default_bili_harness_enabled_map,
+    is_loopback_bili_host, normalize_bili_endpoint, parse_bili_endpoint_host_port,
+    recommended_bili_install_command, validate_bili_endpoint,
 };
 pub use files::{
     DEFAULT_MAX_DIR_CHILDREN, DEFAULT_MAX_FILE_PREVIEW_BYTES,
@@ -1995,6 +2006,16 @@ pub struct WorkbenchStore {
     pub agy_quota_refreshing: bool,
     /// Last `agy` quota fetch error message when unavailable or stale (`WO-007`).
     pub agy_quota_error: Option<String>,
+    /// Authoritative `billion-context` (`bili`) runtime snapshot (`WO-022`).
+    pub bili_runtime: BiliRuntimeSnapshot,
+    /// Per-thread on-demand `bili` offload snapshots keyed by local `thread_id` (`WO-022`).
+    pub bili_sessions: BTreeMap<String, BiliSessionOffload>,
+    /// Local thread IDs currently awaiting an in-flight `/__bili/plugin/status` query (`WO-022`).
+    pub bili_session_refreshing: BTreeSet<String>,
+    /// Per-thread last non-fatal `bili` offload fetch error (prior snapshot preserved, `WO-022`).
+    pub bili_session_errors: BTreeMap<String, String>,
+    /// Most recent user-initiated `bili` action feedback (`WO-022`).
+    pub bili_last_feedback: Option<BiliActionFeedback>,
     drafts: BTreeMap<Option<String>, DraftPayload>,
     next_thread_seq: u64,
     next_workspace_seq: u64,
@@ -2078,6 +2099,11 @@ impl WorkbenchStore {
             agy_quota: None,
             agy_quota_refreshing: false,
             agy_quota_error: None,
+            bili_runtime: BiliRuntimeSnapshot::default(),
+            bili_sessions: BTreeMap::new(),
+            bili_session_refreshing: BTreeSet::new(),
+            bili_session_errors: BTreeMap::new(),
+            bili_last_feedback: None,
             workspaces,
             threads: Vec::new(),
             drafts: BTreeMap::new(),
@@ -2154,6 +2180,11 @@ impl WorkbenchStore {
             agy_quota: None,
             agy_quota_refreshing: false,
             agy_quota_error: None,
+            bili_runtime: BiliRuntimeSnapshot::default(),
+            bili_sessions: BTreeMap::new(),
+            bili_session_refreshing: BTreeSet::new(),
+            bili_session_errors: BTreeMap::new(),
+            bili_last_feedback: None,
             workspaces: Vec::new(),
             threads: Vec::new(),
             drafts: BTreeMap::new(),
@@ -2839,6 +2870,11 @@ impl WorkbenchStore {
             agy_quota: None,
             agy_quota_refreshing: false,
             agy_quota_error: None,
+            bili_runtime: BiliRuntimeSnapshot::default(),
+            bili_sessions: BTreeMap::new(),
+            bili_session_refreshing: BTreeSet::new(),
+            bili_session_errors: BTreeMap::new(),
+            bili_last_feedback: None,
             workspaces,
             threads,
             drafts: BTreeMap::new(),
@@ -6685,6 +6721,90 @@ impl WorkbenchStore {
         }
         self.agy_quota_refreshing = refreshing;
         self.agy_quota_error = error;
+    }
+
+    /// Replaces the authoritative `bili` runtime snapshot emitted by Core (`WO-022`).
+    pub fn apply_bili_service_status_updated(&mut self, snapshot: BiliRuntimeSnapshot) {
+        self.bili_runtime = snapshot;
+    }
+
+    /// Synchronizes local `BiliConfig` into `bili_runtime` before the first Core round-trip (`WO-022`).
+    pub fn apply_bili_config(&mut self, config: BiliConfig) {
+        let normalized = config.normalized();
+        self.bili_runtime.endpoint = normalized.configured_endpoint();
+        self.bili_runtime.config = normalized;
+    }
+
+    /// Updates one local thread's `bili` offload observation while preserving the previous snapshot
+    /// on transient errors (honest invariant: client never fabricates or clears server stats, `WO-022`).
+    pub fn apply_bili_session_offload_updated(
+        &mut self,
+        thread_id: &str,
+        offload: Option<BiliSessionOffload>,
+        refreshing: bool,
+        error: Option<String>,
+    ) {
+        if let Some(snapshot) = offload {
+            self.bili_sessions.insert(thread_id.to_string(), snapshot);
+        }
+        if refreshing {
+            self.bili_session_refreshing.insert(thread_id.to_string());
+        } else {
+            self.bili_session_refreshing.remove(thread_id);
+        }
+        if let Some(err) = error {
+            self.bili_session_errors.insert(thread_id.to_string(), err);
+        } else if !refreshing {
+            self.bili_session_errors.remove(thread_id);
+        }
+    }
+
+    /// Records the latest user-initiated `bili` action feedback (`WO-022`).
+    pub fn apply_bili_action_feedback(&mut self, feedback: BiliActionFeedback) {
+        self.bili_last_feedback = Some(feedback);
+    }
+
+    /// Returns the active local thread's latest `bili` offload snapshot (`None` when viewing a remote thread).
+    pub fn active_thread_bili_offload(&self) -> Option<&BiliSessionOffload> {
+        if self.active_remote_thread.is_some() {
+            return None;
+        }
+        let tid = self.active_thread_id.as_deref()?;
+        self.bili_sessions.get(tid)
+    }
+
+    /// Returns a specific local thread's latest `bili` offload snapshot.
+    pub fn bili_session_offload_for(&self, thread_id: &str) -> Option<&BiliSessionOffload> {
+        self.bili_sessions.get(thread_id)
+    }
+
+    /// Returns `true` while an on-demand `/__bili/plugin/status` fetch is in flight for `thread_id`.
+    pub fn is_bili_session_refreshing(&self, thread_id: &str) -> bool {
+        self.bili_session_refreshing.contains(thread_id)
+    }
+
+    /// Returns the last non-fatal `bili` offload fetch error for `thread_id`, if any.
+    pub fn bili_session_error_for(&self, thread_id: &str) -> Option<&str> {
+        self.bili_session_errors.get(thread_id).map(String::as_str)
+    }
+
+    /// Returns whether any running process of `harness` was launched with a stale `BiliEnvFingerprint`.
+    pub fn bili_harness_needs_restart(&self, harness: HarnessKind) -> bool {
+        self.bili_runtime
+            .harness_needs_restart
+            .get(&harness)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Returns the authoritative `bili` service status.
+    pub fn bili_service_status(&self) -> &BiliServiceStatus {
+        &self.bili_runtime.service_status
+    }
+
+    /// Returns the current `BiliConfig`.
+    pub fn bili_config(&self) -> &BiliConfig {
+        &self.bili_runtime.config
     }
 
     /// Inserts or updates a finalized/started transcript item from `CoreRuntime` by `item.id()`.

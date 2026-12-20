@@ -25,8 +25,9 @@ use workbench_core::layout::{
     normalize_main_content_desired_width, normalize_sidebar_desired_width,
 };
 use workbench_core::model::{
-    AGY_MODE_ACCEPT_EDITS, AGY_MODE_DEFAULT, AGY_MODE_PLAN, AgyModeOption, HarnessDefaultConfig,
-    HarnessKind, ThinkingLevel, ThreadReference,
+    AGY_MODE_ACCEPT_EDITS, AGY_MODE_DEFAULT, AGY_MODE_PLAN, AgyModeOption, BiliConfig, BiliRunMode,
+    DEFAULT_BILI_EXTERNAL_ENDPOINT, HarnessDefaultConfig, HarnessKind, ThinkingLevel,
+    ThreadReference,
 };
 use workbench_core::theme::{
     ArchitecturalRadii, ColorPalette, MIN_CARD_TITLE_DIP, MIN_CODE_DIP, MIN_FONT_SIZE_DIP,
@@ -503,6 +504,9 @@ pub struct UiPreferences {
     pub detached_threads: BTreeSet<String>,
     /// Local workspace IDs removed/hidden from the sidebar workspace list without deleting SQLite history (`WO-018`).
     pub hidden_workspaces: BTreeSet<String>,
+    /// Persisted `billion-context` (`bili`) context-offload configuration (`WO-022`).
+    /// Defaults to `enabled = false`, `Managed`, `Pi = true`, `Agy = false`, `Codex = false`.
+    pub bili_config: BiliConfig,
 }
 
 impl Default for UiPreferences {
@@ -526,6 +530,7 @@ impl Default for UiPreferences {
             pinned_threads: BTreeSet::new(),
             detached_threads: BTreeSet::new(),
             hidden_workspaces: BTreeSet::new(),
+            bili_config: BiliConfig::default(),
         }
     }
 }
@@ -842,7 +847,83 @@ impl UiPreferences {
         out
     }
 
+    /// Returns the persisted `billion-context` (`bili`) configuration (`WO-022`).
+    #[allow(dead_code)]
+    pub fn bili_config(&self) -> &BiliConfig {
+        &self.bili_config
+    }
+
+    /// Replaces the `bili` configuration after normalization, returning `true` when modified (`WO-022`).
+    #[allow(dead_code)]
+    pub fn set_bili_config(&mut self, config: BiliConfig) -> bool {
+        let normalized = config.normalized();
+        if self.bili_config == normalized {
+            false
+        } else {
+            self.bili_config = normalized;
+            true
+        }
+    }
+
+    /// Updates the global `bili` offload enabled switch, returning `true` when modified (`WO-022`).
+    #[allow(dead_code)]
+    pub fn set_bili_enabled(&mut self, enabled: bool) -> bool {
+        if self.bili_config.enabled == enabled {
+            false
+        } else {
+            self.bili_config.enabled = enabled;
+            true
+        }
+    }
+
+    /// Updates the `bili` run mode (`Managed` / `External`), returning `true` when modified (`WO-022`).
+    #[allow(dead_code)]
+    pub fn set_bili_mode(&mut self, mode: BiliRunMode) -> bool {
+        let mut next = self.bili_config.clone();
+        next.mode = mode;
+        self.set_bili_config(next)
+    }
+
+    /// Updates the managed `bili` loopback port, returning `true` when modified (`WO-022`).
+    #[allow(dead_code)]
+    pub fn set_bili_managed_port(&mut self, port: u16) -> bool {
+        let mut next = self.bili_config.clone();
+        next.managed_port = port;
+        self.set_bili_config(next)
+    }
+
+    /// Updates the custom `bili` binary path override, returning `true` when modified (`WO-022`).
+    #[allow(dead_code)]
+    pub fn set_bili_binary_override(&mut self, path: Option<PathBuf>) -> bool {
+        let mut next = self.bili_config.clone();
+        next.binary_override = path;
+        self.set_bili_config(next)
+    }
+
+    /// Updates per-harness opt-in state for `bili`, returning `true` when modified (`WO-022`).
+    #[allow(dead_code)]
+    pub fn set_bili_harness_enabled(&mut self, harness: HarnessKind, enabled: bool) -> bool {
+        if self.bili_config.is_harness_enabled(harness) == enabled
+            && self.bili_config.harness_enabled.contains_key(&harness)
+        {
+            false
+        } else {
+            self.bili_config.set_harness_enabled(harness, enabled);
+            true
+        }
+    }
+
     pub fn to_conf_string(&self) -> String {
+        let bili = self.bili_config.clone().normalized();
+        let bili_endpoint = match &bili.mode {
+            BiliRunMode::Managed => "",
+            BiliRunMode::External { endpoint } => endpoint.as_str(),
+        };
+        let bili_path = bili
+            .binary_override
+            .as_deref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let mut out = format!(
             concat!(
                 "prose_size={}\n",
@@ -867,7 +948,15 @@ impl UiPreferences {
                 "last_new_session_mode_pi={}\n",
                 "last_new_session_mode_agy={}\n",
                 "main_content_width={}\n",
-                "sidebar_width={}\n"
+                "sidebar_width={}\n",
+                "bili_enabled={}\n",
+                "bili_mode={}\n",
+                "bili_managed_port={}\n",
+                "bili_endpoint={}\n",
+                "bili_path={}\n",
+                "bili_pi={}\n",
+                "bili_agy={}\n",
+                "bili_codex={}\n"
             ),
             self.prose_size.key(),
             self.code_size.key(),
@@ -902,6 +991,14 @@ impl UiPreferences {
             self.sidebar_width
                 .map(|w| w.to_string())
                 .unwrap_or_default(),
+            bili.enabled,
+            bili.mode.key(),
+            bili.effective_managed_port(),
+            sanitize_single_line(bili_endpoint),
+            sanitize_single_line(&bili_path),
+            bili.is_harness_enabled(HarnessKind::Pi),
+            bili.is_harness_enabled(HarnessKind::Agy),
+            bili.is_harness_enabled(HarnessKind::Codex),
         );
         for key in &self.pinned_threads {
             let clean = sanitize_single_line(key);
@@ -932,6 +1029,8 @@ impl UiPreferences {
 
     pub fn from_conf_str(raw: &str) -> Self {
         let mut prefs = Self::default();
+        let mut parsed_bili_mode: Option<String> = None;
+        let mut parsed_bili_endpoint: Option<String> = None;
         for line in raw.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -1050,10 +1149,72 @@ impl UiPreferences {
                 "hidden_workspace" => {
                     prefs.set_workspace_hidden(val.to_string(), true);
                 }
+                "bili_enabled" => {
+                    if let Some(enabled) = parse_conf_bool(val) {
+                        prefs.bili_config.enabled = enabled;
+                    }
+                }
+                "bili_mode" => {
+                    let clean = val.trim().to_ascii_lowercase();
+                    if clean == "managed" || clean == "external" {
+                        parsed_bili_mode = Some(clean);
+                    }
+                }
+                "bili_managed_port" => {
+                    if let Ok(port) = val.parse::<u16>()
+                        && port > 0
+                    {
+                        prefs.bili_config.managed_port = port;
+                    }
+                }
+                "bili_endpoint" => {
+                    let clean = sanitize_single_line(val);
+                    if !clean.is_empty() {
+                        parsed_bili_endpoint = Some(clean);
+                    }
+                }
+                "bili_path" => {
+                    let clean = sanitize_single_line(val);
+                    prefs.bili_config.binary_override = (!clean.is_empty()).then(|| PathBuf::from(clean));
+                }
+                "bili_pi" => {
+                    if let Some(enabled) = parse_conf_bool(val) {
+                        prefs.bili_config.set_harness_enabled(HarnessKind::Pi, enabled);
+                    }
+                }
+                "bili_agy" => {
+                    if let Some(enabled) = parse_conf_bool(val) {
+                        prefs.bili_config.set_harness_enabled(HarnessKind::Agy, enabled);
+                    }
+                }
+                "bili_codex" => {
+                    if let Some(enabled) = parse_conf_bool(val) {
+                        prefs
+                            .bili_config
+                            .set_harness_enabled(HarnessKind::Codex, enabled);
+                    }
+                }
                 _ => {}
             }
         }
+        if parsed_bili_mode.as_deref() == Some("external") {
+            prefs.bili_config.mode = BiliRunMode::External {
+                endpoint: parsed_bili_endpoint
+                    .unwrap_or_else(|| DEFAULT_BILI_EXTERNAL_ENDPOINT.to_string()),
+            };
+        } else if parsed_bili_mode.as_deref() == Some("managed") {
+            prefs.bili_config.mode = BiliRunMode::Managed;
+        }
+        prefs.bili_config = prefs.bili_config.normalized();
         prefs
+    }
+}
+
+fn parse_conf_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
     }
 }
 
@@ -2310,6 +2471,61 @@ pub fn set_harness_binary_override(
     Ok(result)
 }
 
+/// Persists a full `BiliConfig` update without touching any process-global environment variables (`WO-022`).
+#[allow(dead_code)]
+pub fn set_bili_config_preference(config: BiliConfig, cx: &mut App) -> bool {
+    update_ui_preferences_if_changed(cx, |prefs| prefs.set_bili_config(config))
+}
+
+/// Toggles global `bili` context offloading in `ui-preferences.conf` (`WO-022`).
+#[allow(dead_code)]
+pub fn set_bili_enabled_preference(enabled: bool, cx: &mut App) -> bool {
+    update_ui_preferences_if_changed(cx, |prefs| prefs.set_bili_enabled(enabled))
+}
+
+/// Persists the `bili` run mode (`Managed` / `External`) in `ui-preferences.conf` (`WO-022`).
+#[allow(dead_code)]
+pub fn set_bili_mode_preference(mode: BiliRunMode, cx: &mut App) -> bool {
+    update_ui_preferences_if_changed(cx, |prefs| prefs.set_bili_mode(mode))
+}
+
+/// Persists per-harness `bili` opt-in state in `ui-preferences.conf` (`WO-022`).
+#[allow(dead_code)]
+pub fn set_bili_harness_enabled_preference(
+    harness: HarnessKind,
+    enabled: bool,
+    cx: &mut App,
+) -> bool {
+    update_ui_preferences_if_changed(cx, |prefs| {
+        prefs.set_bili_harness_enabled(harness, enabled)
+    })
+}
+
+/// Validates and persists an optional custom `bili` executable path without mutating process env (`WO-022`).
+#[allow(dead_code)]
+pub fn set_bili_binary_override_preference(
+    raw_path: Option<String>,
+    cx: &mut App,
+) -> Result<Option<PathBuf>, String> {
+    let cleaned = raw_path
+        .map(|s| s.trim().trim_matches('"').trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    if let Some(ref candidate) = cleaned
+        && !workbench_core::process::discovery::executable_file(candidate)
+    {
+        return Err(format!(
+            "bili 自定义路径不存在或不是可执行文件：{}",
+            candidate.display()
+        ));
+    }
+    let result = cleaned.clone();
+    update_ui_preferences(cx, |prefs, _| {
+        prefs.set_bili_binary_override(cleaned);
+    });
+    Ok(result)
+}
+
 fn rebuild_theme_and_refresh_windows(cx: &mut App) {
     let mode = current_theme_mode(cx);
     apply_theme_mode_with_persist(mode, false, cx);
@@ -3062,6 +3278,7 @@ mod tests {
                 remote_thread_pref_key("host-eva", "r-child-2"),
             ]),
             hidden_workspaces: BTreeSet::from(["ws-hidden-1".to_string()]),
+            bili_config: BiliConfig::default(),
         };
         persist_ui_preferences_to_path(&pref_path, &custom).expect("persist ui prefs");
         let reloaded = load_persisted_ui_preferences(Some(&pref_path)).expect("reload ui prefs");
@@ -3139,7 +3356,10 @@ mod tests {
             assert!(!cx.global::<GpuiTheme>().reduce_motion);
 
             *verified_flag.lock().unwrap() = true;
-            cx.quit();
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
         });
 
         assert!(*verified.lock().unwrap(), "headless theme verification must run");
@@ -3240,7 +3460,10 @@ mod tests {
             assert!(!cx.global::<GpuiTheme>().reduce_motion);
 
             *verified_flag.lock().unwrap() = true;
-            cx.quit();
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
         });
 
         assert!(
@@ -3355,7 +3578,10 @@ mod tests {
             ));
 
             *verified_flag.lock().unwrap() = true;
-            cx.quit();
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
         });
 
         assert!(
@@ -3488,7 +3714,10 @@ mod tests {
             );
 
             *verified_flag.lock().unwrap() = true;
-            cx.quit();
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
         });
 
         assert!(
@@ -3648,7 +3877,10 @@ mod tests {
             );
 
             *verified_flag.lock().unwrap() = true;
-            cx.quit();
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
         });
 
         assert!(
@@ -4298,6 +4530,123 @@ mod tests {
         let reloaded_reset =
             load_persisted_ui_preferences(Some(&pref_path)).expect("reload reset sidebar_width");
         assert_eq!(reloaded_reset.sidebar_width_dip(), None);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn wo_022_bili_config_preferences_roundtrip_and_legacy_compat() {
+        // 1. Legacy ui-preferences.conf without any bili_* keys defaults safely:
+        //    enabled = false, Managed (port 18787), Pi = true, Agy = false, Codex = false.
+        let legacy = UiPreferences::from_conf_str("prose_size=standard\ndensity=standard\n");
+        assert!(!legacy.bili_config.enabled);
+        assert_eq!(legacy.bili_config.mode, BiliRunMode::Managed);
+        assert_eq!(
+            legacy.bili_config.managed_port,
+            workbench_core::model::DEFAULT_BILI_MANAGED_PORT
+        );
+        assert_eq!(legacy.bili_config.binary_override, None);
+        assert!(legacy.bili_config.is_harness_enabled(HarnessKind::Pi));
+        assert!(!legacy.bili_config.is_harness_enabled(HarnessKind::Agy));
+        assert!(!legacy.bili_config.is_harness_enabled(HarnessKind::Codex));
+
+        // 2. Roundtrip Managed mode with custom port, binary override, and harness flags.
+        let mut prefs = UiPreferences::default();
+        assert!(prefs.set_bili_enabled(true));
+        assert!(prefs.set_bili_managed_port(18900));
+        assert!(prefs.set_bili_binary_override(Some(PathBuf::from("/usr/local/bin/bili"))));
+        assert!(prefs.set_bili_harness_enabled(HarnessKind::Agy, true));
+        assert!(prefs.set_bili_harness_enabled(HarnessKind::Codex, true));
+        assert!(prefs.set_bili_harness_enabled(HarnessKind::Pi, false));
+
+        let reparsed = UiPreferences::from_conf_str(&prefs.to_conf_string());
+        assert_eq!(reparsed.bili_config, prefs.bili_config);
+        assert!(reparsed.bili_config.enabled);
+        assert_eq!(reparsed.bili_config.mode, BiliRunMode::Managed);
+        assert_eq!(reparsed.bili_config.managed_port, 18900);
+        assert_eq!(
+            reparsed.bili_config.binary_override,
+            Some(PathBuf::from("/usr/local/bin/bili"))
+        );
+        assert!(!reparsed.bili_config.is_harness_enabled(HarnessKind::Pi));
+        assert!(reparsed.bili_config.is_harness_enabled(HarnessKind::Agy));
+        assert!(reparsed.bili_config.is_harness_enabled(HarnessKind::Codex));
+
+        // 3. Roundtrip External mode with endpoint normalization and disk persistence.
+        assert!(prefs.set_bili_mode(BiliRunMode::External {
+            endpoint: "127.0.0.1:8787/".to_string(),
+        }));
+        let unique = format!(
+            "wo-022-bili-prefs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+        let pref_path = temp_dir.join(UI_PREFERENCES_FILE);
+        persist_ui_preferences_to_path(&pref_path, &prefs).expect("persist wo-022 bili prefs");
+        let reloaded =
+            load_persisted_ui_preferences(Some(&pref_path)).expect("reload wo-022 bili prefs");
+        assert_eq!(
+            reloaded.bili_config.mode,
+            BiliRunMode::External {
+                endpoint: "http://127.0.0.1:8787".to_string()
+            }
+        );
+        assert_eq!(reloaded.bili_config, prefs.bili_config);
+
+        // 4. Headless GPUI setters persist immediately and NEVER pollute process-global proxy env.
+        let before_https_proxy = std::env::var_os("HTTPS_PROXY");
+        let before_ssl_cert = std::env::var_os("SSL_CERT_FILE");
+        let before_cloud_code = std::env::var_os("CLOUD_CODE_URL");
+        let before_bili_proxy = std::env::var_os("BILI_PROXY_URL");
+
+        let headless_dir = temp_dir.join("headless");
+        let theme_path = headless_dir.join(THEME_PREFERENCE_FILE);
+        let theme_path_for_app = theme_path.clone();
+        let ui_pref_path = ui_preferences_path_for_theme_path(&theme_path);
+        gpui_platform::headless().run(move |cx| {
+            gpui_component::init(cx);
+            let fonts = FontConfig::detect(cx);
+            cx.set_global(GpuiTheme::new(ThemeMode::Dark, fonts));
+            init_theme_preference(ThemeMode::Dark, Some(theme_path_for_app), cx);
+
+            assert!(set_bili_enabled_preference(true, cx));
+            assert!(set_bili_harness_enabled_preference(
+                HarnessKind::Codex,
+                true,
+                cx
+            ));
+            assert!(set_bili_mode_preference(
+                BiliRunMode::External {
+                    endpoint: "http://127.0.0.1:9797".to_string()
+                },
+                cx
+            ));
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert_eq!(std::env::var_os("HTTPS_PROXY"), before_https_proxy);
+        assert_eq!(std::env::var_os("SSL_CERT_FILE"), before_ssl_cert);
+        assert_eq!(std::env::var_os("CLOUD_CODE_URL"), before_cloud_code);
+        assert_eq!(std::env::var_os("BILI_PROXY_URL"), before_bili_proxy);
+
+        let disk_after =
+            load_persisted_ui_preferences(Some(&ui_pref_path)).expect("reload headless bili prefs");
+        assert!(disk_after.bili_config.enabled);
+        assert!(disk_after.bili_config.is_harness_enabled(HarnessKind::Codex));
+        assert!(disk_after.bili_config.is_harness_enabled(HarnessKind::Pi));
+        assert!(!disk_after.bili_config.is_harness_enabled(HarnessKind::Agy));
+        assert_eq!(
+            disk_after.bili_config.mode,
+            BiliRunMode::External {
+                endpoint: "http://127.0.0.1:9797".to_string()
+            }
+        );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

@@ -1241,11 +1241,13 @@ fn main() {
         let project_default_harnesses =
             load_project_default_harnesses(project_harness_pref_path.as_deref());
 
+        let initial_bili_config = crate::theme::current_ui_preferences(cx).bili_config;
         let core_handle = resolved_db_path.map(|db_path| {
             let runtime_cfg = CoreRuntimeConfig::default()
                 .with_codex_auto(automation.codex_path.clone())
                 .with_pi_auto(automation.pi_path.clone())
-                .with_agy_auto(automation.agy_path.clone());
+                .with_agy_auto(automation.agy_path.clone())
+                .with_bili_config(initial_bili_config);
             Arc::new(CoreRuntime::spawn_file(db_path, runtime_cfg))
         });
 
