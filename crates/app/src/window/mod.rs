@@ -346,14 +346,30 @@ pub(crate) fn settings_window_bounds_for_work_area(
     Bounds::centered_at(work_area.center(), size(px(width), px(height)))
 }
 
-/// Builds non-modal `WindowKind::Normal` options with native OS titlebar for the secondary
-/// Settings window (`V4-22`, P0 Red Line 5: never `Dialog` or `PopUp`).
-pub fn build_settings_window_options(section_title: &str, cx: &App) -> WindowOptions {
-    let visible_bounds = cx.primary_display().map(|display| display.visible_bounds());
+/// Pure builder for secondary Settings `WindowOptions` given an optional display work area,
+/// ensuring `window_min_size` never exceeds the clamped initial window bounds on tiny screens.
+pub(crate) fn settings_window_options_for_work_area(
+    section_title: &str,
+    visible_bounds: Option<Bounds<Pixels>>,
+) -> WindowOptions {
     let bounds = settings_window_bounds_for_work_area(visible_bounds);
     let mut options = settings_window_options_template(section_title);
     options.window_bounds = Some(WindowBounds::Windowed(bounds));
+    options.window_min_size = Some(size(
+        px(SETTINGS_WINDOW_MIN_WIDTH.min(f32::from(bounds.size.width))),
+        px(SETTINGS_WINDOW_MIN_HEIGHT.min(f32::from(bounds.size.height))),
+    ));
     options
+}
+
+/// Builds non-modal `WindowKind::Normal` options with native OS titlebar for the secondary
+/// Settings window (`V4-22`, P0 Red Line 5: never `Dialog` or `PopUp`).
+pub fn build_settings_window_options(section_title: &str, cx: &App) -> WindowOptions {
+    let visible_bounds = cx
+        .primary_display()
+        .or_else(|| cx.displays().into_iter().next())
+        .map(|display| display.visible_bounds());
+    settings_window_options_for_work_area(section_title, visible_bounds)
 }
 
 /// Resolves the effective chrome mode from the configured preference and the compositor's actual
@@ -912,5 +928,73 @@ mod tests {
         let b_tiny = settings_window_bounds_for_work_area(Some(work_tiny));
         assert_eq!(b_tiny.size, size(px(500.), px(400.)));
         assert_eq!(b_tiny.origin, point(px(0.), px(0.)));
+    }
+
+    #[test]
+    fn settings_window_options_keep_min_size_within_clamped_bounds() {
+        // Normal display keeps full 640x460 min size and 1170x840 initial bounds.
+        let normal = settings_window_options_for_work_area(
+            "外观与动效",
+            Some(Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.)))),
+        );
+        assert_eq!(
+            normal.window_bounds,
+            Some(WindowBounds::Windowed(Bounds::new(
+                point(px(375.), px(120.)),
+                size(px(1170.), px(840.)),
+            )))
+        );
+        assert_eq!(
+            normal.window_min_size,
+            Some(size(px(SETTINGS_WINDOW_MIN_WIDTH), px(SETTINGS_WINDOW_MIN_HEIGHT)))
+        );
+
+        // Compact 1280x720 clamps height to 672 while keeping 640x460 min size.
+        let compact = settings_window_options_for_work_area(
+            "外观与动效",
+            Some(Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(720.)))),
+        );
+        assert_eq!(
+            compact.window_bounds,
+            Some(WindowBounds::Windowed(Bounds::new(
+                point(px(55.), px(24.)),
+                size(px(1170.), px(672.)),
+            )))
+        );
+        assert_eq!(
+            compact.window_min_size,
+            Some(size(px(SETTINGS_WINDOW_MIN_WIDTH), px(SETTINGS_WINDOW_MIN_HEIGHT)))
+        );
+
+        // Single-axis tiny work area only shrinks the conflicting min-size axis.
+        let narrow = settings_window_options_for_work_area(
+            "外观与动效",
+            Some(Bounds::new(point(px(0.), px(0.)), size(px(500.), px(720.)))),
+        );
+        assert_eq!(
+            narrow.window_bounds,
+            Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(24.)),
+                size(px(500.), px(672.)),
+            )))
+        );
+        assert_eq!(
+            narrow.window_min_size,
+            Some(size(px(500.), px(SETTINGS_WINDOW_MIN_HEIGHT)))
+        );
+
+        // Tiny work area smaller than min size on both axes clamps window_min_size too.
+        let tiny = settings_window_options_for_work_area(
+            "外观与动效",
+            Some(Bounds::new(point(px(0.), px(0.)), size(px(500.), px(400.)))),
+        );
+        assert_eq!(
+            tiny.window_bounds,
+            Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(500.), px(400.)),
+            )))
+        );
+        assert_eq!(tiny.window_min_size, Some(size(px(500.), px(400.))));
     }
 }
