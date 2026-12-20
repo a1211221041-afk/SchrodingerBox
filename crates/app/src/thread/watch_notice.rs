@@ -1,10 +1,14 @@
 //! Watch wake parser and the v4 collaboration deck. The raw protocol message
 //! stays available for audit, independently of live request and execution state.
 
+use std::time::Duration;
+
 use gpui::{
-    FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, WeakEntity, div, prelude::FluentBuilder as _, px, svg,
+    Animation, AnimationExt as _, AnyElement, FontWeight, Hsla, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, WeakEntity, div,
+    prelude::FluentBuilder as _, pulsating_between, px, svg,
 };
+use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
 use workbench_core::model::{
     InteractionResolution, PendingInteractionKind, ThreadSummary, TranscriptItem, WorkbenchStore,
@@ -308,25 +312,181 @@ impl BranchFact {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Pending => "待审批",
-            Self::Approved => "已批准，等待执行",
+            Self::Approved => "已批准",
             Self::Rejected => "已拒绝",
-            Self::Delivered => "已送达",
-            Self::Timeout => "监听超时",
+            Self::Delivered => "已完成",
+            Self::Timeout => "超时",
             Self::Waiting => "等待输入",
-            Self::Failed => "执行失败",
+            Self::Failed => "失败",
             Self::Cancelled => "已取消",
         }
     }
 
-    fn color(self, theme: &GpuiTheme) -> Hsla {
+    pub(crate) const fn icon(self) -> IconName {
         match self {
-            Self::Pending | Self::Waiting => theme.caution_ink,
-            Self::Rejected | Self::Failed | Self::Timeout => theme.bad_ink,
-            _ => theme.text_muted,
+            Self::Delivered => IconName::CircleCheck,
+            Self::Failed | Self::Rejected => IconName::CircleX,
+            Self::Timeout => IconName::TimerOff,
+            Self::Cancelled => IconName::CircleSlash,
+            Self::Pending | Self::Waiting => IconName::CircleDot,
+            Self::Approved => IconName::Check,
         }
+    }
+
+    pub(crate) fn icon_color(self, theme: &GpuiTheme) -> Hsla {
+        match self {
+            Self::Delivered => theme.signal_success,
+            Self::Failed | Self::Rejected => theme.signal_error,
+            Self::Timeout | Self::Pending | Self::Waiting => theme.signal_pending,
+            Self::Cancelled => theme.signal_idle,
+            Self::Approved => theme.text_muted,
+        }
+    }
+
+    pub(crate) fn ink_color(self, theme: &GpuiTheme) -> Hsla {
+        match self {
+            Self::Delivered => theme.signal_success_ink,
+            Self::Failed | Self::Rejected => theme.signal_error_ink,
+            Self::Timeout | Self::Pending | Self::Waiting => theme.signal_pending_ink,
+            Self::Cancelled => theme.text_faint,
+            Self::Approved => theme.text_muted,
+        }
+    }
+
+    pub(crate) const fn is_attention(self) -> bool {
+        matches!(
+            self,
+            Self::Failed | Self::Rejected | Self::Timeout | Self::Pending | Self::Waiting
+        )
+    }
+
+    /// Ordering priority for multi-branch rail display (anomalies first, preserving order within ties):
+    /// Failed/Rejected > Timeout > Pending/Waiting > Cancelled > Approved/Delivered.
+    pub(crate) const fn sort_rank(self) -> u8 {
+        match self {
+            Self::Failed | Self::Rejected => 0,
+            Self::Timeout => 1,
+            Self::Pending | Self::Waiting => 2,
+            Self::Cancelled => 3,
+            Self::Approved | Self::Delivered => 4,
+        }
+    }
+}
+
+/// Visual severity of the connecting vertical rail line across multiple child branches.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RailSeverity {
+    Neutral,
+    Warning,
+    Error,
+}
+
+pub(crate) fn rail_severity(branches: &[WatchBranch]) -> RailSeverity {
+    if branches
+        .iter()
+        .any(|b| matches!(b.fact, BranchFact::Failed | BranchFact::Rejected))
+    {
+        RailSeverity::Error
+    } else if branches
+        .iter()
+        .any(|b| matches!(b.fact, BranchFact::Timeout | BranchFact::Pending | BranchFact::Waiting))
+    {
+        RailSeverity::Warning
+    } else {
+        RailSeverity::Neutral
+    }
+}
+
+pub(crate) fn rail_line_color(severity: RailSeverity, theme: &GpuiTheme) -> Hsla {
+    match severity {
+        RailSeverity::Error => theme.signal_error.opacity(0.40),
+        RailSeverity::Warning => theme.signal_pending.opacity(0.40),
+        RailSeverity::Neutral => theme.line_strong,
+    }
+}
+
+/// Returns `true` when a multi-branch wake notice should be collapsed by default
+/// (>= 3 branches and every branch succeeded with no anomalies or pending work).
+pub(crate) fn is_default_collapsed(branches: &[WatchBranch]) -> bool {
+    branches.len() >= 3 && branches.iter().all(|b| b.fact == BranchFact::Delivered)
+}
+
+/// Combines default-collapse policy with the user's per-item toggle flag.
+pub(crate) fn effective_entries_collapsed(branches: &[WatchBranch], toggled: bool) -> bool {
+    if branches.len() <= 1 {
+        return false;
+    }
+    is_default_collapsed(branches) ^ toggled
+}
+
+/// Returns branch indices sorted with anomalies first while preserving relative order within ties.
+pub(crate) fn ordered_branch_indices(branches: &[WatchBranch]) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..branches.len()).collect();
+    indices.sort_by_key(|&idx| branches[idx].fact.sort_rank());
+    indices
+}
+
+/// Dynamic summary aligned with [`WatchWakeNotice::summary`] semantics using live-projected branches.
+pub(crate) fn branches_summary(branches: &[WatchBranch]) -> WatchNoticeSummary {
+    if branches.len() == 1 {
+        let headline = match branches[0].fact {
+            BranchFact::Delivered => "子会话已完成",
+            BranchFact::Failed => "子会话执行失败",
+            BranchFact::Timeout => "子会话监听超时",
+            BranchFact::Pending => "子会话待审批",
+            BranchFact::Waiting => "子会话等待输入",
+            BranchFact::Cancelled => "子会话已取消",
+            BranchFact::Approved => "子会话已批准",
+            BranchFact::Rejected => "子会话已拒绝",
+        };
+        return WatchNoticeSummary {
+            headline: headline.to_string(),
+            attention_suffix: None,
+        };
+    }
+
+    let total = branches.len();
+    if total > 0 && branches.iter().all(|b| b.fact == BranchFact::Delivered) {
+        return WatchNoticeSummary {
+            headline: format!("{total} 个子会话已全部完成"),
+            attention_suffix: None,
+        };
+    }
+
+    let attention = branches.iter().filter(|b| b.fact.is_attention()).count();
+    WatchNoticeSummary {
+        headline: format!("{total} 个子会话返回"),
+        attention_suffix: (attention > 0).then(|| format!("· {attention} 项异常")),
+    }
+}
+
+fn format_branch_tooltip(branch: &WatchBranch, timestamp: &str) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(4);
+    parts.push(branch.title.clone());
+    if !branch.engine.trim().is_empty() {
+        parts.push(branch.engine.clone());
+    }
+    if let Some(host) = branch
+        .target
+        .as_ref()
+        .and_then(|t| t.host.as_deref())
+        .filter(|host| {
+            let tag = format!("@{host}");
+            !branch.engine.contains(&tag) && !branch.title.contains(&tag)
+        })
+    {
+        parts.push(format!("@{host}"));
+    }
+    if !timestamp.trim().is_empty() {
+        parts.push(timestamp.trim().to_string());
+    }
+    let header = parts.join(" · ");
+    match branch.reason.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+        Some(reason) => format!("{header}\n{reason}"),
+        None => header,
     }
 }
 
@@ -346,6 +506,7 @@ pub(crate) struct WatchBranch {
     fact: BranchFact,
     reason: Option<String>,
     target: Option<WatchTarget>,
+    is_live: bool,
 }
 
 // A decision is a receipt, never an execution result. Stop at the next
@@ -391,6 +552,7 @@ pub(crate) fn project_branches(
                 fact: BranchFact::from_outcome(entry.outcome),
                 reason: entry.reason.clone(),
                 target: None,
+                is_live: false,
             };
             if let Some((host, id)) = &entry.remote_target {
                 let pending = store.remote_host_states.get(host).and_then(|state| {
@@ -510,12 +672,16 @@ pub(crate) fn append_live_branches(
                     .filter(|p| p.kind == PendingInteractionKind::Approval)
                     .map(|p| p.id.clone()),
             }),
+            is_live: true,
         });
     }
     branches.sort_by_key(|b| b.number);
 }
 
-/// Renders a `[workbench thread watch]` wake notice without leaving the parent thread.
+/// Renders a `[workbench thread watch]` wake notice using the C+A rail design:
+/// - Left 32 DIP gutter aligned with tool calls, connecting multi-branch rows with a 1 DIP rail line
+/// - Rail line tinted red/amber when failures or timeouts/pending items are present
+/// - Auto-collapsed to a single summary line when >= 3 branches all succeeded
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_watch_wake_notice(
     theme: &GpuiTheme,
@@ -528,531 +694,717 @@ pub(crate) fn render_watch_wake_notice(
     copied_key: Option<&str>,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
-    let headline = format!("并行协作 · {} 个子会话", state.branches.len());
-    let is_multi = !raw_content.is_empty() && state.branches.len() > 1;
-    let show_entries = !is_multi || !state.entries_collapsed;
-    let tree_line_color = theme.line_strong;
+    let has_raw = !raw_content.is_empty();
+    let is_multi = state.branches.len() > 1;
+    let can_fold = has_raw && is_multi;
+    let collapsed = can_fold && effective_entries_collapsed(&state.branches, state.entries_collapsed);
 
-    let fold_shell = shell.clone();
-    let fold_tid = thread_id.to_string();
-    let fold_item_id = item_id.to_string();
+    let mut root = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .when(is_search_target, |el| {
+            el.rounded(theme.r_shell)
+                .border_1()
+                .border_color(theme.search_match_border())
+                .py(px(2.))
+        });
 
-    let raw_toggle_shell = shell.clone();
-    let raw_toggle_tid = thread_id.to_string();
-    let raw_toggle_item_id = item_id.to_string();
+    if state.branches.len() == 1 {
+        let branch = &state.branches[0];
+        root = root.child(render_watch_branch_row(
+            theme,
+            thread_id,
+            item_id,
+            0,
+            branch,
+            timestamp,
+            true,
+            false,
+            false,
+            theme.line_strong,
+            has_raw,
+            state.raw_expanded,
+            shell.clone(),
+        ));
+    } else if is_multi {
+        let summary = branches_summary(&state.branches);
+        let severity = rail_severity(&state.branches);
+        let line_color = rail_line_color(severity, theme);
+        let all_succeeded = state.branches.iter().all(|b| b.fact == BranchFact::Delivered);
+        let header_group = SharedString::from(format!("watch-hdr-grp-{item_id}"));
 
+        let fold_shell = shell.clone();
+        let fold_tid = thread_id.to_string();
+        let fold_item_id = item_id.to_string();
+        let key_fold_shell = shell.clone();
+        let key_fold_tid = thread_id.to_string();
+        let key_fold_item_id = item_id.to_string();
+
+        let summary_icon = svg()
+            .path(IconName::GitMerge.path())
+            .size(px(15.))
+            .flex_shrink_0()
+            .text_color(theme.text_muted)
+            .into_any_element();
+
+        let suffix_color = match severity {
+            RailSeverity::Error => theme.signal_error_ink,
+            RailSeverity::Warning => theme.signal_pending_ink,
+            RailSeverity::Neutral => theme.text_muted,
+        };
+
+        let dot_count = state.branches.len().min(6);
+
+        let header_row = div()
+            .id(SharedString::from(format!(
+                "watch-notice-summary-{item_id}"
+            )))
+            .group(header_group.clone())
+            .w_full()
+            .rounded(theme.r_control)
+            .flex()
+            .flex_row()
+            .items_stretch()
+            .when(can_fold, |el| {
+                el.focusable()
+                    .tab_stop(true)
+                    .focus_visible(|s| s.bg(theme.active))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .active(|s| s.bg(theme.active))
+                    .on_click(move |_, _window, cx| {
+                        cx.stop_propagation();
+                        let _ = fold_shell.update(cx, |this, cx| {
+                            this.toggle_watch_notice_collapsed(
+                                fold_tid.clone(),
+                                fold_item_id.clone(),
+                                cx,
+                            );
+                        });
+                    })
+                    .on_key_down(move |event: &KeyDownEvent, _window, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            cx.stop_propagation();
+                            let _ = key_fold_shell.update(cx, |this, cx| {
+                                this.toggle_watch_notice_collapsed(
+                                    key_fold_tid.clone(),
+                                    key_fold_item_id.clone(),
+                                    cx,
+                                );
+                            });
+                        }
+                    })
+            })
+            .child(render_rail_gutter(summary_icon, false, !collapsed, line_color))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .min_h(px(26.))
+                    .pr(px(6.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(theme.typo.ui_sm_size))
+                            .line_height(px(theme.typo.ui_sm_line_height))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if collapsed {
+                                theme.text
+                            } else {
+                                theme.text_muted
+                            })
+                            .truncate()
+                            .child(summary.headline),
+                    )
+                    .when_some(summary.attention_suffix, |row, suffix| {
+                        row.child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .line_height(px(theme.typo.caption_line_height))
+                                .text_color(suffix_color)
+                                .flex_shrink_0()
+                                .child(suffix),
+                        )
+                    })
+                    .when(collapsed && all_succeeded, |row| {
+                        row.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.))
+                                .flex_shrink_0()
+                                .children((0..dot_count).map(|_| {
+                                    div()
+                                        .size(px(6.))
+                                        .rounded_full()
+                                        .bg(theme.signal_success)
+                                })),
+                        )
+                    })
+                    .when(can_fold, |row| {
+                        row.child(
+                            svg()
+                                .path(if collapsed {
+                                    IconName::ChevronRight.path()
+                                } else {
+                                    IconName::ChevronDown.path()
+                                })
+                                .size(px(14.))
+                                .flex_shrink_0()
+                                .text_color(theme.text_faint),
+                        )
+                    })
+                    .child(div().flex_1().min_w(px(8.)))
+                    .when(has_raw, |row| {
+                        row.child(render_raw_toggle_button(
+                            theme,
+                            thread_id,
+                            item_id,
+                            state.raw_expanded,
+                            header_group.clone(),
+                            shell.clone(),
+                        ))
+                    }),
+            );
+
+        root = root.child(header_row);
+
+        if !collapsed {
+            let ordered = ordered_branch_indices(&state.branches);
+            let total = ordered.len();
+            let branch_rows = ordered.into_iter().enumerate().map(|(pos, orig_idx)| {
+                let branch = &state.branches[orig_idx];
+                let is_last = pos + 1 == total;
+                render_watch_branch_row(
+                    theme,
+                    thread_id,
+                    item_id,
+                    orig_idx,
+                    branch,
+                    timestamp,
+                    false,
+                    true,
+                    !is_last,
+                    line_color,
+                    false,
+                    false,
+                    shell.clone(),
+                )
+            });
+            root = root.children(branch_rows);
+        }
+    }
+
+    root.when(has_raw && state.raw_expanded, |col| {
+        col.child(render_raw_drawer(
+            theme,
+            thread_id,
+            item_id,
+            raw_content,
+            copied_key,
+            shell,
+        ))
+    })
+}
+
+fn render_rail_gutter(
+    icon: AnyElement,
+    connect_top: bool,
+    connect_bottom: bool,
+    line_color: Hsla,
+) -> impl IntoElement {
+    div()
+        .w(px(32.))
+        .flex_shrink_0()
+        .relative()
+        .flex()
+        .flex_col()
+        .items_center()
+        .when(connect_top, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .left(px(15.5))
+                    .top(px(-2.))
+                    .h(px(6.))
+                    .w(px(1.))
+                    .bg(line_color),
+            )
+        })
+        .when(connect_bottom, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .left(px(15.5))
+                    .top(px(22.))
+                    .bottom(px(-2.))
+                    .w(px(1.))
+                    .bg(line_color),
+            )
+        })
+        .child(
+            div()
+                .w_full()
+                .h(px(26.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon),
+        )
+}
+
+fn render_raw_toggle_button(
+    theme: &GpuiTheme,
+    thread_id: &str,
+    item_id: &str,
+    raw_expanded: bool,
+    group_name: SharedString,
+    shell: WeakEntity<WorkbenchShell>,
+) -> impl IntoElement {
+    let tid = thread_id.to_string();
+    let iid = item_id.to_string();
+    let tip = if raw_expanded { "收起原文" } else { "查看原文" };
+
+    div()
+        .id(SharedString::from(format!("btn-watch-raw-{item_id}")))
+        .w(px(22.))
+        .h(px(22.))
+        .rounded(theme.r_control)
+        .cursor_pointer()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .opacity(if raw_expanded { 1. } else { 0. })
+        .group_hover(group_name, |s| s.opacity(1.))
+        .when(raw_expanded, |el| el.bg(theme.hover))
+        .hover(|s| s.bg(theme.hover))
+        .active(|s| s.bg(theme.active))
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .on_click(move |_, _window, cx| {
+            cx.stop_propagation();
+            let _ = shell.update(cx, |this, cx| {
+                this.toggle_watch_notice_raw(tid.clone(), iid.clone(), cx);
+            });
+        })
+        .child(
+            svg()
+                .path(IconName::Code.path())
+                .size(px(14.))
+                .flex_shrink_0()
+                .text_color(if raw_expanded {
+                    theme.text
+                } else {
+                    theme.text_faint
+                }),
+        )
+}
+
+fn render_raw_drawer(
+    theme: &GpuiTheme,
+    thread_id: &str,
+    item_id: &str,
+    raw_content: &str,
+    copied_key: Option<&str>,
+    shell: WeakEntity<WorkbenchShell>,
+) -> impl IntoElement {
     let raw_close_shell = shell.clone();
     let raw_close_tid = thread_id.to_string();
     let raw_close_item_id = item_id.to_string();
 
     let copy_feedback_key = format!("watch-raw:{item_id}");
     let raw_copied = copied_key == Some(copy_feedback_key.as_str());
-    let copy_shell = shell.clone();
+    let copy_shell = shell;
     let copy_payload = raw_content.to_string();
 
-    let header_left = div()
-        .id(SharedString::from(format!(
-            "watch-notice-summary-{item_id}"
-        )))
-        .min_w(px(0.))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.))
-        .rounded(theme.r_control)
-        .px(px(4.))
-        .py(px(2.))
-        .when(is_multi, |el| {
-            el.cursor_pointer()
-                .hover(|s| s.bg(theme.hover))
-                .active(|s| s.bg(theme.active))
-                .on_click(move |_, _window, cx| {
-                    cx.stop_propagation();
-                    let _ = fold_shell.update(cx, |this, cx| {
-                        this.toggle_watch_notice_collapsed(
-                            fold_tid.clone(),
-                            fold_item_id.clone(),
-                            cx,
-                        );
-                    });
-                })
-        })
-        .child(
-            svg()
-                .path(IconName::GitBranch.path())
-                .size(px(15.))
-                .flex_shrink_0()
-                .text_color(theme.text_muted),
-        )
-        .child(
-            div()
-                .text_size(px(theme.typo.ui_sm_size))
-                .line_height(px(theme.typo.ui_sm_line_height))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.text)
-                .truncate()
-                .child(headline),
-        )
-        .when(is_multi, |row| {
-            row.child(
-                svg()
-                    .path(if show_entries {
-                        IconName::ChevronDown.path()
-                    } else {
-                        IconName::ChevronRight.path()
-                    })
-                    .size(px(14.))
-                    .flex_shrink_0()
-                    .text_color(theme.text_faint),
-            )
-        });
-
-    let header_right = div()
-        .flex_shrink_0()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.))
-        .when(!timestamp.is_empty(), |meta| {
-            meta.child(
-                div()
-                    .font_features(theme.tabular_nums())
-                    .text_size(px(theme.typo.caption_size))
-                    .line_height(px(theme.typo.caption_line_height))
-                    .text_color(theme.text_faint)
-                    .child(timestamp.to_string()),
-            )
-        })
-        .child(
-            div()
-                .id(SharedString::from(format!("btn-watch-raw-{item_id}")))
-                .h(px(26.))
-                .px(px(7.))
-                .rounded(theme.r_control)
-                .cursor_pointer()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(5.))
-                .when(state.raw_expanded, |el| el.bg(theme.hover))
-                .hover(|s| s.bg(theme.hover))
-                .active(|s| s.bg(theme.active))
-                .on_click(move |_, _window, cx| {
-                    cx.stop_propagation();
-                    let _ = raw_toggle_shell.update(cx, |this, cx| {
-                        this.toggle_watch_notice_raw(
-                            raw_toggle_tid.clone(),
-                            raw_toggle_item_id.clone(),
-                            cx,
-                        );
-                    });
-                })
-                .child(
-                    svg()
-                        .path(IconName::Code.path())
-                        .size(px(14.))
-                        .flex_shrink_0()
-                        .text_color(if state.raw_expanded {
-                            theme.text
-                        } else {
-                            theme.text_faint
-                        }),
-                )
-                .child(
-                    div()
-                        .text_size(px(theme.typo.caption_size))
-                        .line_height(px(theme.typo.caption_line_height))
-                        .text_color(if state.raw_expanded {
-                            theme.text
-                        } else {
-                            theme.text_muted
-                        })
-                        .child(if state.raw_expanded {
-                            "收起原文"
-                        } else {
-                            "原文"
-                        }),
-                ),
-        );
-
-    let entry_count = state.branches.len();
-    let branch_rows = state.branches.iter().enumerate().map(|(idx, branch)| {
-        let is_last = idx + 1 == entry_count;
-        render_watch_branch_row(
-            theme,
-            item_id,
-            idx,
-            branch,
-            is_last,
-            tree_line_color,
-            shell.clone(),
-        )
-    });
-
     div()
-        .w_full()
-        .relative()
-        .pl(px(13.))
-        .pr(px(16.))
+        .ml(px(32.))
+        .mt(px(6.))
+        .px(px(12.))
         .py(px(10.))
-        .rounded(px(12.))
-        .bg(theme.raised)
+        .rounded(theme.r_shell)
+        .bg(theme.inset)
         .border_1()
-        .border_color(if is_search_target {
-            theme.search_match_border()
-        } else {
-            theme.line
-        })
-        .shadow(theme.sh_xs.clone())
+        .border_color(theme.line)
         .flex()
         .flex_col()
-        .gap(px(6.))
-        .child(
-            div()
-                .absolute()
-                .top(px(0.))
-                .left(px(12.))
-                .right(px(12.))
-                .h(px(1.))
-                .bg(theme.glass_edge),
-        )
-        // Top activity summary row
+        .gap(px(8.))
         .child(
             div()
                 .w_full()
-                .min_h(px(28.))
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap(px(10.))
+                .gap(px(8.))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w(px(0.))
                         .flex()
                         .flex_row()
                         .items_center()
-                        .child(header_left),
+                        .gap(px(6.))
+                        .child(
+                            svg()
+                                .path(IconName::Code.path())
+                                .size(px(14.))
+                                .flex_shrink_0()
+                                .text_color(theme.text_faint),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .line_height(px(theme.typo.caption_line_height))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_muted)
+                                .child("原始唤醒文本"),
+                        ),
                 )
-                .when(!raw_content.is_empty(), |el| el.child(header_right)),
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "btn-watch-raw-copy-{item_id}"
+                                )))
+                                .h(px(26.))
+                                .px(px(8.))
+                                .rounded(theme.r_control)
+                                .cursor_pointer()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.))
+                                .when(raw_copied, |el| el.bg(theme.good.opacity(0.12)))
+                                .when(!raw_copied, |el| el.hover(|s| s.bg(theme.hover)))
+                                .active(|s| s.bg(theme.active))
+                                .on_click(move |_, _window, cx| {
+                                    cx.stop_propagation();
+                                    let _ = copy_shell.update(cx, |this, cx| {
+                                        this.copy_text_to_clipboard(
+                                            copy_feedback_key.clone(),
+                                            copy_payload.clone(),
+                                            cx,
+                                        );
+                                    });
+                                })
+                                .child(
+                                    svg()
+                                        .path(if raw_copied {
+                                            IconName::Check.path()
+                                        } else {
+                                            IconName::Copy.path()
+                                        })
+                                        .size(px(13.))
+                                        .flex_shrink_0()
+                                        .text_color(if raw_copied {
+                                            theme.good_ink
+                                        } else {
+                                            theme.text_faint
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .line_height(px(theme.typo.caption_line_height))
+                                        .text_color(if raw_copied {
+                                            theme.good_ink
+                                        } else {
+                                            theme.text_muted
+                                        })
+                                        .child(if raw_copied { "已复制" } else { "复制" }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "btn-watch-raw-close-{item_id}"
+                                )))
+                                .w(px(26.))
+                                .h(px(26.))
+                                .rounded(theme.r_control)
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
+                                .on_click(move |_, _window, cx| {
+                                    cx.stop_propagation();
+                                    let _ = raw_close_shell.update(cx, |this, cx| {
+                                        this.toggle_watch_notice_raw(
+                                            raw_close_tid.clone(),
+                                            raw_close_item_id.clone(),
+                                            cx,
+                                        );
+                                    });
+                                })
+                                .child(
+                                    svg()
+                                        .path(IconName::X.path())
+                                        .size(px(14.))
+                                        .text_color(theme.text_faint),
+                                ),
+                        ),
+                ),
         )
-        // Fine-line branch tree connecting watched child threads
-        .when(show_entries, |col| {
-            col.child(
-                div()
-                    .w_full()
-                    .pl(px(2.))
-                    .flex()
-                    .flex_col()
-                    .children(branch_rows),
-            )
-        })
-        // Secondary collapsible raw wake text drawer
-        .when(state.raw_expanded, |col| {
-            col.child(
-                div()
-                    .w_full()
-                    .mt(px(8.))
-                    .px(px(12.))
-                    .py(px(10.))
-                    .rounded(theme.r_shell)
-                    .bg(theme.inset)
-                    .border_1()
-                    .border_color(theme.line)
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(
-                                        svg()
-                                            .path(IconName::Code.path())
-                                            .size(px(14.))
-                                            .flex_shrink_0()
-                                            .text_color(theme.text_faint),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(theme.typo.caption_size))
-                                            .line_height(px(theme.typo.caption_line_height))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.text_muted)
-                                            .child("原始唤醒文本"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "btn-watch-raw-copy-{item_id}"
-                                            )))
-                                            .h(px(26.))
-                                            .px(px(8.))
-                                            .rounded(theme.r_control)
-                                            .cursor_pointer()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(4.))
-                                            .when(raw_copied, |el| el.bg(theme.good.opacity(0.12)))
-                                            .when(!raw_copied, |el| el.hover(|s| s.bg(theme.hover)))
-                                            .active(|s| s.bg(theme.active))
-                                            .on_click(move |_, _window, cx| {
-                                                cx.stop_propagation();
-                                                let _ = copy_shell.update(cx, |this, cx| {
-                                                    this.copy_text_to_clipboard(
-                                                        copy_feedback_key.clone(),
-                                                        copy_payload.clone(),
-                                                        cx,
-                                                    );
-                                                });
-                                            })
-                                            .child(
-                                                svg()
-                                                    .path(if raw_copied {
-                                                        IconName::Check.path()
-                                                    } else {
-                                                        IconName::Copy.path()
-                                                    })
-                                                    .size(px(13.))
-                                                    .flex_shrink_0()
-                                                    .text_color(if raw_copied {
-                                                        theme.good_ink
-                                                    } else {
-                                                        theme.text_faint
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(theme.typo.caption_size))
-                                                    .line_height(px(theme.typo.caption_line_height))
-                                                    .text_color(if raw_copied {
-                                                        theme.good_ink
-                                                    } else {
-                                                        theme.text_muted
-                                                    })
-                                                    .child(if raw_copied {
-                                                        "已复制"
-                                                    } else {
-                                                        "复制"
-                                                    }),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "btn-watch-raw-close-{item_id}"
-                                            )))
-                                            .w(px(26.))
-                                            .h(px(26.))
-                                            .rounded(theme.r_control)
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .hover(|s| s.bg(theme.hover))
-                                            .active(|s| s.bg(theme.active))
-                                            .on_click(move |_, _window, cx| {
-                                                cx.stop_propagation();
-                                                let _ = raw_close_shell.update(cx, |this, cx| {
-                                                    this.toggle_watch_notice_raw(
-                                                        raw_close_tid.clone(),
-                                                        raw_close_item_id.clone(),
-                                                        cx,
-                                                    );
-                                                });
-                                            })
-                                            .child(
-                                                svg()
-                                                    .path(IconName::X.path())
-                                                    .size(px(14.))
-                                                    .text_color(theme.text_faint),
-                                            ),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .font(theme.fonts.mono_font.clone())
-                            .text_size(px(theme.typo.code_size))
-                            .line_height(px(theme.typo.code_line_height))
-                            .text_color(theme.text_muted)
-                            .child(raw_content.to_string()),
-                    ),
-            )
-        })
+        .child(
+            div()
+                .w_full()
+                .font(theme.fonts.mono_font.clone())
+                .text_size(px(theme.typo.code_size))
+                .line_height(px(theme.typo.code_line_height))
+                .text_color(theme.text_muted)
+                .child(raw_content.to_string()),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_watch_branch_row(
     theme: &GpuiTheme,
+    thread_id: &str,
     item_id: &str,
     idx: usize,
     branch: &WatchBranch,
-    is_last: bool,
-    tree_line_color: Hsla,
+    timestamp: &str,
+    show_prefix: bool,
+    connect_top: bool,
+    connect_bottom: bool,
+    line_color: Hsla,
+    show_raw_toggle: bool,
+    raw_expanded: bool,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
-    let pending = branch
+    let has_pending_interaction = branch
         .target
         .as_ref()
         .is_some_and(|t| t.interaction.is_some());
-    let color = branch.fact.color(theme);
-    let action = |name: &'static str, handle: bool| {
-        let shell = shell.clone();
-        div()
-            .id(SharedString::from(format!("watch-{name}-{item_id}-{idx}")))
-            .when_some(branch.target.clone(), |el, target| {
-                el.focusable()
-                    .tab_stop(true)
-                    .focus_visible(|s| s.bg(theme.active))
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(theme.brand).underline())
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        let _ = shell.update(cx, |this, cx| {
-                            this.open_watch_target(&target, handle, window, cx)
-                        });
-                    })
-            })
+    let needs_action = branch.target.is_some()
+        && (has_pending_interaction
+            || matches!(branch.fact, BranchFact::Pending | BranchFact::Waiting));
+    let is_clickable = branch.target.is_some();
+    let is_muted_title = !is_clickable || branch.fact == BranchFact::Cancelled;
+
+    let icon_name = if branch.is_live {
+        IconName::CircleDashed
+    } else {
+        branch.fact.icon()
     };
-    div()
-        .w_full()
-        .flex()
-        .items_stretch()
-        .child(
+    let icon_color = branch.fact.icon_color(theme);
+    let ink_color = branch.fact.ink_color(theme);
+
+    let icon_svg = svg()
+        .path(icon_name.path())
+        .size(px(15.))
+        .flex_shrink_0()
+        .text_color(icon_color);
+    let icon_el: AnyElement =
+        if matches!(branch.fact, BranchFact::Pending | BranchFact::Waiting) && !theme.reduce_motion
+        {
             div()
-                .w(px(16.))
-                .flex_shrink_0()
                 .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .h(px(18.))
-                        .w(px(10.))
-                        .border_l_1()
-                        .border_b_1()
-                        .border_color(tree_line_color)
-                        .when(is_last, |el| el.rounded_bl(px(5.))),
+                .items_center()
+                .justify_center()
+                .child(icon_svg)
+                .with_animation(
+                    SharedString::from(format!("watch-pulse-{item_id}-{idx}")),
+                    Animation::new(Duration::from_millis(1600))
+                        .repeat()
+                        .with_easing(pulsating_between(0.45, 1.0)),
+                    |el, delta| el.opacity(delta),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .when(!is_last, |el| el.border_l_1().border_color(tree_line_color)),
-                ),
-        )
+                .into_any_element()
+        } else {
+            icon_svg.into_any_element()
+        };
+
+    let row_group = SharedString::from(format!("watch-row-grp-{item_id}-{idx}"));
+    let tooltip_text = format_branch_tooltip(branch, timestamp);
+    let remote_host_tail = branch
+        .target
+        .as_ref()
+        .and_then(|t| t.host.as_deref())
+        .filter(|host| !branch.title.contains(&format!("@{host}")))
+        .map(|host| format!("@{host}"));
+
+    let click_shell = shell.clone();
+    let key_shell = shell.clone();
+    let click_target = branch.target.clone();
+    let key_target = branch.target.clone();
+
+    div()
+        .id(SharedString::from(format!("watch-row-{item_id}-{idx}")))
+        .group(row_group.clone())
+        .w_full()
+        .rounded(theme.r_control)
+        .flex()
+        .flex_row()
+        .items_stretch()
+        .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+        .when(is_clickable, |el| {
+            el.focusable()
+                .tab_stop(true)
+                .focus_visible(|s| s.bg(theme.active))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover))
+                .active(|s| s.bg(theme.active))
+        })
+        .when(!is_clickable, |el| el.cursor_default())
+        .when_some(click_target, |el, target| {
+            el.on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                let _ = click_shell.update(cx, |this, cx| {
+                    this.open_watch_target(&target, has_pending_interaction, window, cx)
+                });
+            })
+        })
+        .when_some(key_target, |el, target| {
+            el.on_key_down(move |event: &KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    let _ = key_shell.update(cx, |this, cx| {
+                        this.open_watch_target(&target, has_pending_interaction, window, cx)
+                    });
+                }
+            })
+        })
+        .child(render_rail_gutter(
+            icon_el,
+            connect_top,
+            connect_bottom,
+            line_color,
+        ))
         .child(
             div()
                 .flex_1()
                 .min_w(px(0.))
+                .pr(px(6.))
                 .flex()
                 .flex_col()
                 .child(
                     div()
                         .w_full()
-                        .h(px(36.))
+                        .min_h(px(26.))
                         .flex()
+                        .flex_row()
                         .items_center()
                         .gap(px(8.))
-                        .rounded(px(6.))
-                        .hover(|s| s.bg(theme.hover))
-                        .text_size(px(theme.typo.caption_size))
+                        .when(show_prefix, |row| {
+                            row.child(
+                                div()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .line_height(px(theme.typo.caption_line_height))
+                                    .text_color(theme.text_faint)
+                                    .flex_shrink_0()
+                                    .child("子会话"),
+                            )
+                        })
                         .child(
                             div()
-                                .w(px(32.))
-                                .flex_shrink_0()
-                                .font_features(theme.tabular_nums())
-                                .text_color(theme.text_muted)
-                                .child(format!("#{}", branch.number)),
-                        )
-                        .child(
-                            action("title", false)
-                                .flex_1()
                                 .min_w(px(0.))
                                 .truncate()
                                 .text_size(px(theme.typo.ui_sm_size))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.text)
+                                .line_height(px(theme.typo.ui_sm_line_height))
+                                .font_weight(if is_muted_title {
+                                    FontWeight::NORMAL
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if is_muted_title {
+                                    theme.text_muted
+                                } else {
+                                    theme.text
+                                })
                                 .child(branch.title.clone()),
                         )
+                        .when_some(remote_host_tail, |row, host_tail| {
+                            row.child(
+                                div()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .line_height(px(theme.typo.caption_line_height))
+                                    .text_color(theme.text_faint)
+                                    .flex_shrink_0()
+                                    .child(host_tail),
+                            )
+                        })
                         .child(
                             div()
-                                .w(px(78.))
-                                .min_w(px(0.))
-                                .truncate()
-                                .text_color(theme.text_faint)
-                                .child(branch.engine.clone()),
-                        )
-                        .child(
-                            div()
-                                .w(px(146.))
+                                .text_size(px(theme.typo.caption_size))
+                                .line_height(px(theme.typo.caption_line_height))
+                                .text_color(ink_color)
                                 .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(5.))
-                                .text_color(color)
-                                .when(pending, |el| {
-                                    el.child(div().size(px(6.)).rounded_full().bg(theme.caution))
-                                })
-                                .when(branch.fact == BranchFact::Delivered, |el| {
-                                    el.child(
-                                        svg()
-                                            .path(IconName::Check.path())
-                                            .size(px(14.))
-                                            .text_color(color),
-                                    )
-                                })
                                 .child(branch.fact.label()),
                         )
-                        .when(branch.target.is_some(), |el| {
-                            el.child(
-                                action("action", pending)
-                                    .w(px(86.))
+                        .child(div().flex_1().min_w(px(8.)))
+                        .when(needs_action, |row| {
+                            row.child(
+                                div()
+                                    .px(px(8.))
+                                    .py(px(1.))
+                                    .rounded_full()
+                                    .bg(theme.signal_pending.opacity(0.14))
+                                    .border_1()
+                                    .border_color(theme.signal_pending.opacity(0.32))
+                                    .text_size(px(theme.typo.caption_size))
+                                    .line_height(px(theme.typo.caption_line_height))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.signal_pending_ink)
                                     .flex_shrink_0()
-                                    .flex()
-                                    .justify_end()
-                                    .text_color(if pending {
-                                        theme.caution_ink
-                                    } else {
-                                        theme.brand
-                                    })
-                                    .child(if pending {
-                                        "去处理 →"
-                                    } else {
-                                        "查看对照 →"
-                                    }),
+                                    .child("去处理"),
                             )
+                        })
+                        .when(is_clickable && !needs_action, |row| {
+                            row.child(
+                                svg()
+                                    .path(IconName::ArrowUpRight.path())
+                                    .size(px(14.))
+                                    .flex_shrink_0()
+                                    .text_color(theme.text_faint)
+                                    .opacity(0.)
+                                    .group_hover(row_group.clone(), |s| s.opacity(1.)),
+                            )
+                        })
+                        .when(show_raw_toggle, |row| {
+                            row.child(render_raw_toggle_button(
+                                theme,
+                                thread_id,
+                                item_id,
+                                raw_expanded,
+                                row_group.clone(),
+                                shell,
+                            ))
                         }),
                 )
-                .when_some(branch.reason.clone(), |el, reason| {
-                    el.child(
-                        div()
-                            .pl(px(40.))
-                            .pb(px(4.))
-                            .text_size(px(theme.typo.caption_size))
-                            .text_color(theme.text_muted)
-                            .child(reason),
-                    )
-                }),
+                .when_some(
+                    branch
+                        .reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|r| !r.is_empty())
+                        .map(str::to_string),
+                    |el, reason| {
+                        el.child(
+                            div()
+                                .when(show_prefix, |d| d.pl(px(48.)))
+                                .pb(px(3.))
+                                .text_size(px(theme.typo.caption_size))
+                                .line_height(px(theme.typo.caption_line_height))
+                                .text_color(theme.text_muted)
+                                .line_clamp(2)
+                                .child(reason),
+                        )
+                    },
+                ),
         )
 }
 
@@ -1095,11 +1447,310 @@ mod tests {
     #[test]
     fn wo037_watch_receipts_do_not_imply_delivery() {
         use super::{BranchFact, WatchNoticeOutcome::*};
-        assert_eq!(BranchFact::from_outcome(TimedOut).label(), "监听超时");
-        assert_eq!(BranchFact::from_outcome(Succeeded).label(), "已送达");
-        assert_eq!(BranchFact::Approved.label(), "已批准，等待执行");
+        assert_eq!(BranchFact::from_outcome(TimedOut).label(), "超时");
+        assert_eq!(BranchFact::from_outcome(Succeeded).label(), "已完成");
+        assert_eq!(BranchFact::from_outcome(Failed).label(), "失败");
+        assert_eq!(BranchFact::from_outcome(NeedsInput).label(), "等待输入");
+        assert_eq!(BranchFact::from_outcome(Cancelled).label(), "已取消");
+        assert_eq!(BranchFact::Approved.label(), "已批准");
+        assert_ne!(BranchFact::Approved, BranchFact::Delivered);
+        assert_ne!(BranchFact::Approved.label(), BranchFact::Delivered.label());
         assert_eq!(BranchFact::Rejected.label(), "已拒绝");
         assert_eq!(BranchFact::Pending.label(), "待审批");
+    }
+
+    fn test_theme(mode: workbench_core::theme::ThemeMode) -> crate::theme::GpuiTheme {
+        use gpui::{Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, SharedString};
+        let fonts = crate::theme::FontConfig {
+            ui_font: Font {
+                family: SharedString::from("Segoe UI"),
+                features: FontFeatures::default(),
+                fallbacks: Some(FontFallbacks::default()),
+                weight: FontWeight::NORMAL,
+                style: FontStyle::Normal,
+            },
+            mono_font: Font {
+                family: SharedString::from("Consolas"),
+                features: FontFeatures::default(),
+                fallbacks: Some(FontFallbacks::default()),
+                weight: FontWeight::NORMAL,
+                style: FontStyle::Normal,
+            },
+        };
+        crate::theme::GpuiTheme::new(mode, fonts)
+    }
+
+    #[test]
+    fn wo020_branch_fact_icons_and_theme_colors_dark_and_light() {
+        use super::BranchFact;
+        use gpui_kit_assets::IconName;
+        use workbench_core::theme::ThemeMode;
+
+        assert_eq!(BranchFact::Delivered.icon(), IconName::CircleCheck);
+        assert_eq!(BranchFact::Failed.icon(), IconName::CircleX);
+        assert_eq!(BranchFact::Timeout.icon(), IconName::TimerOff);
+        assert_eq!(BranchFact::Cancelled.icon(), IconName::CircleSlash);
+        assert_eq!(BranchFact::Pending.icon(), IconName::CircleDot);
+        assert_eq!(BranchFact::Waiting.icon(), IconName::CircleDot);
+        assert_eq!(BranchFact::Approved.icon(), IconName::Check);
+        assert_eq!(BranchFact::Rejected.icon(), IconName::CircleX);
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = test_theme(mode);
+
+            // Success uses signal_success (never muted gray)
+            assert_eq!(BranchFact::Delivered.icon_color(&theme), theme.signal_success);
+            assert_eq!(
+                BranchFact::Delivered.ink_color(&theme),
+                theme.signal_success_ink
+            );
+            assert_ne!(BranchFact::Delivered.ink_color(&theme), theme.text_muted);
+
+            // Failure and rejection use red signal_error
+            assert_eq!(BranchFact::Failed.icon_color(&theme), theme.signal_error);
+            assert_eq!(BranchFact::Failed.ink_color(&theme), theme.signal_error_ink);
+            assert_eq!(BranchFact::Rejected.icon_color(&theme), theme.signal_error);
+            assert_eq!(
+                BranchFact::Rejected.ink_color(&theme),
+                theme.signal_error_ink
+            );
+
+            // Timeout uses amber signal_pending (distinct from red failure)
+            assert_eq!(BranchFact::Timeout.icon_color(&theme), theme.signal_pending);
+            assert_eq!(
+                BranchFact::Timeout.ink_color(&theme),
+                theme.signal_pending_ink
+            );
+            assert_ne!(
+                BranchFact::Timeout.icon_color(&theme),
+                BranchFact::Failed.icon_color(&theme)
+            );
+
+            // Pending / Waiting use amber signal_pending
+            assert_eq!(BranchFact::Pending.icon_color(&theme), theme.signal_pending);
+            assert_eq!(BranchFact::Waiting.icon_color(&theme), theme.signal_pending);
+
+            // Cancelled uses idle / faint; Approved receipt uses text_muted
+            assert_eq!(BranchFact::Cancelled.icon_color(&theme), theme.signal_idle);
+            assert_eq!(BranchFact::Cancelled.ink_color(&theme), theme.text_faint);
+            assert_eq!(BranchFact::Approved.icon_color(&theme), theme.text_muted);
+            assert_eq!(BranchFact::Approved.ink_color(&theme), theme.text_muted);
+        }
+    }
+
+    #[test]
+    fn wo020_rail_severity_line_tinting_and_anomaly_first_stable_sort() {
+        use super::{
+            BranchFact, RailSeverity, WatchBranch, ordered_branch_indices, rail_line_color,
+            rail_severity,
+        };
+        use workbench_core::theme::ThemeMode;
+
+        let mk = |idx: usize, title: &str, fact: BranchFact| WatchBranch {
+            number: idx,
+            title: title.to_string(),
+            engine: "agy".to_string(),
+            fact,
+            reason: None,
+            target: None,
+            is_live: false,
+        };
+
+        let mixed = vec![
+            mk(1, "ok-1", BranchFact::Delivered),
+            mk(2, "cancel-1", BranchFact::Cancelled),
+            mk(3, "wait-1", BranchFact::Waiting),
+            mk(4, "timeout-1", BranchFact::Timeout),
+            mk(5, "fail-1", BranchFact::Failed),
+            mk(6, "ok-2", BranchFact::Delivered),
+            mk(7, "pending-1", BranchFact::Pending),
+            mk(8, "fail-2", BranchFact::Failed),
+        ];
+
+        // Stable anomaly-first ordering: Failed > Timeout > Pending/Waiting > Cancelled > Delivered
+        let ordered = ordered_branch_indices(&mixed);
+        let ordered_titles: Vec<&str> = ordered
+            .iter()
+            .map(|&i| mixed[i].title.as_str())
+            .collect();
+        assert_eq!(
+            ordered_titles,
+            vec![
+                "fail-1",
+                "fail-2",
+                "timeout-1",
+                "wait-1",
+                "pending-1",
+                "cancel-1",
+                "ok-1",
+                "ok-2",
+            ]
+        );
+
+        let dark = test_theme(ThemeMode::Dark);
+        assert_eq!(rail_severity(&mixed), RailSeverity::Error);
+        assert_eq!(
+            rail_line_color(RailSeverity::Error, &dark),
+            dark.signal_error.opacity(0.40)
+        );
+
+        let timeout_only = vec![
+            mk(1, "ok", BranchFact::Delivered),
+            mk(2, "timeout", BranchFact::Timeout),
+        ];
+        assert_eq!(rail_severity(&timeout_only), RailSeverity::Warning);
+        assert_eq!(
+            rail_line_color(RailSeverity::Warning, &dark),
+            dark.signal_pending.opacity(0.40)
+        );
+
+        let pending_only = vec![
+            mk(1, "ok", BranchFact::Delivered),
+            mk(2, "pending", BranchFact::Pending),
+        ];
+        assert_eq!(rail_severity(&pending_only), RailSeverity::Warning);
+
+        let normal_and_cancelled = vec![
+            mk(1, "ok", BranchFact::Delivered),
+            mk(2, "cancel", BranchFact::Cancelled),
+            mk(3, "approved", BranchFact::Approved),
+        ];
+        assert_eq!(rail_severity(&normal_and_cancelled), RailSeverity::Neutral);
+        assert_eq!(
+            rail_line_color(RailSeverity::Neutral, &dark),
+            dark.line_strong
+        );
+    }
+
+    #[test]
+    fn wo020_default_collapse_policy_and_dynamic_branches_summary() {
+        use super::{
+            BranchFact, WatchBranch, branches_summary, effective_entries_collapsed,
+            is_default_collapsed,
+        };
+
+        let mk = |idx: usize, fact: BranchFact| WatchBranch {
+            number: idx,
+            title: format!("task-{idx}"),
+            engine: "agy".to_string(),
+            fact,
+            reason: None,
+            target: None,
+            is_live: false,
+        };
+
+        // Single branch: never collapses
+        let one_ok = vec![mk(1, BranchFact::Delivered)];
+        assert!(!is_default_collapsed(&one_ok));
+        assert!(!effective_entries_collapsed(&one_ok, false));
+        assert!(!effective_entries_collapsed(&one_ok, true));
+        assert_eq!(branches_summary(&one_ok).full_text(), "子会话已完成");
+
+        // Two all-succeeded branches: default expanded, user toggle collapses
+        let two_ok = vec![mk(1, BranchFact::Delivered), mk(2, BranchFact::Delivered)];
+        assert!(!is_default_collapsed(&two_ok));
+        assert!(!effective_entries_collapsed(&two_ok, false));
+        assert!(effective_entries_collapsed(&two_ok, true));
+        assert_eq!(
+            branches_summary(&two_ok).full_text(),
+            "2 个子会话已全部完成"
+        );
+
+        // Three all-succeeded branches: default collapsed, user toggle expands
+        let three_ok = vec![
+            mk(1, BranchFact::Delivered),
+            mk(2, BranchFact::Delivered),
+            mk(3, BranchFact::Delivered),
+        ];
+        assert!(is_default_collapsed(&three_ok));
+        assert!(effective_entries_collapsed(&three_ok, false));
+        assert!(!effective_entries_collapsed(&three_ok, true));
+        assert_eq!(
+            branches_summary(&three_ok).full_text(),
+            "3 个子会话已全部完成"
+        );
+
+        // Three branches with one cancelled or anomaly: NOT default collapsed
+        let three_with_cancel = vec![
+            mk(1, BranchFact::Delivered),
+            mk(2, BranchFact::Delivered),
+            mk(3, BranchFact::Cancelled),
+        ];
+        assert!(!is_default_collapsed(&three_with_cancel));
+        assert!(!effective_entries_collapsed(&three_with_cancel, false));
+        assert_eq!(
+            branches_summary(&three_with_cancel).full_text(),
+            "3 个子会话返回"
+        );
+
+        // Four mixed branches with 2 anomalies (Failed + Timeout)
+        let four_mixed = vec![
+            mk(1, BranchFact::Failed),
+            mk(2, BranchFact::Timeout),
+            mk(3, BranchFact::Cancelled),
+            mk(4, BranchFact::Delivered),
+        ];
+        assert!(!is_default_collapsed(&four_mixed));
+        assert!(!effective_entries_collapsed(&four_mixed, false));
+        assert!(effective_entries_collapsed(&four_mixed, true));
+        let summary = branches_summary(&four_mixed);
+        assert_eq!(summary.headline, "4 个子会话返回");
+        assert_eq!(summary.attention_suffix.as_deref(), Some("· 2 项异常"));
+        assert_eq!(summary.full_text(), "4 个子会话返回 · 2 项异常");
+    }
+
+    #[test]
+    fn wo020_tooltip_formatting_and_live_branch_flag() {
+        use super::{
+            BranchFact, WatchBranch, WatchTarget, append_live_branches, format_branch_tooltip,
+            parse_watch_wake_notice, project_branches,
+        };
+        use workbench_core::model::{PendingInteractionKind, WorkbenchStore};
+
+        let branch = WatchBranch {
+            number: 1,
+            title: "单测补齐".to_string(),
+            engine: "agy".to_string(),
+            fact: BranchFact::Failed,
+            reason: Some("断言失败 × 3".to_string()),
+            target: Some(WatchTarget {
+                host: Some("office".to_string()),
+                workspace: None,
+                thread: "thr-1".to_string(),
+                interaction: None,
+            }),
+            is_live: false,
+        };
+        assert_eq!(
+            format_branch_tooltip(&branch, "1 分钟前"),
+            "单测补齐 · agy · @office · 1 分钟前\n断言失败 × 3"
+        );
+
+        // Verify live sibling is marked `is_live = true` while settled wake branch is `is_live = false`
+        let mut store = WorkbenchStore::with_demo_data();
+        let mut first = store.threads[0].clone();
+        first.id = "live-child".into();
+        first.parent_thread_id = Some("parent".into());
+        first.pending_interactions = vec![workbench_core::model::PendingInteractionRef {
+            id: "approval-1".into(),
+            kind: PendingInteractionKind::Approval,
+            summary: "执行命令".into(),
+        }];
+        let mut second = first.clone();
+        second.id = "done-child".into();
+        second.pending_interactions.clear();
+        second.transcript.clear();
+        store.threads = vec![first, second];
+        let wake =
+            parse_watch_wake_notice(&format!("{HEADER}\n- [已完成子项](thread://done-child): succeeded"))
+                .unwrap();
+        let mut rows = project_branches(&store, "parent", &wake);
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].is_live);
+        append_live_branches(&store, "parent", &mut rows);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].is_live);
+        assert!(!rows[1].is_live);
     }
 
     #[test]
