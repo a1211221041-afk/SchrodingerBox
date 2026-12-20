@@ -322,6 +322,7 @@ impl WorkbenchShell {
         self.anchor_jump_highlight_task = None;
         self.expanded_watch_notice_raw_ids.clear();
         self.collapsed_watch_notice_ids.clear();
+        self.expanded_user_messages.clear();
         TextSelection::clear(window, cx);
         self.evict_inactive_thumbnail_caches(cx);
         self.transcript
@@ -888,6 +889,31 @@ impl WorkbenchShell {
     ) {
         if !self.collapsed_watch_notice_ids.remove(&item_id) {
             self.collapsed_watch_notice_ids.insert(item_id.clone());
+        }
+        if let Some(thread) = self
+            .store
+            .active_display_thread()
+            .filter(|t| t.id == thread_id)
+            && let Some(ix) = thread.find_transcript_item_index(&item_id)
+        {
+            self.transcript
+                .remeasure_transcript_item_in_thread(thread, ix);
+        }
+        cx.notify();
+    }
+
+    pub fn is_user_message_expanded(&self, item_id: &str) -> bool {
+        self.expanded_user_messages.contains(item_id)
+    }
+
+    pub fn toggle_user_message_fold(
+        &mut self,
+        thread_id: String,
+        item_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.expanded_user_messages.remove(&item_id) {
+            self.expanded_user_messages.insert(item_id.clone());
         }
         if let Some(thread) = self
             .store

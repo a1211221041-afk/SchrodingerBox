@@ -1636,6 +1636,26 @@ pub struct ThemeTokens {
     pub reduce_motion: bool,
 }
 
+/// Oryn Wish Slip warm-charcoal / warm-paper background RGB constants (`WO-027`).
+pub const WISH_SLIP_DARK_BG_RGB: u32 = 0x262321;
+pub const WISH_SLIP_LIGHT_BG_RGB: u32 = 0xf6f1e7;
+
+/// Derived palette for user message Wish Slip cards (`WO-027`).
+#[derive(Debug, Clone, Copy)]
+pub struct WishSlipColors {
+    pub bg: Hsla,
+    pub border: Hsla,
+    pub border_hover: Hsla,
+    pub border_focus: Hsla,
+    pub ribbon: Hsla,
+    pub ribbon_lit: Hsla,
+    pub ribbon_ghost: Hsla,
+    pub divider: Hsla,
+    pub chip_bg: Hsla,
+    pub chip_border: Hsla,
+    pub chip_hover: Hsla,
+}
+
 impl Global for GpuiTheme {}
 
 impl GpuiTheme {
@@ -1928,20 +1948,26 @@ impl GpuiTheme {
         }
     }
 
-    /// Immediate next-frame press background for neutral surface controls (`V4-08`).
-    /// Derived role colors for user message bubbles `(bg, border, label)` (`005` / A1).
-    pub fn user_bubble_colors(&self) -> (Hsla, Hsla, Hsla) {
-        match self.mode {
-            ThemeMode::Dark => (
-                Hsla::from(gpui::rgb(0x202634)),
-                Hsla::from(gpui::rgb(0x8aa5e8)).opacity(0.24),
-                Hsla::from(gpui::rgb(0x91bce7)),
-            ),
-            ThemeMode::Light => (
-                Hsla::from(gpui::rgb(0xe0e6f0)),
-                Hsla::from(gpui::rgb(0x4a669c)).opacity(0.22),
-                Hsla::from(gpui::rgb(0x2f5080)),
-            ),
+    /// Derived role colors for user message Wish Slip cards (`WO-027`).
+    pub fn wish_slip_colors(&self) -> WishSlipColors {
+        let dark = self.mode == ThemeMode::Dark;
+        let b = self.brand;
+        WishSlipColors {
+            bg: Hsla::from(gpui::rgb(if dark {
+                WISH_SLIP_DARK_BG_RGB
+            } else {
+                WISH_SLIP_LIGHT_BG_RGB
+            })),
+            border: b.opacity(0.16),
+            border_hover: b.opacity(0.28),
+            border_focus: b.opacity(0.60),
+            ribbon: b.opacity(if dark { 0.50 } else { 0.42 }),
+            ribbon_lit: b,
+            ribbon_ghost: self.text_ghost,
+            divider: b.opacity(if dark { 0.10 } else { 0.12 }),
+            chip_bg: b.opacity(if dark { 0.06 } else { 0.05 }),
+            chip_border: b.opacity(0.14),
+            chip_hover: b.opacity(if dark { 0.10 } else { 0.08 }),
         }
     }
 
@@ -5215,5 +5241,56 @@ mod tests {
         // Replace merges cleanly when target already exists.
         assert!(prefs.replace_session_tab("remote:h1:b", "local:a".into()));
         assert_eq!(prefs.session_tabs, vec!["local:a".to_string()]);
+    }
+
+    #[test]
+    fn wo_027_wish_slip_colors_meet_wcag_contrast_in_dark_and_light() {
+        use workbench_core::theme::contrast_ratio;
+
+        let fonts = FontConfig {
+            ui_font: Font {
+                family: SharedString::from("Segoe UI"),
+                features: FontFeatures::default(),
+                fallbacks: Some(FontFallbacks::default()),
+                weight: FontWeight::NORMAL,
+                style: FontStyle::Normal,
+            },
+            mono_font: Font {
+                family: SharedString::from("Consolas"),
+                features: FontFeatures::default(),
+                fallbacks: Some(FontFallbacks::default()),
+                weight: FontWeight::NORMAL,
+                style: FontStyle::Normal,
+            },
+        };
+
+        for (mode, slip_bg_rgb) in [
+            (ThemeMode::Dark, WISH_SLIP_DARK_BG_RGB),
+            (ThemeMode::Light, WISH_SLIP_LIGHT_BG_RGB),
+        ] {
+            let p = ColorPalette::for_mode(mode);
+            let text_ratio = contrast_ratio(p.text, slip_bg_rgb);
+            let faint_ratio = contrast_ratio(p.text_faint, slip_bg_rgb);
+            let accent_ratio = contrast_ratio(p.accent_ink, slip_bg_rgb);
+            assert!(
+                text_ratio >= 7.0,
+                "mode={mode:?} text contrast on Wish Slip bg too low: {text_ratio:.2}"
+            );
+            assert!(
+                faint_ratio >= 4.5,
+                "mode={mode:?} text_faint contrast on Wish Slip bg too low: {faint_ratio:.2}"
+            );
+            assert!(
+                accent_ratio >= 4.5,
+                "mode={mode:?} accent_ink contrast on Wish Slip bg too low: {accent_ratio:.2}"
+            );
+
+            let theme = GpuiTheme::new(mode, fonts.clone());
+            let slip = theme.wish_slip_colors();
+            assert_eq!(slip.ribbon_lit, theme.brand);
+            assert_eq!(slip.ribbon_ghost, theme.text_ghost);
+            assert!(slip.border.a < slip.border_hover.a);
+            assert!(slip.border_hover.a < slip.border_focus.a);
+        }
     }
 }

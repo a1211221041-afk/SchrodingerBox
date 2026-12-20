@@ -2828,6 +2828,7 @@ fn render_queued_messages_tray(
     let stop_pending = state.actions.stop_pending;
     let press_bg = theme.press_bg();
     let press_danger_bg = theme.press_danger_bg();
+    let slip = theme.wish_slip_colors();
 
     div()
         .id("composer-queued-tray")
@@ -2881,11 +2882,35 @@ fn render_queued_messages_tray(
                                 .items_center()
                                 .gap(px(8.))
                                 .child(
-                                    svg()
-                                        .path(IconName::MessageSquare.path())
-                                        .size(px(14.))
-                                        .text_color(theme.text_faint)
+                                    div()
+                                        .w(px(2.))
+                                        .h(px(16.))
+                                        .rounded_full()
+                                        .bg(slip.ribbon_ghost)
                                         .flex_shrink_0(),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .child(
+                                            svg()
+                                                .path(IconName::Clock.path())
+                                                .size(px(13.))
+                                                .text_color(theme.text_faint)
+                                                .flex_shrink_0(),
+                                        )
+                                        .child(
+                                            div()
+                                                .font(theme.fonts.mono_font.clone())
+                                                .font_features(theme.tabular_nums())
+                                                .text_size(px(theme.typo.caption_size))
+                                                .text_color(theme.text_faint)
+                                                .child(format!("{}", idx + 1)),
+                                        ),
                                 )
                                 .child(
                                     div()

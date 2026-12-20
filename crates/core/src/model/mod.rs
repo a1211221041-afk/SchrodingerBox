@@ -56,8 +56,8 @@ pub use attachments::{
     compose_prompt_with_file_paths, encode_bounded_thumbnail_png, format_byte_size,
     ingest_image_bytes, is_supported_image_file_extension, load_thumbnail_png_bytes,
     normalize_supported_mime_type, resolve_attachment_path, sha256_hex, sha256_hex_file,
-    validate_draft_image_addition, validate_image_attachments_batch, validate_image_dimensions,
-    validate_relative_attachment_path,
+    split_trailing_file_paths, validate_draft_image_addition, validate_image_attachments_batch,
+    validate_image_dimensions, validate_relative_attachment_path,
 };
 pub use cards::{
     ApprovalDetail, ApprovalTargetKind, DiffHunk, DiffLine, DiffLineKind, InteractionCard,

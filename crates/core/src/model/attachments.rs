@@ -126,6 +126,51 @@ pub fn compose_prompt_with_file_paths(text: &str, files: &[FilePathAttachment]) 
     }
 }
 
+fn infer_is_dir_from_path_str(path: &str) -> bool {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty()
+        || (trimmed.len() == 2
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':')
+    {
+        return true;
+    }
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    Path::new(base).extension().is_none()
+}
+
+/// Inverse of [`compose_prompt_with_file_paths`] for transcript display only (`WO-027`).
+///
+/// Splits the trailing paragraph (after the last `\n\n`, or the entire content when no `\n\n`
+/// exists) into [`FilePathAttachment`] chips only when every line in that trailing block is an
+/// absolute Unix or Windows path. Infers `is_dir` purely from the path extension without disk I/O.
+pub fn split_trailing_file_paths(content: &str) -> (&str, Vec<FilePathAttachment>) {
+    let (body, tail) = match content.rfind("\n\n") {
+        Some(ix) => (&content[..ix], &content[ix + 2..]),
+        None => ("", content),
+    };
+    let is_abs = |l: &str| {
+        l == "/"
+            || (l.starts_with('/') && !l.starts_with("//"))
+            || (l.starts_with("\\\\") && l.len() > 2)
+            || (l.len() > 2
+                && l.as_bytes()[0].is_ascii_alphabetic()
+                && l.as_bytes()[1] == b':'
+                && matches!(l.as_bytes()[2], b'\\' | b'/'))
+    };
+    if tail.is_empty() || !tail.lines().all(is_abs) {
+        return (content, Vec::new());
+    }
+    let files = tail
+        .lines()
+        .map(|p| FilePathAttachment {
+            path: p.to_string(),
+            is_dir: infer_is_dir_from_path_str(p),
+        })
+        .collect();
+    (body, files)
+}
+
 impl ImageAttachment {
     /// Human-readable display name for composer chips and message badges.
     pub fn display_name(&self) -> String {
@@ -733,5 +778,70 @@ mod tests {
             compose_prompt_with_file_paths("请审查这些文件  ", &[f1, f2]),
             "请审查这些文件\n\n/tmp/项目 目录/report final.pdf\n/tmp/项目 目录/assets"
         );
+    }
+
+    #[test]
+    fn wo_027_split_trailing_file_paths_roundtrips_and_guards_non_paths() {
+        let unix_file = FilePathAttachment {
+            path: "/tmp/项目 目录/report final.pdf".into(),
+            is_dir: false,
+        };
+        let unix_dir = FilePathAttachment {
+            path: "/tmp/项目 目录/assets".into(),
+            is_dir: true,
+        };
+        let win_file = FilePathAttachment {
+            path: r"C:\Users\demo\v1.0\需求说明 v2.docx".into(),
+            is_dir: false,
+        };
+        let win_dir = FilePathAttachment {
+            path: r"C:\Users\demo\v1.0\assets".into(),
+            is_dir: true,
+        };
+        let unc_file = FilePathAttachment {
+            path: r"\\fileserver\share\spec.md".into(),
+            is_dir: false,
+        };
+
+        // Round-trip body + mixed Unix / Windows / UNC paths.
+        let all_files = vec![
+            unix_file.clone(),
+            unix_dir.clone(),
+            win_file.clone(),
+            win_dir.clone(),
+            unc_file.clone(),
+        ];
+        let composed = compose_prompt_with_file_paths("按这份需求文档改一下目录结构", &all_files);
+        let (body, parsed) = split_trailing_file_paths(&composed);
+        assert_eq!(body, "按这份需求文档改一下目录结构");
+        assert_eq!(parsed, all_files);
+
+        // Paths-only message (empty body).
+        let paths_only = compose_prompt_with_file_paths("", &[unix_file.clone(), unix_dir.clone()]);
+        let (body_only, parsed_only) = split_trailing_file_paths(&paths_only);
+        assert_eq!(body_only, "");
+        assert_eq!(parsed_only, vec![unix_file, unix_dir]);
+
+        // Root paths detected as directories.
+        let (root_body, root_files) = split_trailing_file_paths("检查根目录\n\n/\nC:\\");
+        assert_eq!(root_body, "检查根目录");
+        assert_eq!(root_files.len(), 2);
+        assert!(root_files[0].is_dir);
+        assert!(root_files[1].is_dir);
+
+        // Trailing paragraph with any non-path line is left untouched.
+        let mixed_tail = "请看这两个：\n\n/tmp/a.rs\n不是路径的一行";
+        assert_eq!(split_trailing_file_paths(mixed_tail), (mixed_tail, Vec::new()));
+
+        // C++/Rust double-slash comments must NOT be mistaken for Unix paths.
+        let comment_tail = "参考注释\n\n// TODO: refactor this";
+        assert_eq!(
+            split_trailing_file_paths(comment_tail),
+            (comment_tail, Vec::new())
+        );
+
+        // Regular prose untouched.
+        let prose = "fix\n\n此会话卡住的原因，以及修复方案";
+        assert_eq!(split_trailing_file_paths(prose), (prose, Vec::new()));
     }
 }
