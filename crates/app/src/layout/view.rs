@@ -3569,6 +3569,7 @@ impl Render for WorkbenchShell {
             focus_rings,
             cx,
         );
+        let ui_prefs = crate::theme::current_ui_preferences(cx);
         let sidebar = |width| SidebarRenderProps {
             width,
             store,
@@ -3583,6 +3584,9 @@ impl Render for WorkbenchShell {
             collapsed_workspaces,
             stashed_empty_draft_workspaces: &stashed_empty_draft_workspaces,
             collapsed_parent_threads,
+            pinned_threads: &ui_prefs.pinned_threads,
+            detached_threads: &ui_prefs.detached_threads,
+            hidden_workspaces: &ui_prefs.hidden_workspaces,
             peer_host_groups,
             host_filter: sidebar_host_filter,
             workspace_path_input,
@@ -3673,7 +3677,13 @@ impl Render for WorkbenchShell {
             .child(topbar)
             .map(|root| {
                 if metrics.sidebar_width == RAIL_WIDTH {
-                    root.child(crate::sidebar::render_rail(&theme, store, focus_rings, cx))
+                    root.child(crate::sidebar::render_rail(
+                        &theme,
+                        store,
+                        &ui_prefs.detached_threads,
+                        focus_rings,
+                        cx,
+                    ))
                 } else {
                     root.child(render_sidebar(&theme, sidebar(TREE_WIDTH), window, cx))
                 }
@@ -3892,7 +3902,15 @@ impl Render for WorkbenchShell {
             })
             // Root-level floating sidebar thread context menu (unclipped by sidebar overflow)
             .when_some(thread_context_menu, |root, menu| {
-                root.child(render_thread_context_menu(&theme, menu, vw, vh, cx))
+                root.child(render_thread_context_menu(
+                    &theme,
+                    menu,
+                    &ui_prefs.pinned_threads,
+                    &ui_prefs.detached_threads,
+                    vw,
+                    vh,
+                    cx,
+                ))
             })
             // Root-level floating sidebar workspace context menu (`V4-17`)
             .when_some(workspace_context_menu, |root, menu| {
@@ -3914,7 +3932,7 @@ impl Render for WorkbenchShell {
             // Ctrl+Shift+N opens the engine picker without a permanent split button.
             .when(new_thread_menu_open && metrics.sidebar_visible, |root| {
                 let menu_x = metrics.outer_gap + 10.0;
-                let menu_y = TOPBAR_HEIGHT + 42.0;
+                let menu_y = TOPBAR_HEIGHT + 46.0;
                 let menu_w = TREE_WIDTH - 20.;
                 root.child(render_new_thread_harness_menu(
                     &theme,

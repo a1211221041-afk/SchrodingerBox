@@ -3,7 +3,7 @@
 pub mod motion;
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -24,7 +24,7 @@ use gpui_kit_assets::IconName;
 use workbench_core::layout::normalize_main_content_desired_width;
 use workbench_core::model::{
     AGY_MODE_ACCEPT_EDITS, AGY_MODE_DEFAULT, AGY_MODE_PLAN, AgyModeOption, HarnessDefaultConfig,
-    HarnessKind, ThinkingLevel,
+    HarnessKind, ThinkingLevel, ThreadReference,
 };
 use workbench_core::theme::{
     ArchitecturalRadii, ColorPalette, MIN_CARD_TITLE_DIP, MIN_CODE_DIP, MIN_FONT_SIZE_DIP,
@@ -446,6 +446,35 @@ impl NewSessionModelPolicy {
     }
 }
 
+/// Builds the stable `UiPreferences` key for a local thread (`WO-018`).
+pub fn local_thread_pref_key(thread_id: &str) -> String {
+    format!("local:{}", sanitize_single_line(thread_id))
+}
+
+/// Builds the stable `UiPreferences` key for a remote peer thread (`WO-018`).
+pub fn remote_thread_pref_key(host_id: &str, thread_id: &str) -> String {
+    format!(
+        "remote:{}:{}",
+        sanitize_single_line(host_id),
+        sanitize_single_line(thread_id)
+    )
+}
+
+/// Builds the stable `UiPreferences` key for a local or remote [`ThreadReference`] (`WO-018`).
+pub fn thread_reference_pref_key(reference: &ThreadReference) -> String {
+    if reference.is_remote()
+        && let Some(host_id) = reference
+            .host_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+    {
+        remote_thread_pref_key(host_id, &reference.thread_id)
+    } else {
+        local_thread_pref_key(&reference.thread_id)
+    }
+}
+
 /// Shared UI & engine preferences persisted alongside `theme-preference.txt` (`V4-27`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiPreferences {
@@ -464,6 +493,12 @@ pub struct UiPreferences {
     pub last_new_session_modes: BTreeMap<HarnessKind, String>,
     /// Optional user-preferred centered main conversation width in DIP (`None` = default `720`).
     pub main_content_width: Option<u32>,
+    /// Stable keys (`local:<id>` / `remote:<host_id>:<id>`) of sidebar pinned sessions (`WO-018`).
+    pub pinned_threads: BTreeSet<String>,
+    /// Stable keys (`local:<id>` / `remote:<host_id>:<id>`) of child sessions detached from parent trees (`WO-018`).
+    pub detached_threads: BTreeSet<String>,
+    /// Local workspace IDs removed/hidden from the sidebar workspace list without deleting SQLite history (`WO-018`).
+    pub hidden_workspaces: BTreeSet<String>,
 }
 
 impl Default for UiPreferences {
@@ -483,6 +518,9 @@ impl Default for UiPreferences {
             default_thinking_levels: BTreeMap::new(),
             last_new_session_modes: BTreeMap::new(),
             main_content_width: None,
+            pinned_threads: BTreeSet::new(),
+            detached_threads: BTreeSet::new(),
+            hidden_workspaces: BTreeSet::new(),
         }
     }
 }
@@ -656,6 +694,90 @@ impl UiPreferences {
         }
     }
 
+    /// Returns `true` if the session key (`local:<id>` / `remote:<host_id>:<id>`) is pinned (`WO-018`).
+    #[allow(dead_code)]
+    pub fn is_thread_pinned(&self, key: &str) -> bool {
+        self.pinned_threads.contains(key)
+    }
+
+    /// Sets pinned state for a session key, returning `true` when modified (`WO-018`).
+    pub fn set_thread_pinned(&mut self, key: String, pinned: bool) -> bool {
+        let cleaned = sanitize_single_line(&key);
+        if cleaned.is_empty() {
+            return false;
+        }
+        if pinned {
+            self.pinned_threads.insert(cleaned)
+        } else {
+            self.pinned_threads.remove(&cleaned)
+        }
+    }
+
+    /// Toggles pinned state for a session key, returning the new pinned state (`WO-018`).
+    pub fn toggle_thread_pinned(&mut self, key: String) -> bool {
+        let cleaned = sanitize_single_line(&key);
+        if cleaned.is_empty() {
+            return false;
+        }
+        if self.pinned_threads.remove(&cleaned) {
+            false
+        } else {
+            self.pinned_threads.insert(cleaned);
+            true
+        }
+    }
+
+    /// Returns `true` if the child session key is detached from its parent tree (`WO-018`).
+    #[allow(dead_code)]
+    pub fn is_thread_detached(&self, key: &str) -> bool {
+        self.detached_threads.contains(key)
+    }
+
+    /// Sets detached state for a child session key, returning `true` when modified (`WO-018`).
+    pub fn set_thread_detached(&mut self, key: String, detached: bool) -> bool {
+        let cleaned = sanitize_single_line(&key);
+        if cleaned.is_empty() {
+            return false;
+        }
+        if detached {
+            self.detached_threads.insert(cleaned)
+        } else {
+            self.detached_threads.remove(&cleaned)
+        }
+    }
+
+    /// Toggles detached state for a child session key, returning the new detached state (`WO-018`).
+    pub fn toggle_thread_detached(&mut self, key: String) -> bool {
+        let cleaned = sanitize_single_line(&key);
+        if cleaned.is_empty() {
+            return false;
+        }
+        if self.detached_threads.remove(&cleaned) {
+            false
+        } else {
+            self.detached_threads.insert(cleaned);
+            true
+        }
+    }
+
+    /// Returns `true` if a local workspace ID is hidden from the sidebar list (`WO-018`).
+    pub fn is_workspace_hidden(&self, workspace_id: &str) -> bool {
+        self.hidden_workspaces.contains(workspace_id)
+    }
+
+    /// Marks or clears a local workspace ID as hidden from the sidebar list (`WO-018`).
+    pub fn set_workspace_hidden(&mut self, workspace_id: String, hidden: bool) -> bool {
+        let cleaned = sanitize_single_line(&workspace_id);
+        if cleaned.is_empty() {
+            return false;
+        }
+        if hidden {
+            self.hidden_workspaces.insert(cleaned)
+        } else {
+            self.hidden_workspaces.remove(&cleaned)
+        }
+    }
+
     /// Projects per-harness effective default model & thinking level for SQLite `app_preferences` sync (`WO-012`).
     pub fn to_core_harness_defaults(&self) -> BTreeMap<HarnessKind, HarnessDefaultConfig> {
         let mut out = BTreeMap::new();
@@ -673,7 +795,7 @@ impl UiPreferences {
     }
 
     pub fn to_conf_string(&self) -> String {
-        format!(
+        let mut out = format!(
             concat!(
                 "prose_size={}\n",
                 "code_size={}\n",
@@ -728,7 +850,32 @@ impl UiPreferences {
             self.main_content_width
                 .map(|w| w.to_string())
                 .unwrap_or_default(),
-        )
+        );
+        for key in &self.pinned_threads {
+            let clean = sanitize_single_line(key);
+            if !clean.is_empty() {
+                out.push_str("pinned_thread=");
+                out.push_str(&clean);
+                out.push('\n');
+            }
+        }
+        for key in &self.detached_threads {
+            let clean = sanitize_single_line(key);
+            if !clean.is_empty() {
+                out.push_str("detached_thread=");
+                out.push_str(&clean);
+                out.push('\n');
+            }
+        }
+        for ws_id in &self.hidden_workspaces {
+            let clean = sanitize_single_line(ws_id);
+            if !clean.is_empty() {
+                out.push_str("hidden_workspace=");
+                out.push_str(&clean);
+                out.push('\n');
+            }
+        }
+        out
     }
 
     pub fn from_conf_str(raw: &str) -> Self {
@@ -834,6 +981,15 @@ impl UiPreferences {
                     } else if let Ok(parsed) = val.parse::<f32>() {
                         prefs.set_main_content_width_dip(Some(parsed));
                     }
+                }
+                "pinned_thread" => {
+                    prefs.set_thread_pinned(val.to_string(), true);
+                }
+                "detached_thread" => {
+                    prefs.set_thread_detached(val.to_string(), true);
+                }
+                "hidden_workspace" => {
+                    prefs.set_workspace_hidden(val.to_string(), true);
                 }
                 _ => {}
             }
@@ -1974,6 +2130,53 @@ pub fn set_main_content_width_preference(width: Option<f32>, cx: &mut App) -> bo
     update_ui_preferences_if_changed(cx, |prefs| prefs.set_main_content_width_dip(width))
 }
 
+/// Toggles pinned state for `key` (`local:<id>` / `remote:<host_id>:<id>`) and persists immediately (`WO-018`).
+pub fn toggle_pinned_thread_preference(key: String, cx: &mut App) -> bool {
+    let mut now_pinned = false;
+    update_ui_preferences_if_changed(cx, |prefs| {
+        let cleaned = sanitize_single_line(&key);
+        if cleaned.is_empty() {
+            return false;
+        }
+        now_pinned = prefs.toggle_thread_pinned(cleaned);
+        true
+    });
+    now_pinned
+}
+
+/// Sets pinned state for `key` and persists immediately (`WO-018`).
+#[allow(dead_code)]
+pub fn set_pinned_thread_preference(key: String, pinned: bool, cx: &mut App) -> bool {
+    update_ui_preferences_if_changed(cx, |prefs| prefs.set_thread_pinned(key, pinned))
+}
+
+/// Toggles detached state for child session `key` (`local:<id>` / `remote:<host_id>:<id>`) and persists immediately (`WO-018`).
+pub fn toggle_detached_thread_preference(key: String, cx: &mut App) -> bool {
+    let mut now_detached = false;
+    update_ui_preferences_if_changed(cx, |prefs| {
+        let cleaned = sanitize_single_line(&key);
+        if cleaned.is_empty() {
+            return false;
+        }
+        now_detached = prefs.toggle_thread_detached(cleaned);
+        true
+    });
+    now_detached
+}
+
+/// Sets detached state for child session `key` and persists immediately (`WO-018`).
+#[allow(dead_code)]
+pub fn set_detached_thread_preference(key: String, detached: bool, cx: &mut App) -> bool {
+    update_ui_preferences_if_changed(cx, |prefs| prefs.set_thread_detached(key, detached))
+}
+
+/// Hides or unhides a local workspace ID from the sidebar workspace list and persists immediately (`WO-018`).
+pub fn set_hidden_workspace_preference(workspace_id: String, hidden: bool, cx: &mut App) -> bool {
+    update_ui_preferences_if_changed(cx, |prefs| {
+        prefs.set_workspace_hidden(workspace_id, hidden)
+    })
+}
+
 /// Hydrates per-harness defaults from Core SQLite `app_preferences` only when local UI
 /// preferences have no model/thinking defaults configured yet (`WO-012`).
 pub fn hydrate_harness_defaults_if_unset(
@@ -2785,6 +2988,15 @@ mod tests {
                 (HarnessKind::Agy, "dangerously-skip-permissions".to_string()),
             ]),
             main_content_width: Some(920),
+            pinned_threads: BTreeSet::from([
+                local_thread_pref_key("thr-pin-1"),
+                remote_thread_pref_key("host-chaos", "r-pin-2"),
+            ]),
+            detached_threads: BTreeSet::from([
+                local_thread_pref_key("thr-child-1"),
+                remote_thread_pref_key("host-eva", "r-child-2"),
+            ]),
+            hidden_workspaces: BTreeSet::from(["ws-hidden-1".to_string()]),
         };
         persist_ui_preferences_to_path(&pref_path, &custom).expect("persist ui prefs");
         let reloaded = load_persisted_ui_preferences(Some(&pref_path)).expect("reload ui prefs");
@@ -3891,6 +4103,75 @@ mod tests {
         let reloaded_reset = load_persisted_ui_preferences(Some(&ui_pref_path))
             .expect("reset ui-preferences.conf should load");
         assert_eq!(reloaded_reset.main_content_width_dip(), None);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn wo_018_pinned_detached_and_hidden_workspace_preferences_roundtrip_and_legacy_compat() {
+        // 1. Legacy ui-preferences.conf without WO-018 keys defaults cleanly to empty sets.
+        let legacy = UiPreferences::from_conf_str("prose_size=standard\ndensity=standard\n");
+        assert!(legacy.pinned_threads.is_empty());
+        assert!(legacy.detached_threads.is_empty());
+        assert!(legacy.hidden_workspaces.is_empty());
+
+        // 2. Stable key builders cover local & remote thread references consistently.
+        let local_key = local_thread_pref_key("thr-alpha");
+        let remote_key = remote_thread_pref_key("host-chaos", "r-beta");
+        assert_eq!(local_key, "local:thr-alpha");
+        assert_eq!(remote_key, "remote:host-chaos:r-beta");
+        let local_ref = ThreadReference::local("thr-alpha", "Alpha", HarnessKind::Codex);
+        let remote_ref =
+            ThreadReference::remote("host-chaos", "r-beta", "Beta", HarnessKind::Agy);
+        assert_eq!(thread_reference_pref_key(&local_ref), local_key);
+        assert_eq!(thread_reference_pref_key(&remote_ref), remote_key);
+
+        // 3. Toggle & disk persistence roundtrip via ui-preferences.conf.
+        let mut prefs = UiPreferences::default();
+        assert!(prefs.toggle_thread_pinned(local_key.clone()));
+        assert!(prefs.toggle_thread_pinned(remote_key.clone()));
+        assert!(prefs.is_thread_pinned(&local_key));
+        assert!(prefs.is_thread_pinned(&remote_key));
+
+        let local_child = local_thread_pref_key("thr-child-9");
+        let remote_child = remote_thread_pref_key("host-eva", "r-child-7");
+        assert!(prefs.toggle_thread_detached(local_child.clone()));
+        assert!(prefs.toggle_thread_detached(remote_child.clone()));
+        assert!(prefs.is_thread_detached(&local_child));
+        assert!(prefs.is_thread_detached(&remote_child));
+
+        assert!(prefs.set_workspace_hidden("ws-old".to_string(), true));
+        assert!(prefs.is_workspace_hidden("ws-old"));
+
+        let unique = format!(
+            "wo-018-prefs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+        let pref_path = temp_dir.join(UI_PREFERENCES_FILE);
+        persist_ui_preferences_to_path(&pref_path, &prefs).expect("persist wo-018 prefs");
+        let reloaded =
+            load_persisted_ui_preferences(Some(&pref_path)).expect("reload wo-018 prefs");
+        assert_eq!(reloaded.pinned_threads, prefs.pinned_threads);
+        assert_eq!(reloaded.detached_threads, prefs.detached_threads);
+        assert_eq!(reloaded.hidden_workspaces, prefs.hidden_workspaces);
+
+        // 4. Unpin / reattach / unhide persist cleanly.
+        assert!(!prefs.toggle_thread_pinned(local_key.clone()));
+        assert!(!prefs.toggle_thread_detached(remote_child.clone()));
+        assert!(prefs.set_workspace_hidden("ws-old".to_string(), false));
+        persist_ui_preferences_to_path(&pref_path, &prefs).expect("persist updated wo-018 prefs");
+        let reloaded_2 =
+            load_persisted_ui_preferences(Some(&pref_path)).expect("reload updated wo-018 prefs");
+        assert!(!reloaded_2.is_thread_pinned(&local_key));
+        assert!(reloaded_2.is_thread_pinned(&remote_key));
+        assert!(reloaded_2.is_thread_detached(&local_child));
+        assert!(!reloaded_2.is_thread_detached(&remote_child));
+        assert!(!reloaded_2.is_workspace_hidden("ws-old"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

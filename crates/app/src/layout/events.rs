@@ -200,7 +200,9 @@ impl WorkbenchShell {
                 true
             }
             CoreEvent::WorkspaceOpened { project, projects } => {
+                let opened_ws_id = project.id.clone();
                 self.store.apply_workspace_opened(project, projects);
+                self.unhide_workspace_in_sidebar(&opened_ws_id, cx);
                 self.mention_pinned_loaded_key = None;
                 self.sync_right_files_workspace_state(cx);
                 if !self.is_one_shot_automation {
@@ -210,7 +212,9 @@ impl WorkbenchShell {
             }
             CoreEvent::ThreadCreated { thread, tail_page } => {
                 self.cold_start_ignition.interrupt();
+                let created_ws_id = thread.workspace_id.clone();
                 self.store.apply_thread_tail_page(thread, tail_page, None);
+                self.unhide_workspace_in_sidebar(&created_ws_id, cx);
                 self.mention_pinned_loaded_key = None;
                 self.reset_transcript_for_thread_switch(None, window, cx);
                 self.ensure_question_inputs_for_active_thread(window, cx);
