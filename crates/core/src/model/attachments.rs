@@ -54,6 +54,78 @@ pub struct ImageAttachment {
     pub file_name: Option<String>,
 }
 
+/// Lightweight local file or directory path attachment dropped into the composer (`WO-012`).
+///
+/// Never reads file contents into memory: displays basename + icon as a composer chip and sends
+/// the verbatim full path to the harness when submitted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilePathAttachment {
+    /// Original full path as provided by the OS (preserved verbatim, never truncated or relativized).
+    pub path: String,
+    /// Whether the dropped path is a directory (used for folder vs. file icon rendering).
+    #[serde(default)]
+    pub is_dir: bool,
+}
+
+impl FilePathAttachment {
+    /// Builds a [`FilePathAttachment`] from a local filesystem path without reading file contents.
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let raw = path.to_string_lossy().into_owned();
+        if raw.trim().is_empty() {
+            return None;
+        }
+        Some(Self {
+            path: raw,
+            is_dir: path.is_dir(),
+        })
+    }
+
+    /// Returns the basename for display inside composer attachment chips, falling back to the full
+    /// path for filesystem roots such as `/` or `C:\`.
+    pub fn display_name(&self) -> String {
+        Path::new(&self.path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.path.clone())
+    }
+
+    /// Returns `true` when two attachments refer to the same path for composer deduplication.
+    pub fn matches_same_path(&self, other: &Self) -> bool {
+        Self::matches_path_str(&self.path, &other.path)
+    }
+
+    /// Compares two path strings for composer deduplication.
+    pub fn matches_path_str(a: &str, b: &str) -> bool {
+        if cfg!(windows) {
+            a.replace('/', "\\").eq_ignore_ascii_case(&b.replace('/', "\\"))
+        } else {
+            a == b
+        }
+    }
+}
+
+/// Composes final prompt text with any attached [`FilePathAttachment`] full paths (`WO-012`).
+///
+/// Preserves every path verbatim (spaces, Unicode, absolute prefix) one per line, never reading
+/// file contents and never truncating or relativizing paths.
+pub fn compose_prompt_with_file_paths(text: &str, files: &[FilePathAttachment]) -> String {
+    if files.is_empty() {
+        return text.to_string();
+    }
+    let paths_block = files
+        .iter()
+        .map(|f| f.path.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.trim().is_empty() {
+        paths_block
+    } else {
+        format!("{}\n\n{paths_block}", text.trim_end())
+    }
+}
+
 impl ImageAttachment {
     /// Human-readable display name for composer chips and message badges.
     pub fn display_name(&self) -> String {
@@ -625,5 +697,41 @@ mod tests {
         assert!(err_total.contains("总大小超限"), "unexpected error: {err_total}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wo012_file_path_attachment_display_dedup_and_prompt_composition() {
+        let f1 = FilePathAttachment {
+            path: "/tmp/项目 目录/report final.pdf".into(),
+            is_dir: false,
+        };
+        let f2 = FilePathAttachment {
+            path: "/tmp/项目 目录/assets".into(),
+            is_dir: true,
+        };
+        assert_eq!(f1.display_name(), "report final.pdf");
+        assert_eq!(f2.display_name(), "assets");
+        assert!(f1.matches_same_path(&f1.clone()));
+        assert!(!f1.matches_same_path(&f2));
+
+        let root = FilePathAttachment {
+            path: "/".into(),
+            is_dir: true,
+        };
+        assert_eq!(root.display_name(), "/");
+
+        assert_eq!(compose_prompt_with_file_paths("原样文本", &[]), "原样文本");
+        assert_eq!(
+            compose_prompt_with_file_paths("   ", std::slice::from_ref(&f1)),
+            "/tmp/项目 目录/report final.pdf"
+        );
+        assert_eq!(
+            compose_prompt_with_file_paths("", &[f1.clone(), f2.clone()]),
+            "/tmp/项目 目录/report final.pdf\n/tmp/项目 目录/assets"
+        );
+        assert_eq!(
+            compose_prompt_with_file_paths("请审查这些文件  ", &[f1, f2]),
+            "请审查这些文件\n\n/tmp/项目 目录/report final.pdf\n/tmp/项目 目录/assets"
+        );
     }
 }

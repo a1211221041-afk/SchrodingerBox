@@ -3216,11 +3216,16 @@ impl Render for WorkbenchShell {
             .store
             .draft_images_for(active_draft_key_for_send.as_deref())
             .is_empty();
+        let has_draft_files = !self
+            .store
+            .draft_files_for(active_draft_key_for_send.as_deref())
+            .is_empty();
         let composer_snapshot = self.composer_textarea.read(cx);
         let has_confirmed_slash = self.active_confirmed_slash_command().is_some();
         let can_send = !composer_snapshot.value().trim().is_empty()
             || has_draft_annotations
             || has_draft_images
+            || has_draft_files
             || has_confirmed_slash;
         let is_submitting = self.submit_guard.is_submitting();
         let is_composing = composer_snapshot.is_composing();
@@ -3241,6 +3246,7 @@ impl Render for WorkbenchShell {
             .draft_annotations_for(active_draft_key_for_send.as_deref())
             .len();
         let has_tray_chips = has_draft_images
+            || has_draft_files
             || active_draft_refs_count > 0
             || has_confirmed_slash
             || (is_empty_state && active_draft_anns_count > 0);

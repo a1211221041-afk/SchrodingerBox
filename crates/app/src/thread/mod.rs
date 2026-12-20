@@ -2052,6 +2052,8 @@ pub fn render_thread_sheet(
         None => status_left,
     };
     let active_draft_key = store.active_composer_draft_key();
+    let file_drop_border = theme.brand;
+    let file_drop_bg = theme.accent_soft;
 
     div()
         .id("workbench-thread-sheet")
@@ -2065,6 +2067,13 @@ pub fn render_thread_sheet(
         .border_t_1()
         .border_l_1()
         .border_color(theme.line)
+        .can_drop(|value, _, _| value.is::<gpui::ExternalPaths>())
+        .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| {
+            style.border_color(file_drop_border).bg(file_drop_bg)
+        })
+        .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
+            this.drop_external_paths_into_composer(paths.paths(), cx);
+        }))
         .overflow_hidden()
         .when_none(&props.shell_context, |sheet| {
             sheet
@@ -2210,6 +2219,7 @@ pub fn render_thread_sheet(
                                         annotations: store
                                             .draft_annotations_for(active_draft_key.as_deref()),
                                         images: store.draft_images_for(active_draft_key.as_deref()),
+                                        files: store.draft_files_for(active_draft_key.as_deref()),
                                         image_thumbnails: props.draft_image_thumbnails,
                                         paired_peers: &store.paired_peers,
                                         turn_metrics: &turn_metrics,
@@ -3133,6 +3143,7 @@ fn render_empty_state(
                         references: store.draft_references_for(store.active_thread_id.as_deref()),
                         annotations: store.draft_annotations_for(store.active_thread_id.as_deref()),
                         images: store.draft_images_for(store.active_thread_id.as_deref()),
+                        files: store.draft_files_for(store.active_thread_id.as_deref()),
                         image_thumbnails: draft_image_thumbnails,
                         paired_peers: &store.paired_peers,
                         turn_metrics,
@@ -3147,6 +3158,7 @@ fn render_empty_state(
                     let draft_key = store.active_thread_id.as_deref();
                     let has_any_draft = !store.draft_for(draft_key).trim().is_empty()
                         || !store.draft_images_for(draft_key).is_empty()
+                        || !store.draft_files_for(draft_key).is_empty()
                         || !store.draft_references_for(draft_key).is_empty()
                         || !store.draft_annotations_for(draft_key).is_empty()
                         || cx
