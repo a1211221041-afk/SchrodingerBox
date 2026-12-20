@@ -753,69 +753,203 @@ pub fn format_composer_status_strip(
     (left, right)
 }
 
-// The 32 DIP side insets (including borders), three 32 DIP buttons and
-// three gaps around the flexible middle never participate in overflow.
-const TOOLBAR_FIXED: f32 = 32. + 3. * COMPOSER_PRIMARY_BTN_WIDTH + 3. * 4.;
+// Horizontal insets (15px padding * 2 + 1px border * 2) and standard gaps inside the toolbar row.
+const TOOLBAR_CARD_INSETS: f32 = 32.0;
+const TOOLBAR_GAP: f32 = 4.0;
+const TOOLBAR_COMPACT_CONFIG_WIDTH: f32 = 62.0;
+const TOOLBAR_HINT_MIN_HOST_WIDTH: f32 = 420.0;
+const TOOLBAR_HINT_SAFETY_MARGIN: f32 = 12.0;
 
+/// Computes the fixed horizontal width (DIP) consumed by the composer card insets, left `+` button,
+/// right `⋯` button, active primary/queue/go-pending buttons, and all outer flex gaps between them
+/// (excluding the optional `composer-enter-action-hint`).
+fn toolbar_fixed_chrome(
+    show_queue_btn: bool,
+    show_go_pending: bool,
+    show_primary_btn: bool,
+    go_pending_width: f32,
+) -> f32 {
+    // Card insets + left `+` (32 + gap) + right `⋯` (gap + 32).
+    let mut fixed =
+        TOOLBAR_CARD_INSETS + 2.0 * (COMPOSER_PRIMARY_BTN_WIDTH + TOOLBAR_GAP);
+    if show_queue_btn {
+        // Queue button has an extra `mr(px(4.))` in addition to the parent `gap(px(4.))`.
+        fixed += COMPOSER_PRIMARY_BTN_WIDTH + 4.0 + TOOLBAR_GAP;
+    }
+    if show_go_pending {
+        fixed += go_pending_width + TOOLBAR_GAP;
+    }
+    if show_primary_btn {
+        fixed += COMPOSER_PRIMARY_BTN_WIDTH + TOOLBAR_GAP;
+    }
+    fixed
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct ToolbarLayout {
-    shortcuts: bool,
-    target: f32,
+    harness: f32,
     model: f32,
     thinking: f32,
+    compact_config: bool,
     mode: f32,
+    enter_hint: f32,
 }
 
 impl ToolbarLayout {
-    fn used_width(&self) -> f32 {
-        let mut width = TOOLBAR_FIXED + self.target;
-        if self.shortcuts {
-            width += 72.;
-        }
-        for item in [self.model, self.thinking, self.mode] {
-            if item > 0. {
-                width += item + 4.;
+    fn middle_used_width(&self) -> f32 {
+        let mut width = 0.0_f32;
+        let mut count = 0usize;
+        for item in [
+            self.harness,
+            self.model,
+            self.thinking,
+            if self.compact_config {
+                TOOLBAR_COMPACT_CONFIG_WIDTH
+            } else {
+                0.0
+            },
+            self.mode,
+        ] {
+            if item > 0.0 {
+                width += item;
+                count += 1;
             }
+        }
+        if count > 1 {
+            width += (count - 1) as f32 * TOOLBAR_GAP;
         }
         width
     }
+
+    fn used_width(&self, fixed_chrome: f32) -> f32 {
+        let hint = if self.enter_hint > 0.0 {
+            self.enter_hint + TOOLBAR_GAP
+        } else {
+            0.0
+        };
+        fixed_chrome + self.middle_used_width() + hint
+    }
 }
 
-fn toolbar_layout(host: f32, target: f32, model: f32, thinking: f32, mode: f32) -> ToolbarLayout {
+#[allow(clippy::too_many_arguments)]
+fn toolbar_layout(
+    host: f32,
+    fixed_chrome: f32,
+    harness: f32,
+    model: f32,
+    thinking: f32,
+    mode: f32,
+    enter_hint: f32,
+) -> ToolbarLayout {
+    let can_try_hint = enter_hint > 0.0 && host >= TOOLBAR_HINT_MIN_HOST_WIDTH;
     let mut layout = ToolbarLayout {
-        shortcuts: true,
-        target,
+        harness,
         model,
         thinking,
+        compact_config: false,
         mode,
+        enter_hint: if can_try_hint { enter_hint } else { 0.0 },
     };
-    if layout.used_width() > host {
-        layout.shortcuts = false;
+
+    // 1. Always hide purely decorative status/shortcut hints first so they never squeeze or cover
+    //    interactive controls (especially the permission / agy-mode button).
+    if layout.enter_hint > 0.0
+        && layout.used_width(fixed_chrome) + TOOLBAR_HINT_SAFETY_MARGIN > host
+    {
+        layout.enter_hint = 0.0;
     }
-    let excess = (layout.used_width() - host).max(0.);
-    layout.model = (layout.model - excess).max(model.min(80.));
-    if layout.used_width() > host {
-        layout.thinking = 0.;
+
+    // 2. Shrink model capsule down to its compact minimum before dropping thinking.
+    if layout.used_width(fixed_chrome) > host && layout.model > 0.0 {
+        let excess = layout.used_width(fixed_chrome) - host;
+        layout.model = (layout.model - excess).max(model.min(80.0));
     }
-    if layout.used_width() > host {
-        layout.model = 0.;
+
+    // 3. Collapse thinking into the `⋯` overflow menu; reclaim freed width for model if helpful.
+    if layout.used_width(fixed_chrome) > host && layout.thinking > 0.0 {
+        layout.thinking = 0.0;
+        if layout.model > 0.0 && layout.model < model {
+            let spare = (host - layout.used_width(fixed_chrome)).max(0.0);
+            layout.model = (layout.model + spare).min(model);
+        }
     }
-    if layout.used_width() > host {
-        let available = host - TOOLBAR_FIXED - if mode > 0. { 4. } else { 0. };
-        layout.mode = mode.min(available * 0.55);
-        layout.target = target.min(available - layout.mode);
+
+    // 4. Collapse model into `⋯` as well, and only show the compact `配置 ▾` trigger when it fits.
+    if layout.used_width(fixed_chrome) > host && layout.model > 0.0 {
+        layout.model = 0.0;
     }
+    if layout.model == 0.0 && layout.thinking == 0.0 && (model > 0.0 || thinking > 0.0) {
+        layout.compact_config = true;
+        if layout.used_width(fixed_chrome) > host {
+            layout.compact_config = false;
+        }
+    }
+
+    // 5. Extreme-narrow fallback: keep harness & mode strictly within available space,
+    //    prioritizing the mode / permission control.
+    if layout.used_width(fixed_chrome) > host {
+        let available = (host - fixed_chrome).max(0.0);
+        match (layout.harness > 0.0, layout.mode > 0.0) {
+            (true, true) => {
+                let usable = (available - TOOLBAR_GAP).max(0.0);
+                let target_mode = mode.min(usable * 0.6);
+                let target_harness = harness.min((usable - target_mode).max(0.0));
+                let leftover = (usable - target_mode - target_harness).max(0.0);
+                layout.mode = (target_mode + leftover).min(mode);
+                layout.harness = target_harness;
+            }
+            (true, false) => {
+                layout.harness = harness.min(available);
+            }
+            (false, true) => {
+                layout.mode = mode.min(available);
+            }
+            (false, false) => {}
+        }
+    }
+
     layout
 }
 
-fn measure_control(theme: &GpuiTheme, window: &Window, label: &str, cap: f32) -> f32 {
+fn measure_text_width(
+    theme: &GpuiTheme,
+    window: &Window,
+    label: &str,
+    font_size: gpui::Pixels,
+    weight: gpui::FontWeight,
+) -> f32 {
     let label = label.replace(['\r', '\n'], " ");
     let mut run = window.text_style().to_run(label.len());
     run.font = theme.fonts.ui_font.clone();
-    let shaped =
-        window
-            .text_system()
-            .shape_line(label.into(), px(theme.typo.caption_size), &[run], None);
-    (f32::from(shaped.width).ceil() + 16.).min(cap)
+    run.font.weight = weight;
+    let shaped = window
+        .text_system()
+        .shape_line(label.into(), font_size, &[run], None);
+    f32::from(shaped.width).ceil()
+}
+
+fn measure_control(theme: &GpuiTheme, window: &Window, label: &str, cap: f32) -> f32 {
+    (measure_text_width(
+        theme,
+        window,
+        label,
+        px(theme.typo.caption_size),
+        gpui::FontWeight::NORMAL,
+    ) + 16.0)
+        .min(cap)
+}
+
+fn measure_enter_hint(theme: &GpuiTheme, window: &Window, label: &str) -> f32 {
+    if label.is_empty() {
+        return 0.0;
+    }
+    measure_text_width(
+        theme,
+        window,
+        label,
+        theme.fonts.meta(),
+        gpui::FontWeight::NORMAL,
+    ) + 16.0
 }
 
 fn menu_button(
@@ -838,6 +972,7 @@ fn menu_button(
         .h(px(32.))
         .w(px(width))
         .flex_shrink_0()
+        .overflow_hidden()
         .rounded(theme.r_control)
         .cursor_pointer()
         .flex()
@@ -857,52 +992,6 @@ fn menu_button(
                 .truncate()
                 .child(label.to_string()),
         )
-}
-
-fn quick_insert(
-    theme: &GpuiTheme,
-    mention: bool,
-    expanded: bool,
-    cx: &mut Context<WorkbenchShell>,
-) -> impl IntoElement + use<> {
-    let label = if mention {
-        "@  引用文件或会话"
-    } else {
-        "/  指令、Skills 与模板"
-    };
-    div()
-        .id(if mention {
-            "dock-mention"
-        } else {
-            "dock-slash"
-        })
-        .h(px(32.))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .when(expanded, |el| el.w_full().px(px(8.)))
-        .when(!expanded, |el| el.w(px(32.)).justify_center())
-        .rounded(theme.r_control)
-        .cursor_pointer()
-        .hover(|s| s.bg(theme.hover))
-        .active(|s| s.bg(theme.active))
-        .text_size(px(theme.typo.ui_size))
-        .text_color(theme.text_muted)
-        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
-        .on_click(cx.listener(move |this, _, window, cx| {
-            if mention {
-                this.toggle_mention_menu_manual(window, cx);
-            } else {
-                this.toggle_slash_menu_manual(window, cx);
-            }
-        }))
-        .child(if expanded {
-            label
-        } else if mention {
-            "@"
-        } else {
-            "/"
-        })
 }
 
 fn tray_labels(
@@ -1083,17 +1172,13 @@ pub fn render_composer_card(
         popover_viewport.viewport_height,
         props.placement,
     );
-    let target = if is_empty_placement {
-        props.active_harness.label().to_string()
+    let harness_label = props.active_harness.label();
+    let target_name = if is_empty_placement {
+        harness_label
+    } else if queue_state.target.is_empty() {
+        props.workspace_name
     } else {
-        format!(
-            "发送至 {}",
-            if queue_state.target.is_empty() {
-                props.workspace_name
-            } else {
-                &queue_state.target
-            }
-        )
+        &queue_state.target
     };
     let thinking = format!("思考 · {}", props.thinking_level.label());
     let mode = agy_mode_state.as_ref().map(|state| {
@@ -1113,13 +1198,37 @@ pub fn render_composer_card(
         .map(|state| state.current_mode_id.as_str())
         .or(permission)
         .is_some_and(AgyModeOption::is_skip_permissions_delegation_mode);
+    let go_pending_w = if show_go_pending {
+        measure_text_width(
+            theme,
+            window,
+            "去处理",
+            theme.fonts.caption(),
+            gpui::FontWeight::SEMIBOLD,
+        ) + 24.0
+    } else {
+        0.0
+    };
+    let fixed_chrome = toolbar_fixed_chrome(
+        show_queue_btn,
+        show_go_pending,
+        !show_go_pending || show_stop,
+        go_pending_w,
+    );
+    let harness_w = if is_empty_placement {
+        measure_control(theme, window, harness_label, 156.)
+    } else {
+        0.0
+    };
     let layout = toolbar_layout(
         host_width,
-        measure_control(theme, window, &target, 156.),
+        fixed_chrome,
+        harness_w,
         measure_control(theme, window, model_label, COMPOSER_MODEL_CAPSULE_MAX_WIDTH),
         measure_control(theme, window, &thinking, 128.),
         mode.as_ref()
-            .map_or(0., |label| measure_control(theme, window, label, 144.)),
+            .map_or(0., |label| measure_control(theme, window, label, 168.)),
+        measure_enter_hint(theme, window, actions.enter_hint),
     );
     let mut chips = tray_labels(&props, &queue_state, confirmed_slash.as_ref());
     if chips
@@ -1143,7 +1252,7 @@ pub fn render_composer_card(
     }
     let status = format!(
         "{} · {} · {}",
-        target, props.status_right, props.status_left
+        target_name, props.status_right, props.status_left
     );
     let more_open = props.open_menu == Some(ComposerPopupMenu::More);
     let has_tray_chips = !chips.is_empty();
@@ -1306,10 +1415,6 @@ pub fn render_composer_card(
                             .text_color(theme.text_muted)
                             .child(status.clone()),
                     )
-                    .when(!layout.shortcuts, |el| {
-                        el.child(quick_insert(theme, true, true, cx))
-                            .child(quick_insert(theme, false, true, cx))
-                    })
                     .when(layout.model == 0., |el| {
                         el.child(menu_button(
                             theme,
@@ -1808,59 +1913,31 @@ pub fn render_composer_card(
                                 ))
                                 .child(
                                     div()
+                                        .id("composer-toolbar-controls")
                                         .flex_1()
                                         .min_w(px(0.))
                                         .flex()
                                         .items_center()
                                         .gap(px(4.))
                                         .overflow_hidden()
-                                        .when(layout.shortcuts, |el| {
-                                            el.child(quick_insert(theme, true, false, cx))
-                                                .child(quick_insert(theme, false, false, cx))
-                                        })
-                                        .when(is_empty_placement, |el| {
+                                        .when(is_empty_placement && layout.harness > 0., |el| {
                                             el.child(menu_button(
                                                 theme,
                                                 harness_btn_id,
-                                                &target,
-                                                layout.target,
+                                                harness_label,
+                                                layout.harness,
                                                 ComposerPopupMenu::Harness,
                                                 harness_open,
                                                 cx,
                                             ))
                                         })
-                                        .when(!is_empty_placement, |el| {
-                                            el.child(
-                                                div()
-                                                    .id("composer-target")
-                                                    .w(px(layout.target))
-                                                    .flex_shrink_0()
-                                                    .px(px(6.))
-                                                    .text_size(px(theme.typo.caption_size))
-                                                    .text_color(theme.text)
-                                                    .truncate()
-                                                    .tooltip(move |window, cx| {
-                                                        Tooltip::new(status.clone())
-                                                            .build(window, cx)
-                                                    })
-                                                    .child(
-                                                        if layout.target < 100.
-                                                            && !queue_state.target.is_empty()
-                                                        {
-                                                            queue_state.target.clone()
-                                                        } else {
-                                                            target
-                                                        },
-                                                    ),
-                                            )
-                                        })
-                                        .when(layout.model == 0. && layout.thinking == 0., |el| {
+                                        .when(layout.compact_config, |el| {
                                             // D3: Compact 1-click config trigger when both model and thinking collapse.
                                             el.child(menu_button(
                                                 theme,
                                                 "btn-composer-compact-config",
                                                 "配置 ▾",
-                                                62.,
+                                                TOOLBAR_COMPACT_CONFIG_WIDTH,
                                                 ComposerPopupMenu::Model,
                                                 model_open,
                                                 cx,
@@ -1871,6 +1948,7 @@ pub fn render_composer_card(
                                                 div()
                                                     .max_w(px(COMPOSER_MODEL_CAPSULE_MAX_WIDTH))
                                                     .flex_shrink_0()
+                                                    .overflow_hidden()
                                                     .child(menu_button(
                                                         theme,
                                                         model_btn_id,
@@ -1893,64 +1971,71 @@ pub fn render_composer_card(
                                                 cx,
                                             ))
                                         })
-                                        .when_some(mode, |el, label| {
-                                            let short = if danger && layout.mode < 94. {
-                                                "危险"
-                                            } else {
-                                                &label
-                                            };
-                                            let pill = div()
-                                                .flex_shrink_0()
-                                                .rounded(theme.r_control)
-                                                .when(danger, |pill| {
-                                                    pill.bg(theme.signal_pending.opacity(0.16))
-                                                });
-                                            if agy_mode_state.is_some() {
-                                                el.child(pill.child(menu_button(
-                                                    theme,
-                                                    agy_mode_btn_id,
-                                                    short,
-                                                    layout.mode,
-                                                    ComposerPopupMenu::AgyMode,
-                                                    agy_mode_open,
-                                                    cx,
-                                                )))
-                                            } else {
-                                                let tip = label.clone();
-                                                el.child(
-                                                    pill.id("composer-permission")
-                                                        .w(px(layout.mode))
-                                                        .px(px(6.))
-                                                        .h(px(28.))
-                                                        .line_height(px(28.))
-                                                        .truncate()
-                                                        .text_size(px(theme.typo.caption_size))
-                                                        .text_color(if danger {
-                                                            theme.signal_pending_ink
-                                                        } else {
-                                                            theme.text_muted
-                                                        })
-                                                        .tooltip(move |window, cx| {
-                                                            Tooltip::new(tip.clone())
-                                                                .build(window, cx)
-                                                        })
-                                                        .child(short.to_string()),
-                                                )
-                                            }
+                                        .when(layout.mode > 0., |el| {
+                                            el.when_some(mode, |el, label| {
+                                                let short = if danger && layout.mode < 94. {
+                                                    "危险"
+                                                } else {
+                                                    &label
+                                                };
+                                                let pill = div()
+                                                    .flex_shrink_0()
+                                                    .overflow_hidden()
+                                                    .rounded(theme.r_control)
+                                                    .when(danger, |pill| {
+                                                        pill.bg(theme.signal_pending.opacity(0.16))
+                                                    });
+                                                if agy_mode_state.is_some() {
+                                                    el.child(pill.child(menu_button(
+                                                        theme,
+                                                        agy_mode_btn_id,
+                                                        short,
+                                                        layout.mode,
+                                                        ComposerPopupMenu::AgyMode,
+                                                        agy_mode_open,
+                                                        cx,
+                                                    )))
+                                                } else {
+                                                    let tip = label.clone();
+                                                    el.child(
+                                                        pill.id("composer-permission")
+                                                            .w(px(layout.mode))
+                                                            .px(px(6.))
+                                                            .h(px(28.))
+                                                            .line_height(px(28.))
+                                                            .truncate()
+                                                            .text_size(px(theme.typo.caption_size))
+                                                            .text_color(if danger {
+                                                                theme.signal_pending_ink
+                                                            } else {
+                                                                theme.text_muted
+                                                            })
+                                                            .tooltip(move |window, cx| {
+                                                                Tooltip::new(tip.clone())
+                                                                    .build(window, cx)
+                                                            })
+                                                            .child(short.to_string()),
+                                                    )
+                                                }
+                                            })
                                         }),
                                 )
-                                .when(host_width >= 420.0 && !actions.enter_hint.is_empty(), |bar| {
-                                    bar.child(
-                                        div()
-                                            .id("composer-enter-action-hint")
-                                            .px(px(6.))
-                                            .flex_shrink_0()
-                                            .text_size(theme.fonts.meta())
-                                            .text_color(theme.text_muted)
-                                            .whitespace_nowrap()
-                                            .child(actions.enter_hint),
-                                    )
-                                })
+                                .when(
+                                    layout.enter_hint > 0.0 && !actions.enter_hint.is_empty(),
+                                    |bar| {
+                                        bar.child(
+                                            div()
+                                                .id("composer-enter-action-hint")
+                                                .px(px(6.))
+                                                .flex_shrink_0()
+                                                .overflow_hidden()
+                                                .text_size(theme.fonts.meta())
+                                                .text_color(theme.text_muted)
+                                                .whitespace_nowrap()
+                                                .child(actions.enter_hint),
+                                        )
+                                    },
+                                )
                                 .child(menu_button(
                                     theme,
                                     "btn-composer-more",
@@ -4372,15 +4457,105 @@ mod tests {
             estimate_composer_host_width(ComposerPlacement::BottomDock, canvas),
             752.
         );
-        let wide = toolbar_layout(752., 120., 205., 68., 106.);
-        assert!(wide.shortcuts && wide.model == 205.);
-        let narrow = toolbar_layout(560., 120., 205., 68., 106.);
-        assert!(!narrow.shortcuts && narrow.model < 205.);
-        for width in 240..=752 {
-            let layout = toolbar_layout(width as f32, 120., 240., 90., 120.);
-            assert!(layout.target > 0. && layout.mode > 0.);
-            assert!(layout.used_width() <= width as f32);
+
+        let default_chrome = toolbar_fixed_chrome(false, false, true, 0.0);
+        assert_eq!(default_chrome, 140.0);
+        let queue_chrome = toolbar_fixed_chrome(true, false, true, 0.0);
+        assert_eq!(queue_chrome, 180.0);
+        let pending_stop_chrome = toolbar_fixed_chrome(false, true, true, 64.0);
+        assert_eq!(pending_stop_chrome, 208.0);
+
+        // Wide dock: model, thinking, permission mode AND enter_hint ("运行中 · 可输入排队")
+        // all fit with safety breathing room and zero overlap.
+        let wide = toolbar_layout(752., default_chrome, 0., 205., 82., 106., 130.);
+        assert_eq!(wide.model, 205.);
+        assert_eq!(wide.thinking, 82.);
+        assert_eq!(wide.mode, 106.);
+        assert_eq!(wide.enter_hint, 130.);
+        assert!(wide.used_width(default_chrome) + TOOLBAR_HINT_SAFETY_MARGIN <= 752.);
+
+        // Medium dock: enter_hint hides FIRST before model, thinking, or permission mode is touched.
+        let medium = toolbar_layout(620., default_chrome, 0., 205., 82., 106., 130.);
+        assert_eq!(medium.enter_hint, 0.);
+        assert_eq!(medium.model, 205.);
+        assert_eq!(medium.thinking, 82.);
+        assert_eq!(medium.mode, 106.);
+        assert!(medium.used_width(default_chrome) <= 620.);
+
+        // Running with Queue + Stop buttons active: enter_hint hides before shrinking model or
+        // clipping the permission ("跳过权限确认") button.
+        let running_queue = toolbar_layout(660., queue_chrome, 0., 205., 82., 106., 130.);
+        assert_eq!(running_queue.enter_hint, 0.);
+        assert_eq!(running_queue.mode, 106.);
+        assert!(running_queue.used_width(queue_chrome) <= 660.);
+
+        // Narrower dock: model shrinks next while permission mode stays full-width.
+        let narrow = toolbar_layout(460., default_chrome, 0., 205., 82., 106., 130.);
+        assert_eq!(narrow.enter_hint, 0.);
+        assert!(narrow.model > 0. && narrow.model < 205.);
+        assert_eq!(narrow.mode, 106.);
+        assert!(narrow.used_width(default_chrome) <= 460.);
+
+        // Exhaustive width sweep across BottomDock, CenteredEmpty, and dynamic right buttons:
+        // total toolbar width must NEVER exceed host width, and enter_hint must NEVER appear
+        // unless every interactive control fits at full width with safety margin.
+        let scenarios = [
+            (default_chrome, 0.0_f32),
+            (queue_chrome, 0.0_f32),
+            (pending_stop_chrome, 0.0_f32),
+            (default_chrome, 76.0_f32),
+        ];
+        for (chrome, harness_w) in scenarios {
+            for width in 240..=752 {
+                let host = width as f32;
+                let layout = toolbar_layout(host, chrome, harness_w, 240., 90., 120., 148.);
+                assert!(
+                    layout.used_width(chrome) <= host + 0.001,
+                    "overflow at host={host} chrome={chrome} harness={harness_w}: used={}",
+                    layout.used_width(chrome)
+                );
+                assert!(
+                    layout.mode > 0.,
+                    "permission/mode button must remain visible at host={host}"
+                );
+                if layout.enter_hint > 0. {
+                    assert_eq!(layout.model, 240.);
+                    assert_eq!(layout.thinking, 90.);
+                    assert_eq!(layout.mode, 120.);
+                    assert_eq!(layout.harness, harness_w);
+                    assert!(
+                        layout.used_width(chrome) + TOOLBAR_HINT_SAFETY_MARGIN <= host + 0.001,
+                        "enter_hint lacked safety margin at host={host}"
+                    );
+                }
+            }
         }
+    }
+
+    #[test]
+    fn wo_011_bottom_toolbar_omits_quick_insert_and_target_chip_while_preserving_plus_and_harness()
+    {
+        let prod_src = include_str!("mod.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("composer production source before #[cfg(test)]");
+
+        // Bottom toolbar must no longer render `@`, `/`, or `发送至 ...` target chip.
+        assert!(!prod_src.contains("\"dock-mention\""));
+        assert!(!prod_src.contains("\"dock-slash\""));
+        assert!(!prod_src.contains("\"composer-target\""));
+        assert!(!prod_src.contains("发送至 {}"));
+
+        // Left `+` button, `+` popover `@`/`/` items, and empty-state harness selector stay intact.
+        assert!(prod_src.contains("btn-composer-plus-empty"));
+        assert!(prod_src.contains("btn-composer-plus-dock"));
+        assert!(prod_src.contains("btn-composer-plus-slash"));
+        assert!(prod_src.contains("btn-composer-plus-mention"));
+        assert!(prod_src.contains("btn-composer-harness-empty"));
+
+        // Toolbar controls container and right-side enter_hint obey unified layout budgeting.
+        assert!(prod_src.contains("composer-toolbar-controls"));
+        assert!(prod_src.contains("layout.enter_hint > 0.0"));
     }
 
     #[test]
