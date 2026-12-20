@@ -27,7 +27,8 @@ use crate::delegation::DelegationPhase;
 use crate::model::{
     AgySlashCommand, ArchivedThreadRecord, DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation,
     DraftPayload, ForkMode, HarnessDefaultConfig, HarnessKind, ImageAttachment,
-    InitialStoreSnapshot, InteractionPayload, InteractionResolution, PayloadBlobKind,
+    InitialStoreSnapshot, InteractionPayload, InteractionResolution, MIN_INITIAL_TRANSCRIPT_ITEMS,
+    PayloadBlobKind,
     PayloadBlobMeta, PayloadSlice, PayloadSliceRange, PendingInteractionRef,
     PinnedMessageCandidate, SequencedTranscriptItem, SlashPromptTemplate, StopTurnOutcome,
     SubmitOrigin, ThinkingLevel, ThreadForkInfo, ThreadPromptAnchor, ThreadReference,
@@ -35,7 +36,8 @@ use crate::model::{
     TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject, WorktreePolicy,
     attachments_dir_for_db_path, build_prompt_anchors_from_items, compact_pinned_message_preview, decode_draft_attachments_json, detect_unity_project,
     encode_draft_attachments_json, format_fork_thread_title, is_draft_attachments_json_empty,
-    normalize_agy_slash_commands, normalize_slash_command_name, snap_to_char_boundary,
+    is_user_or_parent_prompt_item, normalize_agy_slash_commands, normalize_slash_command_name,
+    snap_to_char_boundary,
     validate_image_attachments_batch,
 };
 use crate::peer::{
@@ -2964,6 +2966,81 @@ impl WorkbenchDb {
         items.reverse();
 
         self.build_transcript_page(thread_id, items, total_items)
+    }
+
+    /// Loads the initial tail window when opening an unloaded thread (`WO-014`):
+    /// - Enforces a minimum window floor of [`MIN_INITIAL_TRANSCRIPT_ITEMS`] (20) items while
+    ///   honoring any larger `tail_limit` (such as [`DEFAULT_TRANSCRIPT_PAGE_SIZE`] = 40);
+    /// - If the initial tail window does not yet include any real user / parent-session prompt
+    ///   message and older history remains, expands backward to include the most recent such
+    ///   prompt, bounded by `max_backfill_items` (at least `effective_min`) so logs with no user
+    ///   messages never exhaust memory.
+    pub fn load_transcript_tail_to_latest_user(
+        &self,
+        thread_id: &str,
+        tail_limit: usize,
+        max_backfill_items: usize,
+    ) -> Result<TranscriptPage, StoreError> {
+        let min_limit = tail_limit.max(MIN_INITIAL_TRANSCRIPT_ITEMS);
+        let max_limit = min_limit.max(max_backfill_items);
+
+        let initial = self.load_transcript_tail(thread_id, min_limit)?;
+        if !initial.has_more
+            || initial
+                .items
+                .iter()
+                .any(|entry| is_user_or_parent_prompt_item(&entry.item))
+        {
+            return Ok(initial);
+        }
+
+        let Some(earliest_seq) = initial.earliest_seq else {
+            return Ok(initial);
+        };
+
+        let mut target_user_seq: Option<i64> = None;
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT item_seq, payload_json
+                 FROM transcript_items
+                 WHERE thread_id = ?1 AND item_kind = 'user' AND item_seq < ?2
+                 ORDER BY item_seq DESC",
+            )?;
+            let mut rows = stmt.query(params![thread_id, earliest_seq])?;
+            while let Some(row) = rows.next()? {
+                let seq: i64 = row.get(0)?;
+                let json: String = row.get(1)?;
+                let item: TranscriptItem = serde_json::from_str(&json)?;
+                if is_user_or_parent_prompt_item(&item) {
+                    target_user_seq = Some(seq);
+                    break;
+                }
+            }
+        }
+
+        let expanded_limit = match target_user_seq {
+            Some(user_seq) => {
+                let extra_count: usize = self.conn.query_row(
+                    "SELECT COUNT(*)
+                     FROM transcript_items
+                     WHERE thread_id = ?1 AND item_seq >= ?2 AND item_seq < ?3",
+                    params![thread_id, user_seq, earliest_seq],
+                    |r| Ok(r.get::<_, i64>(0)? as usize),
+                )?;
+                initial
+                    .items
+                    .len()
+                    .saturating_add(extra_count)
+                    .min(max_limit)
+            }
+            None => max_limit,
+        };
+
+        if expanded_limit <= initial.items.len() {
+            return Ok(initial);
+        }
+
+        self.load_transcript_tail(thread_id, expanded_limit)
     }
 
     /// Loads up to `limit` older transcript items strictly preceding `before_seq` (upward pagination).
@@ -9911,5 +9988,256 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_wo014_tool_item(id: &str, label: &str) -> TranscriptItem {
+        TranscriptItem::tool_call(ToolCallRecord {
+            id: id.into(),
+            category: ToolCategory::Exec,
+            tool_name: "bash".into(),
+            summary: label.into(),
+            status: ToolStatus::Succeeded,
+            line_count: Some(1),
+            duration_ms: Some(10),
+            payload: ToolPayload::Command {
+                command: format!("echo {label}"),
+                output: label.into(),
+                exit_code: Some(0),
+                cwd: None,
+            },
+            expanded: false,
+        })
+    }
+
+    #[test]
+    fn wo014_tail_load_backfills_to_latest_user_and_preserves_older_pagination() {
+        let mut db = WorkbenchDb::open_in_memory().expect("in-memory db");
+        let t0 = 1_700_000_000_000_i64;
+        let ws = db
+            .open_or_create_project("/tmp/wo014-backfill", t0)
+            .unwrap();
+        let thr = db
+            .create_thread(
+                &ws.id,
+                "尾部大量工具调用的冷会话",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                t0,
+            )
+            .unwrap();
+
+        // seq 1..=10: older turns; seq 11: latest user/parent prompt; seq 12..=70: 59 tools; seq 71: final reply.
+        let mut items = Vec::new();
+        for i in 1..=5 {
+            items.push(TranscriptItem::user(
+                format!("old-u-{i}"),
+                format!("历史问题 #{i}"),
+                "10:00",
+            ));
+            items.push(TranscriptItem::assistant(
+                format!("old-a-{i}"),
+                format!("历史回复 #{i}"),
+                "10:01",
+                false,
+            ));
+        }
+        items.push(TranscriptItem::user(
+            "latest-parent-prompt",
+            "主会话派工：请完成 GPU 表格渲染排查",
+            "10:10",
+        ));
+        for i in 1..=59 {
+            items.push(make_wo014_tool_item(
+                &format!("tail-tool-{i:02}"),
+                &format!("工具步骤 #{i}"),
+            ));
+        }
+        items.push(TranscriptItem::assistant(
+            "latest-final-reply",
+            "排查完成，已输出结论。",
+            "10:15",
+            false,
+        ));
+        db.append_transcript_items_batch(&thr.id, &items, t0 + 1000)
+            .unwrap();
+
+        let page = db
+            .load_transcript_tail_to_latest_user(
+                &thr.id,
+                DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                crate::model::MAX_INITIAL_USER_BACKFILL_ITEMS,
+            )
+            .unwrap();
+
+        assert_eq!(page.total_items, 71);
+        assert_eq!(page.items.len(), 61);
+        assert_eq!(page.earliest_seq, Some(11));
+        assert_eq!(page.latest_seq, Some(71));
+        assert!(page.has_more);
+        assert_eq!(page.items.first().unwrap().item.id(), "latest-parent-prompt");
+        assert_eq!(page.items.last().unwrap().item.id(), "latest-final-reply");
+
+        // Continuing upward pagination from `earliest_seq = 11` yields seq 1..=10 with no overlap/gaps.
+        let older = db
+            .load_transcript_before(&thr.id, 11, DEFAULT_TRANSCRIPT_PAGE_SIZE)
+            .unwrap();
+        assert_eq!(older.items.len(), 10);
+        assert_eq!(older.earliest_seq, Some(1));
+        assert_eq!(older.latest_seq, Some(10));
+        assert!(!older.has_more);
+
+        let all_seqs: Vec<i64> = older
+            .items
+            .iter()
+            .chain(page.items.iter())
+            .map(|e| e.item_seq)
+            .collect();
+        let expected_seqs: Vec<i64> = (1..=71).collect();
+        assert_eq!(all_seqs, expected_seqs);
+    }
+
+    #[test]
+    fn wo014_tail_load_skips_watch_wake_to_real_user_prompt() {
+        let mut db = WorkbenchDb::open_in_memory().expect("in-memory db");
+        let t0 = 1_700_000_000_000_i64;
+        let ws = db.open_or_create_project("/tmp/wo014-watch", t0).unwrap();
+        let thr = db
+            .create_thread(
+                &ws.id,
+                "含 watch 唤醒的会话",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                t0,
+            )
+            .unwrap();
+
+        let mut items = Vec::new();
+        for i in 1..=9 {
+            items.push(make_wo014_tool_item(&format!("pre-{i}"), "前置记录"));
+        }
+        items.push(TranscriptItem::user(
+            "real-user-10",
+            "请监听子会话并在完成后汇总",
+            "10:00",
+        ));
+        for i in 11..=25 {
+            items.push(make_wo014_tool_item(&format!("mid-{i}"), "中段工具"));
+        }
+        items.push(TranscriptItem::user(
+            "watch-wake-26",
+            "[workbench thread watch] child completed",
+            "10:05",
+        ));
+        for i in 27..=75 {
+            items.push(make_wo014_tool_item(&format!("post-{i}"), "唤醒后工具"));
+        }
+        db.append_transcript_items_batch(&thr.id, &items, t0 + 1000)
+            .unwrap();
+
+        let page = db
+            .load_transcript_tail_to_latest_user(
+                &thr.id,
+                DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                crate::model::MAX_INITIAL_USER_BACKFILL_ITEMS,
+            )
+            .unwrap();
+
+        assert_eq!(page.earliest_seq, Some(10));
+        assert_eq!(page.latest_seq, Some(75));
+        assert_eq!(page.items.len(), 66);
+        assert!(page.has_more);
+        assert_eq!(page.items.first().unwrap().item.id(), "real-user-10");
+    }
+
+    #[test]
+    fn wo014_tail_load_enforces_min_20_items_and_backfill_safety_cap() {
+        let mut db = WorkbenchDb::open_in_memory().expect("in-memory db");
+        let t0 = 1_700_000_000_000_i64;
+        let ws = db.open_or_create_project("/tmp/wo014-bounds", t0).unwrap();
+
+        // A. Normal thread with small caller tail_limit (< 20) still loads at least 20 items.
+        let normal = db
+            .create_thread(&ws.id, "正常多轮会话", HarnessKind::Codex, None, None, None, t0)
+            .unwrap();
+        let normal_items: Vec<TranscriptItem> = (1..=50)
+            .map(|i| {
+                if i % 2 == 1 {
+                    TranscriptItem::user(format!("u-{i}"), format!("问题 {i}"), "10:00")
+                } else {
+                    TranscriptItem::assistant(format!("a-{i}"), format!("回答 {i}"), "10:00", false)
+                }
+            })
+            .collect();
+        db.append_transcript_items_batch(&normal.id, &normal_items, t0 + 100)
+            .unwrap();
+
+        let min_page = db
+            .load_transcript_tail_to_latest_user(
+                &normal.id,
+                5,
+                crate::model::MAX_INITIAL_USER_BACKFILL_ITEMS,
+            )
+            .unwrap();
+        assert_eq!(min_page.items.len(), MIN_INITIAL_TRANSCRIPT_ITEMS);
+        assert_eq!(min_page.earliest_seq, Some(31));
+        assert!(min_page.has_more);
+
+        // With default tail_limit=40 and user messages already present, returns exact 40 without over-fetching.
+        let default_page = db
+            .load_transcript_tail_to_latest_user(
+                &normal.id,
+                DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                crate::model::MAX_INITIAL_USER_BACKFILL_ITEMS,
+            )
+            .unwrap();
+        assert_eq!(default_page.items.len(), DEFAULT_TRANSCRIPT_PAGE_SIZE);
+        assert_eq!(default_page.earliest_seq, Some(11));
+        assert!(default_page.has_more);
+
+        // B. Pathological thread with 450 tool items and zero user messages stops at safety cap (400).
+        let no_user = db
+            .create_thread(
+                &ws.id,
+                "极端无用户消息超长日志",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                t0 + 1,
+            )
+            .unwrap();
+        let tool_only: Vec<TranscriptItem> = (1..=450)
+            .map(|i| make_wo014_tool_item(&format!("only-tool-{i:03}"), &format!("日志 #{i}")))
+            .collect();
+        db.append_transcript_items_batch(&no_user.id, &tool_only, t0 + 200)
+            .unwrap();
+
+        let capped = db
+            .load_transcript_tail_to_latest_user(
+                &no_user.id,
+                DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                crate::model::MAX_INITIAL_USER_BACKFILL_ITEMS,
+            )
+            .unwrap();
+        assert_eq!(capped.total_items, 450);
+        assert_eq!(
+            capped.items.len(),
+            crate::model::MAX_INITIAL_USER_BACKFILL_ITEMS
+        );
+        assert_eq!(capped.earliest_seq, Some(51));
+        assert_eq!(capped.latest_seq, Some(450));
+        assert!(capped.has_more);
+
+        // Remaining 50 items can still be paged upward cleanly.
+        let older = db
+            .load_transcript_before(&no_user.id, 51, DEFAULT_TRANSCRIPT_PAGE_SIZE)
+            .unwrap();
+        assert_eq!(older.items.len(), 40);
+        assert_eq!(older.earliest_seq, Some(11));
+        assert!(older.has_more);
     }
 }

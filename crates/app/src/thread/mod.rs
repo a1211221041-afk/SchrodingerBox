@@ -7944,4 +7944,104 @@ mod tests {
             "[workbench thread watch] Watched child thread(s) reached terminal state.",
         ));
     }
+
+    #[test]
+    fn wo014_opening_unloaded_tool_heavy_thread_exposes_latest_user_row_above_collapsed_steps() {
+        let mut store = WorkbenchStore::with_demo_data();
+        let make_tool = |id: &str| {
+            TranscriptItem::tool_call(ToolCallRecord {
+                id: id.into(),
+                category: ToolCategory::Exec,
+                tool_name: "bash".into(),
+                summary: id.into(),
+                status: ToolStatus::Succeeded,
+                line_count: Some(1),
+                duration_ms: Some(10),
+                payload: ToolPayload::Command {
+                    command: format!("run {id}"),
+                    output: String::new(),
+                    exit_code: Some(0),
+                    cwd: None,
+                },
+                expanded: false,
+            })
+        };
+
+        let older_page = vec![
+            TranscriptItem::user("older-u", "更早的一轮任务", "09:00"),
+            TranscriptItem::assistant("older-a", "更早一轮结论", "09:05", false),
+        ];
+        let mut parent_turn_page = vec![TranscriptItem::user(
+            "latest-parent-prompt",
+            "主会话委派：检查表格首屏空白问题",
+            "10:00",
+        )];
+        for i in 1..=35 {
+            parent_turn_page.push(make_tool(&format!("step-a-{i:02}")));
+        }
+        let mut tail_page: Vec<TranscriptItem> = (1..=15)
+            .map(|i| make_tool(&format!("step-b-{i:02}")))
+            .collect();
+        tail_page.push(TranscriptItem::assistant(
+            "latest-final-reply",
+            "已修复并验证通过。",
+            "10:12",
+            false,
+        ));
+
+        store.threads.push(ThreadSummary {
+            id: "thr-wo014-ui".into(),
+            workspace_id: store.workspaces[0].id.clone(),
+            title: "Gpu Table Ho... 子会话".into(),
+            harness: HarnessKind::Codex,
+            native_session_id: None,
+            model_id: None,
+            thinking_level: None,
+            state: ThreadRunState::Completed,
+            updated_label: "刚刚".into(),
+            updated_at_ms: 1_700_001_000_000,
+            turn_metrics: workbench_core::model::TurnMetrics::empty(),
+            pending_interactions: Vec::new(),
+            transcript: tail_page,
+            archived_history_pages: vec![older_page, parent_turn_page],
+            total_transcript_items: 54,
+            earliest_loaded_seq: None,
+            has_older_history: false,
+            transcript_loaded: false,
+            turn_changes: Vec::new(),
+            has_unread_changes: false,
+            parent_thread_id: Some("thr-m0-layout".into()),
+            delegation_request_id: None,
+            delegation_phase: None,
+            permission_mode: None,
+        });
+
+        assert!(store.select_thread("thr-wo014-ui", None));
+        let active = store.active_thread().expect("active thread");
+        let projection = build_transcript_display_projection(&active.transcript);
+
+        // Row 0 MUST be the latest parent/user message, followed by collapsed 50-step TurnProcess
+        // and the final assistant reply (never a lone collapsed card with missing prompt).
+        assert_eq!(projection.rows.len(), 3);
+        assert_eq!(
+            projection.rows[0],
+            TranscriptDisplayRow::Single {
+                transcript_index: 0
+            }
+        );
+        assert_eq!(active.transcript[0].id(), "latest-parent-prompt");
+        assert!(matches!(
+            projection.rows[1],
+            TranscriptDisplayRow::TurnProcess { ref range, .. } if range.len() == 50
+        ));
+        assert_eq!(
+            projection.rows[2],
+            TranscriptDisplayRow::Single {
+                transcript_index: 51
+            }
+        );
+        assert_eq!(active.transcript[51].id(), "latest-final-reply");
+        assert!(active.has_more_history());
+        assert_eq!(active.archived_history_page_count(), 1);
+    }
 }

@@ -468,7 +468,7 @@ impl CoreWorker {
             dial_target,
             shared_workspace_id,
             tid,
-            tail_limit.clamp(1, 500),
+            tail_limit.clamp(MIN_INITIAL_TRANSCRIPT_ITEMS, 500),
             stream_queue_capacity,
             move |signal| {
                 let _ = tx.send(WorkerAsyncResult::RemoteViewStream(signal));

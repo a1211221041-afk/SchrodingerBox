@@ -2325,3 +2325,220 @@ fn wo028_core_runtime_loads_prompt_anchors_and_loads_until_seq() {
 
     handle.shutdown_sync();
 }
+
+#[test]
+fn wo014_select_thread_reopen_after_eviction_backfills_parent_prompt_and_paginates_cleanly() {
+    let handle = CoreRuntime::spawn_in_memory(CoreRuntimeConfig::default());
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: "/tmp/wo014-runtime".into(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    handle
+        .try_send(UiCommand::CreateThread {
+            workspace_id: ws_id.clone(),
+            title: "Gpu Table Ho... 子会话".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            native_session_id: None,
+        })
+        .unwrap();
+    let child_tid = match wait_event(&handle, &mut guard).event {
+        CoreEvent::ThreadCreated { thread, .. } => thread.id,
+        other => panic!("expected ThreadCreated, got {other:?}"),
+    };
+
+    handle
+        .try_send(UiCommand::CreateThread {
+            workspace_id: ws_id,
+            title: "另一个会话（用于触发驱逐）".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            native_session_id: None,
+        })
+        .unwrap();
+    let other_tid = match wait_event(&handle, &mut guard).event {
+        CoreEvent::ThreadCreated { thread, .. } => thread.id,
+        other => panic!("expected ThreadCreated, got {other:?}"),
+    };
+
+    // Seed seq 1..=8 (earlier turns), seq 9 (latest parent prompt), seq 10..=64 (55 tools), seq 65 (final reply).
+    for i in 1..=4 {
+        for item in [
+            TranscriptItem::user(format!("old-u-{i}"), format!("历史消息 #{i}"), "10:00"),
+            TranscriptItem::assistant(format!("old-a-{i}"), format!("历史回复 #{i}"), "10:00", false),
+        ] {
+            handle
+                .try_send(UiCommand::AppendTranscriptItem {
+                    thread_id: child_tid.clone(),
+                    item: Box::new(item),
+                })
+                .unwrap();
+            let _ = wait_event(&handle, &mut guard);
+        }
+    }
+    handle
+        .try_send(UiCommand::AppendTranscriptItem {
+            thread_id: child_tid.clone(),
+            item: Box::new(TranscriptItem::user(
+                "parent-dispatch-9",
+                "主会话委派：检查 GPU 表格渲染",
+                "10:10",
+            )),
+        })
+        .unwrap();
+    let _ = wait_event(&handle, &mut guard);
+
+    for i in 1..=55 {
+        handle
+            .try_send(UiCommand::AppendTranscriptItem {
+                thread_id: child_tid.clone(),
+                item: Box::new(TranscriptItem::tool_call(ToolCallRecord {
+                    id: format!("tool-{i:02}"),
+                    category: crate::theme::ToolCategory::Exec,
+                    tool_name: "bash".into(),
+                    summary: format!("工具调用 #{i}"),
+                    status: ToolStatus::Succeeded,
+                    line_count: Some(1),
+                    duration_ms: Some(10),
+                    payload: ToolPayload::Command {
+                        command: format!("step {i}"),
+                        output: String::new(),
+                        exit_code: Some(0),
+                        cwd: None,
+                    },
+                    expanded: false,
+                })),
+            })
+            .unwrap();
+        let _ = wait_event(&handle, &mut guard);
+    }
+    handle
+        .try_send(UiCommand::AppendTranscriptItem {
+            thread_id: child_tid.clone(),
+            item: Box::new(TranscriptItem::assistant(
+                "final-65",
+                "已完成排查。",
+                "10:15",
+                false,
+            )),
+        })
+        .unwrap();
+    let _ = wait_event(&handle, &mut guard);
+
+    // 1. Cold SelectThread (default 40) automatically expands back to seq 9 (57 items).
+    let mut store = WorkbenchStore::empty_for_persistence();
+    handle
+        .try_send(UiCommand::LoadInitialState {
+            thread_page_size: 20,
+        })
+        .unwrap();
+    match wait_event(&handle, &mut guard).event {
+        CoreEvent::InitialStateLoaded(snap) => store.apply_initial_snapshot(snap),
+        other => panic!("expected InitialStateLoaded, got {other:?}"),
+    }
+
+    handle
+        .try_send(UiCommand::SelectThread {
+            thread_id: child_tid.clone(),
+            tail_limit: 40,
+        })
+        .unwrap();
+    match wait_event(&handle, &mut guard).event {
+        CoreEvent::ThreadSelected {
+            thread,
+            tail_page,
+            draft,
+            ..
+        } => {
+            assert_eq!(tail_page.items.len(), 57);
+            assert_eq!(tail_page.earliest_seq, Some(9));
+            assert!(tail_page.has_more);
+            assert_eq!(tail_page.items.first().unwrap().item.id(), "parent-dispatch-9");
+            store.apply_thread_tail_page(thread, tail_page, draft);
+        }
+        other => panic!("expected ThreadSelected, got {other:?}"),
+    }
+
+    // 2. Switch to another thread -> evicts child_tid's transcript from memory.
+    handle
+        .try_send(UiCommand::SelectThread {
+            thread_id: other_tid,
+            tail_limit: 40,
+        })
+        .unwrap();
+    match wait_event(&handle, &mut guard).event {
+        CoreEvent::ThreadSelected {
+            thread,
+            tail_page,
+            draft,
+            ..
+        } => {
+            let stats = store.apply_thread_tail_page(thread, tail_page, draft);
+            assert_eq!(stats.evicted_threads, 1);
+            assert_eq!(stats.evicted_items, 57);
+        }
+        other => panic!("expected ThreadSelected for other_tid, got {other:?}"),
+    }
+    let evicted_child = store.threads.iter().find(|t| t.id == child_tid).unwrap();
+    assert!(!evicted_child.transcript_loaded);
+    assert!(evicted_child.transcript.is_empty());
+
+    // 3. Reopen evicted child_tid -> automatically backfills again to seq 9.
+    handle
+        .try_send(UiCommand::SelectThread {
+            thread_id: child_tid.clone(),
+            tail_limit: 40,
+        })
+        .unwrap();
+    match wait_event(&handle, &mut guard).event {
+        CoreEvent::ThreadSelected {
+            thread,
+            tail_page,
+            draft,
+            ..
+        } => {
+            assert_eq!(tail_page.items.len(), 57);
+            assert_eq!(tail_page.earliest_seq, Some(9));
+            assert!(tail_page.has_more);
+            store.apply_thread_tail_page(thread, tail_page, draft);
+        }
+        other => panic!("expected reload ThreadSelected, got {other:?}"),
+    }
+
+    // 4. Manual LoadOlderTranscriptPage prepends seq 1..=8 cleanly with zero duplicates/gaps.
+    handle
+        .try_send(UiCommand::LoadOlderTranscriptPage {
+            thread_id: child_tid,
+            before_seq: 9,
+            limit: 40,
+        })
+        .unwrap();
+    match wait_event(&handle, &mut guard).event {
+        CoreEvent::OlderTranscriptPageLoaded(page) => {
+            assert_eq!(page.items.len(), 8);
+            assert_eq!(page.earliest_seq, Some(1));
+            assert!(!page.has_more);
+            assert_eq!(store.apply_older_transcript_page(page), 8);
+        }
+        other => panic!("expected OlderTranscriptPageLoaded, got {other:?}"),
+    }
+
+    let active = store.active_thread().unwrap();
+    assert_eq!(active.transcript.len(), 65);
+    assert_eq!(active.transcript[0].id(), "old-u-1");
+    assert_eq!(active.transcript[8].id(), "parent-dispatch-9");
+    assert_eq!(active.transcript[64].id(), "final-65");
+    assert!(!active.has_older_history);
+
+    handle.shutdown_sync();
+}

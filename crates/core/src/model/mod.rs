@@ -32,6 +32,11 @@ use crate::theme::ToolCategory;
 
 /// Default tail / upward page size when loading thread transcripts from SQLite.
 pub const DEFAULT_TRANSCRIPT_PAGE_SIZE: usize = 40;
+/// Minimum initial transcript window when opening an unloaded thread (`WO-014`).
+pub const MIN_INITIAL_TRANSCRIPT_ITEMS: usize = 20;
+/// Safety upper bound on items loaded when auto-expanding an unloaded thread back to the most
+/// recent user / parent-session prompt (`WO-014`).
+pub const MAX_INITIAL_USER_BACKFILL_ITEMS: usize = 400;
 /// Default page size for paginated SQLite thread title searches.
 pub const DEFAULT_THREAD_SEARCH_PAGE_SIZE: usize = 50;
 
@@ -414,6 +419,16 @@ pub fn is_watch_wake_prompt_text(content: &str) -> bool {
         || trimmed
             .get(..CODEXHOST_PREFIX.len())
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(CODEXHOST_PREFIX))
+}
+
+/// Returns `true` when `item` is a real user / parent-session prompt message (covering ordinary
+/// user turns, delegated child task prompts, and follow-up `thread send` prompts, while excluding
+/// system-injected `[workbench thread watch]` wake notices) (`WO-014`).
+pub fn is_user_or_parent_prompt_item(item: &TranscriptItem) -> bool {
+    matches!(
+        item,
+        TranscriptItem::UserMessage { content, .. } if !is_watch_wake_prompt_text(content)
+    )
 }
 
 fn strip_line_markdown_prefix(line: &str) -> &str {
@@ -3656,8 +3671,49 @@ impl WorkbenchStore {
         );
         if self.persistence_backed {
             self.evict_inactive_thread_caches(Some(thread_id));
+        } else {
+            self.ensure_in_memory_thread_loaded_to_latest_user(thread_id);
         }
         true
+    }
+
+    /// In non-persistence (in-memory / demo) mode, auto-prepends `archived_history_pages` when
+    /// opening an unloaded thread (or one whose visible tail has no user / parent-session prompt)
+    /// until at least `MIN_INITIAL_TRANSCRIPT_ITEMS` items (for unloaded threads) and the most
+    /// recent user / parent-session prompt are resident, bounded by `MAX_INITIAL_USER_BACKFILL_ITEMS`
+    /// (`WO-014`).
+    fn ensure_in_memory_thread_loaded_to_latest_user(&mut self, thread_id: &str) {
+        let thread = if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            t
+        } else if let Some(ref mut archived) = self.viewing_archived_thread
+            && archived.id == thread_id
+        {
+            archived
+        } else {
+            return;
+        };
+        let was_unloaded = !thread.transcript_loaded;
+        let min_items = if was_unloaded {
+            MIN_INITIAL_TRANSCRIPT_ITEMS
+        } else {
+            0
+        };
+        let max_items = thread.transcript.len().max(MAX_INITIAL_USER_BACKFILL_ITEMS);
+        let mut has_user = thread.transcript.iter().any(is_user_or_parent_prompt_item);
+
+        while !thread.archived_history_pages.is_empty()
+            && thread.transcript.len() < max_items
+            && (!has_user || thread.transcript.len() < min_items)
+        {
+            let Some(page) = thread.archived_history_pages.pop() else {
+                break;
+            };
+            if page.iter().any(is_user_or_parent_prompt_item) {
+                has_user = true;
+            }
+            thread.transcript.splice(0..0, page);
+        }
+        thread.transcript_loaded = true;
     }
 
     /// Explicitly releases resident transcript items, archived history pages, embedded Diffs,
@@ -5767,6 +5823,8 @@ impl WorkbenchStore {
         );
         if self.persistence_backed {
             self.evict_inactive_thread_caches(Some(thread_id));
+        } else {
+            self.ensure_in_memory_thread_loaded_to_latest_user(thread_id);
         }
         true
     }
@@ -9319,5 +9377,96 @@ mod tests {
             find_model_option_for_harness(&pi_bare_catalog, HarnessKind::Pi, "magpie/").is_none()
         );
         assert!(find_model_option_for_harness(&pi_bare_catalog, HarnessKind::Pi, "   ").is_none());
+    }
+
+    #[test]
+    fn wo014_in_memory_select_thread_backfills_unloaded_tail_to_latest_user_and_min_20() {
+        let mut store = WorkbenchStore::with_demo_data();
+        let make_tool = |id: &str| {
+            TranscriptItem::tool_call(ToolCallRecord {
+                id: id.into(),
+                category: ToolCategory::Exec,
+                tool_name: "bash".into(),
+                summary: id.into(),
+                status: ToolStatus::Succeeded,
+                line_count: Some(1),
+                duration_ms: Some(5),
+                payload: ToolPayload::Command {
+                    command: "true".into(),
+                    output: String::new(),
+                    exit_code: Some(0),
+                    cwd: None,
+                },
+                expanded: false,
+            })
+        };
+
+        // Oldest page (still archived after backfill)
+        let page_oldest = vec![
+            TranscriptItem::user("old-u-1", "更早的用户消息", "09:00"),
+            TranscriptItem::assistant("old-a-1", "更早的回复", "09:01", false),
+        ];
+        // Page containing the latest parent-session prompt + 10 tool calls
+        let mut page_mid = vec![TranscriptItem::user(
+            "latest-parent-u",
+            "主会话任务：排查渲染空白",
+            "09:10",
+        )];
+        for i in 1..=10 {
+            page_mid.push(make_tool(&format!("mid-tool-{i}")));
+        }
+        // Page right before visible tail: 10 tool calls
+        let page_near: Vec<TranscriptItem> = (1..=10)
+            .map(|i| make_tool(&format!("near-tool-{i}")))
+            .collect();
+        // Visible unloaded tail: only 5 tool calls, no user message
+        let tail: Vec<TranscriptItem> = (1..=5)
+            .map(|i| make_tool(&format!("tail-tool-{i}")))
+            .collect();
+
+        store.threads.push(ThreadSummary {
+            id: "thr-wo014-mem".into(),
+            workspace_id: store.workspaces[0].id.clone(),
+            title: "未加载内存子会话".into(),
+            harness: HarnessKind::Codex,
+            native_session_id: None,
+            model_id: None,
+            thinking_level: None,
+            state: ThreadRunState::Running {
+                action_summary: "执行中".into(),
+            },
+            updated_label: "刚刚".into(),
+            updated_at_ms: 1_700_000_999_000,
+            turn_metrics: TurnMetrics::empty(),
+            pending_interactions: Vec::new(),
+            transcript: tail,
+            archived_history_pages: vec![page_oldest, page_mid, page_near],
+            total_transcript_items: 28,
+            earliest_loaded_seq: None,
+            has_older_history: false,
+            transcript_loaded: false,
+            turn_changes: Vec::new(),
+            has_unread_changes: false,
+            parent_thread_id: Some("thr-m0-layout".into()),
+            delegation_request_id: None,
+            delegation_phase: None,
+            permission_mode: None,
+        });
+
+        assert!(store.select_thread("thr-wo014-mem", None));
+        let active = store.active_thread().expect("selected thread");
+        assert!(active.transcript_loaded);
+        assert!(active.transcript.len() >= MIN_INITIAL_TRANSCRIPT_ITEMS);
+        assert_eq!(active.transcript.len(), 26);
+        assert_eq!(active.transcript[0].id(), "latest-parent-u");
+        assert_eq!(active.archived_history_pages.len(), 1);
+        assert!(active.has_more_history());
+
+        // Manually loading remaining earlier history prepends oldest page cleanly.
+        assert_eq!(store.load_earlier_history("thr-wo014-mem"), 2);
+        let active = store.active_thread().unwrap();
+        assert_eq!(active.transcript.len(), 28);
+        assert_eq!(active.transcript[0].id(), "old-u-1");
+        assert!(!active.has_more_history());
     }
 }
