@@ -3,9 +3,11 @@
 
 pub mod tray;
 
+#[cfg(not(target_os = "windows"))]
+use gpui::StatefulInteractiveElement;
 use gpui::{
     AnyElement, App, Bounds, CursorStyle, Decorations, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Pixels, ResizeEdge, StatefulInteractiveElement, Styled, Tiling,
+    MouseButton, ParentElement, Pixels, ResizeEdge, Styled, Tiling,
     TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
     WindowKind, WindowOptions, div, point, prelude::FluentBuilder as _, px, size, svg,
 };

@@ -1793,8 +1793,8 @@ mod tests {
             );
         }
 
-        // Verify zero-intrusion redlines: SettingsSection::ALL stays 7 items, and Context popover stays clean.
-        assert_eq!(crate::settings::SettingsSection::ALL.len(), 7);
+        // Verify zero-intrusion redlines: SettingsSection::ALL stays 8 items, and Context popover stays clean.
+        assert_eq!(crate::settings::SettingsSection::ALL.len(), 8);
         let usage_bar_raw = include_str!("../composer/usage_bar.rs");
         let usage_bar_prod = usage_bar_raw
             .split("#[cfg(test)]")
