@@ -69,8 +69,8 @@ cat > "$out/sb.desktop" <<'EOF'
 [Desktop Entry]
 Version=1.0
 Type=Application
-Name=薛定谔的魔盒
-Name[en]=Schrodinger's Box (SB)
+Name=SchrodingerBox
+Name[zh_CN]=薛定谔的魔盒
 GenericName=AI Harness Workbench
 Comment=你永远不知道，你的下一个token会变成什么
 Exec=workbench %U
@@ -118,7 +118,7 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -d "${SHARE_DIR}/icons/
     gtk-update-icon-cache -f -t "${SHARE_DIR}/icons/hicolor" || true
 fi
 
-echo "Installed 薛定谔的魔盒 (SB) to ${BIN_DIR}"
+echo "Installed SchrodingerBox (SB) to ${BIN_DIR}"
 EOF
 chmod 0755 -- "$out/install.sh"
 

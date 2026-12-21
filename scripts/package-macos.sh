@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Package macOS release binaries for 薛定谔的魔盒 (SB) into:
+# Package macOS release binaries for SchrodingerBox (SB) into:
 #   - sb-macos-<arch>-<version>.tar.gz (CLI & portable binaries)
-#   - sb-macos-<arch>-<version>.zip    (薛定谔的魔盒.app bundle)
+#   - sb-macos-<arch>-<version>.zip    (SchrodingerBox.app bundle)
 #
 # Usage:
 #   ./scripts/package-macos.sh [--version v0.1.0] [--target-dir target/release] [--out-dir dist] [--arch arm64]
@@ -95,8 +95,8 @@ if [[ ! "$bundle_version" =~ ^[0-9]+\.[0-9]+ ]]; then
     bundle_version="0.1.0"
 fi
 
-# 1. Build 薛定谔的魔盒.app bundle
-app_name="薛定谔的魔盒"
+# 1. Build SchrodingerBox.app bundle
+app_name="SchrodingerBox"
 app_dir="${work_dir}/${app_name}.app"
 mkdir -p -- \
     "${app_dir}/Contents/MacOS" \
@@ -142,7 +142,7 @@ fi
     <key>CFBundleDevelopmentRegion</key>
     <string>zh_CN</string>
     <key>CFBundleDisplayName</key>
-    <string>薛定谔的魔盒</string>
+    <string>${app_name}</string>
     <key>CFBundleExecutable</key>
     <string>workbench</string>
     <key>CFBundleIdentifier</key>
@@ -150,7 +150,7 @@ fi
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>薛定谔的魔盒</string>
+    <string>${app_name}</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

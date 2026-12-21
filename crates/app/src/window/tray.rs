@@ -591,7 +591,7 @@ mod windows_tray {
         let seq = CLASS_SEQ.fetch_add(1, Ordering::Relaxed);
         let class_name = format!("GPUIWorkbenchTrayWindow_{}_{}", std::process::id(), seq);
         let class_wide = encode_utf16_nul(&class_name);
-        let title_wide = encode_utf16_nul("薛定谔的魔盒 Tray");
+        let title_wide = encode_utf16_nul("SchrodingerBox Tray");
 
         let wnd_class = WNDCLASSW {
             lpfnWndProc: Some(tray_wnd_proc),

@@ -1,4 +1,4 @@
-# 薛定谔的魔盒 · SB（GPUI Harness Workbench）
+# SchrodingerBox · SB（薛定谔的魔盒）
 
 > 你永远不知道，你的下一个token会变成什么
 
