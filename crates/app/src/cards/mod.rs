@@ -58,29 +58,6 @@ pub fn tool_record_rail_severity(record: &ToolCallRecord) -> CardRailSeverity {
     }
 }
 
-/// Computes the aggregate rail severity for a group of [`ToolCallRecord`]s
-/// (Error > Warning > Neutral, matching `watch_notice.rs`).
-pub fn tool_group_rail_severity(records: &[ToolCallRecord]) -> CardRailSeverity {
-    if records.iter().any(|r| r.status == ToolStatus::Failed) {
-        CardRailSeverity::Error
-    } else if records.iter().any(|r| r.status == ToolStatus::Running) {
-        CardRailSeverity::Warning
-    } else {
-        CardRailSeverity::Neutral
-    }
-}
-
-/// Computes the rail severity for a folded [`TurnProcessSummary`].
-pub fn turn_process_rail_severity(summary: &TurnProcessSummary) -> CardRailSeverity {
-    if summary.failed_count > 0 {
-        CardRailSeverity::Error
-    } else if summary.running_count > 0 || summary.pending_interaction_count > 0 {
-        CardRailSeverity::Warning
-    } else {
-        CardRailSeverity::Neutral
-    }
-}
-
 /// Computes the rail severity for an inline [`InteractionCard`].
 pub fn interaction_rail_severity(card: &InteractionCard) -> CardRailSeverity {
     if card.is_pending() {
@@ -1204,8 +1181,143 @@ impl ToolGroupKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolGroupAggregateStatus {
     Running,
+    AllFailed,
     PartialError,
     AllSucceeded,
+}
+
+impl ToolGroupAggregateStatus {
+    fn from_counts(active: usize, failed: usize, succeeded: usize) -> Self {
+        if active > 0 {
+            Self::Running
+        } else if failed == 0 {
+            Self::AllSucceeded
+        } else if succeeded == 0 {
+            Self::AllFailed
+        } else {
+            Self::PartialError
+        }
+    }
+}
+
+/// An active group keeps its running headline, but any failures already warrant an alert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SummaryStatus {
+    outcome: ToolGroupAggregateStatus,
+    running_count: usize,
+    failed_count: usize,
+    should_pulse: bool,
+}
+
+impl SummaryStatus {
+    fn new(aggregate: ToolGroupAggregateStatus, running_count: usize, failed_count: usize) -> Self {
+        let should_pulse = aggregate == ToolGroupAggregateStatus::Running;
+        let outcome = if should_pulse && failed_count > 0 {
+            ToolGroupAggregateStatus::PartialError
+        } else {
+            aggregate
+        };
+        Self {
+            outcome,
+            running_count,
+            failed_count,
+            should_pulse,
+        }
+    }
+
+    fn severity(self) -> CardRailSeverity {
+        match self.outcome {
+            ToolGroupAggregateStatus::AllSucceeded => CardRailSeverity::Neutral,
+            ToolGroupAggregateStatus::AllFailed => CardRailSeverity::Error,
+            ToolGroupAggregateStatus::PartialError | ToolGroupAggregateStatus::Running => {
+                CardRailSeverity::Warning
+            }
+        }
+    }
+
+    fn icon(self, theme: &GpuiTheme, active_icon: IconName, quiet: bool) -> (IconName, Hsla) {
+        match self.outcome {
+            ToolGroupAggregateStatus::AllSucceeded => (
+                IconName::CircleCheck,
+                if quiet {
+                    theme.signal_success.opacity(0.75)
+                } else {
+                    theme.signal_success
+                },
+            ),
+            ToolGroupAggregateStatus::AllFailed => (IconName::CircleX, theme.signal_error),
+            ToolGroupAggregateStatus::PartialError => (IconName::CircleAlert, theme.signal_pending),
+            ToolGroupAggregateStatus::Running => (
+                active_icon,
+                if self.running_count > 0 {
+                    theme.signal_running
+                } else {
+                    theme.signal_pending
+                },
+            ),
+        }
+    }
+
+    fn render_icon(
+        self,
+        theme: &GpuiTheme,
+        active_icon: IconName,
+        quiet: bool,
+        id: String,
+    ) -> AnyElement {
+        let (icon, color) = self.icon(theme, active_icon, quiet);
+        pulse_icon_if_animated(
+            theme,
+            id,
+            self.should_pulse,
+            svg()
+                .path(icon.path())
+                .size(px(14.))
+                .flex_shrink_0()
+                .text_color(color)
+                .into_any_element(),
+        )
+    }
+
+    fn badge(self, theme: &GpuiTheme, failure_label: Option<&str>) -> Option<(String, Hsla)> {
+        let failed = self.failed_count;
+        match self.outcome {
+            ToolGroupAggregateStatus::AllSucceeded => None,
+            ToolGroupAggregateStatus::AllFailed => {
+                let label = match (failed, failure_label) {
+                    (1, Some(label)) => label.to_owned(),
+                    _ => format!("{failed} 条失败"),
+                };
+                Some((label, theme.signal_error_ink))
+            }
+            ToolGroupAggregateStatus::PartialError => {
+                Some((format!("{failed} 条失败"), theme.signal_pending))
+            }
+            ToolGroupAggregateStatus::Running => match self.running_count {
+                0 => Some(("等待交互".into(), theme.signal_pending)),
+                1 => Some(("运行中".into(), theme.signal_running_ink)),
+                n => Some((format!("运行中 {n}"), theme.signal_running_ink)),
+            },
+        }
+    }
+
+    fn render_badge(
+        self,
+        theme: &GpuiTheme,
+        failure: Option<&(String, String)>,
+    ) -> Option<AnyElement> {
+        self.badge(theme, failure.map(|(_, label)| label.as_str()))
+            .map(|(label, color)| {
+                div()
+                    .font_features(theme.tabular_nums())
+                    .text_size(px(theme.typo.caption_size))
+                    .line_height(px(theme.typo.caption_line_height))
+                    .text_color(color)
+                    .flex_shrink_0()
+                    .child(label)
+                    .into_any_element()
+            })
+    }
 }
 
 /// Precomputed summary & visual metadata for a consecutive group of tool calls (`WO-005`).
@@ -1225,6 +1337,12 @@ pub struct ToolCallGroupSummary {
     pub first_failed_reason: Option<String>,
     pub diff_stats: Option<(usize, usize)>,
     pub total_duration_label: Option<String>,
+}
+
+impl ToolCallGroupSummary {
+    fn display_status(&self) -> SummaryStatus {
+        SummaryStatus::new(self.status, self.running_count, self.failed_count)
+    }
 }
 
 fn format_group_duration_ms(ms: u64) -> String {
@@ -1290,13 +1408,8 @@ pub fn summarize_tool_call_group(records: &[ToolCallRecord]) -> ToolCallGroupSum
         }
     }
 
-    let status = if running_count > 0 {
-        ToolGroupAggregateStatus::Running
-    } else if failed_count > 0 {
-        ToolGroupAggregateStatus::PartialError
-    } else {
-        ToolGroupAggregateStatus::AllSucceeded
-    };
+    let status =
+        ToolGroupAggregateStatus::from_counts(running_count, failed_count, succeeded_count);
 
     // Keep context-maintenance items fixed at the tail in mixed groups (`WO-023`).
     distinct_kinds.sort_by_key(|k| *k == ToolGroupKind::Context);
@@ -1325,7 +1438,7 @@ pub fn summarize_tool_call_group(records: &[ToolCallRecord]) -> ToolCallGroupSum
                 Some(active.tool_name.clone()),
             )
         }
-        ToolGroupAggregateStatus::PartialError => {
+        ToolGroupAggregateStatus::AllFailed | ToolGroupAggregateStatus::PartialError => {
             let failed = latest_failed.expect("failed_count > 0");
             let failed_summary = failed.collapsed_summary();
             let sub = if !failed_summary.is_empty() {
@@ -1391,8 +1504,7 @@ fn compact_rail_summary_row(
     theme: &GpuiTheme,
     id: String,
     icon: IconName,
-    severity: CardRailSeverity,
-    is_running: bool,
+    status: SummaryStatus,
     quiet: bool,
     sentence: String,
     diff_stats: Option<(usize, usize)>,
@@ -1404,42 +1516,8 @@ fn compact_rail_summary_row(
     on_toggle_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
     let row_group = SharedString::from(format!("proc-row-grp-{id}"));
-    let (gutter_icon, gutter_color, neutral_hover_brighten) = match severity {
-        CardRailSeverity::Error => (IconName::CircleX, theme.signal_error, false),
-        CardRailSeverity::Warning => (
-            icon,
-            if is_running {
-                theme.signal_running
-            } else {
-                theme.signal_pending
-            },
-            false,
-        ),
-        CardRailSeverity::Neutral => (
-            icon,
-            if quiet {
-                theme.text_ghost.opacity(0.65)
-            } else {
-                theme.text_ghost.opacity(0.75)
-            },
-            true,
-        ),
-    };
-    let icon_svg = svg()
-        .path(gutter_icon.path())
-        .size(px(14.))
-        .flex_shrink_0()
-        .text_color(gutter_color)
-        .when(neutral_hover_brighten, |el| {
-            el.group_hover(row_group.clone(), |s| s.text_color(theme.text_muted))
-        })
-        .into_any_element();
-    let icon_el = pulse_icon_if_animated(
-        theme,
-        format!("rail-summary-pulse-{id}"),
-        is_running || (severity == CardRailSeverity::Warning),
-        icon_svg,
-    );
+    let severity = status.severity();
+    let icon_el = status.render_icon(theme, icon, quiet, format!("rail-summary-pulse-{id}"));
 
     div()
         .id(SharedString::from(id))
@@ -1497,18 +1575,11 @@ fn compact_rail_summary_row(
                 .when_some(diff_stats, |row, (add, del)| {
                     row.child(render_muted_diff_stat_pair(theme, add, del))
                 })
-                .when_some(failure, |row, (fail_id, label)| {
+                .children(status.render_badge(theme, failure))
+                .when_some(failure, |row, (fail_id, _)| {
                     let tid = thread.to_owned();
                     let tool = fail_id.clone();
                     row.child(
-                        div()
-                            .text_size(px(theme.typo.caption_size))
-                            .line_height(px(theme.typo.caption_line_height))
-                            .text_color(theme.signal_error_ink)
-                            .flex_shrink_0()
-                            .child(label.clone()),
-                    )
-                    .child(
                         div()
                             .id(SharedString::from(format!("show-failure-{fail_id}")))
                             .focusable()
@@ -1530,16 +1601,6 @@ fn compact_rail_summary_row(
                                     }
                                 });
                             }),
-                    )
-                })
-                .when(is_running, |row| {
-                    row.child(
-                        div()
-                            .text_size(theme.fonts.meta())
-                            .line_height(px(theme.typo.caption_line_height))
-                            .text_color(theme.signal_running_ink)
-                            .flex_shrink_0()
-                            .child("运行中"),
                     )
                 })
                 .when_some(duration, |row, d| {
@@ -1612,7 +1673,8 @@ pub fn render_tool_call_group_card(
     }
 
     let summary = summarize_tool_call_group(records);
-    let severity = tool_group_rail_severity(records);
+    let status = summary.display_status();
+    let severity = status.severity();
     let all_context = !records.is_empty() && records.iter().all(|r| context_tool_kind(r).is_some());
     let quiet_group = all_context && severity == CardRailSeverity::Neutral;
     let group_icon = if all_context {
@@ -1640,8 +1702,7 @@ pub fn render_tool_call_group_card(
             theme,
             format!("tool-group-hdr-{group_key}"),
             group_icon,
-            severity,
-            summary.running_count > 0,
+            status,
             quiet_group,
             group_sentence(records),
             summary.diff_stats,
@@ -1665,27 +1726,11 @@ pub fn render_tool_call_group_card(
     let bottom_shell = shell.clone();
     let total_count = records.len();
 
-    let header_icon_color = match severity {
-        CardRailSeverity::Error => theme.signal_error,
-        CardRailSeverity::Warning => theme.signal_running,
-        CardRailSeverity::Neutral => {
-            if quiet_group {
-                theme.text_ghost.opacity(0.75)
-            } else {
-                theme.text_ghost
-            }
-        }
-    };
-    let header_icon = pulse_icon_if_animated(
+    let header_icon = status.render_icon(
         theme,
+        group_icon,
+        quiet_group,
         format!("tool-group-pulse-{group_key}"),
-        summary.running_count > 0,
-        svg()
-            .path(group_icon.path())
-            .size(px(14.))
-            .flex_shrink_0()
-            .text_color(header_icon_color)
-            .into_any_element(),
     );
 
     div()
@@ -1768,7 +1813,7 @@ pub fn render_tool_call_group_card(
                         .when_some(summary.diff_stats, |row, (add, del)| {
                             row.child(render_diff_stat_pair(theme, add, del))
                         })
-                        .child(render_tool_group_status_indicator(theme, &summary))
+                        .children(status.render_badge(theme, None))
                         .when_some(summary.total_duration_label, |row, d| {
                             row.child(
                                 div()
@@ -1860,45 +1905,6 @@ pub fn render_tool_call_group_card(
         .into_any_element()
 }
 
-fn render_tool_group_status_indicator(
-    theme: &GpuiTheme,
-    summary: &ToolCallGroupSummary,
-) -> AnyElement {
-    match summary.status {
-        ToolGroupAggregateStatus::Running => {
-            let label = if summary.running_count > 1 {
-                format!("运行中 {}", summary.running_count)
-            } else {
-                "运行中".to_string()
-            };
-            div()
-                .font_features(theme.tabular_nums())
-                .text_size(px(theme.typo.caption_size))
-                .line_height(px(theme.typo.caption_line_height))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.signal_running_ink)
-                .flex_shrink_0()
-                .child(label)
-                .into_any_element()
-        }
-        ToolGroupAggregateStatus::PartialError => div()
-            .font_features(theme.tabular_nums())
-            .text_size(px(theme.typo.caption_size))
-            .line_height(px(theme.typo.caption_line_height))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme.signal_error_ink)
-            .flex_shrink_0()
-            .child(format!("{} 项失败", summary.failed_count))
-            .into_any_element(),
-        ToolGroupAggregateStatus::AllSucceeded => svg()
-            .path(IconName::CircleCheck.path())
-            .size(px(14.))
-            .flex_shrink_0()
-            .text_color(theme.signal_success)
-            .into_any_element(),
-    }
-}
-
 /// Precomputed summary metadata for a completed turn's folded thinking & execution process (`WO-006`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnProcessSummary {
@@ -1910,12 +1916,24 @@ pub struct TurnProcessSummary {
     pub interaction_count: usize,
     pub notice_count: usize,
     pub failed_count: usize,
+    pub succeeded_count: usize,
     pub running_count: usize,
     pub pending_interaction_count: usize,
     pub distinct_kinds: Vec<ToolGroupKind>,
     pub breakdown: String,
     pub diff_stats: Option<(usize, usize)>,
     pub total_duration_label: Option<String>,
+}
+
+impl TurnProcessSummary {
+    fn display_status(&self) -> SummaryStatus {
+        let aggregate = ToolGroupAggregateStatus::from_counts(
+            self.running_count + self.pending_interaction_count,
+            self.failed_count,
+            self.succeeded_count,
+        );
+        SummaryStatus::new(aggregate, self.running_count, self.failed_count)
+    }
 }
 
 /// Aggregates reasoning, tool calls, intermediate assistant notes, interactions, diff stats, and
@@ -1928,6 +1946,7 @@ pub fn summarize_turn_process(items: &[TranscriptItem]) -> TurnProcessSummary {
     let mut interaction_count = 0usize;
     let mut notice_count = 0usize;
     let mut failed_count = 0usize;
+    let mut succeeded_count = 0usize;
     let mut running_count = 0usize;
     let mut pending_interaction_count = 0usize;
     let mut distinct_kinds: Vec<ToolGroupKind> = Vec::new();
@@ -1944,7 +1963,7 @@ pub fn summarize_turn_process(items: &[TranscriptItem]) -> TurnProcessSummary {
                 match record.status {
                     ToolStatus::Failed => failed_count += 1,
                     ToolStatus::Running => running_count += 1,
-                    ToolStatus::Succeeded => {}
+                    ToolStatus::Succeeded => succeeded_count += 1,
                 }
                 let kind = ToolGroupKind::from_record(record);
                 if kind == ToolGroupKind::Reasoning {
@@ -2014,6 +2033,7 @@ pub fn summarize_turn_process(items: &[TranscriptItem]) -> TurnProcessSummary {
         interaction_count,
         notice_count,
         failed_count,
+        succeeded_count,
         running_count,
         pending_interaction_count,
         distinct_kinds,
@@ -2040,8 +2060,8 @@ pub fn render_turn_process_card(
     expanded_children: Vec<AnyElement>,
     shell: WeakEntity<WorkbenchShell>,
 ) -> AnyElement {
-    let severity = turn_process_rail_severity(summary);
-    let line_color = card_rail_line_color(severity, theme);
+    let status = summary.display_status();
+    let line_color = card_rail_line_color(status.severity(), theme);
     let toggle_thread = thread_id.to_owned();
     let toggle_turn = turn_key.to_owned();
     let toggle_shell = shell.clone();
@@ -2057,8 +2077,7 @@ pub fn render_turn_process_card(
             theme,
             format!("turn-process-hdr-{turn_key}"),
             IconName::Sparkles,
-            severity,
-            summary.running_count > 0,
+            status,
             false,
             summary_text,
             summary.diff_stats,
@@ -2076,21 +2095,11 @@ pub fn render_turn_process_card(
         );
     }
 
-    let (header_icon_name, header_icon_color) = match severity {
-        CardRailSeverity::Error => (IconName::CircleX, theme.signal_error),
-        CardRailSeverity::Warning => (IconName::Sparkles, theme.signal_pending),
-        CardRailSeverity::Neutral => (IconName::Sparkles, theme.text_ghost),
-    };
-    let header_icon = pulse_icon_if_animated(
+    let header_icon = status.render_icon(
         theme,
+        IconName::Sparkles,
+        false,
         format!("turn-process-pulse-{turn_key}"),
-        summary.running_count > 0 || summary.pending_interaction_count > 0,
-        svg()
-            .path(header_icon_name.path())
-            .size(px(14.))
-            .flex_shrink_0()
-            .text_color(header_icon_color)
-            .into_any_element(),
     );
 
     let header_row = div()
@@ -2138,18 +2147,7 @@ pub fn render_turn_process_card(
                             summary.breakdown.clone()
                         }),
                 )
-                .when(summary.failed_count > 0, |row| {
-                    row.child(
-                        div()
-                            .font_features(theme.tabular_nums())
-                            .text_size(px(theme.typo.caption_size))
-                            .line_height(px(theme.typo.caption_line_height))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.signal_error_ink)
-                            .flex_shrink_0()
-                            .child(format!("{} 项失败", summary.failed_count)),
-                    )
-                })
+                .children(status.render_badge(theme, summary.failure.as_ref()))
                 .when_some(summary.diff_stats, |row, (add, del)| {
                     row.child(render_muted_diff_stat_pair(theme, add, del))
                 })
@@ -3869,6 +3867,163 @@ mod tests {
     }
 
     #[test]
+    fn wo067_completed_groups_reserve_check_and_cross_for_uniform_results() {
+        let theme = test_theme(ThemeMode::Light);
+        let mut tool = sample_tool(
+            "a",
+            ToolCategory::Exec,
+            "shell",
+            "check",
+            ToolStatus::Succeeded,
+            None,
+        );
+        let success = summarize_tool_call_group(&[tool.clone(), tool.clone()]).display_status();
+        assert_eq!(
+            success.icon(&theme, IconName::Layers, false),
+            (IconName::CircleCheck, theme.signal_success)
+        );
+        assert!(!success.should_pulse);
+        assert_eq!(success.badge(&theme, None), None);
+
+        tool.status = ToolStatus::Failed;
+        tool.payload = ToolPayload::Command {
+            command: "check".into(),
+            output: String::new(),
+            exit_code: Some(1),
+            cwd: None,
+        };
+        for count in [1, 2] {
+            let records = vec![tool.clone(); count];
+            let group = summarize_tool_call_group(&records);
+            assert_eq!(group.status, ToolGroupAggregateStatus::AllFailed);
+            let turn = summarize_turn_process(
+                &records
+                    .into_iter()
+                    .map(TranscriptItem::ToolCall)
+                    .collect::<Vec<_>>(),
+            );
+            let status = turn.display_status();
+            assert_eq!(status, group.display_status());
+            assert_eq!(
+                status.icon(&theme, IconName::Sparkles, false),
+                (IconName::CircleX, theme.signal_error)
+            );
+            assert_eq!(status.severity(), CardRailSeverity::Error);
+            assert!(!status.should_pulse);
+            let (_, label) = turn.failure.as_ref().unwrap();
+            let expected = if count == 1 {
+                "退出码 1"
+            } else {
+                "2 条失败"
+            };
+            assert_eq!(
+                status.badge(&theme, Some(label)),
+                Some((expected.to_owned(), theme.signal_error_ink))
+            );
+        }
+    }
+
+    #[test]
+    fn wo067_partial_failure_counts_tools_without_pulsing_after_completion() {
+        let theme = test_theme(ThemeMode::Dark);
+        let ok = sample_tool(
+            "ok",
+            ToolCategory::Exec,
+            "shell",
+            "read",
+            ToolStatus::Succeeded,
+            None,
+        );
+        let mut records = vec![ok; 35];
+        records.push(sample_tool(
+            "err",
+            ToolCategory::Exec,
+            "shell",
+            "check",
+            ToolStatus::Failed,
+            None,
+        ));
+        let group = summarize_tool_call_group(&records);
+        let items: Vec<_> = records.into_iter().map(TranscriptItem::ToolCall).collect();
+        let turn = summarize_turn_process(&items);
+        assert_eq!((turn.succeeded_count, turn.failed_count), (35, 1));
+        assert_eq!(group.status, ToolGroupAggregateStatus::PartialError);
+        let status = group.display_status();
+        assert_eq!(status, turn.display_status());
+        assert_eq!(
+            status.icon(&theme, IconName::Layers, false),
+            (IconName::CircleAlert, theme.signal_pending)
+        );
+        assert_eq!(status.severity(), CardRailSeverity::Warning);
+        assert!(!status.should_pulse);
+        assert_eq!(
+            status.badge(&theme, Some("退出码 1")),
+            Some(("1 条失败".into(), theme.signal_pending))
+        );
+    }
+
+    #[test]
+    fn wo067_live_summaries_pulse_and_flag_failures_while_active() {
+        let theme = test_theme(ThemeMode::Dark);
+        let running = sample_tool(
+            "run",
+            ToolCategory::Exec,
+            "shell",
+            "check",
+            ToolStatus::Running,
+            None,
+        );
+        let failed = sample_tool(
+            "err",
+            ToolCategory::Exec,
+            "shell",
+            "check",
+            ToolStatus::Failed,
+            None,
+        );
+        let group = summarize_tool_call_group(std::slice::from_ref(&running)).display_status();
+        for icon in [IconName::Layers, IconName::FoldVertical] {
+            assert_eq!(
+                group.icon(&theme, icon, false),
+                (icon, theme.signal_running)
+            );
+        }
+        assert_eq!(
+            group.badge(&theme, None),
+            Some(("运行中".into(), theme.signal_running_ink))
+        );
+        assert!(group.should_pulse);
+
+        let pending = TranscriptItem::interaction("i", sample_approval_card("approval", None));
+        let waiting = summarize_turn_process(std::slice::from_ref(&pending)).display_status();
+        assert_eq!(
+            waiting.icon(&theme, IconName::Sparkles, false),
+            (IconName::Sparkles, theme.signal_pending)
+        );
+        assert_eq!(
+            waiting.badge(&theme, None),
+            Some(("等待交互".into(), theme.signal_pending))
+        );
+        assert!(waiting.should_pulse);
+
+        let live_group = summarize_tool_call_group(&[running, failed.clone()]);
+        assert_eq!(live_group.status, ToolGroupAggregateStatus::Running);
+        let live_turn = summarize_turn_process(&[pending, TranscriptItem::tool_call(failed)]);
+        for status in [live_group.display_status(), live_turn.display_status()] {
+            assert_eq!(
+                status.icon(&theme, IconName::Sparkles, false),
+                (IconName::CircleAlert, theme.signal_pending)
+            );
+            assert_eq!(status.severity(), CardRailSeverity::Warning);
+            assert_eq!(
+                status.badge(&theme, None),
+                Some(("1 条失败".into(), theme.signal_pending))
+            );
+            assert!(status.should_pulse);
+        }
+    }
+
+    #[test]
     fn summarize_tool_call_group_handles_empty_slice_safely() {
         let empty = summarize_tool_call_group(&[]);
         assert_eq!(empty.total_count, 0);
@@ -3936,6 +4091,7 @@ mod tests {
         assert_eq!(summary.intermediate_text_count, 1);
         assert_eq!(summary.interaction_count, 0);
         assert_eq!(summary.notice_count, 1);
+        assert_eq!(summary.succeeded_count, 3);
         assert_eq!(summary.failed_count, 1);
         assert_eq!(
             summary.distinct_kinds,
@@ -3961,6 +4117,7 @@ mod tests {
         assert_eq!(empty.reasoning_count, 0);
         assert_eq!(empty.tool_count, 0);
         assert_eq!(empty.intermediate_text_count, 0);
+        assert_eq!(empty.succeeded_count, 0);
         assert_eq!(empty.failed_count, 0);
         assert!(empty.breakdown.is_empty());
         assert_eq!(empty.diff_stats, None);
@@ -4089,24 +4246,30 @@ mod tests {
         );
         assert_eq!(tool_record_rail_severity(&err_tool), CardRailSeverity::Error);
 
-        // Multi-tool group rail severity: Error > Warning > Neutral (aligned with watch_notice.rs)
+        // Only a fully failed group gets a red rail.
         assert_eq!(
-            tool_group_rail_severity(&[ok_tool.clone(), ok_tool.clone()]),
+            summarize_tool_call_group(&[ok_tool.clone(), ok_tool.clone()])
+                .display_status()
+                .severity(),
             CardRailSeverity::Neutral
         );
         assert_eq!(
-            tool_group_rail_severity(&[ok_tool.clone(), run_tool.clone()]),
+            summarize_tool_call_group(&[ok_tool.clone(), run_tool.clone()])
+                .display_status()
+                .severity(),
             CardRailSeverity::Warning
         );
         assert_eq!(
-            tool_group_rail_severity(&[ok_tool.clone(), run_tool.clone(), err_tool.clone()]),
-            CardRailSeverity::Error
+            summarize_tool_call_group(&[ok_tool.clone(), run_tool.clone(), err_tool.clone()])
+                .display_status()
+                .severity(),
+            CardRailSeverity::Warning
         );
 
-        // Turn process rail severity: failed > running / pending interaction > neutral
+        // Turn process rails follow the same rules, including pending interactions.
         let neutral_turn = summarize_turn_process(&[TranscriptItem::tool_call(ok_tool.clone())]);
         assert_eq!(
-            turn_process_rail_severity(&neutral_turn),
+            neutral_turn.display_status().severity(),
             CardRailSeverity::Neutral
         );
 
@@ -4116,7 +4279,7 @@ mod tests {
         ]);
         assert_eq!(running_turn.running_count, 1);
         assert_eq!(
-            turn_process_rail_severity(&running_turn),
+            running_turn.display_status().severity(),
             CardRailSeverity::Warning
         );
 
@@ -4127,7 +4290,7 @@ mod tests {
         ]);
         assert_eq!(pending_turn.pending_interaction_count, 1);
         assert_eq!(
-            turn_process_rail_severity(&pending_turn),
+            pending_turn.display_status().severity(),
             CardRailSeverity::Warning
         );
 
@@ -4136,8 +4299,8 @@ mod tests {
             TranscriptItem::tool_call(err_tool),
         ]);
         assert_eq!(
-            turn_process_rail_severity(&failed_turn),
-            CardRailSeverity::Error
+            failed_turn.display_status().severity(),
+            CardRailSeverity::Warning
         );
 
         // Interaction card rail severity
@@ -4434,7 +4597,9 @@ mod tests {
         };
         assert_eq!(tool_record_rail_severity(&failed_ctx), CardRailSeverity::Error);
         assert_eq!(
-            tool_group_rail_severity(&[failed_ctx]),
+            summarize_tool_call_group(&[failed_ctx])
+                .display_status()
+                .severity(),
             CardRailSeverity::Error
         );
     }
