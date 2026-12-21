@@ -213,8 +213,8 @@ jobs:
           [Desktop Entry]
           Version=1.0
           Type=Application
-          Name=薛定谔的魔盒
-          Name[en]=Schrodinger's Box (SB)
+          Name=SchrodingerBox
+          Name[zh_CN]=薛定谔的魔盒
           GenericName=AI Harness Workbench
           Comment=你永远不知道，你的下一个token会变成什么
           Exec=workbench %U
@@ -264,7 +264,7 @@ jobs:
             gtk-update-icon-cache -f -t "${SHARE_DIR}/icons/hicolor" || true
           fi
 
-          echo "已安装 薛定谔的魔盒 (SB) 到 ${BIN_DIR}"
+          echo "已安装 SchrodingerBox (SB) 到 ${BIN_DIR}"
           EOF
           chmod 0755 "${tar_stage}/install.sh"
 
@@ -296,8 +296,8 @@ jobs:
           [Desktop Entry]
           Version=1.0
           Type=Application
-          Name=薛定谔的魔盒
-          Name[en]=Schrodinger's Box (SB)
+          Name=SchrodingerBox
+          Name[zh_CN]=薛定谔的魔盒
           GenericName=AI Harness Workbench
           Comment=你永远不知道，你的下一个token会变成什么
           Exec=/usr/bin/workbench %U
@@ -320,7 +320,7 @@ jobs:
           Homepage: https://github.com/biground/gpui-harness-workbench
           Depends: libc6, libfontconfig1, libx11-6, libx11-xcb1, libxcb1, libxcb-render0, libxcb-shape0, libxcb-xfixes0, libxcb-xkb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, xdg-utils
           Recommends: mesa-vulkan-drivers, fonts-noto-cjk
-          Description: 薛定谔的魔盒 (SB) - GPUI Harness Workbench
+          Description: SchrodingerBox (SB) - GPUI Harness Workbench
            你永远不知道，你的下一个token会变成什么。
            跨平台多智能体并行工作台（包含 workbench、workbench-cli 与 workbench-relay）。
           EOF
@@ -427,7 +427,7 @@ jobs:
             \`\`\`
             或解压 \`sb-linux-x64-${RELEASE_TAG}.tar.gz\` 后执行 \`./install.sh\` 一键安装桌面入口与命令行工具。
           - **macOS Apple Silicon (arm64)**：
-            - 桌面应用：解压 \`sb-macos-arm64-${RELEASE_TAG}.zip\` 并将 \`薛定谔的魔盒.app\` 拖入「应用程序」；如遇未签名拦截可执行 \`xattr -dr com.apple.quarantine "/Applications/薛定谔的魔盒.app"\`。
+            - 桌面应用：解压 \`sb-macos-arm64-${RELEASE_TAG}.zip\` 并将 \`SchrodingerBox.app\` 拖入「应用程序」；如遇未签名拦截可执行 \`xattr -dr com.apple.quarantine "/Applications/SchrodingerBox.app"\`。
             - 命令行/便携包：解压 \`sb-macos-arm64-${RELEASE_TAG}.tar.gz\` 使用。
           EOF
 
@@ -436,7 +436,7 @@ jobs:
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: "薛定谔的魔盒 (SB) ${{ needs.prepare.outputs.tag }}"
+          name: "SchrodingerBox (SB) ${{ needs.prepare.outputs.tag }}"
           body_path: release-notes.md
           prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
           make_latest: ${{ needs.prepare.outputs.prerelease == 'true' && 'false' || 'true' }}

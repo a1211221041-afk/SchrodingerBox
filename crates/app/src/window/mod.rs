@@ -113,6 +113,9 @@ fn backdrop_uses_platform_default_and_explicit_selection_overrides_legacy_switch
 
 /// Product display brand name.
 pub const APP_DISPLAY_NAME: &str = "薛定谔的魔盒";
+/// ASCII product name for packaging and system metadata.
+#[allow(dead_code)]
+pub const APP_ENGLISH_NAME: &str = "SchrodingerBox";
 /// Product short brand abbreviation.
 #[allow(dead_code)]
 pub const APP_SHORT_NAME: &str = "SB";
