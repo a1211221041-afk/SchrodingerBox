@@ -840,6 +840,20 @@ pub(super) fn run_worker_loop(
     // M5-03 crash/restart watch reconciliation: Delivering -> Undeliverable, already-terminal Armed -> PendingDelivery,
     // interrupted running Armed -> Cancelled(Interrupted), expired Armed -> TimedOut.
     let startup_watch_reconcile = reconcile_watches_on_startup(&mut db, boot_now).ok();
+    // Watches need the pre-crash Running state to identify interrupted targets.
+    if startup_watch_reconcile.is_some()
+        && let Err(err) = db.reconcile_stale_running_threads_on_startup(boot_now)
+    {
+        emit_event(
+            &seq_gen,
+            &subscriptions,
+            &shared,
+            CoreEvent::Error {
+                operation: "ReconcileStaleRunningThreads".into(),
+                message: err.to_string(),
+            },
+        );
+    }
 
     let peer_trust_store = peer_shared.trust_store().clone();
     let _ = peer_trust_store.sync_from_db(&db);

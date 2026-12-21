@@ -677,6 +677,121 @@ fn m4_02_control_oneshot_delegation_lifecycle_and_restart_unknown_dispatch_recon
 }
 
 #[test]
+fn wo_065_cold_start_interrupts_watches_before_resetting_running_threads() {
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo-065-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let path = dir.join("workbench.sqlite");
+    let mut db = WorkbenchDb::open(&path).unwrap();
+    let t0 = 1_700_000_000_000;
+    let ws = db.open_or_create_project(r"D:\wo-065", t0).unwrap();
+    let mut create = |title: &str, state: ThreadRunState| {
+        let mut thread = db
+            .create_thread(&ws.id, title, HarnessKind::Codex, None, None, None, t0)
+            .unwrap();
+        thread.state = state;
+        db.upsert_thread(&thread, t0).unwrap();
+        thread
+    };
+    let parent = create("parent", ThreadRunState::Idle);
+    let done = create("done", ThreadRunState::Completed);
+    let pending = create("pending", ThreadRunState::NeedsAttention);
+    let running = ThreadRunState::Running {
+        action_summary: "tool call".into(),
+    };
+    let child = create("child", running.clone());
+    let standalone = create("standalone", running);
+    let delegation_id = register_delegation(
+        &mut db,
+        &RegisterDelegationRequest {
+            caller_principal: format!("codex:{}", parent.id),
+            request_id: "wo-065".into(),
+            payload_hash: crate::delegation::compute_payload_hash("run tool"),
+            parent_thread_id: Some(parent.id.clone()),
+            target_host_id: None,
+            workspace_id: ws.id.clone(),
+            harness: HarnessKind::Codex,
+            worktree_branch: None,
+            worktree_base_ref: None,
+        },
+        t0,
+    )
+    .unwrap()
+    .record()
+    .id
+    .clone();
+    let dispatch = mark_dispatching(&mut db, &delegation_id, Some(&child.id), t0).unwrap();
+    assert_eq!(dispatch.phase, DelegationPhase::Dispatching);
+
+    // UnknownDispatch alone can interrupt a watch. The standalone watch depends on Running.
+    let targets = [(&child, Some(delegation_id)), (&standalone, None)];
+    let watch_ids = targets.map(|(target, delegation_request_id)| {
+        register_watch(
+            &mut db,
+            &RegisterWatchRequest {
+                delegation_request_id,
+                target_thread_id: target.id.clone(),
+                target_host_id: None,
+                notify_thread_id: parent.id.clone(),
+                timeout_ms: None,
+            },
+            None,
+            t0,
+        )
+        .unwrap()
+        .record()
+        .id
+        .clone()
+    });
+    drop(db);
+
+    let handle = CoreRuntime::spawn_file(path.clone(), CoreRuntimeConfig::default());
+    for id in watch_ids {
+        let watch = handle.control().get_watch(id).unwrap().unwrap();
+        assert_eq!(watch.state, WatchState::Cancelled);
+        assert_eq!(
+            watch.terminal_outcome,
+            Some(WatchTerminalOutcome::Interrupted)
+        );
+    }
+    handle.shutdown();
+
+    let db = WorkbenchDb::open(&path).unwrap();
+    let read = |id: &str| {
+        db.get_thread_metadata(id, unix_epoch_ms())
+            .unwrap()
+            .unwrap()
+    };
+    let child = read(&child.id);
+    assert_eq!(
+        child.delegation_phase,
+        Some(DelegationPhase::UnknownDispatch)
+    );
+    for thread in [child, read(&standalone.id)] {
+        assert_eq!(thread.state, ThreadRunState::Idle);
+        assert!(thread.updated_at_ms > t0);
+        let summary: Option<String> = db
+            .conn()
+            .query_row(
+                "SELECT status_summary FROM threads WHERE id = ?1",
+                [&thread.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(summary, None);
+    }
+    for original in [parent, done, pending] {
+        let restored = read(&original.id);
+        assert_eq!(restored.state, original.state);
+        assert_eq!(restored.updated_at_ms, t0);
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn m4_03_concurrent_dual_threads_dynamic_tools_unforgeable_caller_and_thread_read() {
     use std::io::{BufRead, BufReader, Write};
 
