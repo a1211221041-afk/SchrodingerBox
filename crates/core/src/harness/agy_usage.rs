@@ -41,7 +41,7 @@ use crate::process::ManagedProcessTree;
 
 /// Default timeout for `agy --print=/usage --output-format stream-json`.
 pub const DEFAULT_AGY_QUOTA_TIMEOUT: Duration = Duration::from_secs(20);
-/// Maximum stdout bytes accepted from `agy --print=/usage` (4 MiB, matching CodexHost).
+/// Maximum stdout bytes accepted from `agy --print=/usage` (4 MiB).
 const MAX_QUOTA_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum single JSONL line bytes accepted from `agy --print=/usage` (256 KiB).
 const MAX_QUOTA_LINE_BYTES: usize = 256 * 1024;

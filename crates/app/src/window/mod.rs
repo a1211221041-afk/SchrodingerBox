@@ -112,14 +112,19 @@ fn backdrop_uses_platform_default_and_explicit_selection_overrides_legacy_switch
 }
 
 /// Product display brand name.
-pub const APP_DISPLAY_NAME: &str = "许愿机";
+pub const APP_DISPLAY_NAME: &str = "薛定谔的魔盒";
+/// Product short brand abbreviation.
+#[allow(dead_code)]
+pub const APP_SHORT_NAME: &str = "SB";
+/// Product brand slogan displayed on the empty-state welcome hero.
+pub const APP_SLOGAN: &str = "你永远不知道，你的下一个token会变成什么";
 pub const SETTINGS_WINDOW_DEFAULT_WIDTH: f32 = 1170.0;
 pub const SETTINGS_WINDOW_DEFAULT_HEIGHT: f32 = 840.0;
 pub const SETTINGS_WINDOW_MIN_WIDTH: f32 = 640.0;
 pub const SETTINGS_WINDOW_MIN_HEIGHT: f32 = 460.0;
 const SETTINGS_WINDOW_WORK_AREA_MARGIN: f32 = 48.0;
 
-/// Formats the main or secondary window title (e.g. `外观与动效 — 许愿机`).
+/// Formats the main or secondary window title (e.g. `外观与动效 — 薛定谔的魔盒`).
 pub fn format_window_title(section: &str) -> String {
     let trimmed = section.trim();
     if trimmed.is_empty() {
@@ -264,7 +269,7 @@ impl LaunchConfig {
     }
 }
 
-/// Builds GPUI `WindowOptions` supporting both Oryn custom chrome and native OS titlebar fallback.
+/// Builds GPUI `WindowOptions` supporting both custom borderless chrome and native OS titlebar fallback.
 pub fn build_window_options(config: &LaunchConfig, cx: &App) -> WindowOptions {
     let bounds = Bounds::centered(None, size(px(config.width), px(config.height)), cx);
     let appears_transparent = config.chrome_mode == WindowChromeMode::Custom;
@@ -734,10 +739,13 @@ mod tests {
     }
 
     #[test]
-    fn window_title_formatter_uses_wishing_machine_brand() {
-        assert_eq!(format_window_title(""), "许愿机");
-        assert_eq!(format_window_title("   "), "许愿机");
-        assert_eq!(format_window_title("外观与动效"), "外观与动效 — 许愿机");
+    fn window_title_formatter_uses_sb_brand() {
+        assert_eq!(APP_DISPLAY_NAME, "薛定谔的魔盒");
+        assert_eq!(APP_SHORT_NAME, "SB");
+        assert_eq!(APP_SLOGAN, "你永远不知道，你的下一个token会变成什么");
+        assert_eq!(format_window_title(""), "薛定谔的魔盒");
+        assert_eq!(format_window_title("   "), "薛定谔的魔盒");
+        assert_eq!(format_window_title("外观与动效"), "外观与动效 — 薛定谔的魔盒");
     }
 
     #[test]
@@ -755,18 +763,18 @@ mod tests {
         assert!(!titlebar.appears_transparent);
         assert_eq!(
             titlebar.title.as_ref().map(|s| s.as_ref()),
-            Some("外观与动效 — 许愿机")
+            Some("外观与动效 — 薛定谔的魔盒")
         );
     }
 
     #[test]
-    fn wishing_machine_ico_contains_all_six_required_dimensions() {
-        const ICO: &[u8] = include_bytes!("../../assets/wishing-machine.ico");
+    fn sb_ico_contains_all_six_required_dimensions() {
+        const ICO: &[u8] = include_bytes!("../../assets/sb.ico");
         assert!(ICO.len() >= 6);
         assert_eq!(u16::from_le_bytes([ICO[0], ICO[1]]), 0);
         assert_eq!(u16::from_le_bytes([ICO[2], ICO[3]]), 1);
         let count = u16::from_le_bytes([ICO[4], ICO[5]]) as usize;
-        assert_eq!(count, 6, ".ico must pack 6 frames (16/20/24/32/48/256)");
+        assert_eq!(count, 6, ".ico must pack 6 frames (16/24/32/48/64/256)");
         assert!(ICO.len() >= 6 + count * 16);
 
         let mut dims = Vec::with_capacity(count);
@@ -797,7 +805,7 @@ mod tests {
             assert!(offset + bytes_in_res <= ICO.len());
             dims.push(w);
         }
-        assert_eq!(dims, vec![16, 20, 24, 32, 48, 256]);
+        assert_eq!(dims, vec![16, 24, 32, 48, 64, 256]);
     }
 
     #[test]

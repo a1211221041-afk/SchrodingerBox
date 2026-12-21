@@ -1611,7 +1611,7 @@ fn compact_inline_quote(raw: &str, max_chars: usize) -> String {
     }
 }
 
-/// Renders the compact CodexHost-style inline selection note trigger positioned near the active
+/// Renders the compact inline selection note trigger positioned near the active
 /// text selection. Clicking swaps seamlessly in-place to the live single-line note input bubble
 /// without stealing `Ctrl+C` focus before the user opts to annotate (`WO-050` AC-2).
 pub fn render_floating_annotate_button(
@@ -1712,7 +1712,7 @@ pub fn render_floating_annotate_button(
         .keep_text_selection("keep-floating-add-annotation-btn")
 }
 
-/// Renders the CodexHost-style compact single-line inline annotation input bubble anchored
+/// Renders the compact single-line inline annotation input bubble anchored
 /// directly near the selected passage (or clicked composer capsule). Supports `Enter` to save
 /// and `Esc` / click-outside to cancel with zero modal chrome (`WO-050` AC-2).
 pub fn render_annotation_popover(

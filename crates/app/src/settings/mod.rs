@@ -2933,7 +2933,7 @@ mod tests {
     #[test]
     fn v4_27_and_v4_28_headless_settings_preferences_engines_and_monitor_release() {
         let unique = format!(
-            "wishing-machine-wo069-headless-{}-{}",
+            "sb-wo069-headless-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

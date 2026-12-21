@@ -834,7 +834,7 @@ fn next_flag_value(raw_args: &[String], idx: &mut usize, flag: &str) -> Result<S
 fn print_usage() {
     println!(
         concat!(
-            "workbench-cli — local control CLI for 许愿机 (GPUI Harness Workbench)\n\n",
+            "workbench-cli — local control CLI for 薛定谔的魔盒 (SB · GPUI Harness Workbench)\n\n",
             "USAGE:\n",
             "  workbench-cli [GLOBAL OPTIONS] <SUBCOMMAND> [OPTIONS]\n\n",
             "GLOBAL OPTIONS:\n",

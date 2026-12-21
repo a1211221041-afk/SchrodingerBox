@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let ico_path = manifest_dir.join("assets").join("wishing-machine.ico");
+    let ico_path = manifest_dir.join("assets").join("sb.ico");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed={}", ico_path.display());
 
@@ -17,7 +17,7 @@ fn main() {
     let res_bytes = build_win32_icon_res(&ico_bytes, 1);
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let res_path = out_dir.join("wishing-machine-icon.res");
+    let res_path = out_dir.join("sb-icon.res");
     write_if_changed(&res_path, &res_bytes);
 
     // Link the compiled Win32 `.res` into `workbench.exe` (`RT_GROUP_ICON` ID 1).

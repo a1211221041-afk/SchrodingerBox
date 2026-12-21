@@ -90,7 +90,7 @@ pub struct IgnitionSample {
     pub active: bool,
     /// `0..=1`: `✧` brand emblem hairline bracket expansion (0..130ms).
     pub emblem_expand: f32,
-    /// `0..=1`: 「许愿机」 title horizontal Block Wipe reveal (80..230ms).
+    /// `0..=1`: 「薛定谔的魔盒」 title horizontal Block Wipe reveal (80..230ms).
     pub title_wipe: f32,
     /// `0..=1`: empty-state composer top-edge 1px Trim Path sweep (170..350ms).
     pub dock_trim: f32,

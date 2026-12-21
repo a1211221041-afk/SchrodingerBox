@@ -1,5 +1,5 @@
 //! Multi-host pairing, peer revocation/removal, and shared workspace whitelist management UI
-//! (`M6-06`, Oryn hairline L2 modal & deterministic sidebar host-group state).
+//! (`M6-06`, hairline L2 modal & deterministic sidebar host-group state).
 
 use std::collections::BTreeSet;
 
@@ -351,7 +351,7 @@ pub struct PeerManagerModalProps<'a> {
     pub copied_key: Option<&'a str>,
 }
 
-/// Renders the compact Oryn-styled L2 modal for multi-host pairing, peer revocation/removal,
+/// Renders the compact L2 modal for multi-host pairing, peer revocation/removal,
 /// and local shared workspace ID whitelist management (`M6-06`).
 #[allow(dead_code)]
 pub fn render_peer_manager_modal(

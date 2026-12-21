@@ -1148,13 +1148,13 @@ mod tests {
             &[SettingsSection::Monitor]
         );
 
-        assert_eq!(SettingsSection::Appearance.window_title(), "外观与动效 — 许愿机");
-        assert_eq!(SettingsSection::Engines.window_title(), "引擎与模板 — 许愿机");
-        assert_eq!(SettingsSection::Background.window_title(), "后台与托盘 — 许愿机");
-        assert_eq!(SettingsSection::Workspaces.window_title(), "工作区 — 许愿机");
-        assert_eq!(SettingsSection::Archived.window_title(), "已归档 — 许愿机");
-        assert_eq!(SettingsSection::Peers.window_title(), "多主机与中继 — 许愿机");
-        assert_eq!(SettingsSection::Monitor.window_title(), "运行监控 — 许愿机");
+        assert_eq!(SettingsSection::Appearance.window_title(), "外观与动效 — 薛定谔的魔盒");
+        assert_eq!(SettingsSection::Engines.window_title(), "引擎与模板 — 薛定谔的魔盒");
+        assert_eq!(SettingsSection::Background.window_title(), "后台与托盘 — 薛定谔的魔盒");
+        assert_eq!(SettingsSection::Workspaces.window_title(), "工作区 — 薛定谔的魔盒");
+        assert_eq!(SettingsSection::Archived.window_title(), "已归档 — 薛定谔的魔盒");
+        assert_eq!(SettingsSection::Peers.window_title(), "多主机与中继 — 薛定谔的魔盒");
+        assert_eq!(SettingsSection::Monitor.window_title(), "运行监控 — 薛定谔的魔盒");
 
         for section in SettingsSection::ALL {
             assert_eq!(SettingsSection::from_key(section.key()), Some(section));
@@ -1534,7 +1534,7 @@ mod tests {
     #[test]
     fn project_default_harness_preferences_persist_and_reload_roundtrip() {
         let unique = format!(
-            "wishing-machine-ws-harness-{}-{}",
+            "sb-ws-harness-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

@@ -1,8 +1,7 @@
 //! Session usage metrics, agy quota snapshots, and cost breakdown domain models (GPUI-free).
 //!
-//! Aligned with CodexHost's antigravity quota projection (`dist/quota.js`), session usage metering
-//! (`usage-metering.js`), and truthful display rules: any unmeasured field stays `None` and is
-//! never fabricated.
+//! Aligned with antigravity quota projection, session usage metering, and truthful display
+//! rules: any unmeasured field stays `None` and is never fabricated.
 
 use serde::{Deserialize, Serialize};
 
@@ -78,7 +77,7 @@ pub struct QuotaBucket {
     pub period: QuotaPeriodKind,
     /// Remaining fraction scaled to `0..=1000` (tenths of a percent, e.g. `949` = `94.9%`).
     pub remaining_permille: u16,
-    /// Used percentage (`0..=100`) matching CodexHost `usedPercentFrom(remaining_fraction)`.
+    /// Used percentage (`0..=100`) derived from `remaining_fraction`.
     pub used_percent: u8,
     /// Remaining percentage (`0..=100`, equal to `100 - used_percent`).
     pub remaining_percent: u8,
@@ -91,7 +90,7 @@ pub struct QuotaBucket {
 }
 
 impl QuotaBucket {
-    /// Computes CodexHost-compatible `(remaining_permille, used_percent, remaining_percent)` from
+    /// Computes `(remaining_permille, used_percent, remaining_percent)` from
     /// a raw `remaining_fraction` in `[0.0, 1.0]`.
     pub fn percentages_from_remaining_fraction(remaining_fraction: f64) -> Option<(u16, u8, u8)> {
         if !remaining_fraction.is_finite() {
@@ -193,7 +192,7 @@ impl AgyQuotaSnapshot {
             })
     }
 
-    /// Selects the primary quota bucket for `model_id` (matching CodexHost `projectAntigravityQuota`):
+    /// Selects the primary quota bucket for `model_id`:
     /// matches the model's family group first, prefers the 5-hour window over weekly, then highest usage.
     pub fn leading_bucket_for_model(&self, model_id: Option<&str>) -> Option<&QuotaBucket> {
         if self.buckets.is_empty() {
@@ -435,7 +434,7 @@ pub fn format_speed_x10(speed_x10: u32) -> String {
     }
 }
 
-/// Formats micro-USD (`1_000_000` = `$1.00`) matching CodexHost `$0.042` / `$1.25` style,
+/// Formats micro-USD (`1_000_000` = `$1.00`) in compact `$0.042` / `$1.25` style,
 /// optionally prefixing `≥` when unpriced models exist.
 pub fn format_cost_micros(micros: u64, has_unpriced_models: bool) -> String {
     let usd = micros as f64 / 1_000_000.0;
@@ -458,7 +457,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quota_bucket_remaining_fraction_matches_codexhost_rounding() {
+    fn quota_bucket_remaining_fraction_matches_expected_rounding() {
         assert_eq!(
             QuotaBucket::percentages_from_remaining_fraction(1.0),
             Some((1000, 0, 100))

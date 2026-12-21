@@ -1,8 +1,10 @@
-# 许愿机（GPUI Harness Workbench）
+# 薛定谔的魔盒 · SB（GPUI Harness Workbench）
 
-基于 **Rust + GPUI** 的 Windows 原生多 Harness 桌面工作台「许愿机」（核心与 UI 同进程，配合轻量控制台 CLI `workbench-cli.exe` 与跨平台纯转发 Relay `workbench-relay` 三件套协作）。支持本地三家 Harness（**Codex / Pi / agy**）共存、子会话委派与跨会话拖拽引用、可选系统托盘后台被控模式，以及 Windows ↔ Windows 对称多主机互委（**Tailscale Tailnet mTLS 直连** + **出站 443 WSS 云端 Relay 零明文穿透**）。
+> 你永远不知道，你的下一个token会变成什么
 
-视觉采用 `shadcn/ui` Zinc 深浅双主题令牌系统（独立电光青 / 琥珀黄 / 警戒红 / 翠绿 / 中性灰信号色板，与中性低对比 `accent` 严格分离）与「许愿机」多尺寸 Windows 原生图标，完全保留既有数据库与控制面兼容协议。
+基于 **Rust + GPUI** 的 Windows 原生多 Harness 桌面工作台「薛定谔的魔盒（SB）」（核心与 UI 同进程，配合轻量控制台 CLI `workbench-cli.exe` 与跨平台纯转发 Relay `workbench-relay` 三件套协作）。支持本地三家 Harness（**Codex / Pi / agy**）共存、子会话委派与跨会话拖拽引用、可选系统托盘后台被控模式，以及 Windows ↔ Windows 对称多主机互委（**Tailscale Tailnet mTLS 直连** + **出站 443 WSS 云端 Relay 零明文穿透**）。
+
+视觉采用 `shadcn/ui` Zinc 深浅双主题令牌系统（独立电光青 / 琥珀黄 / 警戒红 / 翠绿 / 中性灰信号色板，与中性低对比 `accent` 严格分离）与「薛定谔的魔盒（SB）」多尺寸 Windows 原生图标，完全保留既有数据库与控制面兼容协议。
 
 > **当前交付基线（`main @ 5c78bd0`，已完成 v1 M0–M3 + v2 M4–M7 + WO-031~033）**：
 > - 第一版工作报告与真机截图：[docs/v1-delivery-report.md](docs/v1-delivery-report.md)
@@ -10,7 +12,7 @@
 > - 第三版演进规划（M8–M11，`V3-01` ~ `V3-19`）：[docs/v3-plan.md](docs/v3-plan.md)
 > - 第一版原型规格：[docs/prototype-plan.md](docs/prototype-plan.md)
 
-![许愿机深色工作台](docs/assets/workbench-dark.png)
+![薛定谔的魔盒深色工作台](docs/assets/workbench-dark.png)
 
 ---
 
@@ -49,7 +51,7 @@
 
 ### v1：单机三 Harness 原生工作台（M0–M3）
 
-- **M0 · Windows 高保真工作台**：三栏自适应纸面布局（8 DIP 间距、22 DIP 纸面圆角、右栏 360–420 DIP 拖拽与窄窗自动收起）、Oryn 青碧深浅双主题（`--tint-h: 235` / `--accent-h: 205`）、虚拟化长转录与分段/代码块/整条复制、工具卡与内联审批/提问卡、浮动输入坞（微软拼音 IME 组词 `Enter` 防误发）与零进程 60 token/s 回放压测。
+- **M0 · Windows 高保真工作台**：三栏自适应纸面布局（8 DIP 间距、22 DIP 纸面圆角、右栏 360–420 DIP 拖拽与窄窗自动收起）、青碧深浅双主题（`--tint-h: 235` / `--accent-h: 205`）、虚拟化长转录与分段/代码块/整条复制、工具卡与内联审批/提问卡、浮动输入坞（微软拼音 IME 组词 `Enter` 防误发）与零进程 60 token/s 回放压测。
 - **M1 · Codex 持久化与进程托管**：本地 SQLite（WAL）持久化项目/线程/分页历史/大 Diff 分片与草稿；Windows Job Object 托管全局共享单进程 `codex app-server --stdio` 与整树私有工作集遥测；双向审批/提问闭环与右栏「改动」真实 Diff 投影；空闲回收门禁（含回收途中发消息暂存与原会话 `thread/resume` 恢复）与断连 `thread/read` 核对防盲目重发。
 - **M2 · Pi RPC 冷续**：Windows Job Object 托管每线程独立 `pi --mode rpc`，原生 JSONL v3 会话头校验、空会话配置保留、`extension_ui_request` 四类内联交互、Codex + Pi 共存与可配置自动空闲回收边界。
 - **M3 · agy ACP 后台保活与冷续**：Windows Job Object 托管 `agy acp --stdio`，三 Harness 共存、`session/request_permission` 与 `elicitation/create` 双向交互、脱离后台任务（排除 `IsDaemon=true` / 周期 `CronExpression`）与子代理跟踪、只读原生状态/对话库指纹唤醒观察器、状态未知即强制保活门禁与结清后进程树归零 + `session/load` 冷续。
@@ -70,7 +72,7 @@
 - **M7 · 云端出站 443 WSS 纯转发 Relay**：
   - 独立跨平台 `workbench-relay` 二进制与 `CoreRuntime` 出站 WSS 客户端；支持直连优先、失败自动回退 Relay 穿透双对称 NAT；外层出站 TCP 443 WSS 仅承载 `WsOpaqueStream` 密文二进制帧，内层原样复用 M6 钉扎指纹 TLS 1.3 mTLS，Relay 服务器零明文可见。
 - **WO-031 ~ WO-033 · v2 交付加固**：
-  - **WO-031（环境净化与自有 CLI 指令注入）**：三家 Harness 子进程统一剥离继承的 `CODEXHOST_*` 外部宿主环境变量；为 Pi（`--append-system-prompt`）与 agy（ACP `_meta.antigravity.systemPrompt.append`）注入 `cmd.exe` 安全的原生 `workbench-cli` 委派与读取指令，不污染用户消息转录。
+  - **WO-031（环境净化与自有 CLI 指令注入）**：三家 Harness 子进程统一剥离继承的外部宿主控制环境变量；为 Pi（`--append-system-prompt`）与 agy（ACP `_meta.antigravity.systemPrompt.append`）注入 `cmd.exe` 安全的原生 `workbench-cli` 委派与读取指令，不污染用户消息转录。
   - **WO-032（已发送消息只读引用 Chip）**：用户消息气泡支持 SQLite 零迁移（Schema v7 向后兼容）持久化并渲染只读 Thread Reference Chip（含本地与 `@主机名` 跨机徽标）。
   - **WO-033（远端焦点同步与 0ms 乐观新建）**：窗口重新获得焦点时静默同步所有已展开且未吊销的远程主机，并在有焦点时以 2.5 秒单飞去重刷新（失焦零流量）；空态新建会话 0ms 乐观插入占位会话（`pending-new-*`），并配备发送防连点锁、30 秒超时兜底与失败草稿/引用完整回滚。
 
@@ -110,15 +112,15 @@
   - **开启方式**：在工作台左下角「后台被控」开关、右栏「信息」生命周期卡片中一键切换（配置持久化到 SQLite），或启动时传入 `--lifecycle-mode background_host`。
   - **关窗行为**：点击关闭按钮仅销毁 GUI 窗口并转入 Windows 系统托盘（`HideToTray`），`CoreRuntime`、持久 Watch、Named Pipe 服务、Tailscale 监听与云端 Relay 注册继续在线；若托盘初始化失败则自动安全回退为彻底退出，防止出现无入口僵尸进程。
   - **系统托盘入口**：
-    - **左键双击托盘图标**或右键点击 **「打开许愿机」**：重新打开/激活主窗口并恢复上次查看的活动会话与最新主题偏好。
-    - 右键菜单固定提供 3 项：**「打开许愿机」**、**「关闭后台被控模式 / 开启后台被控模式」**、**「彻底退出」**。
+    - **左键双击托盘图标**或右键点击 **「打开薛定谔的魔盒」**：重新打开/激活主窗口并恢复上次查看的活动会话与最新主题偏好。
+    - 右键菜单固定提供 3 项：**「打开薛定谔的魔盒」**、**「关闭后台被控模式 / 开启后台被控模式」**、**「彻底退出」**。
     - 基于事件驱动 Win32 `GetMessageW` 消息循环（空闲 0% CPU），支持 Explorer 重启后 `TaskbarCreated` 自动重注册；执行「彻底退出」时幂等撤销图标（`NIM_DELETE`）并同步清理全部子进程树。
 
 ---
 
 ## `workbench-cli` 命令与 Named Pipe 桥接
 
-`workbench-cli.exe` 是面向 Agent Shell（Pi / agy）的轻量级 `console` 子系统客户端（Release 约 `0.35 MiB`，零 GUI/DB 依赖）。启动 Pi 或 agy 会话时，`CoreRuntime` 会自动注入以下环境变量（同时剥离继承的 `CODEXHOST_*` 外部宿主变量）：
+`workbench-cli.exe` 是面向 Agent Shell（Pi / agy）的轻量级 `console` 子系统客户端（Release 约 `0.35 MiB`，零 GUI/DB 依赖）。启动 Pi 或 agy 会话时，`CoreRuntime` 会自动注入以下环境变量（同时剥离继承的外部宿主控制环境变量）：
 
 - `WORKBENCH_CLI_PATH`：同目录或 PATH 中解析到的 `workbench-cli.exe` 绝对路径
 - `WORKBENCH_CONTROL_PIPE`：本次运行的本地 Windows Named Pipe 路径（格式 `\\.\pipe\gpui-workbench-ctrl-<pid>-<seq>-<suffix>`，使用 SDDL `D:P(A;;GA;;;<CURRENT_USER_SID>)` 与 `PIPE_REJECT_REMOTE_CLIENTS` 锁死仅本机当前用户可访问）
