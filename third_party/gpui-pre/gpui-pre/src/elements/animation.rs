@@ -575,6 +575,23 @@ mod easing {
         beat(0.2, 0.06, 1.0) + beat(0.4, 0.05, 0.58)
     }
 
+    /// Rises with an ease-out cubic over the first 24%, settles back with a
+    /// raised cosine by 80%, then rests. Starts and ends at 0 like [`heartbeat`].
+    pub fn surge(delta: f32) -> f32 {
+        const RISE: f32 = 0.24;
+        const SETTLE: f32 = 0.80;
+        if !delta.is_finite() || delta <= 0.0 {
+            return 0.0;
+        }
+        if delta < RISE {
+            1.0 - (1.0 - delta / RISE).powi(3)
+        } else if delta < SETTLE {
+            0.5 * (1.0 + (PI * (delta - RISE) / (SETTLE - RISE)).cos())
+        } else {
+            0.0
+        }
+    }
+
     /// Apply the given easing function, first in the forward direction and then in the reverse direction
     pub fn bounce(easing: impl Fn(f32) -> f32) -> impl Fn(f32) -> f32 {
         move |delta| {

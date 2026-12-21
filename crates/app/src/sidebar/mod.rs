@@ -6,10 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, AppContext as _, Context, Easing as SpriteEasing, Entity, Focusable as _,
+    AnyElement, AppContext as _, Context, Easing as SpriteEasing, Entity, Focusable as _, Global,
     HighlightStyle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, StyledText, TimedTransformation,
-    Transformation, Window, div, prelude::FluentBuilder as _, px, radians, svg,
+    Transformation, Window, div, prelude::FluentBuilder as _, px, svg,
 };
 use gpui_component::input::{Input, InputState};
 use gpui_component::tooltip::Tooltip;
@@ -481,8 +481,204 @@ const TREE_LANE_STEP_PX: f32 = 16.0;
 const TREE_BRANCH_ARM_PX: f32 = 8.0;
 const TREE_DEEP_BRANCH_X: f32 = 63.0;
 const TREE_DEEP_INDENT_PX: f32 = 64.0;
-const TREE_RAIL_THICKNESS_PX: f32 = 1.0;
-const TREE_BRANCH_Y_PX: f32 = 15.0;
+
+/// Fixed horizontal chevron gutter reserved on every L2 primary/standalone session row (`WO-056` / `WO-062`),
+/// ensuring engine icons across both row types align on the exact same vertical column (`x = 26px`).
+pub const SIDEBAR_L2_CHEVRON_GUTTER_PX: f32 = 16.0;
+
+/// Maximum number of recent child sessions shown by default before smart-folding the calm tail (`WO-056` / `WO-062`).
+pub const SIDEBAR_RECENT_CHILDREN_LIMIT: usize = 5;
+
+/// Per-parent expanded-all memory for smart-folded long child session lists (`WO-056` / `WO-062`).
+/// Stored as a GPUI [`Global`] keyed by stable parent pref key (`local:<id>` / `remote:<host>:<id>`).
+#[derive(Debug, Default)]
+struct SidebarExpandedChildren {
+    expanded_parents: BTreeSet<String>,
+}
+
+impl Global for SidebarExpandedChildren {}
+
+fn is_parent_children_expanded(parent_key: &str, cx: &Context<WorkbenchShell>) -> bool {
+    cx.try_global::<SidebarExpandedChildren>()
+        .is_some_and(|state| state.expanded_parents.contains(parent_key))
+}
+
+fn toggle_parent_children_expanded(parent_key: String, cx: &mut Context<WorkbenchShell>) {
+    let state = cx.default_global::<SidebarExpandedChildren>();
+    if !state.expanded_parents.remove(&parent_key) {
+        state.expanded_parents.insert(parent_key);
+    }
+    cx.notify();
+}
+
+/// Strips residual Markdown bold delimiters (`**`) from a sidebar session title for cleaner scanning (`WO-056` / `WO-062`).
+pub fn strip_sidebar_markdown_bold(title: &str) -> String {
+    title.replace("**", "")
+}
+
+/// Strips residual Markdown bold delimiters (`**`) while remapping UTF-8 byte highlight spans cleanly (`WO-056` / `WO-062`).
+pub fn strip_sidebar_markdown_bold_with_highlights(
+    text: &str,
+    highlights: &[SearchHighlightSpan],
+) -> (String, Vec<SearchHighlightSpan>) {
+    if !text.contains("**") {
+        return (text.to_string(), highlights.to_vec());
+    }
+    let bytes = text.as_bytes();
+    let mut byte_map = vec![0usize; bytes.len() + 1];
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'*' {
+            let cur = out.len();
+            byte_map[i] = cur;
+            byte_map[i + 1] = cur;
+            i += 2;
+        } else {
+            let ch = text[i..]
+                .chars()
+                .next()
+                .expect("valid utf-8 char boundary while stripping markdown bold");
+            let ch_len = ch.len_utf8();
+            let start_out = out.len();
+            out.push(ch);
+            for offset in 0..ch_len {
+                byte_map[i + offset] = start_out;
+            }
+            i += ch_len;
+        }
+    }
+    byte_map[bytes.len()] = out.len();
+
+    let mapped = highlights
+        .iter()
+        .filter_map(|span| {
+            if span.start >= span.end
+                || span.end > text.len()
+                || !text.is_char_boundary(span.start)
+                || !text.is_char_boundary(span.end)
+            {
+                return None;
+            }
+            let new_start = byte_map[span.start];
+            let new_end = byte_map[span.end];
+            (new_start < new_end).then_some(SearchHighlightSpan {
+                start: new_start,
+                end: new_end,
+            })
+        })
+        .collect();
+
+    (out, mapped)
+}
+
+/// Projection result for smart-folding long L3 child session lists (`WO-056` / `WO-062`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisibleChildSlice {
+    /// Indices into the family's `descendants` slice to render.
+    pub visible_indices: Vec<usize>,
+    /// Number of descendant rows currently folded into the trailing "展开其余 N 条" row.
+    pub hidden_count: usize,
+    /// True when the list is manually expanded and collapsing would hide at least one calm row.
+    pub can_collapse: bool,
+}
+
+/// Selects visible child indices under the smart-folding policy (`WO-056` / `WO-062`):
+///
+/// - Each element of `nodes` is `(depth, is_protected)` in pre-order DFS traversal.
+/// - Descendants are grouped into direct-child branches (each `depth <= 1` node plus its nested subtree).
+/// - When `expanded_all` is false and there are more than [`SIDEBAR_RECENT_CHILDREN_LIMIT`] (5) branches,
+///   the 5 most recent branches stay visible and ANY branch containing a running, pending, unread, or
+///   selected child is **never** folded.
+pub fn select_visible_children(nodes: &[(usize, bool)], expanded_all: bool) -> VisibleChildSlice {
+    if nodes.is_empty() {
+        return VisibleChildSlice {
+            visible_indices: Vec::new(),
+            hidden_count: 0,
+            can_collapse: false,
+        };
+    }
+
+    let mut branches: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut branch_start = 0usize;
+    for (idx, &(depth, _)) in nodes.iter().enumerate().skip(1) {
+        if depth <= 1 {
+            branches.push(branch_start..idx);
+            branch_start = idx;
+        }
+    }
+    branches.push(branch_start..nodes.len());
+
+    let mut folded_visible: Vec<usize> = Vec::with_capacity(nodes.len());
+    let mut would_hide_count = 0usize;
+    for (branch_idx, range) in branches.into_iter().enumerate() {
+        let protected = range.clone().any(|idx| nodes[idx].1);
+        if branch_idx < SIDEBAR_RECENT_CHILDREN_LIMIT || protected {
+            folded_visible.extend(range);
+        } else {
+            would_hide_count += range.len();
+        }
+    }
+
+    if expanded_all || would_hide_count == 0 {
+        VisibleChildSlice {
+            visible_indices: (0..nodes.len()).collect(),
+            hidden_count: 0,
+            can_collapse: expanded_all && would_hide_count > 0,
+        }
+    } else {
+        VisibleChildSlice {
+            visible_indices: folded_visible,
+            hidden_count: would_hide_count,
+            can_collapse: false,
+        }
+    }
+}
+
+fn is_local_child_protected(
+    thread: &ThreadSummary,
+    store: &WorkbenchStore,
+    unread_threads: &BTreeMap<String, TurnOutcome>,
+    is_selected: bool,
+) -> bool {
+    let pref_key = local_thread_pref_key(&thread.id);
+    is_selected
+        || thread.has_pending_interactions()
+        || thread.state == ThreadRunState::NeedsAttention
+        || thread.state.is_running()
+        || matches!(
+            thread.delegation_phase,
+            Some(
+                DelegationPhase::Registered
+                    | DelegationPhase::Dispatching
+                    | DelegationPhase::Accepted
+            )
+        )
+        || unread_threads.contains_key(&pref_key)
+        || classify_local_thread_activity(thread, store, unread_threads).is_some()
+}
+
+fn is_remote_child_protected(
+    remote: &RemoteThreadSummary,
+    unread_threads: &BTreeMap<String, TurnOutcome>,
+    is_selected: bool,
+) -> bool {
+    let pref_key = remote_thread_pref_key(&remote.host_id, &remote.thread_id);
+    is_selected
+        || remote.pending_interaction_count > 0
+        || remote.state == ThreadRunState::NeedsAttention
+        || remote.state.is_running()
+        || matches!(
+            remote.delegation_phase,
+            Some(
+                DelegationPhase::Registered
+                    | DelegationPhase::Dispatching
+                    | DelegationPhase::Accepted
+            )
+        )
+        || unread_threads.contains_key(&pref_key)
+        || classify_remote_thread_activity(remote, unread_threads).is_some()
+}
 
 /// Mutually-exclusive progress bucket used to aggregate descendant status counts (`WO-020`, `WO-026`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -684,8 +880,8 @@ pub(crate) fn render_parent_child_chip(
     let mut chip = div()
         .relative()
         .h(px(18.))
-        .px(px(5.))
-        .rounded(theme.r_chip)
+        .px(px(6.))
+        .rounded(px(9.))
         .flex_shrink_0()
         .flex()
         .flex_row()
@@ -696,8 +892,13 @@ pub(crate) fn render_parent_child_chip(
         .text_size(theme.fonts.micro_label())
         .line_height(px(14.))
         .when_some(bg, |el, color| el.bg(color))
-        .when(dropdown_open, |el| {
-            el.border_1().border_color(theme.line_strong)
+        .border_1()
+        .border_color(if dropdown_open {
+            theme.line_strong
+        } else if bg.is_some() {
+            theme.panel.opacity(0.0)
+        } else {
+            theme.line
         });
 
     let push_pending = |el: gpui::Div, count: usize| -> gpui::Div {
@@ -1025,6 +1226,7 @@ pub fn compute_well_guide_layout(
 }
 
 /// Child stems share their x coordinate with the next lane.
+#[cfg(test)]
 fn child_branch_rail_x(parent_depth: usize) -> f32 {
     let child_depth = parent_depth + 1;
     if child_depth <= TREE_MAX_FULL_DEPTH {
@@ -1408,46 +1610,174 @@ pub enum ActiveSessionBadge {
     UnreadDone = 3,
 }
 
-/// Slender 4-point wish glint rendered for running (`doing`) sessions (`WO-029` Scheme A).
-pub(crate) const DOING_GLINT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" fill="currentColor"><path d="M6 0C6.45 4 7.95 5.55 12 6 7.95 6.45 6.45 8 6 12 5.55 8 4.05 6.45 0 6 4.05 5.55 5.55 4 6 0Z"/></svg>"#;
+/// Rounded 2×10 bar sprite used by the B4 Directional Scan running indicator (`WO-061` / `WO-062`).
+pub(crate) const RUNNING_BAR_2X10_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2 10"><rect width="2" height="10" rx="1" fill="currentColor"/></svg>"#;
 
-/// Renders the GPU-composited zero-view-repaint「星芒呼吸」doing indicator (`WO-029` Scheme A).
+/// Single pose for one bar in [`RunningBars`] (`sy <= 1.0` keeps rasterization sharp).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RunningBarPose {
+    pub sy: f32,
+    pub tx: f32,
+    pub alpha: f32,
+}
+
+impl RunningBarPose {
+    pub(crate) const fn new(sy: f32, tx: f32, alpha: f32) -> Self {
+        Self { sy, tx, alpha }
+    }
+
+    pub(crate) fn transformation(self) -> Transformation {
+        Transformation::scale(gpui::size(1.0, self.sy))
+            .with_translation(gpui::point(px(self.tx), px(0.)))
+            .with_alpha(self.alpha)
+    }
+}
+
+/// Data-driven specification for one bar of a multi-bar GPU running indicator (`WO-061`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RunningBarSpec {
+    pub svg: &'static [u8],
+    pub x: f32,
+    pub w: f32,
+    pub h: f32,
+    pub tint: f32,
+    pub period_ms: u64,
+    pub alternate: bool,
+    pub phase: f32,
+    pub from: RunningBarPose,
+    pub to: RunningBarPose,
+    pub ease: (SpriteEasing, SpriteEasing, SpriteEasing),
+}
+
+/// Full variant definition for the sidebar running indicator (`WO-061` / `WO-062`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RunningBars {
+    pub max_fps: f32,
+    pub bars: &'static [RunningBarSpec],
+    pub reduce_motion: &'static [RunningBarPose],
+}
+
+/// Scheme B4 · 阶梯推进（Directional Scan）：
+/// 3×2px bars at x = 1.5 / 5.0 / 8.5 (gap 1.5px), height 6.6→8.0px (sy 0.66→0.80),
+/// alpha 0.30→1.0, 1500ms alternating cycle, left→right phase [0.24, 0.12, 0.0], 24 fps cap.
+pub(crate) const RUNNING_B4: RunningBars = RunningBars {
+    max_fps: 24.0,
+    bars: &[
+        RunningBarSpec {
+            svg: RUNNING_BAR_2X10_SVG,
+            x: 1.5,
+            w: 2.0,
+            h: 10.0,
+            tint: 1.0,
+            period_ms: 1500,
+            alternate: true,
+            phase: 0.24,
+            from: RunningBarPose::new(0.66, 0.0, 0.3),
+            to: RunningBarPose::new(0.8, 0.0, 1.0),
+            ease: (
+                SpriteEasing::Quadratic,
+                SpriteEasing::Quadratic,
+                SpriteEasing::Quadratic,
+            ),
+        },
+        RunningBarSpec {
+            svg: RUNNING_BAR_2X10_SVG,
+            x: 5.0,
+            w: 2.0,
+            h: 10.0,
+            tint: 1.0,
+            period_ms: 1500,
+            alternate: true,
+            phase: 0.12,
+            from: RunningBarPose::new(0.66, 0.0, 0.3),
+            to: RunningBarPose::new(0.8, 0.0, 1.0),
+            ease: (
+                SpriteEasing::Quadratic,
+                SpriteEasing::Quadratic,
+                SpriteEasing::Quadratic,
+            ),
+        },
+        RunningBarSpec {
+            svg: RUNNING_BAR_2X10_SVG,
+            x: 8.5,
+            w: 2.0,
+            h: 10.0,
+            tint: 1.0,
+            period_ms: 1500,
+            alternate: true,
+            phase: 0.0,
+            from: RunningBarPose::new(0.66, 0.0, 0.3),
+            to: RunningBarPose::new(0.8, 0.0, 1.0),
+            ease: (
+                SpriteEasing::Quadratic,
+                SpriteEasing::Quadratic,
+                SpriteEasing::Quadratic,
+            ),
+        },
+    ],
+    reduce_motion: &[
+        RunningBarPose::new(0.66, 0.0, 0.45),
+        RunningBarPose::new(0.73, 0.0, 0.72),
+        RunningBarPose::new(0.8, 0.0, 1.0),
+    ],
+};
+
+/// Renders a GPU-composited zero-view-repaint multi-bar running indicator (`WO-061` / `WO-062`).
 ///
-/// Uses `Svg::with_timed_transformation` capped at 24 fps so running rows never trigger
-/// per-frame `WorkbenchShell` view repaints. Automatically paints the static `from` pose when
-/// `reduce_motion` is active or when `offline` is true.
-pub(crate) fn render_doing_glint(theme: &GpuiTheme, offline: bool) -> AnyElement {
-    let icon = if offline {
-        svg()
-            .data(DOING_GLINT_SVG)
-            .size(px(10.))
-            .text_color(theme.text_ghost)
-    } else {
-        let rest = Transformation::default();
-        let dim = Transformation::scale(gpui::size(0.62, 0.62))
-            .with_alpha(0.42)
-            .with_rotation(radians(12f32.to_radians()));
-        svg()
-            .data(DOING_GLINT_SVG)
-            .size(px(10.))
-            .text_color(theme.good)
-            .with_timed_transformation(
-                TimedTransformation::new(Duration::from_millis(1800))
-                    .from(rest)
-                    .to(dim)
-                    .alternate()
-                    .with_easing(SpriteEasing::EaseInOut)
-                    .with_max_fps(24.),
-            )
-    };
+/// Uses `Svg::with_timed_transformation` phase-locked to the app's shared animation clock so
+/// concurrent running rows stay synchronized without per-frame view repaints. When `reduce_motion`
+/// is true, renders the explicit static stepped pose (`spec.reduce_motion`).
+pub(crate) fn render_running_bars(
+    spec: &RunningBars,
+    color: gpui::Hsla,
+    reduce_motion: bool,
+) -> AnyElement {
     div()
         .size(px(12.))
         .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(icon)
+        .relative()
+        .children(spec.bars.iter().zip(spec.reduce_motion).map(|(bar, still)| {
+            let el = svg()
+                .data(bar.svg)
+                .w(px(bar.w))
+                .h(px(bar.h))
+                .absolute()
+                .left(px(bar.x))
+                .top(px((12.0 - bar.h) / 2.0))
+                .text_color(color.opacity(bar.tint));
+            if reduce_motion {
+                return el.with_transformation(still.transformation());
+            }
+            let timed = TimedTransformation::new(Duration::from_millis(bar.period_ms))
+                .from(bar.from.transformation())
+                .to(bar.to.transformation())
+                .with_scale_easing(bar.ease.0)
+                .with_translation_easing(bar.ease.1)
+                .with_alpha_easing(bar.ease.2)
+                .with_phase(bar.phase);
+            let timed = if spec.max_fps <= 24.0 {
+                timed.with_max_fps(24.)
+            } else {
+                timed.with_max_fps(spec.max_fps)
+            };
+            el.with_timed_transformation(if bar.alternate {
+                timed.alternate()
+            } else {
+                timed
+            })
+        }))
         .into_any_element()
+}
+
+/// Renders the Scheme B4 stepped-progress running indicator in emerald green (`theme.good`),
+/// falling back to the static stepped pose when `offline` or `theme.reduce_motion` is active.
+pub(crate) fn render_doing_glint(theme: &GpuiTheme, offline: bool) -> AnyElement {
+    let color = if offline {
+        theme.text_ghost
+    } else {
+        theme.good
+    };
+    render_running_bars(&RUNNING_B4, color, offline || theme.reduce_motion)
 }
 
 /// Mutually exclusive trailing status rendered in the unified 12×12 sidebar row slot (`WO-029` §6).
@@ -5208,13 +5538,12 @@ fn render_threads_body(
                     .id("sidebar-workspaces-section")
                     .flex()
                     .flex_col()
-                    .gap(px(4.))
                     .child(
                         div()
                             .id("sidebar-workspaces-group-header")
-                            .px(px(6.))
-                            .pt(px(2.))
-                            .pb(px(2.))
+                            .h(px(28.))
+                            .pl(px(8.))
+                            .pr(px(4.))
                             .flex()
                             .flex_row()
                             .items_center()
@@ -5223,23 +5552,15 @@ fn render_threads_body(
                                 div()
                                     .text_size(theme.fonts.meta())
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_faint)
+                                    .text_color(theme.text_ghost)
                                     .child(workspaces_heading),
                             )
                             .child(
                                 div()
-                                    .min_w(px(20.))
-                                    .h(px(18.))
-                                    .px(px(5.))
-                                    .rounded(px(5.))
-                                    .bg(theme.subtle_fill())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
                                     .font(theme.fonts.mono_font.clone())
                                     .font_features(theme.tabular_nums())
-                                    .text_size(theme.fonts.micro_label())
-                                    .text_color(theme.text_faint)
+                                    .text_size(theme.fonts.meta())
+                                    .text_color(theme.text_ghost)
                                     .child(workspace_count.to_string()),
                             )
                             .child(div().flex_1())
@@ -5253,7 +5574,7 @@ fn render_threads_body(
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .hover(|s| s.bg(theme.ghost_hover()))
+                                        .hover(|s| s.bg(theme.active))
                                         .active(|s| s.bg(theme.active))
                                         .tooltip(|window, cx| {
                                             Tooltip::new("添加本地工作区目录").build(window, cx)
@@ -5264,8 +5585,8 @@ fn render_threads_body(
                                         .child(
                                             svg()
                                                 .path(IconName::Plus.path())
-                                                .size(px(13.))
-                                                .text_color(theme.text_muted),
+                                                .size(px(14.))
+                                                .text_color(theme.text_ghost),
                                         ),
                                 )
                             }),
@@ -5277,6 +5598,7 @@ fn render_threads_body(
                                     theme,
                                     store,
                                     local_ws,
+                                    ws_idx,
                                     sidebar_width,
                                     collapsed_workspaces,
                                     stashed_empty_draft_workspaces,
@@ -5391,6 +5713,7 @@ fn render_local_workspace_section(
     theme: &GpuiTheme,
     store: &WorkbenchStore,
     section: SidebarLocalWorkspaceSection<'_>,
+    ws_idx: usize,
     sidebar_width: f32,
     collapsed_workspaces: &BTreeSet<String>,
     stashed_empty_draft_workspaces: &BTreeSet<String>,
@@ -5412,7 +5735,6 @@ fn render_local_workspace_section(
     let ws_path_tooltip = format!("{}\n{}", ws.name, ws.path);
     let is_ws_collapsed = collapsed_workspaces.contains(&ws.id);
     let has_stashed_draft = stashed_empty_draft_workspaces.contains(&ws.id);
-    let is_active_ws = store.active_remote_thread.is_none() && store.active_workspace_id == ws.id;
     let unread_keys = section.unread_thread_keys;
     let unread_count = unread_keys.len();
     let group_name = SharedString::from(format!("ws-hdr-{}", ws.id));
@@ -5429,9 +5751,15 @@ fn render_local_workspace_section(
 
     div()
         .id(SharedString::from(format!("ws-section-{}", ws.id)))
+        .when(ws_idx > 0, |el| {
+            el.mt(px(10.))
+                .pt(px(10.))
+                .border_t_1()
+                .border_color(theme.line)
+        })
+        .when(ws_idx == 0, |el| el.mt(px(2.)))
         .flex()
         .flex_col()
-        .gap(px(1.))
         .child(
             div()
                 .id(SharedString::from(format!("ws-row-{}", ws.id)))
@@ -5439,23 +5767,19 @@ fn render_local_workspace_section(
                 .relative()
                 .w_full()
                 .h(px(30.))
-                .px(px(6.))
-                .rounded(px(7.))
+                .pl(px(8.))
+                .pr(px(4.))
+                .rounded(px(6.))
                 .flex_shrink_0()
                 .cursor_pointer()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(5.))
-                .text_size(theme.fonts.caption())
+                .gap(px(8.))
+                .text_size(theme.fonts.meta())
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(if is_active_ws {
-                    theme.text
-                } else {
-                    theme.text_muted
-                })
-                .when(is_active_ws, |row| row.bg(theme.subtle_fill()))
-                .hover(|s| s.bg(theme.ghost_hover()).text_color(theme.text))
+                .text_color(theme.text_faint)
+                .hover(|s| s.bg(theme.hover).text_color(theme.text_muted))
                 .tooltip(move |window, cx| Tooltip::new(ws_path_tooltip.clone()).build(window, cx))
                 .on_mouse_down(
                     MouseButton::Right,
@@ -5475,21 +5799,10 @@ fn render_local_workspace_section(
                 }))
                 .child(
                     svg()
-                        .path(chevron_icon.path())
-                        .size(px(12.))
-                        .flex_shrink_0()
-                        .text_color(theme.text_faint),
-                )
-                .child(
-                    svg()
                         .path(folder_icon.path())
                         .size(px(14.))
                         .flex_shrink_0()
-                        .text_color(if is_active_ws {
-                            theme.brand
-                        } else {
-                            theme.text_muted
-                        }),
+                        .text_color(theme.text_ghost),
                 )
                 .child(
                     div()
@@ -5520,33 +5833,47 @@ fn render_local_workspace_section(
                                     .font(theme.fonts.mono_font.clone())
                                     .font_features(theme.tabular_nums())
                                     .text_size(theme.fonts.micro_label())
-                                    .text_color(theme.text_faint)
+                                    .text_color(theme.text_ghost)
                                     .child(unread_count.to_string()),
                             ),
                     )
                 })
                 .child(
                     div()
-                        .min_w(px(18.))
                         .h(px(18.))
-                        .px(px(4.))
-                        .rounded(px(5.))
-                        .bg(theme.subtle_fill())
+                        .px(px(5.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(theme.line)
                         .flex()
                         .items_center()
                         .justify_center()
                         .flex_shrink_0()
                         .font(theme.fonts.mono_font.clone())
                         .font_features(theme.tabular_nums())
-                        .text_size(theme.fonts.micro_label())
-                        .text_color(theme.text_faint)
+                        .text_size(theme.fonts.meta())
+                        .text_color(theme.text_ghost)
                         .child(section.total_thread_count.to_string()),
                 )
-                // Hover quick action capsule (opaque raised pill: Mark All Read, + New Thread, Open Folder, Remove)
+                .child(
+                    div()
+                        .w(px(16.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(
+                            svg()
+                                .path(chevron_icon.path())
+                                .size(px(11.))
+                                .text_color(theme.text_ghost),
+                        ),
+                )
+                // Hover-only quick action capsule (`+` New Thread, Mark All Read, Open Folder, Remove)
                 .child(
                     div()
                         .absolute()
-                        .right(px(4.))
+                        .right(px(22.))
                         .top_0()
                         .bottom_0()
                         .flex()
@@ -5555,9 +5882,9 @@ fn render_local_workspace_section(
                         .group_hover(group_name, |s| s.opacity(1.))
                         .child(
                             div()
-                                .h(px(24.))
+                                .h(px(22.))
                                 .px(px(2.))
-                                .rounded(px(6.))
+                                .rounded(px(5.))
                                 .bg(theme.raised)
                                 .border_1()
                                 .border_color(theme.line_strong)
@@ -5610,7 +5937,7 @@ fn render_local_workspace_section(
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .hover(|s| s.bg(theme.hover))
+                                        .hover(|s| s.bg(theme.active))
                                         .active(|s| s.bg(theme.active))
                                         .tooltip(|window, cx| {
                                             Tooltip::new("在该工作区新建会话").build(window, cx)
@@ -5629,7 +5956,7 @@ fn render_local_workspace_section(
                                         .child(
                                             svg()
                                                 .path(IconName::Plus.path())
-                                                .size(px(12.5))
+                                                .size(px(13.))
                                                 .text_color(theme.text),
                                         ),
                                 )
@@ -5709,10 +6036,9 @@ fn render_local_workspace_section(
             if !section.families.is_empty() {
                 ws_col.child(
                     div()
-                        .pl(px(8.))
+                        .pt(px(2.))
                         .flex()
                         .flex_col()
-                        .gap(px(1.))
                         .children(section.families.into_iter().map(|entry| {
                             render_local_thread_family(
                                 theme,
@@ -5731,10 +6057,10 @@ fn render_local_workspace_section(
             } else if section.pinned_thread_count > 0 {
                 ws_col.child(
                     div()
-                        .pl(px(24.))
+                        .pl(px(26.))
                         .py(px(4.))
                         .text_size(theme.fonts.micro_label())
-                        .text_color(theme.text_faint)
+                        .text_color(theme.text_ghost)
                         .child("本工作区会话已置顶"),
                 )
             } else {
@@ -5743,7 +6069,7 @@ fn render_local_workspace_section(
                         .id(SharedString::from(format!(
                             "btn-ws-empty-new-{ws_id_empty_new}"
                         )))
-                        .ml(px(16.))
+                        .ml(px(20.))
                         .px(px(8.))
                         .h(px(28.))
                         .rounded(px(6.))
@@ -5754,7 +6080,7 @@ fn render_local_workspace_section(
                         .gap(px(5.))
                         .text_size(theme.fonts.meta())
                         .text_color(theme.text_faint)
-                        .hover(|s| s.bg(theme.ghost_hover()).text_color(theme.text_muted))
+                        .hover(|s| s.bg(theme.hover).text_color(theme.text_muted))
                         .active(|s| s.bg(theme.active))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.start_new_thread(Some(ws_id_empty_new.clone()), window, cx);
@@ -5832,9 +6158,15 @@ fn render_remote_workspace_section(
         .id(SharedString::from(format!(
             "remote-ws-section-{host_idx}-{ws_idx}"
         )))
+        .when(ws_idx > 0, |el| {
+            el.mt(px(10.))
+                .pt(px(10.))
+                .border_t_1()
+                .border_color(theme.line)
+        })
+        .when(ws_idx == 0, |el| el.mt(px(2.)))
         .flex()
         .flex_col()
-        .gap(px(1.))
         .child(
             div()
                 .id(SharedString::from(format!(
@@ -5844,29 +6176,23 @@ fn render_remote_workspace_section(
                 .relative()
                 .w_full()
                 .h(px(30.))
-                .px(px(6.))
-                .rounded(px(7.))
+                .pl(px(8.))
+                .pr(px(4.))
+                .rounded(px(6.))
                 .flex_shrink_0()
                 .cursor_pointer()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(5.))
-                .text_size(theme.fonts.caption())
+                .gap(px(8.))
+                .text_size(theme.fonts.meta())
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme.text_muted)
-                .hover(|s| s.bg(theme.ghost_hover()).text_color(theme.text))
+                .text_color(theme.text_faint)
+                .hover(|s| s.bg(theme.hover).text_color(theme.text_muted))
                 .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.toggle_workspace_collapsed(collapse_key.clone(), cx);
                 }))
-                .child(
-                    svg()
-                        .path(chevron_icon.path())
-                        .size(px(12.))
-                        .flex_shrink_0()
-                        .text_color(theme.text_faint),
-                )
                 .child(
                     svg()
                         .path(folder_icon.path())
@@ -5900,7 +6226,7 @@ fn render_remote_workspace_section(
                                     .font(theme.fonts.mono_font.clone())
                                     .font_features(theme.tabular_nums())
                                     .text_size(theme.fonts.micro_label())
-                                    .text_color(theme.text_faint)
+                                    .text_color(theme.text_ghost)
                                     .child(unread_count.to_string()),
                             ),
                     )
@@ -5914,20 +6240,34 @@ fn render_remote_workspace_section(
                 ))
                 .child(
                     div()
-                        .min_w(px(18.))
                         .h(px(18.))
-                        .px(px(4.))
-                        .rounded(px(5.))
-                        .bg(theme.subtle_fill())
+                        .px(px(5.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(theme.line)
                         .flex()
                         .items_center()
                         .justify_center()
                         .flex_shrink_0()
                         .font(theme.fonts.mono_font.clone())
                         .font_features(theme.tabular_nums())
-                        .text_size(theme.fonts.micro_label())
-                        .text_color(theme.text_faint)
+                        .text_size(theme.fonts.meta())
+                        .text_color(theme.text_ghost)
                         .child(section.total_thread_count.to_string()),
+                )
+                .child(
+                    div()
+                        .w(px(16.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(
+                            svg()
+                                .path(chevron_icon.path())
+                                .size(px(11.))
+                                .text_color(theme.text_ghost),
+                        ),
                 )
                 .when(unread_count > 0, |row| {
                     let keys = unread_keys.clone();
@@ -5935,7 +6275,7 @@ fn render_remote_workspace_section(
                     row.child(
                         div()
                             .absolute()
-                            .right(px(4.))
+                            .right(px(22.))
                             .top_0()
                             .bottom_0()
                             .flex()
@@ -5944,9 +6284,9 @@ fn render_remote_workspace_section(
                             .group_hover(remote_group, |s| s.opacity(1.))
                             .child(
                                 div()
-                                    .h(px(24.))
+                                    .h(px(22.))
                                     .px(px(2.))
-                                    .rounded(px(6.))
+                                    .rounded(px(5.))
                                     .bg(theme.raised)
                                     .border_1()
                                     .border_color(theme.line_strong)
@@ -5991,10 +6331,9 @@ fn render_remote_workspace_section(
             if has_rows {
                 ws_col.child(
                     div()
-                        .pl(px(8.))
+                        .pt(px(2.))
                         .flex()
                         .flex_col()
-                        .gap(px(1.))
                         .children(section.pending_unloaded.into_iter().enumerate().map(
                             |(pidx, pending)| {
                                 render_remote_pending_row(
@@ -6221,6 +6560,24 @@ fn render_remote_host_family(
     } else {
         format!("remote-host-child-{host_idx}-{family_idx}")
     };
+    let parent_expand_key = remote_thread_pref_key(host_id, &family.root.remote.thread_id);
+    let expanded_all = is_parent_children_expanded(&parent_expand_key, cx);
+    let desc_meta: Vec<(usize, bool)> = family
+        .descendants
+        .iter()
+        .map(|child| {
+            let is_selected = store.active_remote_thread.as_ref().is_some_and(|v| {
+                v.host_id == child.remote.host_id
+                    && v.summary.thread_id == child.remote.thread_id
+            });
+            (
+                child.depth,
+                is_remote_child_protected(child.remote, unread_threads, is_selected),
+            )
+        })
+        .collect();
+    let visible_slice = select_visible_children(&desc_meta, expanded_all);
+
     div()
         .w_full()
         .flex_shrink_0()
@@ -6246,23 +6603,48 @@ fn render_remote_host_family(
             in_pinned_section,
             cx,
         ))
-        .children(family.descendants.iter().enumerate().map(|(cidx, child)| {
-            render_remote_child_row(
-                theme,
-                store,
-                &child_id_prefix,
-                host_id,
-                host_display_name,
-                peer_status,
-                child,
-                cidx,
-                pinned_threads,
-                detached_threads,
-                unread_threads,
-                last_turn_outcomes,
-                cx,
+        .when(!family.descendants.is_empty(), |col| {
+            let hidden_count = visible_slice.hidden_count;
+            let can_collapse = visible_slice.can_collapse;
+            let fold_id = SharedString::from(format!("btn-fold-kids-{child_id_prefix}"));
+            let fold_key = parent_expand_key.clone();
+            col.child(
+                div()
+                    .ml(px(34.))
+                    .mt(px(2.))
+                    .mb(px(4.))
+                    .border_l_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_col()
+                    .children(visible_slice.visible_indices.into_iter().map(|cidx| {
+                        render_remote_child_row(
+                            theme,
+                            store,
+                            &child_id_prefix,
+                            host_id,
+                            host_display_name,
+                            peer_status,
+                            &family.descendants[cidx],
+                            cidx,
+                            pinned_threads,
+                            detached_threads,
+                            unread_threads,
+                            last_turn_outcomes,
+                            cx,
+                        )
+                    }))
+                    .when(hidden_count > 0 || can_collapse, |kids| {
+                        kids.child(render_children_fold_row(
+                            theme,
+                            fold_id,
+                            fold_key,
+                            hidden_count,
+                            cx,
+                        ))
+                    }),
             )
-        }))
+        })
         .into_any_element()
 }
 
@@ -6411,53 +6793,63 @@ fn render_remote_host_root_row(
         node.failed_unread_descendant_count,
     );
 
-    let lead_icon: AnyElement = if node.child_count > 0 {
-        let collapse_key = collapse_key_for_chip.clone();
-        let tip = chip_tip.clone();
-        let chevron = if node.collapsed {
-            IconName::ChevronRight
+    let lead_icon: AnyElement = {
+        let chevron_slot: AnyElement = if node.child_count > 0 {
+            let collapse_key = collapse_key_for_chip.clone();
+            let tip = chip_tip.clone();
+            let chevron = if node.collapsed {
+                IconName::ChevronRight
+            } else {
+                IconName::ChevronDown
+            };
+            div()
+                .id(SharedString::from(format!(
+                    "btn-toggle-remote-host-children-{row_scope}-{host_idx}-{family_idx}-{}",
+                    remote.thread_id
+                )))
+                .w(px(SIDEBAR_L2_CHEVRON_GUTTER_PX))
+                .h(px(22.))
+                .rounded(px(4.))
+                .flex_shrink_0()
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(theme.active))
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_parent_thread_collapsed(collapse_key.clone(), cx);
+                    cx.stop_propagation();
+                }))
+                .child(
+                    svg()
+                        .path(chevron.path())
+                        .size(px(12.))
+                        .text_color(theme.text_ghost),
+                )
+                .into_any_element()
         } else {
-            IconName::ChevronDown
+            div()
+                .w(px(SIDEBAR_L2_CHEVRON_GUTTER_PX))
+                .h(px(22.))
+                .flex_shrink_0()
+                .into_any_element()
         };
         div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(4.))
+            .gap(px(6.))
             .flex_shrink_0()
-            .child(
-                div()
-                    .id(SharedString::from(format!(
-                        "btn-toggle-remote-host-children-{row_scope}-{host_idx}-{family_idx}-{}",
-                        remote.thread_id
-                    )))
-                    .size(px(16.))
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(|s| s.bg(theme.hover))
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_parent_thread_collapsed(collapse_key.clone(), cx);
-                        cx.stop_propagation();
-                    }))
-                    .child(
-                        svg()
-                            .path(chevron.path())
-                            .size(px(12.))
-                            .text_color(theme.text_faint),
-                    ),
-            )
-            .child(render_harness_icon(theme, harness_icon, 15.0))
+            .child(chevron_slot)
+            .child(render_harness_icon(theme, harness_icon, 16.0))
             .into_any_element()
-    } else {
-        render_harness_icon(theme, harness_icon, 15.0).into_any_element()
     };
 
     let trailing_status = render_status_slot(theme, row_status, is_offline);
+    let cleaned_title = strip_sidebar_markdown_bold(&remote.title);
+    let show_expanded_family_chip = node.child_count > 0 && collapsed_chip.is_none();
 
     div()
         .id(SharedString::from(format!(
@@ -6468,13 +6860,15 @@ fn render_remote_host_root_row(
         .relative()
         .w_full()
         .flex_shrink_0()
-        .px(px(8.))
+        .pl(px(4.))
+        .pr(px(6.))
+        .mt(px(1.))
         .py(if in_pinned_section { px(5.) } else { px(0.) })
-        .min_h(px(34.))
-        .rounded(px(7.))
+        .min_h(px(32.))
+        .rounded(px(6.))
         .border_1()
         .border_color(if is_selected {
-            theme.line_strong
+            theme.line
         } else {
             theme.panel.opacity(0.0)
         })
@@ -6483,7 +6877,7 @@ fn render_remote_host_root_row(
         .justify_center()
         .gap(px(2.))
         .cursor_pointer()
-        .text_size(theme.fonts.caption())
+        .text_size(theme.fonts.ui_sm())
         .line_height(px(20.))
         .text_color(if is_offline {
             theme.text_ghost
@@ -6492,14 +6886,16 @@ fn render_remote_host_root_row(
         } else {
             theme.text_muted
         })
-        .when(title_bold, |row| row.font_weight(gpui::FontWeight::SEMIBOLD))
+        .font_weight(if title_bold {
+            gpui::FontWeight::SEMIBOLD
+        } else {
+            gpui::FontWeight::MEDIUM
+        })
         .when(is_selected, |row| {
-            row.bg(theme.raised)
-                .shadow(theme.sh_xs.clone())
-                .child(selection_mark(theme))
+            row.bg(theme.raised).shadow(theme.sh_xs.clone())
         })
         .when(!is_selected, |row| {
-            row.hover(|s| s.bg(theme.ghost_hover()).text_color(theme.text))
+            row.hover(|s| s.bg(theme.hover).text_color(theme.text))
         })
         .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
         .on_mouse_down(
@@ -6554,7 +6950,7 @@ fn render_remote_host_root_row(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(8.))
                 .child(lead_icon)
                 .when(has_parent && is_detached, |row| {
                     row.child(
@@ -6571,7 +6967,7 @@ fn render_remote_host_root_row(
                         .min_w(px(0.))
                         .truncate()
                         .line_clamp(1)
-                        .child(remote.title.clone()),
+                        .child(cleaned_title),
                 )
                 .when_some(collapsed_chip, |row, chip_model| {
                     let key = collapse_key_for_chip.clone();
@@ -6600,6 +6996,27 @@ fn render_remote_host_root_row(
                             )),
                     )
                 })
+                .when(show_expanded_family_chip, |row| {
+                    let key = collapse_key_for_chip.clone();
+                    let tip = chip_tip.clone();
+                    let total = node.descendant_count.max(node.child_count);
+                    row.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "chip-remote-family-{row_scope}-{host_idx}-{family_idx}-{}",
+                                remote.thread_id
+                            )))
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_parent_thread_collapsed(key.clone(), cx);
+                                cx.stop_propagation();
+                            }))
+                            .child(render_expanded_family_chip(theme, total, is_offline)),
+                    )
+                })
                 .when(is_pinned && in_pinned_section, |row| {
                     row.child(
                         svg()
@@ -6614,7 +7031,7 @@ fn render_remote_host_root_row(
         .when(show_host_chip, |col| {
             col.child(
                 div()
-                    .pl(px(21.))
+                    .pl(px(26.))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -6956,8 +7373,96 @@ fn render_highlighted_text(
         .into_any_element()
 }
 
-fn tree_guide_rail_color(theme: &GpuiTheme, _depth: usize) -> gpui::Hsla {
-    theme.line_strong
+fn render_expanded_family_chip(theme: &GpuiTheme, count: usize, offline: bool) -> AnyElement {
+    let text_color = if offline {
+        theme.text_ghost
+    } else {
+        theme.text_faint
+    };
+    div()
+        .h(px(18.))
+        .px(px(6.))
+        .rounded(px(9.))
+        .border_1()
+        .border_color(theme.line)
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.))
+        .font(theme.fonts.mono_font.clone())
+        .font_features(theme.tabular_nums())
+        .text_size(theme.fonts.meta())
+        .line_height(px(14.))
+        .text_color(text_color)
+        .hover(|s| s.border_color(theme.line_strong).text_color(theme.text))
+        .child(
+            svg()
+                .path(IconName::GitBranch.path())
+                .size(px(11.))
+                .flex_shrink_0()
+                .text_color(theme.text_ghost),
+        )
+        .child(count.to_string())
+        .into_any_element()
+}
+
+fn render_children_fold_row(
+    theme: &GpuiTheme,
+    element_id: SharedString,
+    parent_expand_key: String,
+    hidden_count: usize,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let expanding = hidden_count > 0;
+    let icon = if expanding {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronUp
+    };
+    let label = if expanding {
+        format!("展开其余 {hidden_count} 条")
+    } else {
+        format!("收起至最近 {SIDEBAR_RECENT_CHILDREN_LIMIT} 条")
+    };
+    div()
+        .id(element_id)
+        .relative()
+        .w_full()
+        .h(px(26.))
+        .pl(px(10.))
+        .pr(px(6.))
+        .rounded_r(px(6.))
+        .cursor_pointer()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .text_size(theme.fonts.meta())
+        .text_color(theme.text_ghost)
+        .hover(|s| s.bg(theme.hover).text_color(theme.text_muted))
+        .on_click(cx.listener(move |_, _, _, cx| {
+            toggle_parent_children_expanded(parent_expand_key.clone(), cx);
+        }))
+        .child(
+            svg()
+                .path(icon.path())
+                .size(px(10.))
+                .flex_shrink_0()
+                .text_color(theme.text_ghost),
+        )
+        .child(div().flex_1().min_w(px(0.)).truncate().child(label))
+        .when(expanding, |row| {
+            row.child(
+                div()
+                    .flex_shrink_0()
+                    .font(theme.fonts.mono_font.clone())
+                    .text_size(theme.fonts.meta())
+                    .text_color(theme.text_ghost)
+                    .child("已完成"),
+            )
+        })
+        .into_any_element()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7104,81 +7609,6 @@ fn compute_local_sibling_ordinals<'a>(descendants: &[SidebarTreeNode<'a>]) -> BT
     ordinals
 }
 
-fn wrap_with_tree_guides(
-    theme: &GpuiTheme,
-    depth: usize,
-    ancestor_continuations: &[bool],
-    is_last_sibling: bool,
-    is_expanded_parent: bool,
-    row_card: AnyElement,
-) -> AnyElement {
-    let guide = compute_well_guide_layout(depth, ancestor_continuations);
-    let branch_color = tree_guide_rail_color(theme, depth);
-    let child_stem_x = child_branch_rail_x(depth);
-    let child_stem_color = tree_guide_rail_color(theme, depth + 1);
-    let continue_own_branch_to_bottom =
-        !is_last_sibling || (guide.compact_overflow && is_expanded_parent);
-
-    let mut row = div()
-        .relative()
-        .w_full()
-        .pl(px(guide.indent_px))
-        .flex()
-        .flex_row()
-        .items_stretch();
-
-    for &(rail_x, ancestor_depth, continues) in &guide.ancestor_rails {
-        if continues {
-            row = row.child(
-                div()
-                    .absolute()
-                    .left(px(rail_x))
-                    .top(px(0.))
-                    .bottom(px(0.))
-                    .w(px(TREE_RAIL_THICKNESS_PX))
-                    .bg(tree_guide_rail_color(theme, ancestor_depth)),
-            );
-        }
-    }
-
-    row = row.child(
-        div()
-            .absolute()
-            .left(px(guide.branch_rail_x))
-            .top(px(0.))
-            .when(continue_own_branch_to_bottom, |el| el.bottom(px(0.)))
-            .when(!continue_own_branch_to_bottom, |el| {
-                el.h(px(TREE_BRANCH_Y_PX + TREE_RAIL_THICKNESS_PX))
-            })
-            .w(px(TREE_RAIL_THICKNESS_PX))
-            .bg(branch_color),
-    );
-
-    row = row.child(
-        div()
-            .absolute()
-            .left(px(guide.branch_rail_x))
-            .top(px(TREE_BRANCH_Y_PX))
-            .w(px(guide.branch_arm_px))
-            .h(px(TREE_RAIL_THICKNESS_PX))
-            .bg(branch_color),
-    );
-
-    if is_expanded_parent && !guide.compact_overflow {
-        row = row.child(
-            div()
-                .absolute()
-                .left(px(child_stem_x))
-                .bottom(px(0.))
-                .w(px(TREE_RAIL_THICKNESS_PX))
-                .h(px(3.0))
-                .bg(child_stem_color),
-        );
-    }
-
-    row.child(row_card).into_any_element()
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_local_thread_family(
     theme: &GpuiTheme,
@@ -7193,6 +7623,23 @@ fn render_local_thread_family(
     cx: &mut Context<WorkbenchShell>,
 ) -> AnyElement {
     let sibling_ordinals = compute_local_sibling_ordinals(&entry.family.descendants);
+    let parent_expand_key = local_thread_pref_key(&entry.family.root.thread.id);
+    let expanded_all = is_parent_children_expanded(&parent_expand_key, cx);
+    let desc_meta: Vec<(usize, bool)> = entry
+        .family
+        .descendants
+        .iter()
+        .map(|node| {
+            let is_selected = store.active_remote_thread.is_none()
+                && store.active_thread_id.as_deref() == Some(node.thread.id.as_str());
+            (
+                node.depth,
+                is_local_child_protected(node.thread, store, unread_threads, is_selected),
+            )
+        })
+        .collect();
+    let visible_slice = select_visible_children(&desc_meta, expanded_all);
+
     div()
         .w_full()
         .flex_shrink_0()
@@ -7212,23 +7659,53 @@ fn render_local_thread_family(
             in_pinned_section,
             cx,
         ))
-        .children(entry.family.descendants.iter().map(|node| {
-            let ordinal = sibling_ordinals
-                .get(node.thread.id.as_str())
-                .copied()
-                .unwrap_or(1);
-            render_local_child_row(
-                theme,
-                store,
-                node,
-                ordinal,
-                pinned_threads,
-                detached_threads,
-                unread_threads,
-                last_turn_outcomes,
-                cx,
+        .when(!entry.family.descendants.is_empty(), |col| {
+            let hidden_count = visible_slice.hidden_count;
+            let can_collapse = visible_slice.can_collapse;
+            let scope = if in_pinned_section { "pin" } else { "ws" };
+            let fold_id = SharedString::from(format!(
+                "btn-fold-local-kids-{scope}-{}",
+                entry.family.root.thread.id
+            ));
+            let fold_key = parent_expand_key.clone();
+            col.child(
+                div()
+                    .ml(px(34.))
+                    .mt(px(2.))
+                    .mb(px(4.))
+                    .border_l_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_col()
+                    .children(visible_slice.visible_indices.into_iter().map(|idx| {
+                        let node = &entry.family.descendants[idx];
+                        let ordinal = sibling_ordinals
+                            .get(node.thread.id.as_str())
+                            .copied()
+                            .unwrap_or(1);
+                        render_local_child_row(
+                            theme,
+                            store,
+                            node,
+                            ordinal,
+                            pinned_threads,
+                            detached_threads,
+                            unread_threads,
+                            last_turn_outcomes,
+                            cx,
+                        )
+                    }))
+                    .when(hidden_count > 0 || can_collapse, |kids| {
+                        kids.child(render_children_fold_row(
+                            theme,
+                            fold_id,
+                            fold_key,
+                            hidden_count,
+                            cx,
+                        ))
+                    }),
             )
-        }))
+        })
         .into_any_element()
 }
 
@@ -7380,52 +7857,63 @@ fn render_local_root_row(
         node.failed_unread_descendant_count,
     );
 
-    let lead_icon: AnyElement = if node.child_count > 0 {
-        let id = thread.id.clone();
-        let tip = chip_tip.clone();
-        let chevron = if node.collapsed {
-            IconName::ChevronRight
+    let lead_icon: AnyElement = {
+        let chevron_slot: AnyElement = if node.child_count > 0 {
+            let id = thread.id.clone();
+            let tip = chip_tip.clone();
+            let chevron = if node.collapsed {
+                IconName::ChevronRight
+            } else {
+                IconName::ChevronDown
+            };
+            div()
+                .id(SharedString::from(format!(
+                    "btn-toggle-children-{row_scope}-{id}"
+                )))
+                .w(px(SIDEBAR_L2_CHEVRON_GUTTER_PX))
+                .h(px(22.))
+                .rounded(px(4.))
+                .flex_shrink_0()
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(theme.active))
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_parent_thread_collapsed(id.clone(), cx);
+                    cx.stop_propagation();
+                }))
+                .child(
+                    svg()
+                        .path(chevron.path())
+                        .size(px(12.))
+                        .text_color(theme.text_ghost),
+                )
+                .into_any_element()
         } else {
-            IconName::ChevronDown
+            div()
+                .w(px(SIDEBAR_L2_CHEVRON_GUTTER_PX))
+                .h(px(22.))
+                .flex_shrink_0()
+                .into_any_element()
         };
         div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(4.))
+            .gap(px(6.))
             .flex_shrink_0()
-            .child(
-                div()
-                    .id(SharedString::from(format!(
-                        "btn-toggle-children-{row_scope}-{id}"
-                    )))
-                    .size(px(16.))
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(|s| s.bg(theme.hover))
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_parent_thread_collapsed(id.clone(), cx);
-                        cx.stop_propagation();
-                    }))
-                    .child(
-                        svg()
-                            .path(chevron.path())
-                            .size(px(12.))
-                            .text_color(theme.text_faint),
-                    ),
-            )
-            .child(render_harness_icon(theme, harness_icon, 15.0))
+            .child(chevron_slot)
+            .child(render_harness_icon(theme, harness_icon, 16.0))
             .into_any_element()
-    } else {
-        render_harness_icon(theme, harness_icon, 15.0).into_any_element()
     };
 
     let trailing_status = render_status_slot(theme, row_status, false);
+    let (cleaned_title, cleaned_highlights) =
+        strip_sidebar_markdown_bold_with_highlights(&thread.title, highlights);
+    let show_expanded_family_chip = node.child_count > 0 && collapsed_chip.is_none();
 
     div()
         .id(SharedString::from(format!(
@@ -7435,18 +7923,20 @@ fn render_local_root_row(
         .group(row_group.clone())
         .relative()
         .w_full()
-        .min_h(px(34.))
+        .min_h(px(32.))
         .flex_shrink_0()
-        .px(px(8.))
+        .pl(px(4.))
+        .pr(px(6.))
+        .mt(px(1.))
         .py(if show_workspace_subline {
             px(5.)
         } else {
             px(0.)
         })
-        .rounded(px(7.))
+        .rounded(px(6.))
         .border_1()
         .border_color(if is_selected {
-            theme.line_strong
+            theme.line
         } else {
             theme.panel.opacity(0.0)
         })
@@ -7455,21 +7945,23 @@ fn render_local_root_row(
         .justify_center()
         .gap(px(2.))
         .cursor_pointer()
-        .text_size(theme.fonts.caption())
+        .text_size(theme.fonts.ui_sm())
         .line_height(px(20.))
         .text_color(if title_bold {
             theme.text
         } else {
             theme.text_muted
         })
-        .when(title_bold, |row| row.font_weight(gpui::FontWeight::SEMIBOLD))
+        .font_weight(if title_bold {
+            gpui::FontWeight::SEMIBOLD
+        } else {
+            gpui::FontWeight::MEDIUM
+        })
         .when(is_selected, |row| {
-            row.bg(theme.raised)
-                .shadow(theme.sh_xs.clone())
-                .child(selection_mark(theme))
+            row.bg(theme.raised).shadow(theme.sh_xs.clone())
         })
         .when(!is_selected, |row| {
-            row.hover(|s| s.bg(theme.ghost_hover()).text_color(theme.text))
+            row.hover(|s| s.bg(theme.hover).text_color(theme.text))
         })
         .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
         .on_mouse_down(
@@ -7514,7 +8006,7 @@ fn render_local_root_row(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(8.))
                 .child(lead_icon)
                 .when(has_parent && is_detached, |row| {
                     row.child(
@@ -7531,7 +8023,11 @@ fn render_local_root_row(
                         .min_w(px(0.))
                         .truncate()
                         .line_clamp(1)
-                        .child(render_highlighted_text(theme, &thread.title, highlights)),
+                        .child(render_highlighted_text(
+                            theme,
+                            &cleaned_title,
+                            &cleaned_highlights,
+                        )),
                 )
                 .when_some(collapsed_chip, |row, chip_model| {
                     let id = thread.id.clone();
@@ -7559,6 +8055,26 @@ fn render_local_root_row(
                             )),
                     )
                 })
+                .when(show_expanded_family_chip, |row| {
+                    let id = thread.id.clone();
+                    let tip = chip_tip.clone();
+                    let total = node.descendant_count.max(node.child_count);
+                    row.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "chip-local-family-{row_scope}-{id}"
+                            )))
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_parent_thread_collapsed(id.clone(), cx);
+                                cx.stop_propagation();
+                            }))
+                            .child(render_expanded_family_chip(theme, total, false)),
+                    )
+                })
                 .when(is_pinned && in_pinned_section, |row| {
                     row.child(
                         svg()
@@ -7573,7 +8089,7 @@ fn render_local_root_row(
         .when(show_workspace_subline, |col| {
             col.child(
                 div()
-                    .pl(px(21.))
+                    .pl(px(26.))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -7664,13 +8180,24 @@ fn render_local_child_row(
             || thread.delegation_phase == Some(DelegationPhase::Succeeded),
         true,
     );
-    let title_bold = is_selected || row_title_needs_attention(row_status, own_unread);
+    let child_text_color = if is_selected || own_unread.is_some() {
+        theme.text
+    } else if matches!(
+        row_status,
+        SidebarRowStatus::Running | SidebarRowStatus::Pending { .. }
+    ) {
+        theme.text_muted
+    } else {
+        theme.text_faint
+    };
     let status_line =
         format_local_sidebar_status_tooltip(thread, store, own_last_outcome, own_unread);
+    let (cleaned_title, cleaned_highlights) =
+        strip_sidebar_markdown_bold_with_highlights(&thread.title, highlights);
 
     let mut tooltip = format!(
         "#{sibling_ordinal} {} · {}\n{status_line}",
-        thread.title,
+        cleaned_title,
         harness_icon.label(),
     );
     if let Some(hit) = &click_body_hit {
@@ -7685,42 +8212,41 @@ fn render_local_child_row(
     let drag_theme = theme.clone();
     let weak_shell = cx.weak_entity();
     let trailing_status = render_status_slot(theme, row_status, false);
+    let is_hover_only_done = row_status == SidebarRowStatus::ReadDoneChild;
+    let engine_color = harness_icon.color(theme.mode);
 
     let row_card = div()
         .id(SharedString::from(format!("thread-row-child-{}", thread.id)))
         .group(row_group.clone())
         .relative()
-        .flex_1()
+        .w_full()
         .min_w(px(0.))
-        .h(px(32.))
-        .px(px(7.))
-        .rounded(px(6.))
-        .border_1()
-        .border_color(if is_selected {
-            theme.line_strong
-        } else {
-            theme.panel.opacity(0.0)
-        })
+        .h(px(26.))
+        .pl(px(10.))
+        .pr(px(6.))
+        .rounded_r(px(6.))
         .flex()
         .flex_row()
         .items_center()
         .gap(px(6.))
         .cursor_pointer()
         .text_size(theme.fonts.caption())
-        .line_height(px(20.))
-        .text_color(if title_bold {
-            theme.text
-        } else {
-            theme.text_muted
-        })
-        .when(title_bold, |row| row.font_weight(gpui::FontWeight::SEMIBOLD))
+        .line_height(px(18.))
+        .text_color(child_text_color)
         .when(is_selected, |row| {
-            row.bg(theme.raised)
-                .shadow(theme.sh_xs.clone())
-                .child(selection_mark(theme))
+            row.bg(theme.active).child(
+                div()
+                    .absolute()
+                    .left(px(-1.))
+                    .top(px(5.))
+                    .bottom(px(5.))
+                    .w(px(2.))
+                    .rounded(px(1.))
+                    .bg(theme.brand),
+            )
         })
         .when(!is_selected, |row| {
-            row.hover(|s| s.bg(theme.ghost_hover()).text_color(theme.text))
+            row.hover(|s| s.bg(theme.hover).text_color(theme.text_muted))
         })
         .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
         .on_mouse_down(
@@ -7773,7 +8299,7 @@ fn render_local_child_row(
                 v7_blue_tint(theme.mode)
             };
             let badge_ring = if is_selected {
-                theme.raised
+                theme.active
             } else {
                 theme.panel
             };
@@ -7787,7 +8313,7 @@ fn render_local_child_row(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .hover(|s| s.bg(theme.hover))
+                    .hover(|s| s.bg(theme.active))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_parent_thread_collapsed(id.clone(), cx);
@@ -7796,8 +8322,8 @@ fn render_local_child_row(
                     .child(
                         svg()
                             .path(chevron.path())
-                            .size(px(11.))
-                            .text_color(theme.text_faint),
+                            .size(px(10.))
+                            .text_color(theme.text_ghost),
                     )
                     .when(show_collapsed_unread_badge, |btn| {
                         btn.child(
@@ -7814,14 +8340,28 @@ fn render_local_child_row(
                     }),
             )
         })
-        .child(render_harness_icon(theme, harness_icon, 15.0))
+        .child(
+            svg()
+                .data(harness_icon.svg_bytes())
+                .size(px(12.))
+                .flex_shrink_0()
+                .text_color(if is_selected {
+                    engine_color
+                } else {
+                    theme.text_ghost
+                })
+                .when(!is_selected, |el| {
+                    el.group_hover(row_group.clone(), |s| s.text_color(engine_color))
+                }),
+        )
         .child(
             div()
+                .min_w(px(24.))
                 .flex_shrink_0()
                 .font(theme.fonts.mono_font.clone())
                 .font_features(theme.tabular_nums())
-                .text_size(theme.fonts.micro_label())
-                .text_color(theme.text_faint)
+                .text_size(theme.fonts.meta())
+                .text_color(theme.text_ghost)
                 .child(format!("#{sibling_ordinal}")),
         )
         .child(
@@ -7830,7 +8370,11 @@ fn render_local_child_row(
                 .min_w(px(0.))
                 .truncate()
                 .line_clamp(1)
-                .child(render_highlighted_text(theme, &thread.title, highlights)),
+                .child(render_highlighted_text(
+                    theme,
+                    &cleaned_title,
+                    &cleaned_highlights,
+                )),
         )
         .when(is_pinned, |row| {
             row.child(
@@ -7841,7 +8385,18 @@ fn render_local_child_row(
                     .text_color(theme.brand),
             )
         })
-        .when_some(trailing_status, |row, slot| row.pr(px(2.)).child(slot))
+        .when_some(trailing_status, |row, slot| {
+            if is_hover_only_done {
+                row.child(
+                    div()
+                        .opacity(0.)
+                        .group_hover(row_group.clone(), |s| s.opacity(0.8))
+                        .child(slot),
+                )
+            } else {
+                row.child(slot)
+            }
+        })
         .child(render_thread_hover_actions(
             theme,
             &id_suffix,
@@ -7855,14 +8410,22 @@ fn render_local_child_row(
         ))
         .into_any_element();
 
-    wrap_with_tree_guides(
-        theme,
-        node.depth,
-        &node.ancestor_continuations,
-        node.is_last_sibling,
-        node.child_count > 0 && !node.collapsed,
-        row_card,
-    )
+    if node.depth > 1 {
+        let extra_indent = ((node.depth - 1).min(TREE_MAX_FULL_DEPTH) as f32) * 14.0;
+        div()
+            .w_full()
+            .pl(px(extra_indent))
+            .child(
+                div()
+                    .w_full()
+                    .border_l_1()
+                    .border_color(theme.line)
+                    .child(row_card),
+            )
+            .into_any_element()
+    } else {
+        row_card
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7919,13 +8482,25 @@ fn render_remote_child_row(
             || remote.delegation_phase == Some(DelegationPhase::Succeeded),
         true,
     );
-    let title_bold = is_selected || row_title_needs_attention(row_status, own_unread);
+    let child_text_color = if is_offline {
+        theme.text_ghost
+    } else if is_selected || own_unread.is_some() {
+        theme.text
+    } else if matches!(
+        row_status,
+        SidebarRowStatus::Running | SidebarRowStatus::Pending { .. }
+    ) {
+        theme.text_muted
+    } else {
+        theme.text_faint
+    };
     let status_line =
         format_remote_sidebar_status_tooltip(remote, own_last_outcome, own_unread);
     let ordinal = node.sibling_ordinal.max(1);
+    let cleaned_title = strip_sidebar_markdown_bold(&remote.title);
     let mut tooltip = format!(
         "#{ordinal} {} · {}\n{status_line}\n远端主机：{} ({})",
-        remote.title,
+        cleaned_title,
         harness_icon.label(),
         host_display_name,
         peer_status.label()
@@ -7943,6 +8518,8 @@ fn render_remote_child_row(
     let drag_host_label = host_display_name.to_string();
     let weak_shell = cx.weak_entity();
     let trailing_status = render_status_slot(theme, row_status, is_offline);
+    let is_hover_only_done = row_status == SidebarRowStatus::ReadDoneChild;
+    let engine_color = harness_icon.color(theme.mode);
 
     let row_card = div()
         .id(SharedString::from(format!(
@@ -7951,39 +8528,34 @@ fn render_remote_child_row(
         )))
         .group(row_group.clone())
         .relative()
-        .flex_1()
+        .w_full()
         .min_w(px(0.))
-        .h(px(32.))
-        .px(px(7.))
-        .rounded(px(6.))
-        .border_1()
-        .border_color(if is_selected {
-            theme.line_strong
-        } else {
-            theme.panel.opacity(0.0)
-        })
+        .h(px(26.))
+        .pl(px(10.))
+        .pr(px(6.))
+        .rounded_r(px(6.))
         .flex()
         .flex_row()
         .items_center()
         .gap(px(6.))
         .cursor_pointer()
         .text_size(theme.fonts.caption())
-        .line_height(px(20.))
-        .text_color(if is_offline {
-            theme.text_ghost
-        } else if title_bold {
-            theme.text
-        } else {
-            theme.text_muted
-        })
-        .when(title_bold, |row| row.font_weight(gpui::FontWeight::SEMIBOLD))
+        .line_height(px(18.))
+        .text_color(child_text_color)
         .when(is_selected, |row| {
-            row.bg(theme.raised)
-                .shadow(theme.sh_xs.clone())
-                .child(selection_mark(theme))
+            row.bg(theme.active).child(
+                div()
+                    .absolute()
+                    .left(px(-1.))
+                    .top(px(5.))
+                    .bottom(px(5.))
+                    .w(px(2.))
+                    .rounded(px(1.))
+                    .bg(theme.brand),
+            )
         })
         .when(!is_selected, |row| {
-            row.hover(|s| s.bg(theme.ghost_hover()).text_color(theme.text))
+            row.hover(|s| s.bg(theme.hover).text_color(theme.text_muted))
         })
         .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
         .on_mouse_down(
@@ -8048,7 +8620,7 @@ fn render_remote_child_row(
                 v7_blue_tint(theme.mode)
             };
             let badge_ring = if is_selected {
-                theme.raised
+                theme.active
             } else {
                 theme.panel
             };
@@ -8065,7 +8637,7 @@ fn render_remote_child_row(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .hover(|s| s.bg(theme.hover))
+                    .hover(|s| s.bg(theme.active))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_parent_thread_collapsed(collapse_key.clone(), cx);
@@ -8074,8 +8646,8 @@ fn render_remote_child_row(
                     .child(
                         svg()
                             .path(chevron.path())
-                            .size(px(11.))
-                            .text_color(theme.text_faint),
+                            .size(px(10.))
+                            .text_color(theme.text_ghost),
                     )
                     .when(show_collapsed_unread_badge, |btn| {
                         btn.child(
@@ -8092,14 +8664,30 @@ fn render_remote_child_row(
                     }),
             )
         })
-        .child(render_harness_icon(theme, harness_icon, 15.0))
+        .child(
+            svg()
+                .data(harness_icon.svg_bytes())
+                .size(px(12.))
+                .flex_shrink_0()
+                .text_color(if is_offline {
+                    theme.text_ghost
+                } else if is_selected {
+                    engine_color
+                } else {
+                    theme.text_ghost
+                })
+                .when(!is_offline && !is_selected, |el| {
+                    el.group_hover(row_group.clone(), |s| s.text_color(engine_color))
+                }),
+        )
         .child(
             div()
+                .min_w(px(24.))
                 .flex_shrink_0()
                 .font(theme.fonts.mono_font.clone())
                 .font_features(theme.tabular_nums())
-                .text_size(theme.fonts.micro_label())
-                .text_color(theme.text_faint)
+                .text_size(theme.fonts.meta())
+                .text_color(theme.text_ghost)
                 .child(format!("#{ordinal}")),
         )
         .child(
@@ -8108,7 +8696,7 @@ fn render_remote_child_row(
                 .min_w(px(0.))
                 .truncate()
                 .line_clamp(1)
-                .child(remote.title.clone()),
+                .child(cleaned_title),
         )
         .when(is_pinned, |row| {
             row.child(
@@ -8119,7 +8707,18 @@ fn render_remote_child_row(
                     .text_color(theme.brand),
             )
         })
-        .when_some(trailing_status, |row, slot| row.pr(px(2.)).child(slot))
+        .when_some(trailing_status, |row, slot| {
+            if is_hover_only_done {
+                row.child(
+                    div()
+                        .opacity(0.)
+                        .group_hover(row_group.clone(), |s| s.opacity(0.8))
+                        .child(slot),
+                )
+            } else {
+                row.child(slot)
+            }
+        })
         .child(render_thread_hover_actions(
             theme,
             &id_suffix,
@@ -8133,14 +8732,22 @@ fn render_remote_child_row(
         ))
         .into_any_element();
 
-    wrap_with_tree_guides(
-        theme,
-        node.depth,
-        &node.ancestor_continuations,
-        node.is_last_sibling,
-        node.child_count > 0 && !node.collapsed,
-        row_card,
-    )
+    if node.depth > 1 {
+        let extra_indent = ((node.depth - 1).min(TREE_MAX_FULL_DEPTH) as f32) * 14.0;
+        div()
+            .w_full()
+            .pl(px(extra_indent))
+            .child(
+                div()
+                    .w_full()
+                    .border_l_1()
+                    .border_color(theme.line)
+                    .child(row_card),
+            )
+            .into_any_element()
+    } else {
+        row_card
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -12767,5 +13374,192 @@ mod tests {
         assert_eq!(tree.len(), 1);
         assert_eq!(tree[0].unread_descendant_count, 2);
         assert_eq!(tree[0].failed_unread_descendant_count, 1);
+    }
+
+    #[test]
+    fn wo_062_strips_markdown_bold_and_remaps_search_highlights() {
+        use workbench_core::model::SearchHighlightSpan;
+
+        assert_eq!(
+            strip_sidebar_markdown_bold("你是工单 **WO-054**（全仓品牌焕新）"),
+            "你是工单 WO-054（全仓品牌焕新）"
+        );
+        assert_eq!(
+            strip_sidebar_markdown_bold("**Alpha** 与 **Beta** 审查"),
+            "Alpha 与 Beta 审查"
+        );
+        assert_eq!(strip_sidebar_markdown_bold("纯文本标题"), "纯文本标题");
+        assert_eq!(strip_sidebar_markdown_bold(""), "");
+
+        let raw = "你是工单 **WO-054** 首席工程师";
+        let needle = "WO-054";
+        let start = raw.find(needle).expect("needle present");
+        let end = start + needle.len();
+        let (cleaned, mapped) = strip_sidebar_markdown_bold_with_highlights(
+            raw,
+            &[SearchHighlightSpan::new(start, end)],
+        );
+        assert_eq!(cleaned, "你是工单 WO-054 首席工程师");
+        assert_eq!(mapped.len(), 1);
+        assert_eq!(&cleaned[mapped[0].as_range()], "WO-054");
+
+        // Highlight covering delimiter itself drops safely if empty, or maps cleanly onto inner text.
+        let (_, mapped_with_stars) = strip_sidebar_markdown_bold_with_highlights(
+            raw,
+            &[SearchHighlightSpan::new(start - 2, end + 2)],
+        );
+        assert_eq!(mapped_with_stars.len(), 1);
+        assert_eq!(&cleaned[mapped_with_stars[0].as_range()], "WO-054");
+    }
+
+    #[test]
+    fn wo_062_smart_folds_long_child_lists_and_never_folds_running_pending_or_unread() {
+        use workbench_core::model::{PendingInteractionKind, PendingInteractionRef};
+
+        // 1. <= 5 children are never folded.
+        let five_calm = vec![(1, false); 5];
+        let s5 = select_visible_children(&five_calm, false);
+        assert_eq!(s5.visible_indices, vec![0, 1, 2, 3, 4]);
+        assert_eq!(s5.hidden_count, 0);
+        assert!(!s5.can_collapse);
+
+        // 2. 8 calm children fold tail 3 by default and expose collapse toggle when expanded.
+        let eight_calm = vec![(1, false); 8];
+        let s8_folded = select_visible_children(&eight_calm, false);
+        assert_eq!(s8_folded.visible_indices, vec![0, 1, 2, 3, 4]);
+        assert_eq!(s8_folded.hidden_count, 3);
+        assert!(!s8_folded.can_collapse);
+
+        let s8_expanded = select_visible_children(&eight_calm, true);
+        assert_eq!(s8_expanded.visible_indices, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(s8_expanded.hidden_count, 0);
+        assert!(s8_expanded.can_collapse);
+
+        // 3. Real ThreadSummary list (10 children): #0..#4 recent, #5 done (folded),
+        //    #6 running (protected), #7 pending approval (protected), #8 unread (protected), #9 done (folded).
+        let store = WorkbenchStore::empty_state();
+        let mut kids: Vec<ThreadSummary> = (0..10)
+            .map(|i| {
+                let mut t = make_thread(
+                    &format!("kid-{i}"),
+                    Some("parent-root"),
+                    Some(DelegationPhase::Succeeded),
+                );
+                t.state = ThreadRunState::Completed;
+                t
+            })
+            .collect();
+        kids[6].state = ThreadRunState::Running {
+            action_summary: "运行中任务".into(),
+        };
+        kids[6].delegation_phase = Some(DelegationPhase::Accepted);
+        kids[7].pending_interactions.push(PendingInteractionRef {
+            id: "pend-7".into(),
+            kind: PendingInteractionKind::Approval,
+            summary: "等待审批".into(),
+        });
+
+        let mut unread = BTreeMap::new();
+        unread.insert(local_thread_pref_key("kid-8"), TurnOutcome::Done);
+
+        let meta: Vec<(usize, bool)> = kids
+            .iter()
+            .map(|t| (1usize, is_local_child_protected(t, &store, &unread, false)))
+            .collect();
+        let folded = select_visible_children(&meta, false);
+        assert_eq!(folded.visible_indices, vec![0, 1, 2, 3, 4, 6, 7, 8]);
+        assert_eq!(folded.hidden_count, 2);
+        assert!(!folded.can_collapse);
+
+        // 4. Deep subtree: a protected grandchild (depth=2) keeps its entire branch visible.
+        let nested = vec![
+            (1, false), // branch 0
+            (1, false), // branch 1
+            (1, false), // branch 2
+            (1, false), // branch 3
+            (1, false), // branch 4
+            (1, false), // branch 5 (calm -> folded)
+            (1, false), // branch 6 parent
+            (2, true),  // branch 6 protected grandchild -> keeps both idx 6 & 7
+            (1, false), // branch 7 (calm -> folded)
+        ];
+        let nested_slice = select_visible_children(&nested, false);
+        assert_eq!(nested_slice.visible_indices, vec![0, 1, 2, 3, 4, 6, 7]);
+        assert_eq!(nested_slice.hidden_count, 2);
+    }
+
+    #[test]
+    fn wo_062_b4_running_indicator_hierarchy_constants_and_wo_003_guard() {
+        // 1. Scheme B4 exact geometry, phase offsets, easing, and stepped Reduce Motion poses.
+        assert_eq!(RUNNING_B4.max_fps, 24.0);
+        assert_eq!(RUNNING_B4.bars.len(), 3);
+        assert_eq!(RUNNING_B4.reduce_motion.len(), 3);
+        assert_eq!(
+            RUNNING_B4.bars.iter().map(|b| b.x).collect::<Vec<_>>(),
+            vec![1.5, 5.0, 8.5]
+        );
+        assert_eq!(
+            RUNNING_B4.bars.iter().map(|b| b.phase).collect::<Vec<_>>(),
+            vec![0.24, 0.12, 0.0]
+        );
+        for bar in RUNNING_B4.bars {
+            assert_eq!(bar.w, 2.0);
+            assert_eq!(bar.h, 10.0);
+            assert_eq!(bar.period_ms, 1500);
+            assert!(bar.alternate);
+            assert_eq!(bar.from, RunningBarPose::new(0.66, 0.0, 0.3));
+            assert_eq!(bar.to, RunningBarPose::new(0.8, 0.0, 1.0));
+            assert_eq!(
+                bar.ease,
+                (
+                    SpriteEasing::Quadratic,
+                    SpriteEasing::Quadratic,
+                    SpriteEasing::Quadratic
+                )
+            );
+        }
+        assert!(RUNNING_B4.reduce_motion[0].sy < RUNNING_B4.reduce_motion[1].sy);
+        assert!(RUNNING_B4.reduce_motion[1].sy < RUNNING_B4.reduce_motion[2].sy);
+        assert!(RUNNING_B4.reduce_motion[0].alpha < RUNNING_B4.reduce_motion[1].alpha);
+        assert!(RUNNING_B4.reduce_motion[1].alpha < RUNNING_B4.reduce_motion[2].alpha);
+
+        // 2. Hierarchy alignment & folding constants.
+        assert_eq!(SIDEBAR_L2_CHEVRON_GUTTER_PX, 16.0);
+        assert_eq!(SIDEBAR_RECENT_CHILDREN_LIMIT, 5);
+
+        // 3. Static wo_003 font floor & GPU phase-locked animation checks on sidebar/mod.rs prod source.
+        let src = include_str!("mod.rs");
+        let (prod_src, _) = src
+            .split_once("\nmod tests {")
+            .expect("sidebar/mod.rs must contain top-level `mod tests {`");
+        assert!(prod_src.contains("with_phase("));
+        assert!(prod_src.contains("with_timed_transformation"));
+        assert!(prod_src.contains("with_max_fps(24.)"));
+        assert!(!prod_src.contains(".repeat(") && !prod_src.contains(".repeat_synced("));
+        for forbidden in [".text_xs(", ".text_sm(", ".text_size(rems(", ".text_size(relative("] {
+            assert!(
+                !prod_src.contains(forbidden),
+                "WO-062 sidebar/mod.rs must not use forbidden sub-15px helper `{forbidden}`"
+            );
+        }
+        let mut cursor = 0usize;
+        while let Some(rel) = prod_src[cursor..].find(".text_size(px(") {
+            let start = cursor + rel + ".text_size(px(".len();
+            let rest = prod_src[start..].trim_start();
+            let num_len = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_digit() || *b == b'.' || *b == b'_')
+                .count();
+            if num_len > 0 && rest.as_bytes()[0].is_ascii_digit() {
+                let cleaned: String = rest[..num_len].chars().filter(|&c| c != '_').collect();
+                if let Ok(val) = cleaned.parse::<f32>() {
+                    assert!(
+                        val >= 15.0,
+                        "WO-062 violates wo_003: found .text_size(px({cleaned})) in sidebar/mod.rs"
+                    );
+                }
+            }
+            cursor = start;
+        }
     }
 }
