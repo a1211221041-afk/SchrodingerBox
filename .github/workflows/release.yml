@@ -1,0 +1,434 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '发布版本标签（例如 v0.1.0）'
+        required: true
+        type: string
+        default: 'v0.1.0'
+      include_macos:
+        description: '是否同时构建 macOS Apple Silicon (arm64) 制品'
+        required: false
+        type: boolean
+        default: true
+      prerelease:
+        description: '是否标记为 Pre-release 预发布版本'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Prepare Release Matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+    steps:
+      - name: Resolve release metadata and platform matrix
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_INCLUDE_MACOS: ${{ inputs.include_macos }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            tag="${INPUT_TAG//[[:space:]]/}"
+            include_macos="${INPUT_INCLUDE_MACOS:-true}"
+            prerelease="${INPUT_PRERELEASE:-false}"
+          else
+            tag="${REF_NAME}"
+            include_macos="true"
+            if [[ "$tag" == *-* ]]; then
+              prerelease="true"
+            else
+              prerelease="false"
+            fi
+          fi
+
+          if [[ -z "$tag" ]]; then
+            echo "Error: release tag must not be empty." >&2
+            exit 1
+          fi
+
+          # Debian Version 字段必须以数字开头
+          deb_version="${tag#v}"
+          if [[ ! "$deb_version" =~ ^[0-9] ]]; then
+            deb_version="0.0.0-${deb_version}"
+          fi
+          deb_version="$(printf '%s' "$deb_version" | tr -c '0-9A-Za-z.+~:-' '-')"
+
+          matrix_json="$(python3 - "$include_macos" <<'PY'
+          import json, sys
+
+          include_macos = sys.argv[1].lower() == "true"
+          entries = [
+              {
+                  "platform": "windows-x64",
+                  "label": "Windows x64",
+                  "os": "windows-latest",
+                  "toolchain": "1.100.0-x86_64-pc-windows-msvc",
+              },
+              {
+                  "platform": "linux-x64",
+                  "label": "Linux x64",
+                  "os": "ubuntu-24.04",
+                  "toolchain": "1.100.0-x86_64-unknown-linux-gnu",
+              },
+          ]
+          if include_macos:
+              entries.append(
+                  {
+                      "platform": "macos-arm64",
+                      "label": "macOS arm64",
+                      "os": "macos-14",
+                      "toolchain": "1.100.0-aarch64-apple-darwin",
+                  }
+              )
+          print(json.dumps({"include": entries}, separators=(",", ":")))
+          PY
+          )"
+
+          {
+            echo "tag=${tag}"
+            echo "version=${deb_version}"
+            echo "prerelease=${prerelease}"
+            echo "matrix=${matrix_json}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Release tag: ${tag} (deb version: ${deb_version}, prerelease: ${prerelease}, include_macos: ${include_macos})"
+
+  build:
+    name: Build (${{ matrix.label }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    env:
+      # 显式覆盖 rust-toolchain.toml 的 Windows host triple，确保各平台使用对应 host 工具链
+      RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Ubuntu build dependencies
+        if: ${{ matrix.platform == 'linux-x64' }}
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential git pkg-config cmake clang libclang-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libfontconfig1-dev libvulkan-dev libssl-dev libx11-dev libxi-dev \
+            libx11-xcb-dev libxcb-xkb-dev libxkbfile-dev libzstd-dev \
+            xdg-utils
+
+      - name: Install Rust toolchain (${{ matrix.label }})
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+
+      - name: Verify Rust toolchain
+        run: |
+          rustc -vV
+          cargo -V
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platform }}-release
+
+      - name: Build release binaries
+        run: cargo build --release --workspace --bins --locked
+
+      - name: Package Windows x64 (.zip)
+        if: ${{ matrix.platform == 'windows-x64' }}
+        shell: pwsh
+        run: |
+          ./scripts/package-windows.ps1 `
+            -Version "${{ needs.prepare.outputs.tag }}" `
+            -TargetDir "target/release" `
+            -OutDir "dist"
+
+      - name: Package Linux x64 (.tar.gz + .deb)
+        if: ${{ matrix.platform == 'linux-x64' }}
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          DEB_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p dist
+          work_dir="$(mktemp -d)"
+          trap 'rm -rf "$work_dir"' EXIT
+
+          # 1. 构建便携压缩包 sb-linux-x64-<tag>.tar.gz
+          tar_name="sb-linux-x64-${RELEASE_TAG}"
+          tar_stage="${work_dir}/${tar_name}"
+          mkdir -p "${tar_stage}"
+
+          for bin in workbench workbench-cli workbench-relay; do
+            install -m 0755 "target/release/${bin}" "${tar_stage}/${bin}"
+          done
+
+          if [ -f "crates/app/assets/sb-icon.svg" ]; then
+            install -m 0644 "crates/app/assets/sb-icon.svg" "${tar_stage}/sb-icon.svg"
+          fi
+          if [ -f "crates/app/assets/sb-icon-512.png" ]; then
+            install -m 0644 "crates/app/assets/sb-icon-512.png" "${tar_stage}/sb-icon-512.png"
+          fi
+
+          cat > "${tar_stage}/sb.desktop" <<'EOF'
+          [Desktop Entry]
+          Version=1.0
+          Type=Application
+          Name=薛定谔的魔盒
+          Name[en]=Schrodinger's Box (SB)
+          GenericName=AI Harness Workbench
+          Comment=你永远不知道，你的下一个token会变成什么
+          Exec=workbench %U
+          Icon=sb
+          Terminal=false
+          Categories=Development;Utility;
+          StartupWMClass=workbench
+          EOF
+
+          cat > "${tar_stage}/install.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+          if [ "$(id -u)" -eq 0 ]; then
+            PREFIX="${PREFIX:-/usr/local}"
+            BIN_DIR="${PREFIX}/bin"
+            SHARE_DIR="${PREFIX}/share"
+          else
+            PREFIX="${PREFIX:-$HOME/.local}"
+            BIN_DIR="${PREFIX}/bin"
+            SHARE_DIR="${PREFIX}/share"
+          fi
+
+          mkdir -p "${BIN_DIR}" "${SHARE_DIR}/applications"
+          for bin in workbench workbench-cli workbench-relay; do
+            install -m 0755 "${SCRIPT_DIR}/${bin}" "${BIN_DIR}/${bin}"
+          done
+
+          if [ -f "${SCRIPT_DIR}/sb-icon.svg" ]; then
+            mkdir -p "${SHARE_DIR}/icons/hicolor/scalable/apps"
+            install -m 0644 "${SCRIPT_DIR}/sb-icon.svg" "${SHARE_DIR}/icons/hicolor/scalable/apps/sb.svg"
+          fi
+          if [ -f "${SCRIPT_DIR}/sb-icon-512.png" ]; then
+            mkdir -p "${SHARE_DIR}/icons/hicolor/512x512/apps"
+            install -m 0644 "${SCRIPT_DIR}/sb-icon-512.png" "${SHARE_DIR}/icons/hicolor/512x512/apps/sb.png"
+          fi
+
+          sed "s|^Exec=.*|Exec=${BIN_DIR}/workbench %U|" "${SCRIPT_DIR}/sb.desktop" \
+            > "${SHARE_DIR}/applications/sb.desktop"
+          chmod 0644 "${SHARE_DIR}/applications/sb.desktop"
+
+          if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database "${SHARE_DIR}/applications" || true
+          fi
+          if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -d "${SHARE_DIR}/icons/hicolor" ]; then
+            gtk-update-icon-cache -f -t "${SHARE_DIR}/icons/hicolor" || true
+          fi
+
+          echo "已安装 薛定谔的魔盒 (SB) 到 ${BIN_DIR}"
+          EOF
+          chmod 0755 "${tar_stage}/install.sh"
+
+          tar -czf "dist/${tar_name}.tar.gz" -C "${work_dir}" "${tar_name}"
+
+          # 2. 构建标准 Debian/Ubuntu 安装包 sb_<ver>_amd64.deb
+          deb_root="${work_dir}/deb-root"
+          mkdir -p \
+            "${deb_root}/DEBIAN" \
+            "${deb_root}/usr/bin" \
+            "${deb_root}/usr/share/applications"
+
+          for bin in workbench workbench-cli workbench-relay; do
+            install -m 0755 "target/release/${bin}" "${deb_root}/usr/bin/${bin}"
+          done
+
+          if [ -f "crates/app/assets/sb-icon.svg" ]; then
+            mkdir -p "${deb_root}/usr/share/icons/hicolor/scalable/apps"
+            install -m 0644 "crates/app/assets/sb-icon.svg" \
+              "${deb_root}/usr/share/icons/hicolor/scalable/apps/sb.svg"
+          fi
+          if [ -f "crates/app/assets/sb-icon-512.png" ]; then
+            mkdir -p "${deb_root}/usr/share/icons/hicolor/512x512/apps"
+            install -m 0644 "crates/app/assets/sb-icon-512.png" \
+              "${deb_root}/usr/share/icons/hicolor/512x512/apps/sb.png"
+          fi
+
+          cat > "${deb_root}/usr/share/applications/sb.desktop" <<'EOF'
+          [Desktop Entry]
+          Version=1.0
+          Type=Application
+          Name=薛定谔的魔盒
+          Name[en]=Schrodinger's Box (SB)
+          GenericName=AI Harness Workbench
+          Comment=你永远不知道，你的下一个token会变成什么
+          Exec=/usr/bin/workbench %U
+          Icon=sb
+          Terminal=false
+          Categories=Development;Utility;
+          StartupWMClass=workbench
+          EOF
+          chmod 0644 "${deb_root}/usr/share/applications/sb.desktop"
+
+          installed_size="$(du -sk "${deb_root}/usr" | awk '{print $1}')"
+          cat > "${deb_root}/DEBIAN/control" <<EOF
+          Package: sb
+          Version: ${DEB_VERSION}
+          Section: devel
+          Priority: optional
+          Architecture: amd64
+          Installed-Size: ${installed_size}
+          Maintainer: biground <noreply@users.noreply.github.com>
+          Homepage: https://github.com/biground/gpui-harness-workbench
+          Depends: libc6, libfontconfig1, libx11-6, libx11-xcb1, libxcb1, libxcb-render0, libxcb-shape0, libxcb-xfixes0, libxcb-xkb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, xdg-utils
+          Recommends: mesa-vulkan-drivers, fonts-noto-cjk
+          Description: 薛定谔的魔盒 (SB) - GPUI Harness Workbench
+           你永远不知道，你的下一个token会变成什么。
+           跨平台多智能体并行工作台（包含 workbench、workbench-cli 与 workbench-relay）。
+          EOF
+          chmod 0755 "${deb_root}/DEBIAN"
+          chmod 0644 "${deb_root}/DEBIAN/control"
+
+          deb_file="dist/sb_${DEB_VERSION}_amd64.deb"
+          dpkg-deb --build --root-owner-group "${deb_root}" "${deb_file}"
+          dpkg-deb --info "${deb_file}"
+          dpkg-deb --contents "${deb_file}"
+
+      - name: Package macOS arm64 (.app.zip + .tar.gz)
+        if: ${{ matrix.platform == 'macos-arm64' }}
+        shell: bash
+        run: |
+          chmod +x scripts/package-macos.sh
+          ./scripts/package-macos.sh \
+            --version "${{ needs.prepare.outputs.tag }}" \
+            --target-dir "target/release" \
+            --out-dir "dist" \
+            --arch "arm64"
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Publish GitHub Release
+    needs:
+      - prepare
+      - build
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'failure') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and release notes
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          BUILD_RESULT: ${{ needs.build.result }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$BUILD_RESULT" == "failure" ]]; then
+            echo "::warning::部分平台构建失败，本次 Release 仅包含成功构建的平台产物，请检查 build 任务日志。"
+          fi
+
+          shopt -s nullglob
+          cd release-assets
+          files=(sb-* sb_*)
+          if (( ${#files[@]} == 0 )); then
+            echo "Error: no release artifacts found; aborting GitHub Release." >&2
+            exit 1
+          fi
+
+          LC_ALL=C sha256sum "${files[@]}" | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          asset_rows=""
+          while read -r sha filename; do
+            filename="${filename#\*}"
+            size="$(du -h "$filename" | awk '{print $1}')"
+            asset_rows="${asset_rows}| \`${filename}\` | ${size} | \`${sha:0:16}...\` |"$'\n'
+          done < SHA256SUMS.txt
+
+          partial_notice=""
+          if [[ "$BUILD_RESULT" == "failure" ]]; then
+            partial_notice=$'\n> ⚠️ **注意**：本次流水线中有个别平台构建失败，当前仅附带成功产出的平台包，完整日志请查看 GitHub Actions。\n'
+          fi
+
+          cat > ../release-notes.md <<EOF
+          ## 🎁 薛定谔的魔盒 (SB) ${RELEASE_TAG}
+
+          > **「你永远不知道，你的下一个token会变成什么」**
+          ${partial_notice}
+          ### 📦 本次发布产物
+
+          | 文件名 | 大小 | SHA256（前缀） |
+          | --- | --- | --- |
+          ${asset_rows}
+          完整校验和见附件 \`SHA256SUMS.txt\`。
+
+          ### 🚀 快速安装指南
+
+          - **Windows x64**：下载 \`sb-windows-x64-${RELEASE_TAG}.zip\` 解压后直接运行 \`workbench.exe\`（同目录附带 \`workbench-cli.exe\` 与 \`workbench-relay.exe\`）。
+          - **Ubuntu / Debian x64（推荐 \`.deb\`）**：
+            \`\`\`bash
+            sudo apt install ./sb_*_amd64.deb
+            \`\`\`
+            或解压 \`sb-linux-x64-${RELEASE_TAG}.tar.gz\` 后执行 \`./install.sh\` 一键安装桌面入口与命令行工具。
+          - **macOS Apple Silicon (arm64)**：
+            - 桌面应用：解压 \`sb-macos-arm64-${RELEASE_TAG}.zip\` 并将 \`薛定谔的魔盒.app\` 拖入「应用程序」；如遇未签名拦截可执行 \`xattr -dr com.apple.quarantine "/Applications/薛定谔的魔盒.app"\`。
+            - 命令行/便携包：解压 \`sb-macos-arm64-${RELEASE_TAG}.tar.gz\` 使用。
+          EOF
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: "薛定谔的魔盒 (SB) ${{ needs.prepare.outputs.tag }}"
+          body_path: release-notes.md
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.prepare.outputs.prerelease == 'true' && 'false' || 'true' }}
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/sb*
+            release-assets/SHA256SUMS.txt
