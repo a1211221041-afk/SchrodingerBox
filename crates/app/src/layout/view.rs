@@ -1469,6 +1469,9 @@ impl WorkbenchShell {
     }
 
     fn has_secondary_context_strip(&self) -> bool {
+        if self.forking_in_progress {
+            return true;
+        }
         let store = &self.store;
         let remote = store.active_remote_thread();
         if remote.is_some() {
@@ -2092,6 +2095,7 @@ fn context_strip(
     store: &WorkbenchStore,
     local_action_path: Option<&str>,
     compact: bool,
+    forking_in_progress: bool,
     focus_rings: &crate::theme::FocusRingRegistry,
     cx: &mut Context<WorkbenchShell>,
 ) -> AnyElement {
@@ -2104,9 +2108,14 @@ fn context_strip(
         .and_then(|t| store.agy_plan_for(&t.id).map(|plan| (t.id.clone(), plan)));
     let workspace = store.active_thread_workspace().filter(|_| remote.is_none());
 
-    // A2: Ordinary local sessions (no worktree, fork, plan, or remote) return zero height
-    // to save 34 DIP of vertical reading space; terminal/folder live in Workspace Quick Menu.
-    if worktree.is_none() && fork.is_none() && plan.is_none() && remote.is_none() {
+    // A2: Ordinary local sessions (no worktree, fork, plan, remote, or in-flight fork) return
+    // zero height to save 34 DIP of vertical reading space; terminal/folder live in Workspace Quick Menu.
+    if !forking_in_progress
+        && worktree.is_none()
+        && fork.is_none()
+        && plan.is_none()
+        && remote.is_none()
+    {
         return div().into_any_element();
     }
 
@@ -2334,6 +2343,32 @@ fn context_strip(
                                     },
                                 )
                             })),
+                    )
+                })
+                .when(forking_in_progress, |row| {
+                    row.child(
+                        div()
+                            .id("shell-fork-in-progress")
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .px(px(8.))
+                            .h(px(22.))
+                            .rounded(theme.r_chip)
+                            .bg(theme.accent_soft)
+                            .text_size(theme.fonts.meta())
+                            .line_height(px(16.))
+                            .text_color(theme.signal_running_ink)
+                            .child(
+                                div()
+                                    .w(px(6.))
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .bg(theme.signal_running)
+                                    .flex_shrink_0(),
+                            )
+                            .child(super::FORK_IN_PROGRESS_TOAST),
                     )
                 })
                 .when_some(fork, |row, fork| {
@@ -3694,6 +3729,7 @@ impl Render for WorkbenchShell {
             store,
             local_action_path.as_deref(),
             vw < 960.,
+            self.forking_in_progress,
             focus_rings,
             cx,
         );

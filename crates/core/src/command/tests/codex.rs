@@ -4611,3 +4611,248 @@ fn wo061_codex_command_approval_rejects_git_worktree_add_on_forbid_directory() {
     let _ = srv.join();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wo_057_is_codex_config_warning_classifies_static_config_and_runtime_warnings() {
+    use super::super::codex_events::is_codex_config_warning;
+
+    assert!(is_codex_config_warning(
+        "Codex is ignoring 2 unrecognized configuration settings in C:\\Users\\demo\\.codex\\config.toml"
+    ));
+    assert!(is_codex_config_warning(
+        "Unrecognized configuration setting `foo` in profile"
+    ));
+    assert!(is_codex_config_warning(
+        "Found DEPRECATED SETTINGS in user config"
+    ));
+    assert!(is_codex_config_warning(
+        "Warning loading ~/.codex/CONFIG.TOML"
+    ));
+    assert!(is_codex_config_warning(
+        "Unknown configuration key `experimental_bar`"
+    ));
+
+    assert!(!is_codex_config_warning("sandbox warning"));
+    assert!(!is_codex_config_warning("rate limit approaching for turn"));
+    assert!(!is_codex_config_warning("command execution timed out"));
+    assert!(!is_codex_config_warning(""));
+}
+
+#[test]
+fn wo_057_codex_config_warning_emits_non_persisted_event_while_runtime_warning_persists_notice() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo057-codex-warn-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let ws = dir.join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    let db_path = dir.join("workbench.db");
+
+    let config_warning_msg =
+        "Codex is ignoring 2 unrecognized configuration settings in C:\\Users\\demo\\.codex\\config.toml";
+    let runtime_warning_msg = "sandbox warning";
+
+    let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+    let (s2c_read, mut s2c_write) = std::io::pipe().unwrap();
+    let config_warning_srv = config_warning_msg.to_string();
+    let runtime_warning_srv = runtime_warning_msg.to_string();
+
+    let srv = std::thread::spawn(move || {
+        let mut br = BufReader::new(c2s_read);
+        let mut line = String::new();
+        let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+            let s = format!("{val}\n");
+            let _ = w.write_all(s.as_bytes());
+            let _ = w.flush();
+        };
+        while br.read_line(&mut line).unwrap_or(0) > 0 {
+            let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            let id = msg.get("id").cloned();
+            let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            match method {
+                "initialize" => send(
+                    &mut s2c_write,
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap(),
+                        "result": { "serverInfo": { "name": "codex-mock", "version": "0.177.0" } }
+                    }),
+                ),
+                "thread/start" => send(
+                    &mut s2c_write,
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap(),
+                        "result": { "thread": { "id": "codex-warn-1" } }
+                    }),
+                ),
+                "turn/start" => {
+                    send(
+                        &mut s2c_write,
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id.unwrap(),
+                            "result": { "turn": { "id": "turn-warn-1" } }
+                        }),
+                    );
+                    send(
+                        &mut s2c_write,
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "method": "turn/started",
+                            "params": { "threadId": "codex-warn-1", "turn": { "id": "turn-warn-1" } }
+                        }),
+                    );
+                    send(
+                        &mut s2c_write,
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "method": "warning",
+                            "params": { "threadId": "codex-warn-1", "message": config_warning_srv }
+                        }),
+                    );
+                    send(
+                        &mut s2c_write,
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "method": "warning",
+                            "params": { "threadId": "codex-warn-1", "message": runtime_warning_srv }
+                        }),
+                    );
+                    send(
+                        &mut s2c_write,
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "method": "turn/completed",
+                            "params": { "threadId": "codex-warn-1", "turn": { "id": "turn-warn-1", "status": "completed" } }
+                        }),
+                    );
+                    break;
+                }
+                _ => {}
+            }
+            line.clear();
+        }
+    });
+
+    let slot = Arc::new(Mutex::new(Some(CodexClient::from_io(
+        s2c_read,
+        c2s_write,
+        None,
+    ))));
+    let factory: CodexClientFactory = Arc::new(move || {
+        slot.lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| HarnessError::new("single-use codex client consumed"))
+    });
+    let handle = CoreRuntime::spawn_file_with_codex_factory(
+        db_path.clone(),
+        CoreRuntimeConfig::default().with_control_pipe(false),
+        factory,
+    );
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: ws.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let proj = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: proj.id,
+            thread_id: None,
+            content: "hello".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut local_tid = None;
+    let mut saw_config_warning_event = false;
+    let mut saw_config_notice = false;
+    let mut saw_runtime_notice = false;
+    let dl = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < dl {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } => {
+                local_tid = Some(thread.id);
+            }
+            CoreEvent::CodexConfigWarning { message } => {
+                assert_eq!(message, config_warning_msg);
+                saw_config_warning_event = true;
+            }
+            CoreEvent::TranscriptItemAppended { item, .. } => {
+                if let TranscriptItem::SystemNotice { content, .. } = item.item {
+                    if content.contains("unrecognized configuration settings")
+                        || content.contains("config.toml")
+                    {
+                        saw_config_notice = true;
+                    }
+                    if content == format!("Codex 警告：{runtime_warning_msg}") {
+                        saw_runtime_notice = true;
+                    }
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+
+    assert!(saw_config_warning_event);
+    assert!(!saw_config_notice);
+    assert!(saw_runtime_notice);
+
+    // Double-check SQLite transcript persistence: runtime warning persisted, static config warning absent.
+    let tid = local_tid.expect("local thread id should be recorded");
+    handle
+        .try_send(UiCommand::SelectThread {
+            thread_id: tid,
+            tail_limit: 50,
+        })
+        .unwrap();
+    let persisted_items = loop {
+        if let CoreEvent::ThreadSelected { tail_page, .. } = wait_event(&handle, &mut guard).event {
+            break tail_page.items;
+        }
+    };
+    assert!(
+        persisted_items.iter().all(|seq_item| {
+            !matches!(
+                &seq_item.item,
+                TranscriptItem::SystemNotice { content, .. }
+                    if content.contains("config.toml")
+                        || content.contains("unrecognized configuration settings")
+            )
+        }),
+        "static config warning must never be persisted to SQLite transcript"
+    );
+    assert!(
+        persisted_items.iter().any(|seq_item| {
+            matches!(
+                &seq_item.item,
+                TranscriptItem::SystemNotice { content, .. }
+                    if content == &format!("Codex 警告：{runtime_warning_msg}")
+            )
+        }),
+        "runtime warning notice must remain persisted to SQLite transcript"
+    );
+
+    handle.shutdown();
+    let _ = srv.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1187,6 +1187,10 @@ pub enum CoreEvent {
     LocalSessionsScanned(LocalSessionScanSummary),
     /// Result of a batch idempotent local external session import (`WO-006`).
     LocalSessionsImported(LocalSessionImportOutcome),
+    /// Non-persisted static Codex configuration warning downgraded from transcript notice (`WO-057`).
+    CodexConfigWarning {
+        message: String,
+    },
     Error {
         operation: String,
         message: String,

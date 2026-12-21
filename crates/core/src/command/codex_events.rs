@@ -4,6 +4,19 @@ use super::*;
 use crate::harness::codex::CodexServerRequestKind;
 use crate::model::InteractionResolution;
 
+/// Returns `true` when a Codex `warning` notification is a static configuration warning
+/// (e.g. unrecognized/deprecated `config.toml` settings) that should be surfaced as a
+/// non-intrusive toast rather than persisted into the session transcript (`WO-057`).
+pub(crate) fn is_codex_config_warning(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("unrecognized configuration setting")
+        || lower.contains("config.toml")
+        || lower.contains("deprecated setting")
+        || lower.contains("deprecated configuration")
+        || lower.contains("unknown configuration")
+        || lower.contains("invalid configuration")
+}
+
 impl CoreWorker {
     pub(super) fn send_codex_dynamic_tool_reply(
         &mut self,
@@ -1177,7 +1190,9 @@ impl CoreWorker {
                 thread_id: native_tid,
                 message,
             } => {
-                if let Some(ref ntid) = native_tid
+                if is_codex_config_warning(&message) {
+                    self.emit(CoreEvent::CodexConfigWarning { message });
+                } else if let Some(ref ntid) = native_tid
                     && let Some(local_tid) = self.resolve_local_thread_id(ntid)
                 {
                     self.persist_and_emit_notice(

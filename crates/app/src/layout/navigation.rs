@@ -3066,7 +3066,7 @@ impl WorkbenchShell {
             .is_some_and(|s| !s.is_empty())
         {
             self.last_core_error = Some(REMOTE_FORK_UNSUPPORTED_MESSAGE.to_string());
-            if self.core_handle.is_some() {
+            if self.core_handle.is_some() && !self.forking_in_progress {
                 self.dispatch_core_command(UiCommand::ForkThread {
                     source_thread_id,
                     fork_from_item_seq: None,
@@ -3088,15 +3088,33 @@ impl WorkbenchShell {
                 cx.notify();
                 return;
             }
-            self.last_core_error = None;
-            self.dispatch_core_command(UiCommand::ForkThread {
-                source_thread_id,
-                fork_from_item_seq,
-                fork_from_item_id,
-                remote_host_id: None,
-            });
-            cx.notify();
-            return;
+            match super::try_begin_async_fork(&mut self.forking_in_progress) {
+                Ok(toast_msg) => {
+                    self.last_core_error = None;
+                    if let Err(err) = self.try_dispatch_core_command(UiCommand::ForkThread {
+                        source_thread_id,
+                        fork_from_item_seq,
+                        fork_from_item_id,
+                        remote_host_id: None,
+                    }) {
+                        self.forking_in_progress = false;
+                        self.show_toast(
+                            crate::theme::ToastTone::Error,
+                            format!("分叉失败：{err}"),
+                            cx,
+                        );
+                    } else {
+                        self.show_toast(crate::theme::ToastTone::Info, toast_msg, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+                Err(busy_msg) => {
+                    self.show_toast(crate::theme::ToastTone::Info, busy_msg, cx);
+                    cx.notify();
+                    return;
+                }
+            }
         }
 
         match self

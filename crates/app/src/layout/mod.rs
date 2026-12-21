@@ -93,6 +93,69 @@ const RUNTIME_MONITOR_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const REMOTE_SYNC_POLL_INTERVAL: Duration = Duration::from_millis(2500);
 pub(crate) const CURSOR_BLINK_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
+const CODEX_CONFIG_WARNING_TOAST_MAX_CHARS: usize = 96;
+pub(super) const FORK_IN_PROGRESS_TOAST: &str = "正在分叉会话…";
+pub(super) const FORK_BUSY_TOAST: &str = "正在分叉会话，请稍候…";
+pub(super) const FORK_SUCCESS_TOAST: &str = "已分叉至新会话";
+
+/// Deduplicates a static Codex configuration warning across the current process lifetime and
+/// returns a concise single-line toast summary on first occurrence (`WO-057`).
+pub(super) fn record_codex_config_warning_toast(
+    seen: &mut BTreeSet<String>,
+    raw_message: &str,
+) -> Option<String> {
+    let normalized = raw_message
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if normalized.is_empty() || !seen.insert(normalized.clone()) {
+        return None;
+    }
+    let summary = if normalized.chars().count() > CODEX_CONFIG_WARNING_TOAST_MAX_CHARS {
+        let truncated: String = normalized
+            .chars()
+            .take(CODEX_CONFIG_WARNING_TOAST_MAX_CHARS)
+            .collect();
+        format!("{truncated}…")
+    } else {
+        normalized
+    };
+    Some(format!("Codex 配置提示：{summary}"))
+}
+
+/// Guards async `UiCommand::ForkThread` dispatch against rapid duplicate clicks (`WO-057`).
+pub(super) fn try_begin_async_fork(
+    forking_in_progress: &mut bool,
+) -> Result<&'static str, &'static str> {
+    if *forking_in_progress {
+        Err(FORK_BUSY_TOAST)
+    } else {
+        *forking_in_progress = true;
+        Ok(FORK_IN_PROGRESS_TOAST)
+    }
+}
+
+/// Clears the in-flight fork guard upon `CoreEvent::ThreadForked` (`WO-057`).
+pub(super) fn finish_fork_success(forking_in_progress: &mut bool) -> &'static str {
+    *forking_in_progress = false;
+    FORK_SUCCESS_TOAST
+}
+
+/// Clears the in-flight fork guard and formats the error toast when `CoreEvent::Error`
+/// reports a `ForkThread` failure (`WO-057`).
+pub(super) fn finish_fork_error(
+    forking_in_progress: &mut bool,
+    operation: &str,
+    message: &str,
+) -> Option<String> {
+    if operation == "ForkThread" {
+        *forking_in_progress = false;
+        Some(format!("分叉失败：{message}"))
+    } else {
+        None
+    }
+}
+
 /// Bounded ring buffer storing recent main-process private working set samples (in KiB)
 /// for the topbar memory pill and runtime monitor sparkline (`WO-048`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -933,6 +996,8 @@ pub struct WorkbenchShell {
     toast: crate::theme::ToastController,
     toast_timer_task: Option<Task<()>>,
     toast_undo_tab_pending: bool,
+    seen_codex_config_warnings: BTreeSet<String>,
+    forking_in_progress: bool,
     session_tab_menu: Option<session_tabs::SessionTabMenuState>,
     all_tabs_search_input: Entity<InputState>,
     tabs_scroll: ScrollHandle,
@@ -1934,6 +1999,8 @@ impl WorkbenchShell {
             toast: crate::theme::ToastController::default(),
             toast_timer_task: None,
             toast_undo_tab_pending: false,
+            seen_codex_config_warnings: BTreeSet::new(),
+            forking_in_progress: false,
             session_tab_menu: None,
             all_tabs_search_input,
             tabs_scroll: ScrollHandle::new(),
