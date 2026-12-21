@@ -15,4 +15,5 @@ pub mod process;
 pub mod replay;
 pub mod store;
 pub mod theme;
+pub mod updater;
 pub mod watch;

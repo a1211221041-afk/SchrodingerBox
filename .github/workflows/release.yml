@@ -167,6 +167,8 @@ jobs:
           key: ${{ matrix.platform }}-release
 
       - name: Build release binaries
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: cargo build --release --workspace --bins --locked
 
       - name: Package Windows x64 (.zip + setup .exe)
