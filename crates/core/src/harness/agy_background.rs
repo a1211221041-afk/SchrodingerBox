@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -27,6 +27,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::harness::agy::compact_tool_name;
+use crate::harness::local_sessions::{
+    BoundedLineError, MAX_JSONL_LINE_BYTES, agy_transcript_text, hydrate_agy_steps,
+    read_bounded_line,
+};
 use crate::lifecycle::BackgroundTasksState;
 
 const TASK_LOG_READ_CHUNK_BYTES: usize = 64 * 1024;
@@ -703,8 +707,23 @@ pub fn parse_native_transcript_jsonl(
     content: &str,
     expected_session_id: Option<&str>,
 ) -> AgyNativeTranscriptSnapshot {
+    parse_native_transcript(content.as_bytes(), expected_session_id, None).unwrap_or_default()
+}
+
+fn parse_native_transcript(
+    mut reader: impl BufRead,
+    expected_session_id: Option<&str>,
+    path: Option<&Path>,
+) -> std::io::Result<AgyNativeTranscriptSnapshot> {
     let mut by_step: BTreeMap<u64, Value> = BTreeMap::new();
-    for line in content.lines() {
+    let mut buf = Vec::new();
+    loop {
+        let line = match read_bounded_line(&mut reader, &mut buf, MAX_JSONL_LINE_BYTES) {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(BoundedLineError::TooLong) => continue,
+            Err(BoundedLineError::Io(err)) => return Err(err),
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -721,7 +740,7 @@ pub fn parse_native_transcript_jsonl(
     }
 
     let mut settlements = Vec::new();
-    let mut wake_replies = Vec::new();
+    let mut wake_steps = Vec::new();
     let mut in_autonomous_wake = false;
     let max_step_index = by_step.keys().next_back().copied();
 
@@ -754,36 +773,32 @@ pub fn parse_native_transcript_jsonl(
                 {
                     continue;
                 }
-                let reply_text = entry
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let thinking = entry
-                    .get("thinking")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                if let Some(text) = reply_text {
-                    wake_replies.push(AgyWakeReply {
-                        step_index,
-                        content: text,
-                        thinking,
-                    });
-                }
+                wake_steps.push((step_index, entry));
             }
             _ => {}
         }
     }
 
-    AgyNativeTranscriptSnapshot {
+    if let Some(path) = path {
+        hydrate_agy_steps(path, wake_steps.iter_mut().map(|(_, entry)| entry));
+    }
+    let wake_replies = wake_steps
+        .into_iter()
+        .filter_map(|(step_index, entry)| {
+            Some(AgyWakeReply {
+                step_index,
+                content: agy_transcript_text(&entry, "content")?.to_string(),
+                thinking: agy_transcript_text(&entry, "thinking").map(str::to_string),
+            })
+        })
+        .collect();
+
+    Ok(AgyNativeTranscriptSnapshot {
         fingerprint: None,
         settlements,
         wake_replies,
         max_step_index,
-    }
+    })
 }
 
 /// Resolves the default home directory agy uses for `~/.gemini/antigravity-cli`.
@@ -1048,8 +1063,10 @@ impl AgyNativeStateReader for FsAgyNativeStateReader {
             return None;
         }
         let path = self.transcript_jsonl_path(native_session_id);
-        let content = std::fs::read_to_string(path).ok()?;
-        let mut snap = parse_native_transcript_jsonl(&content, Some(native_session_id));
+        let file = File::open(&path).ok()?;
+        let mut snap =
+            parse_native_transcript(BufReader::new(file), Some(native_session_id), Some(&path))
+                .ok()?;
         snap.fingerprint = self.read_session_fingerprint(native_session_id);
         Some(snap)
     }
@@ -1884,6 +1901,50 @@ mod tests {
             snap.wake_replies[0].thinking.as_deref(),
             Some("Verify background output")
         );
+    }
+
+    #[test]
+    fn wake_replies_restore_full_content_or_keep_the_compact_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-agy-wake-full-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let reader = FsAgyNativeStateReader::with_home(&dir);
+        let path = reader.transcript_jsonl_path("wake-085");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let compact = "开头<truncated 8474 bytes>结尾";
+        let wake = json!({"step_index":1, "type":"SYSTEM_MESSAGE", "content":"wake"});
+        let reply = json!({
+            "step_index":2, "type":"PLANNER_RESPONSE", "status":"DONE",
+            "content":compact, "thinking":"原思考", "truncated_fields":["content"]
+        });
+        std::fs::write(&path, format!("{wake}\n{reply}\n")).unwrap();
+        let read = || {
+            reader
+                .read_transcript_snapshot("wake-085")
+                .unwrap()
+                .wake_replies
+        };
+        assert_eq!(read()[0].content, compact);
+
+        let original = format!("    开头{}结尾\n", "x".repeat(8474));
+        let full = json!({
+            "step_index":2, "type":"PLANNER_RESPONSE", "content":original, "thinking":"不应覆盖"
+        });
+        std::fs::write(
+            path.with_file_name("transcript_full.jsonl"),
+            full.to_string(),
+        )
+        .unwrap();
+        let replies = read();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].content, original);
+        assert_eq!(replies[0].thinking.as_deref(), Some("原思考"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -25,9 +25,11 @@ use crate::harness::pi::parse_and_validate_pi_session_header;
 use crate::harness::thinking_level_from_pi;
 use crate::model::{
     DiscoveredLocalSession, HarnessKind, LocalSessionImportItem, LocalSessionScanRoots,
-    LocalSessionScanSummary, ThinkingLevel, TranscriptItem, normalize_local_workspace_path,
+    LocalSessionScanSummary, ThinkingLevel, ToolCallRecord, ToolPayload, ToolStatus,
+    TranscriptItem, normalize_local_workspace_path,
 };
 use crate::store::format_relative_time_label;
+use crate::theme::ToolCategory;
 
 const MAX_SKIPPED_SAMPLES: usize = 10;
 const MAX_TITLE_CHARS: usize = 72;
@@ -330,7 +332,7 @@ fn validate_no_symlink_file_under(root: &Path, rel_components: &[&str]) -> Resul
 }
 
 #[derive(Debug)]
-enum BoundedLineError {
+pub(super) enum BoundedLineError {
     TooLong,
     Io(std::io::Error),
 }
@@ -353,7 +355,7 @@ impl std::fmt::Display for BoundedLineError {
 /// Returns `Err(BoundedLineError::TooLong)` if the line exceeds `max_bytes` or
 /// `Err(BoundedLineError::Io)` on underlying I/O failure so callers never silently accept
 /// truncated session histories.
-fn read_bounded_line<R: BufRead>(
+pub(super) fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     max_bytes: usize,
@@ -1399,6 +1401,85 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+// Allow a full 8 MiB reply plus JSON framing. The full log itself can be much
+// larger than the compact session, so stream it and retain only requested fields.
+const MAX_AGY_FULL_LINE_BYTES: usize = 12 * 1024 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    static AGY_FULL_OPEN_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(serde::Deserialize)]
+struct AgyFullStep {
+    step_index: u64,
+    content: Option<String>,
+    thinking: Option<String>,
+    error: Option<String>,
+}
+
+fn agy_field_truncated(entry: &Value, field: &str) -> bool {
+    entry
+        .get("truncated_fields")
+        .and_then(Value::as_array)
+        .is_some_and(|fields| fields.iter().any(|f| f.as_str() == Some(field)))
+}
+
+/// Only the compact log determines step order, type and status. Never replace
+/// an intact field, or use a synthetic message sequence as a step index.
+pub(super) fn hydrate_agy_steps<'a>(path: &Path, entries: impl Iterator<Item = &'a mut Value>) {
+    let mut pending = HashMap::new();
+    for entry in entries {
+        if let Some(step) = entry.get("step_index").and_then(Value::as_u64)
+            && (agy_field_truncated(entry, "content")
+                || (entry["type"] == "PLANNER_RESPONSE" && agy_field_truncated(entry, "thinking"))
+                || (entry["type"] == "ERROR_MESSAGE" && agy_field_truncated(entry, "error")))
+        {
+            pending.insert(step, entry);
+        }
+    }
+    if pending.is_empty() {
+        return;
+    }
+
+    let full_path = path.with_file_name("transcript_full.jsonl");
+    if !fs::symlink_metadata(&full_path).is_ok_and(|meta| meta.is_file()) {
+        return;
+    }
+    #[cfg(test)]
+    AGY_FULL_OPEN_ATTEMPTS.with(|n| n.set(n.get() + 1));
+    let Ok(file) = File::open(full_path) else {
+        return;
+    };
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    while !pending.is_empty() {
+        let line = match read_bounded_line(&mut reader, &mut buf, MAX_AGY_FULL_LINE_BYTES) {
+            Ok(Some(line)) => line,
+            Err(BoundedLineError::TooLong) => continue,
+            Ok(None) | Err(BoundedLineError::Io(_)) => break,
+        };
+        let Ok(full) = serde_json::from_str::<AgyFullStep>(&line) else {
+            continue;
+        };
+        let Some(entry) = pending.remove(&full.step_index) else {
+            continue;
+        };
+        for (key, value) in [
+            ("content", full.content),
+            ("thinking", full.thinking),
+            ("error", full.error),
+        ] {
+            if let Some(text) = value
+                && !text.trim().is_empty()
+                && agy_field_truncated(entry, key)
+            {
+                entry[key] = Value::String(text);
+            }
+        }
+    }
+}
+
 struct ParsedAgyTranscript {
     updated_at_ms: i64,
     model_id: Option<String>,
@@ -1407,16 +1488,39 @@ struct ParsedAgyTranscript {
     items: Vec<TranscriptItem>,
 }
 
-fn strip_user_request_tags(raw: &str) -> String {
+fn strip_user_request_tags(raw: &str) -> &str {
     let trimmed = raw.trim();
     if let Some(inner) = trimmed
         .strip_prefix("<USER_REQUEST>")
         .and_then(|s| s.strip_suffix("</USER_REQUEST>"))
     {
-        inner.trim().to_string()
+        inner.trim()
     } else {
-        trimmed.to_string()
+        trimmed
     }
+}
+
+pub(super) fn agy_transcript_text<'a>(entry: &'a Value, key: &str) -> Option<&'a str> {
+    let raw = entry.get(key)?.as_str()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Keep the original whitespace of restored text, including code indentation.
+    Some(if agy_field_truncated(entry, key) {
+        raw
+    } else {
+        trimmed
+    })
+}
+
+fn agy_message_text(entry: &Value) -> &str {
+    let key = if entry["type"] == "ERROR_MESSAGE" && entry.get("content").is_none() {
+        "error"
+    } else {
+        "content"
+    };
+    agy_transcript_text(entry, key).unwrap_or_default()
 }
 
 fn parse_agy_transcript_file(
@@ -1432,9 +1536,8 @@ fn parse_agy_transcript_file(
     let mut valid_json_lines = 0usize;
     let mut latest_ts_ms: i64 = 0;
     let mut model_id: Option<String> = None;
-    let mut first_user_text: Option<String> = None;
+    let mut messages = Vec::new();
     let mut message_count = 0usize;
-    let mut items = Vec::new();
 
     loop {
         let raw_line = match read_bounded_line(&mut reader, &mut line_buf, MAX_JSONL_LINE_BYTES) {
@@ -1467,83 +1570,78 @@ fn parse_agy_transcript_file(
             model_id = Some(m.to_string());
         }
 
-        let step_type = val.get("type").and_then(Value::as_str).unwrap_or_default();
-        let step_idx = val
-            .get("step_index")
-            .and_then(Value::as_i64)
-            .unwrap_or(message_count as i64);
+        let is_user = match val["type"].as_str() {
+            Some("USER_INPUT") => true,
+            Some("PLANNER_RESPONSE" | "ERROR_MESSAGE") => false,
+            _ => continue,
+        };
+        let text = agy_message_text(&val);
+        if text.is_empty() || (is_user && strip_user_request_tags(text).is_empty()) {
+            // A tool step can have thinking without an assistant message.
+            if collect_items
+                && val["type"] == "PLANNER_RESPONSE"
+                && agy_transcript_text(&val, "thinking").is_some()
+            {
+                messages.push(val);
+            }
+            continue;
+        }
+        message_count += 1;
+        // Discovery only consumes the first user message for its fallback title.
+        if collect_items || (is_user && messages.is_empty()) {
+            messages.push(val);
+        }
+    }
 
-        match step_type {
-            "USER_INPUT" => {
-                let content = val
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .map(strip_user_request_tags)
-                    .unwrap_or_default();
-                if !content.is_empty() {
-                    if first_user_text.is_none() {
-                        first_user_text = Some(sanitize_title(&content, ""));
-                    }
-                    let seq = message_count;
-                    message_count += 1;
-                    if collect_items {
-                        let item_id = format!(
-                            "imp-agy-{}-u-{step_idx}-{seq}",
-                            short_key(conversation_id)
-                        );
-                        items.push(TranscriptItem::user(
-                            item_id,
-                            content,
-                            format_short_time_label(ts_str),
-                        ));
-                    }
+    // Thinking cards alone must not suppress the conversation's FTS fallback.
+    if message_count == 0 {
+        messages.clear();
+    }
+    hydrate_agy_steps(path, messages.iter_mut());
+    let mut first_user_text = None;
+    let mut items = Vec::new();
+    for (seq, val) in messages.into_iter().enumerate() {
+        let step_idx = val["step_index"].as_i64().unwrap_or(seq as i64);
+        let ts = format_short_time_label(val["created_at"].as_str().unwrap_or_default());
+        let text = agy_message_text(&val);
+        let item_id = |kind| {
+            format!(
+                "imp-agy-{}-{kind}-{step_idx}-{seq}",
+                short_key(conversation_id)
+            )
+        };
+        match val["type"].as_str() {
+            Some("USER_INPUT") => {
+                let content = strip_user_request_tags(text);
+                if first_user_text.is_none() {
+                    first_user_text = Some(sanitize_title(content, ""));
+                }
+                if collect_items {
+                    items.push(TranscriptItem::user(item_id("u"), content, ts));
                 }
             }
-            "PLANNER_RESPONSE" => {
-                let content = val
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or_default();
-                if !content.is_empty() {
-                    let seq = message_count;
-                    message_count += 1;
-                    if collect_items {
-                        let item_id = format!(
-                            "imp-agy-{}-a-{step_idx}-{seq}",
-                            short_key(conversation_id)
-                        );
-                        items.push(TranscriptItem::assistant(
-                            item_id,
-                            content,
-                            format_short_time_label(ts_str),
-                            false,
-                        ));
-                    }
+            Some("PLANNER_RESPONSE") => {
+                if let Some(thought) = agy_transcript_text(&val, "thinking") {
+                    items.push(TranscriptItem::tool_call(ToolCallRecord {
+                        id: item_id("thinking"),
+                        category: ToolCategory::Agent,
+                        tool_name: "reasoning".to_string(),
+                        summary: "agy 思考".to_string(),
+                        status: ToolStatus::Succeeded,
+                        line_count: Some(thought.lines().count()),
+                        duration_ms: None,
+                        payload: ToolPayload::Text {
+                            detail: thought.to_string(),
+                        },
+                        expanded: false,
+                    }));
+                }
+                if !text.is_empty() {
+                    items.push(TranscriptItem::assistant(item_id("a"), text, ts, false));
                 }
             }
-            "ERROR_MESSAGE" => {
-                let content = val
-                    .get("content")
-                    .or_else(|| val.get("error"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or_default();
-                if !content.is_empty() {
-                    let seq = message_count;
-                    message_count += 1;
-                    if collect_items {
-                        let item_id = format!(
-                            "imp-agy-{}-e-{step_idx}-{seq}",
-                            short_key(conversation_id)
-                        );
-                        items.push(TranscriptItem::system_notice(
-                            item_id,
-                            content,
-                            format_short_time_label(ts_str),
-                        ));
-                    }
-                }
+            Some("ERROR_MESSAGE") => {
+                items.push(TranscriptItem::system_notice(item_id("e"), text, ts));
             }
             _ => {}
         }
@@ -2214,6 +2312,113 @@ mod tests {
             fs::create_dir_all(parent).expect("create parent dirs");
         }
         fs::write(path, content).expect("write fixture file");
+    }
+
+    #[test]
+    fn agy_import_restores_marked_fields_by_step_and_keeps_compact_order() {
+        let dir = TempTestDir::new("agy-full");
+        let path = dir.path.join("transcript.jsonl");
+        write_file(
+            &path,
+            concat!(
+                r#"{"step_index":0,"type":"USER_INPUT","content":"cut","truncated_fields":["content"]}"#,
+                "\n",
+                r#"{"step_index":2,"type":"PLANNER_RESPONSE","content":"cut","thinking":"cut","truncated_fields":["content","thinking"]}"#,
+                "\n",
+                r#"{"step_index":4,"type":"PLANNER_RESPONSE","content":"unchanged","truncated_fields":["tool_calls"]}"#,
+                "\n",
+                r#"{"step_index":5,"type":"PLANNER_RESPONSE","content":"fallback","truncated_fields":["content"]}"#,
+                "\n",
+                r#"{"step_index":6,"type":"PLANNER_RESPONSE","content":"last","thinking":"cut","truncated_fields":["thinking"]}"#,
+                "\n",
+                r#"{"step_index":7,"type":"PLANNER_RESPONSE","thinking":"cut","truncated_fields":["thinking"]}"#,
+            ),
+        );
+        let answer = "完整回复".repeat(1024);
+        let thought = "完整思考".repeat(1024);
+        let full = serde_json::json!({"step_index":2,"content":answer,"thinking":thought});
+        write_file(
+            &path.with_file_name("transcript_full.jsonl"),
+            &[
+                r#"{"step_index":7,"thinking":"独立思考"}"#,
+                r#"{"step_index":6,"content":"ignore","thinking":"第二段思考"}"#,
+                r#"{"step_index":4,"content":"ignore"}"#,
+                &full.to_string(),
+                r#"{"step_index":0,"content":"<USER_REQUEST>提问</USER_REQUEST>"}"#,
+            ]
+            .join("\n"),
+        );
+        let scan = parse_agy_transcript_file(&path, "conv", false).unwrap();
+        assert_eq!(scan.first_user_text.as_deref(), Some("提问"));
+        assert_eq!(scan.message_count, 5);
+        assert!(scan.items.is_empty());
+        AGY_FULL_OPEN_ATTEMPTS.set(0);
+        let items = parse_agy_transcript_file(&path, "conv", true)
+            .unwrap()
+            .items;
+        assert_eq!(AGY_FULL_OPEN_ATTEMPTS.get(), 1);
+        assert_eq!(items.len(), 8);
+        assert_eq!(items[0].copyable_message_text(), Some("提问"));
+        for (index, expected) in [(1, thought.as_str()), (5, "第二段思考"), (7, "独立思考")]
+        {
+            let TranscriptItem::ToolCall(ToolCallRecord {
+                payload: ToolPayload::Text { detail },
+                ..
+            }) = &items[index]
+            else {
+                panic!("expected a reasoning card at {index}");
+            };
+            assert_eq!(detail, expected);
+        }
+        assert_eq!(items[2].copyable_message_text(), Some(answer.as_str()));
+        assert_eq!(items[3].copyable_message_text(), Some("unchanged"));
+        assert_eq!(items[4].copyable_message_text(), Some("fallback"));
+        assert_eq!(items[6].copyable_message_text(), Some("last"));
+    }
+
+    #[test]
+    fn agy_import_skips_full_log_without_truncated_message_fields() {
+        let dir = TempTestDir::new("agy-compact");
+        let path = dir.path.join("transcript.jsonl");
+        write_file(
+            &path,
+            concat!(
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","content":"plain"}"#,
+                "\n",
+                r#"{"step_index":2,"type":"PLANNER_RESPONSE","content":"kept","truncated_fields":["tool_calls"]}"#,
+            ),
+        );
+        write_file(
+            &path.with_file_name("transcript_full.jsonl"),
+            r#"{"step_index":1,"content":"wrong"}"#,
+        );
+        AGY_FULL_OPEN_ATTEMPTS.set(0);
+        let parsed = parse_agy_transcript_file(&path, "conv", true).unwrap();
+        assert_eq!(AGY_FULL_OPEN_ATTEMPTS.get(), 0);
+        assert_eq!(parsed.items[0].copyable_message_text(), Some("plain"));
+        assert_eq!(parsed.items[1].copyable_message_text(), Some("kept"));
+    }
+
+    #[test]
+    fn agy_full_log_skips_oversized_lines_and_resumes_at_next_step() {
+        let dir = TempTestDir::new("agy-oversize");
+        let path = dir.path.join("transcript.jsonl");
+        write_file(
+            &path,
+            concat!(
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","content":"fallback","truncated_fields":["content"]}"#,
+                "\n",
+                r#"{"step_index":2,"type":"PLANNER_RESPONSE","content":"cut","truncated_fields":["content"]}"#,
+            ),
+        );
+        let full = format!(
+            "{{\"step_index\":1,\"content\":\"{}\"}}\n{{\"step_index\":2,\"content\":\"restored\"}}",
+            "x".repeat(MAX_AGY_FULL_LINE_BYTES)
+        );
+        write_file(&path.with_file_name("transcript_full.jsonl"), &full);
+        let parsed = parse_agy_transcript_file(&path, "conv", true).unwrap();
+        assert_eq!(parsed.items[0].copyable_message_text(), Some("fallback"));
+        assert_eq!(parsed.items[1].copyable_message_text(), Some("restored"));
     }
 
     fn build_three_engine_fixtures(root: &Path) -> LocalSessionScanRoots {
