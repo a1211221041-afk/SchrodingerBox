@@ -100,14 +100,46 @@ pub fn default_sqlite_db_path() -> PathBuf {
     let root = std::env::var_os("LOCALAPPDATA")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     let root = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::home_dir().map(|p| p.join(".local/share")));
-    root.map(|p| p.join("gpui-harness-workbench"))
-        .unwrap_or_default()
-        .join("workbench.db")
+    #[cfg(not(target_os = "macos"))]
+    let data_dir = root.map(|p| p.join("gpui-harness-workbench"));
+    #[cfg(target_os = "macos")]
+    let data_dir = std::env::home_dir().as_deref().map(macos_data_dir);
+    data_dir.unwrap_or_default().join("workbench.db")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_data_dir(home: &std::path::Path) -> PathBuf {
+    let native = home.join("Library/Application Support/gpui-harness-workbench");
+    let legacy = home.join(".local/share/gpui-harness-workbench");
+    if !native.exists() && legacy.is_dir() {
+        legacy
+    } else {
+        native
+    }
+}
+
+fn shortcut_label(text: &str) -> String {
+    if cfg!(target_os = "macos") {
+        text.replace("Ctrl+", "⌘+")
+    } else {
+        text.to_owned()
+    }
+}
+
+fn is_fullscreen_shortcut(key: &str, mods: &gpui::Modifiers) -> bool {
+    if mods.alt || mods.shift {
+        return false;
+    }
+    if cfg!(target_os = "macos") {
+        mods.control && mods.platform && key.eq_ignore_ascii_case("f")
+    } else {
+        !mods.control && !mods.platform && key.eq_ignore_ascii_case("f11")
+    }
 }
 
 fn local_host_label() -> String {
@@ -115,10 +147,18 @@ fn local_host_label() -> String {
         .or_else(|_| std::env::var("HOSTNAME"))
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("{}-Host", if cfg!(windows) { "Windows" } else { "Linux" }))
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                "Windows-Host".into()
+            } else if cfg!(target_os = "macos") {
+                "Mac-Host".into()
+            } else {
+                "Linux-Host".into()
+            }
+        })
 }
 
-/// Shift-click opens a terminal in the workspace on Linux. Never interpolate paths into a shell.
+/// Shift-click opens a terminal in the workspace on Unix. Never interpolate paths into a shell.
 fn open_workspace(path: &str, terminal: bool) -> std::io::Result<()> {
     #[cfg(windows)]
     {
@@ -127,7 +167,9 @@ fn open_workspace(path: &str, terminal: bool) -> std::io::Result<()> {
             .arg(path)
             .spawn()?;
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    WorkbenchShell::launch_workspace(path, terminal).map_err(std::io::Error::other)?;
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         let mut child = if terminal {
             std::process::Command::new("x-terminal-emulator")
@@ -1224,13 +1266,7 @@ fn main() {
     app.run(move |cx| {
         gpui_component::init(cx);
         cx.observe_keystrokes(|event, window, _cx| {
-            let mods = &event.keystroke.modifiers;
-            if !mods.control
-                && !mods.alt
-                && !mods.shift
-                && !mods.platform
-                && event.keystroke.key.eq_ignore_ascii_case("f11")
-            {
+            if is_fullscreen_shortcut(&event.keystroke.key, &event.keystroke.modifiers) {
                 window.toggle_fullscreen();
             }
         })
@@ -1417,6 +1453,65 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wo_072_macos_data_dir_preserves_legacy_install_until_native_dir_exists() {
+        let home = std::env::temp_dir().join(format!(
+            "wo072-home-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let native = home.join("Library/Application Support/gpui-harness-workbench");
+        let legacy = home.join(".local/share/gpui-harness-workbench");
+        assert_eq!(macos_data_dir(&home), native);
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::create_dir_all(native.parent().unwrap()).unwrap();
+        assert_eq!(macos_data_dir(&home), legacy);
+        std::fs::create_dir(&native).unwrap();
+        assert_eq!(macos_data_dir(&home), native);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn wo_072_fullscreen_shortcut_requires_exact_platform_modifiers() {
+        let plain = gpui::Modifiers::default();
+        let ctrl_cmd = gpui::Modifiers {
+            control: true,
+            platform: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            is_fullscreen_shortcut("F11", &plain),
+            !cfg!(target_os = "macos")
+        );
+        assert_eq!(
+            is_fullscreen_shortcut("f", &ctrl_cmd),
+            cfg!(target_os = "macos")
+        );
+        assert!(!is_fullscreen_shortcut("f", &plain));
+        assert!(!is_fullscreen_shortcut("f11", &ctrl_cmd));
+        assert!(!is_fullscreen_shortcut(
+            "f",
+            &gpui::Modifiers {
+                shift: true,
+                ..ctrl_cmd
+            }
+        ));
+    }
+
+    #[test]
+    fn wo_072_shortcut_labels_follow_platform() {
+        let expected = if cfg!(target_os = "macos") {
+            "⌘+Shift+M"
+        } else {
+            "Ctrl+Shift+M"
+        };
+        assert_eq!(shortcut_label("Ctrl+Shift+M"), expected);
+        assert_eq!(shortcut_label("Esc"), "Esc");
+    }
 
     #[test]
     fn automation_cli_parser_handles_scenarios_memory_and_replay_bench_flags() {

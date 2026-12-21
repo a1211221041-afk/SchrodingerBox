@@ -207,7 +207,25 @@ fn format_local_hms_now() -> String {
     format!("{:02}:{:02}:{:02}", st.hour, st.minute, st.second)
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn format_local_hms_now() -> String {
+    let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: time accepts a null output pointer. localtime_r initializes our private
+    // buffer on success, and we only read it after checking the return value.
+    let local = unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        if now == -1 || libc::localtime_r(&now, local.as_mut_ptr()).is_null() {
+            return "--:--:--".to_string();
+        }
+        local.assume_init()
+    };
+    format!(
+        "{:02}:{:02}:{:02}",
+        local.tm_hour, local.tm_min, local.tm_sec
+    )
+}
+
+#[cfg(not(any(windows, unix)))]
 fn format_local_hms_now() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2142,8 +2160,9 @@ impl SettingsWindow {
             }
             return;
         }
-        let is_close_shortcut =
-            mods.control && !mods.alt && event.keystroke.key.eq_ignore_ascii_case("w");
+        let is_close_shortcut = (mods.control || mods.platform)
+            && !mods.alt
+            && event.keystroke.key.eq_ignore_ascii_case("w");
         if is_close_shortcut {
             cx.stop_propagation();
             self.stop_monitor_live_polling(cx);
@@ -2838,6 +2857,18 @@ mod tests {
     };
     use std::sync::Mutex;
     use workbench_core::model::MemoryReadings;
+
+    #[cfg(unix)]
+    #[test]
+    fn wo_072_local_sample_time_is_hh_mm_ss() {
+        let time = format_local_hms_now();
+        let parts: Vec<_> = time.split(':').collect();
+        assert_eq!(parts.len(), 3);
+        for (part, max) in parts.iter().zip([23, 59, 60]) {
+            assert_eq!(part.len(), 2);
+            assert!(part.parse::<u8>().unwrap() <= max);
+        }
+    }
 
     #[test]
     fn v4_28_effective_monitor_live_gate_enforces_window_and_section_bounds() {

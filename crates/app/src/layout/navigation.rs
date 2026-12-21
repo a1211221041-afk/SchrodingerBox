@@ -2108,17 +2108,20 @@ impl WorkbenchShell {
         }
     }
 
+    pub(crate) fn launch_workspace(path: &str, terminal: bool) -> Result<&'static str, String> {
+        if terminal {
+            launch_system_terminal(path)
+        } else {
+            launch_system_folder(path)
+        }
+    }
+
     pub fn open_workspace_location(&mut self, path: &str, terminal: bool, cx: &mut Context<Self>) {
         let trimmed = path.trim();
         if trimmed.is_empty() {
             return;
         }
-        let result = if terminal {
-            launch_system_terminal(trimmed)
-        } else {
-            launch_system_folder(trimmed)
-        };
-        if let Err(err) = result {
+        if let Err(err) = Self::launch_workspace(trimmed, terminal) {
             self.last_core_error = Some(err.clone());
             self.show_toast(crate::theme::ToastTone::Error, err, cx);
         }
@@ -3577,13 +3580,17 @@ pub(crate) fn terminal_command_candidates(
     }
     #[cfg(target_os = "macos")]
     {
+        let app = if std::path::Path::new("/Applications/iTerm.app").is_dir() {
+            "iTerm"
+        } else if std::path::Path::new("/Applications/Ghostty.app").is_dir() {
+            "Ghostty"
+        } else {
+            "Terminal"
+        };
+        let target = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
         vec![(
             "open",
-            vec![
-                "-a".into(),
-                "Terminal".into(),
-                dir.as_os_str().to_os_string(),
-            ],
+            vec!["-a".into(), app.into(), target.into_os_string()],
         )]
     }
     #[cfg(not(any(windows, unix)))]
@@ -3608,7 +3615,8 @@ pub(crate) fn folder_command_candidates(
     }
     #[cfg(target_os = "macos")]
     {
-        vec![("open", vec![dir.as_os_str().to_os_string()])]
+        let target = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+        vec![("open", vec![target.into_os_string()])]
     }
     #[cfg(not(any(windows, unix)))]
     {
