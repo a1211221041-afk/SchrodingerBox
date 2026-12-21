@@ -687,6 +687,16 @@ impl CoreWorker {
         })
     }
 
+    fn emit_delegation_summary(&self, child_thread_id: &str, now: i64) {
+        // ThreadStateUpdated carries no phase. Reuse the lightweight summary merge
+        // without changing selection or replacing the active transcript.
+        if let Ok(Some(thread)) = self.db.get_thread_metadata(child_thread_id, now) {
+            self.emit(CoreEvent::PinnedThreadsHydrated {
+                threads: vec![thread],
+            });
+        }
+    }
+
     pub(super) fn record_delegation_accepted_for_child(
         &mut self,
         child_thread_id: &str,
@@ -698,14 +708,16 @@ impl CoreWorker {
         };
         if let Ok(Some(existing)) = get_delegation(&self.db, &delegation_id)
             && existing.phase == DelegationPhase::Dispatching
-        {
-            let _ = mark_accepted(
+            && mark_accepted(
                 &mut self.db,
                 &delegation_id,
                 Some(child_thread_id),
                 &evidence,
                 now,
-            );
+            )
+            .is_ok()
+        {
+            self.emit_delegation_summary(child_thread_id, now);
         }
     }
 
@@ -721,9 +733,10 @@ impl CoreWorker {
         if let Ok(Some(existing)) = get_delegation(&self.db, &delegation_id)
             && existing.phase == DelegationPhase::Dispatching
             && existing.native_acceptance.is_none()
+            && mark_unknown_dispatch(&mut self.db, &delegation_id, reason, now).is_ok()
         {
-            let _ = mark_unknown_dispatch(&mut self.db, &delegation_id, reason, now);
             self.active_delegations_by_child.remove(child_thread_id);
+            self.emit_delegation_summary(child_thread_id, now);
         }
     }
 
@@ -737,22 +750,37 @@ impl CoreWorker {
         let Some(delegation_id) = self.resolve_active_delegation_id(child_thread_id) else {
             return;
         };
+        // Only success requires Accepted. Failure and cancellation can settle directly
+        // from Dispatching, even if the harness never produced native evidence.
+        if phase == DelegationPhase::Succeeded
+            && let Ok(Some(existing)) = get_delegation(&self.db, &delegation_id)
+            && existing.phase == DelegationPhase::Dispatching
+            && existing.harness == HarnessKind::Pi
+            && let Some(evidence) = self.pi_acceptance_evidence(child_thread_id, now)
+        {
+            self.record_delegation_accepted_for_child(child_thread_id, evidence, now);
+        }
         let result_cursor_seq = self
             .db
             .read_thread_result(child_thread_id, 64)
             .ok()
             .and_then(|v| v.result.map(|r| r.item_seq).or(v.latest_seq));
-        if mark_terminal(
+        match mark_terminal(
             &mut self.db,
             &delegation_id,
             phase,
             result_cursor_seq,
             error_message,
             now,
-        )
-        .is_ok()
-        {
-            self.active_delegations_by_child.remove(child_thread_id);
+        ) {
+            Ok(_) => {
+                self.active_delegations_by_child.remove(child_thread_id);
+                self.emit_delegation_summary(child_thread_id, now);
+            }
+            Err(err) => self.emit(CoreEvent::Error {
+                operation: "MarkDelegationTerminal".into(),
+                message: format!("委派 {delegation_id} 终态写入失败：{err}"),
+            }),
         }
     }
 

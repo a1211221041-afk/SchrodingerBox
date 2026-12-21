@@ -694,7 +694,7 @@ fn local_sidebar_state(thread: &ThreadSummary) -> &ThreadRunState {
 
 fn local_thread_is_running(thread: &ThreadSummary, store: &WorkbenchStore) -> bool {
     match thread.delegation_phase {
-        Some(phase) => !delegation_blocks_running(phase),
+        Some(_) => local_tree_status(thread) == Some(TreeStatus::Running),
         None => {
             thread.state.is_running()
                 || store
@@ -3722,12 +3722,8 @@ pub(crate) fn render_rail(
                     }))
                     .child(cell)
                     .when_some(
-                        tree_status(
-                            local_sidebar_state(thread),
-                            thread.has_pending_interactions(),
-                            thread.delegation_phase,
-                        )
-                        .filter(|s| matches!(s, TreeStatus::Running | TreeStatus::Pending)),
+                        local_tree_status(thread)
+                            .filter(|s| matches!(s, TreeStatus::Running | TreeStatus::Pending)),
                         |el, status| {
                             el.child(
                                 div()
@@ -7464,6 +7460,18 @@ enum TreeStatus {
     Error,
 }
 
+fn local_tree_status(thread: &ThreadSummary) -> Option<TreeStatus> {
+    // Fresh dispatches already have a Running snapshot. Idle + Dispatching is stale.
+    let phase = thread.delegation_phase.filter(|phase| {
+        *phase != DelegationPhase::Dispatching || thread.state != ThreadRunState::Idle
+    });
+    tree_status(
+        local_sidebar_state(thread),
+        thread.has_pending_interactions(),
+        phase,
+    )
+}
+
 fn tree_status(
     state: &ThreadRunState,
     has_pending: bool,
@@ -10789,6 +10797,53 @@ mod tests {
                 .primary(),
             ParentChipPrimary::Idle
         );
+    }
+
+    #[test]
+    fn wo_073_completed_child_with_stale_delegation_does_not_light_up_parent() {
+        let store = WorkbenchStore::empty_state();
+        let workspace = WorkspaceProject::from_local_path("ws-1", r"D:\wo-073");
+        let parent = make_thread("parent", None, None);
+        let unread = BTreeMap::new();
+        for phase in [DelegationPhase::Dispatching, DelegationPhase::Accepted] {
+            let mut child = make_thread("child", Some("parent"), Some(phase));
+            child.state = ThreadRunState::Completed;
+            assert!(!local_thread_is_running(&child, &store));
+            assert_eq!(
+                classify_local_thread_activity(&child, &store, &unread),
+                None
+            );
+            assert_eq!(local_tree_status(&child), Some(TreeStatus::Done));
+            let families = build_local_workspace_family_entries(
+                &store,
+                &workspace,
+                &[&parent, &child],
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &unread,
+            );
+            assert_eq!(families[0].activity, None);
+            assert_eq!(families[0].family.root.running_descendant_count, 0);
+        }
+    }
+
+    #[test]
+    fn wo_073_idle_dispatch_is_stale_but_live_dispatch_and_idle_acceptance_are_active() {
+        let store = WorkbenchStore::empty_state();
+        let mut child = make_thread("child", Some("parent"), Some(DelegationPhase::Dispatching));
+        assert!(!local_thread_is_running(&child, &store));
+        assert_eq!(local_tree_status(&child), None);
+        child.state = ThreadRunState::Running {
+            action_summary: "dispatch".into(),
+        };
+        assert!(local_thread_is_running(&child, &store));
+        assert_eq!(local_tree_status(&child), Some(TreeStatus::Running));
+        child.state = ThreadRunState::Idle;
+        for phase in [DelegationPhase::Registered, DelegationPhase::Accepted] {
+            child.delegation_phase = Some(phase);
+            assert!(local_thread_is_running(&child, &store));
+            assert_eq!(local_tree_status(&child), Some(TreeStatus::Running));
+        }
     }
 
     #[test]

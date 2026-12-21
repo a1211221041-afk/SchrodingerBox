@@ -677,6 +677,152 @@ fn m4_02_control_oneshot_delegation_lifecycle_and_restart_unknown_dispatch_recon
 }
 
 #[test]
+fn wo_073_pi_agent_end_settles_delegation_after_delayed_session_file() {
+    check_pi_delayed_session_file(Some("pi-073"));
+}
+
+#[test]
+fn wo_073_pi_terminal_uses_bound_id_when_agent_end_omits_session_id() {
+    check_pi_delayed_session_file(None);
+}
+
+fn check_pi_delayed_session_file(final_session_id: Option<&'static str>) {
+    use std::io::{BufRead, BufReader, Write};
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-wo-073-{}-{}-{}",
+        std::process::id(),
+        unix_epoch_ms(),
+        WORKER_UNIQUE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let path = dir.join("workbench.sqlite");
+    let parent = {
+        let mut db = WorkbenchDb::open(&path).unwrap();
+        let now = unix_epoch_ms();
+        let ws = db
+            .open_or_create_project(&dir.to_string_lossy(), now)
+            .unwrap();
+        db.create_thread(&ws.id, "parent", HarnessKind::Codex, None, None, None, now)
+            .unwrap()
+    };
+    let session_file = dir.join("pi-073.jsonl");
+    let factory: PiClientFactory = Arc::new(move |_| {
+        let (requests, input) = std::io::pipe().unwrap();
+        let (output, mut replies) = std::io::pipe().unwrap();
+        let file = session_file.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(requests).lines() {
+                let req: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+                let cmd = req["type"].as_str().unwrap();
+                let data = match cmd {
+                    "get_state" if file.is_file() => serde_json::json!({
+                        "sessionId": final_session_id, "sessionFile": file
+                    }),
+                    "get_state" => serde_json::json!({"sessionId": "pi-073"}),
+                    _ => serde_json::json!({}),
+                };
+                let response = serde_json::json!({
+                    "type": "response", "id": req["id"], "command": cmd, "success": true, "data": data
+                });
+                writeln!(replies, "{response}").unwrap();
+                if cmd == "prompt" {
+                    std::fs::write(
+                        &file,
+                        "{\"type\":\"session\",\"version\":3,\"id\":\"pi-073\"}\n",
+                    )
+                    .unwrap();
+                    for event in [
+                        serde_json::json!({"type": "agent_start"}),
+                        serde_json::json!({"type": "message_update", "assistantMessageEvent": {
+                            "type": "text_delta", "delta": "done"
+                        }}),
+                        serde_json::json!({"type": "agent_end", "stopReason": "stop"}),
+                    ] {
+                        writeln!(replies, "{event}").unwrap();
+                    }
+                }
+            }
+        });
+        Ok(PiClient::from_io(output, input))
+    });
+    let handle = CoreRuntime::spawn_file_with_factories(
+        path.clone(),
+        CoreRuntimeConfig::default(),
+        None,
+        Some(factory),
+    );
+    let reply = handle
+        .control()
+        .call(
+            ControlRequest::ExecuteSessionTool {
+                caller_thread_id: parent.id.clone(),
+                harness: HarnessKind::Codex,
+                caller_principal: format!("codex:{}", parent.id),
+                command: SessionControlCommand::DelegateStart,
+                arguments: serde_json::json!({
+                    "request_id": "wo-073", "prompt": "reply done", "harness": "pi"
+                }),
+            },
+            Duration::from_secs(10),
+        )
+        .unwrap();
+    let ControlResponse::SessionToolResult(reply) = reply else {
+        panic!("expected DelegateStart result");
+    };
+    assert!(reply.ok, "{:?}", reply.body);
+    let delegation = &reply.body["delegation"];
+    assert_eq!(delegation["phase"], "dispatching");
+    let child = delegation["child_thread_id"].as_str().unwrap();
+    let mut guard = EventSeqGuard::new();
+    let mut phases = Vec::new();
+    let mut completed = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !completed || phases.last() != Some(&DelegationPhase::Succeeded) {
+        assert!(Instant::now() < deadline, "missing settlement: {phases:?}");
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PinnedThreadsHydrated { threads } => {
+                for thread in threads.iter().filter(|t| t.id == child) {
+                    if thread.delegation_phase == Some(DelegationPhase::Accepted) {
+                        assert_eq!(completed, final_session_id.is_none());
+                    }
+                    phases.push(thread.delegation_phase.unwrap());
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id,
+                state: ThreadRunState::Completed,
+                ..
+            } if thread_id == child => completed = true,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        phases,
+        [DelegationPhase::Accepted, DelegationPhase::Succeeded]
+    );
+    handle.shutdown();
+
+    let db = WorkbenchDb::open(&path).unwrap();
+    let record = get_delegation(&db, delegation["id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.phase, DelegationPhase::Succeeded);
+    let result = db.read_thread_result(child, 64).unwrap().result.unwrap();
+    assert_eq!(result.content, "done");
+    assert_eq!(record.result_cursor_seq, Some(result.item_seq));
+    assert_eq!(
+        record.native_acceptance,
+        Some(NativeAcceptanceEvidence::Pi {
+            session_id: "pi-073".into(),
+            session_file: dir.join("pi-073.jsonl").to_string_lossy().into_owned(),
+            rpc_command_id: None,
+        })
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn wo_065_cold_start_interrupts_watches_before_resetting_running_threads() {
     let dir = std::env::temp_dir().join(format!(
         "gpui-workbench-wo-065-{}-{}",
