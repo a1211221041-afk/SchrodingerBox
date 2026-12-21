@@ -169,16 +169,25 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --workspace --bins --locked
 
-      - name: Package Windows x64 (.zip)
+      - name: Package Windows x64 (.zip + setup .exe)
         if: ${{ matrix.platform == 'windows-x64' }}
         shell: pwsh
         env:
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
+          if (-not (Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue) -and
+              -not (Test-Path -LiteralPath "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" -PathType Leaf) -and
+              -not (Test-Path -LiteralPath "$env:ProgramFiles\Inno Setup 6\ISCC.exe" -PathType Leaf) -and
+              -not (Test-Path -LiteralPath "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" -PathType Leaf)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install Inno Setup." }
+          }
+
           ./scripts/package-windows.ps1 `
             -Version "$env:RELEASE_TAG" `
             -TargetDir "target/release" `
-            -OutDir "dist"
+            -OutDir "dist" `
+            -RequireInstaller
 
       - name: Package Linux x64 (.tar.gz + .deb)
         if: ${{ matrix.platform == 'linux-x64' }}
@@ -420,7 +429,9 @@ jobs:
 
           ### 🚀 快速安装指南
 
-          - **Windows x64**：下载 \`sb-windows-x64-${RELEASE_TAG}.zip\` 解压后直接运行 \`workbench.exe\`（同目录附带 \`workbench-cli.exe\` 与 \`workbench-relay.exe\`）。
+          - **Windows x64**
+            - **推荐安装版**：下载并运行 \`sb-windows-x64-${RELEASE_TAG}-setup.exe\`。默认仅为当前用户安装，无需管理员权限，桌面和开始菜单各有一个 SchrodingerBox 入口。
+            - **便携版**：下载 \`sb-windows-x64-${RELEASE_TAG}.zip\`，解压后运行 \`workbench.exe\`。
           - **Ubuntu / Debian x64（推荐 \`.deb\`）**：
             \`\`\`bash
             sudo apt install ./sb_*_amd64.deb
