@@ -6,6 +6,10 @@ use gpui_kit_assets::IconName;
 use workbench_core::theme::{ColorPalette, ThemeMode};
 
 use crate::settings::SettingsWindow;
+use crate::settings::updater::{
+    AppUpdateStatus, current_app_version, download_issue, summarize_release_notes,
+    trigger_update_check, trigger_update_download_and_install, update_status,
+};
 use crate::theme::{
     CodeFontSize, GpuiTheme, MotionPreference, ProseFontSize, SessionNavMode, UiDensity,
     current_ui_preferences,
@@ -28,6 +32,7 @@ pub fn render_page(
         .flex()
         .flex_col()
         .gap(px(14.))
+        .child(software_update_card(theme, cx))
         .child(
             render_section_card(theme, "主题模式")
                 .child(
@@ -340,15 +345,162 @@ pub fn render_page(
         )
 }
 
-fn humorous_process_copy_card(
-    theme: &GpuiTheme,
-    cx: &mut Context<SettingsWindow>,
-) -> impl IntoElement {
-    // The shared section and pill helpers use smaller caption and title sizes.
-    let choice = |enabled: bool, label: &'static str| {
-        let selected = theme.humorous_process_copy == enabled;
+fn software_update_card(theme: &GpuiTheme, cx: &Context<SettingsWindow>) -> gpui::Div {
+    let status = update_status(cx);
+    let mut card = appearance_card(theme, "软件更新").child(
         div()
-            .id(("settings-humorous-process-copy", usize::from(enabled)))
+            .flex()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap(theme.space_row_gap)
+            .child(format!("当前版本：{}", current_app_version()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme.space_row_gap)
+                    .child("启动时自动检查更新")
+                    .child(boolean_choices(
+                        "settings-auto-check-updates",
+                        theme.auto_check_updates,
+                        crate::theme::set_auto_check_updates,
+                        theme,
+                        cx,
+                    )),
+            ),
+    );
+    let detail = div().text_color(theme.text_muted);
+    let mut download = None;
+    match status {
+        AppUpdateStatus::Idle | AppUpdateStatus::Checking => {}
+        AppUpdateStatus::UpToDate { latest } => {
+            card = card.child(detail.child(format!("已是最新版本（{latest}）")));
+        }
+        AppUpdateStatus::Available { release } => {
+            let notes = summarize_release_notes(&release.body, 3);
+            card = card
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(format!("最新版本：{}", release.tag_name)),
+                )
+                .when(!notes.is_empty(), |card| card.child(div().child(notes)));
+            if let Some(issue) = download_issue(release) {
+                card = card.child(detail.child(issue));
+            } else {
+                download = Some(release);
+            }
+        }
+        AppUpdateStatus::Downloading { release } => {
+            return card.child(detail.child(format!(
+                "{} · 正在下载并校验安装包…（SHA-256）",
+                release.tag_name
+            )));
+        }
+        AppUpdateStatus::Installing { release } => {
+            return card
+                .child(detail.child(format!("正在安装 {}，应用即将重启…", release.tag_name)));
+        }
+        AppUpdateStatus::ReadyToOpen {
+            release,
+            file_path,
+            instruction,
+        } => {
+            card = card
+                .child(format!(
+                    "{} 已下载并通过校验。{}",
+                    release.tag_name, instruction
+                ))
+                .child(detail.child(format!("保存位置：{}", file_path.display())));
+        }
+        AppUpdateStatus::Failed {
+            message,
+            retry_release,
+        } => {
+            download = retry_release.as_ref();
+            card = card.child(
+                detail
+                    .text_color(theme.bad)
+                    .child(summarize_release_notes(message, 2)),
+            );
+        }
+    }
+
+    if let Some(release) = download {
+        let action = if release.is_installer {
+            "应用将自动退出、升级并重启。"
+        } else {
+            "将打开下载目录，请按提示手动升级。"
+        };
+        card = card.child(div().text_color(theme.text_muted).child(format!(
+            "下载 {} 并通过 SHA-256 校验后，{action}",
+            release.tag_name
+        )));
+    }
+    let checking = matches!(status, AppUpdateStatus::Checking);
+    let button = |id: &'static str, label: &'static str| {
+        div()
+            .id(id)
+            .h(theme.space_control_h)
+            .px(theme.space_card_pad)
+            .rounded(theme.r_control)
+            .flex()
+            .items_center()
+            .when(!checking, |button| {
+                button.cursor_pointer().hover(|s| s.opacity(0.9))
+            })
+            .child(label)
+    };
+    card.child(
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(theme.space_row_gap)
+            .when(download.is_some(), |row| {
+                let label = if matches!(status, AppUpdateStatus::Failed { .. }) {
+                    "重试下载并更新"
+                } else {
+                    "下载并更新"
+                };
+                row.child(
+                    button("settings-download-update", label)
+                        .bg(theme.ink)
+                        .text_color(theme.ink_fg)
+                        .on_click(|_, _, cx| trigger_update_download_and_install(cx)),
+                )
+            })
+            .child(
+                button(
+                    "settings-check-update",
+                    if checking {
+                        "正在检查更新…"
+                    } else {
+                        "检查更新"
+                    },
+                )
+                .bg(theme.inset)
+                .border_1()
+                .border_color(theme.line)
+                .when(checking, |button| button.text_color(theme.text_muted))
+                .when(!checking, |button| {
+                    button.on_click(|_, _, cx| trigger_update_check(false, cx))
+                }),
+            ),
+    )
+}
+
+fn boolean_choices(
+    id: &'static str,
+    current: bool,
+    set: fn(bool, &mut gpui::App),
+    theme: &GpuiTheme,
+    cx: &Context<SettingsWindow>,
+) -> gpui::Div {
+    let choice = |enabled: bool, label: &'static str| {
+        let selected = current == enabled;
+        div()
+            .id((id, usize::from(enabled)))
             .h(theme.space_control_h)
             .px(px(10.))
             .rounded(theme.r_control)
@@ -366,13 +518,23 @@ fn humorous_process_copy_card(
                 theme.text_muted
             })
             .on_click(cx.listener(move |_, _, window, cx| {
-                crate::theme::set_humorous_process_copy(enabled, cx);
+                set(enabled, cx);
                 window.refresh();
                 cx.notify();
             }))
             .child(label)
     };
 
+    div()
+        .flex()
+        .flex_row()
+        .gap(px(6.))
+        .child(choice(true, "开启"))
+        .child(choice(false, "关闭"))
+}
+
+fn appearance_card(theme: &GpuiTheme, title: &'static str) -> gpui::Div {
+    // The shared section and pill helpers use smaller caption and title sizes.
     div()
         .w_full()
         .rounded(theme.r_shell)
@@ -385,24 +547,26 @@ fn humorous_process_copy_card(
         .gap(theme.space_row_gap)
         .text_size(px(theme.typo.ui_size))
         .text_color(theme.text)
-        .child(
-            div()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child("趣味执行文案"),
-        )
+        .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+}
+
+fn humorous_process_copy_card(
+    theme: &GpuiTheme,
+    cx: &mut Context<SettingsWindow>,
+) -> impl IntoElement {
+    appearance_card(theme, "趣味执行文案")
         .child(
             div()
                 .text_color(theme.text_muted)
                 .child("工具与思考过程收起时展示 100 条随机趣味文案，关闭后恢复标准统计文案"),
         )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .gap(px(6.))
-                .child(choice(true, "开启"))
-                .child(choice(false, "关闭")),
-        )
+        .child(boolean_choices(
+            "settings-humorous-process-copy",
+            theme.humorous_process_copy,
+            crate::theme::set_humorous_process_copy,
+            theme,
+            cx,
+        ))
 }
 
 #[allow(clippy::too_many_arguments)]

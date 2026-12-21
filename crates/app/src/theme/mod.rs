@@ -555,6 +555,7 @@ pub struct UiPreferences {
     pub density: UiDensity,
     pub motion: MotionPreference,
     pub humorous_process_copy: bool,
+    pub auto_check_updates: bool,
     pub default_harness: HarnessKind,
     pub codex_path: Option<String>,
     pub pi_path: Option<String>,
@@ -595,6 +596,7 @@ impl Default for UiPreferences {
             density: UiDensity::Standard,
             motion: MotionPreference::System,
             humorous_process_copy: true,
+            auto_check_updates: true,
             default_harness: HarnessKind::Codex,
             codex_path: None,
             pi_path: None,
@@ -1184,6 +1186,7 @@ impl UiPreferences {
                 "density={}\n",
                 "reduce_motion={}\n",
                 "humorous_process_copy={}\n",
+                "auto_check_updates={}\n",
                 "default_harness={}\n",
                 "codex_path={}\n",
                 "pi_path={}\n",
@@ -1217,6 +1220,7 @@ impl UiPreferences {
             self.density.key(),
             self.motion.key(),
             self.humorous_process_copy,
+            self.auto_check_updates,
             self.default_harness.code(),
             sanitize_single_line(self.codex_path.as_deref().unwrap_or("")),
             sanitize_single_line(self.pi_path.as_deref().unwrap_or("")),
@@ -1350,6 +1354,11 @@ impl UiPreferences {
                 "humorous_process_copy" => {
                     if let Some(enabled) = parse_conf_bool(val) {
                         prefs.humorous_process_copy = enabled;
+                    }
+                }
+                "auto_check_updates" => {
+                    if let Some(enabled) = parse_conf_bool(val) {
+                        prefs.auto_check_updates = enabled;
                     }
                 }
                 "default_harness" => {
@@ -1566,6 +1575,7 @@ fn sanitize_new_session_mode(harness: HarnessKind, raw: &str) -> Option<String> 
 pub struct GpuiTheme {
     tokens: Arc<ThemeTokens>,
     pub humorous_process_copy: bool,
+    pub auto_check_updates: bool,
     // Most actions (including approvals) are neutral. Only the composer opts into indigo.
     pub ink: Hsla,
     pub ink_fg: Hsla,
@@ -1846,6 +1856,7 @@ impl GpuiTheme {
         Self {
             tokens: Arc::new(tokens),
             humorous_process_copy: prefs.humorous_process_copy,
+            auto_check_updates: prefs.auto_check_updates,
             ink: Hsla::from(rgb(p.ink)),
             ink_fg: Hsla::from(rgb(p.ink_fg)),
         }
@@ -1879,6 +1890,7 @@ impl GpuiTheme {
         Self {
             tokens: self.tokens.clone(),
             humorous_process_copy: self.humorous_process_copy,
+            auto_check_updates: self.auto_check_updates,
             ink: self.brand,
             ink_fg: self.brand_fg,
         }
@@ -2540,6 +2552,10 @@ pub fn set_ui_density(density: UiDensity, cx: &mut App) {
 
 pub fn set_humorous_process_copy(enabled: bool, cx: &mut App) {
     update_ui_preferences(cx, |prefs, _| prefs.humorous_process_copy = enabled);
+}
+
+pub fn set_auto_check_updates(enabled: bool, cx: &mut App) {
+    update_ui_preferences(cx, |prefs, _| prefs.auto_check_updates = enabled);
 }
 
 pub fn set_motion_preference(motion: MotionPreference, cx: &mut App) {
@@ -3781,6 +3797,21 @@ mod tests {
     }
 
     #[test]
+    fn wo_078_auto_check_updates_defaults_on_and_roundtrips() {
+        let mut prefs = UiPreferences::from_conf_str("density=compact\n");
+        assert!(prefs.auto_check_updates);
+        for enabled in [false, true] {
+            prefs.auto_check_updates = enabled;
+            let conf = prefs.to_conf_string();
+            assert!(conf.contains(&format!("auto_check_updates={enabled}\n")));
+            assert_eq!(
+                UiPreferences::from_conf_str(&conf).auto_check_updates,
+                enabled
+            );
+        }
+    }
+
+    #[test]
     fn v4_27_ui_preferences_persist_roundtrip_and_scale_gpui_theme() {
         let unique = format!(
             "sb-ui-pref-{}-{}",
@@ -3802,6 +3833,7 @@ mod tests {
             density: UiDensity::Compact,
             motion: MotionPreference::Reduce,
             humorous_process_copy: false,
+            auto_check_updates: false,
             default_harness: HarnessKind::Agy,
             codex_path: Some(r"D:\Tools\codex.exe".to_string()),
             pi_path: Some(r"D:\Tools\pi.cmd".to_string()),
@@ -3877,6 +3909,8 @@ mod tests {
         assert_eq!(themed.space_control_h, px(28.0));
         assert!(themed.reduce_motion);
         assert!(!themed.humorous_process_copy);
+        assert!(!themed.auto_check_updates);
+        assert!(!themed.for_composer().auto_check_updates);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
@@ -3909,6 +3943,8 @@ mod tests {
             assert!(cx.global::<GpuiTheme>().humorous_process_copy);
             set_humorous_process_copy(false, cx);
             assert!(!cx.global::<GpuiTheme>().humorous_process_copy);
+            set_auto_check_updates(false, cx);
+            assert!(!cx.global::<GpuiTheme>().auto_check_updates);
             set_prose_font_size(ProseFontSize::Large, cx);
             set_code_font_size(CodeFontSize::ExtraLarge, cx);
             set_ui_density(UiDensity::Comfortable, cx);
@@ -3945,6 +3981,7 @@ mod tests {
         assert_eq!(reloaded.density, UiDensity::Comfortable);
         assert_eq!(reloaded.motion, MotionPreference::Allow);
         assert!(!reloaded.humorous_process_copy);
+        assert!(!reloaded.auto_check_updates);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

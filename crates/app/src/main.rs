@@ -1286,7 +1286,23 @@ fn main() {
         let project_default_harnesses =
             load_project_default_harnesses(project_harness_pref_path.as_deref());
 
-        let initial_bili_config = crate::theme::current_ui_preferences(cx).bili_config;
+        settings::updater::init_app_updater(cx);
+        let preferences = crate::theme::current_ui_preferences(cx);
+        if preferences.auto_check_updates {
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(5))
+                    .await;
+                cx.update(|cx| {
+                    if cx.global::<GpuiTheme>().auto_check_updates {
+                        settings::updater::trigger_update_check(true, cx);
+                    }
+                });
+            })
+            .detach();
+        }
+
+        let initial_bili_config = preferences.bili_config;
         let core_handle = resolved_db_path.map(|db_path| {
             let runtime_cfg = CoreRuntimeConfig::default()
                 .with_codex_auto(automation.codex_path.clone())
