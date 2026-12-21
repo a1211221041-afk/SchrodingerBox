@@ -779,7 +779,7 @@ pub(super) fn run_worker_loop(
     agy_factory: Option<AgyClientFactory>,
     pi_idle_reclaim_timeout: Option<Duration>,
     agy_idle_reclaim_timeout: Option<Duration>,
-    child_stall_check_timeout: Option<Duration>,
+    watchdog: Watchdog,
     agy_native_home: Option<PathBuf>,
     agy_quota_mode: CoreAgyMode,
     agy_native_reader: Arc<dyn AgyNativeStateReader>,
@@ -973,10 +973,8 @@ pub(super) fn run_worker_loop(
         session_credentials,
         active_delegations_by_child: HashMap::new(),
         in_flight_watch_wakes: HashMap::new(),
-        child_stall_check_timeout,
+        watchdog,
         child_turn_last_activity_at: HashMap::new(),
-        child_stall_notified_at: HashMap::new(),
-        pending_child_stall_checks: HashMap::new(),
         host_identity,
         pairing_nonces: PairingNonceRegistry::new(),
         peer_trust_store,
@@ -1053,9 +1051,8 @@ pub(super) fn run_worker_loop(
 
     loop {
         let has_watches = has_active_or_pending_watches(&worker.db);
-        let has_stall_monitoring = worker.child_stall_check_timeout.is_some()
-            && (!worker.child_turn_last_activity_at.is_empty()
-                || !worker.pending_child_stall_checks.is_empty());
+        let has_stall_monitoring = worker.watchdog.timeout.is_some()
+            && !worker.child_turn_last_activity_at.is_empty();
         let input = if worker.reclaim_done_rx.is_none()
             && worker.codex_client.is_none()
             && worker.pi_clients.is_empty()
@@ -1141,9 +1138,9 @@ pub(super) fn run_worker_loop(
                 timeout = timeout.min(Duration::from_millis(100));
             }
             if has_stall_monitoring
-                && let Some(stall_limit) = worker.child_stall_check_timeout
+                && let Some(stall_limit) = worker.watchdog.timeout
             {
-                let half = stall_limit / 2;
+                let half = stall_limit.min(worker.watchdog.window) / 2;
                 let adaptive = half.clamp(Duration::from_millis(20), Duration::from_millis(200));
                 timeout = timeout.min(adaptive);
             }
@@ -1225,7 +1222,9 @@ pub(super) fn run_worker_loop(
                 }
             }
             Some(WorkerInput::Codex(Ok(ev))) => {
-                worker.handle_codex_event(ev);
+                if !worker.handle_watchdog_codex_event(&ev) {
+                    worker.handle_codex_event(ev);
+                }
             }
             Some(WorkerInput::Codex(Err(_))) => {
                 worker.handle_codex_disconnect(

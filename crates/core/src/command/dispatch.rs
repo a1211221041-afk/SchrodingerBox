@@ -541,6 +541,44 @@ impl CoreWorker {
         }
     }
 
+    /// Emit a stop only after SQLite has committed the turn and its final transcript.
+    pub(super) fn finish_stopped_turn(
+        &mut self,
+        thread_id: &str,
+        force: bool,
+        watchdog_reason: Option<&str>,
+        now: i64,
+    ) -> bool {
+        match self.db.stop_turn_with_force(thread_id, force, now) {
+            Ok(Some((updated_thread, outcome, mut notice_item))) => {
+                if let Some(reason) = watchdog_reason {
+                    let notice = TranscriptItem::system_notice(
+                        notice_item.item.id().to_string(),
+                        reason,
+                        "刚刚",
+                    );
+                    if matches!(self.db.update_transcript_item(thread_id, &notice), Ok(true)) {
+                        notice_item.item = notice;
+                    }
+                }
+                self.emit(CoreEvent::TurnStopped {
+                    updated_thread,
+                    outcome,
+                    notice_item,
+                });
+                true
+            }
+            Ok(None) => false,
+            Err(err) => {
+                self.emit(CoreEvent::Error {
+                    operation: "StopTurn".into(),
+                    message: err.to_string(),
+                });
+                false
+            }
+        }
+    }
+
     pub(super) fn handle_command(&mut self, cmd: UiCommand) {
         let op = cmd.kind_name();
         let now = unix_epoch_ms();
@@ -824,20 +862,7 @@ impl CoreWorker {
                     || active_agy_turn.is_some()
                     || !settled.is_empty()
                     || removed_queued > 0;
-                match self.db.stop_turn_with_force(&thread_id, force_stop, now) {
-                    Ok(Some((updated_thread, outcome, notice_item))) => {
-                        self.emit(CoreEvent::TurnStopped {
-                            updated_thread,
-                            outcome,
-                            notice_item,
-                        });
-                    }
-                    Ok(None) => {}
-                    Err(err) => self.emit(CoreEvent::Error {
-                        operation: op.to_string(),
-                        message: err.to_string(),
-                    }),
-                }
+                self.finish_stopped_turn(&thread_id, force_stop, None, now);
                 self.drain_pending_watches_for_parent(&thread_id, now);
                 return;
             }
@@ -2177,6 +2202,14 @@ impl CoreWorker {
             }
             UiCommand::RefreshAgyQuota { force } => {
                 self.trigger_agy_quota_refresh(force);
+                Ok(None)
+            }
+            UiCommand::SetWatchdogConfig { config } => {
+                self.set_watchdog_config(config);
+                Ok(None)
+            }
+            UiCommand::DismissWatchdogAlert { thread_id } => {
+                self.dismiss_watchdog_alert(&thread_id);
                 Ok(None)
             }
             UiCommand::SetBiliConfig { config } => {

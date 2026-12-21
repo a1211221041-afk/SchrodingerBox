@@ -31,9 +31,55 @@ use crate::model::{
 };
 use crate::store::WorkbenchDb;
 
-/// Default inactivity threshold after which a running non-listening child session triggers a
-/// non-preemptive stall-inspection prompt to its parent session (`WO-028`).
-pub const DEFAULT_CHILD_STALL_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+/// A silent foreground turn first enters observation.
+pub const DEFAULT_CHILD_STALL_CHECK_TIMEOUT: Duration = Duration::from_secs(300);
+pub const DEFAULT_STALL_OBSERVATION_WINDOW: Duration = Duration::from_secs(30);
+pub(crate) const WATCHDOG_STOP_PREFIX: &str = "看门狗经 ";
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct WatchdogJudgeConfig {
+    pub harness: HarnessKind,
+    pub model_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct WatchdogConfig {
+    pub timeout_secs: Option<u64>,
+    pub observation_secs: u64,
+    pub judge: Option<WatchdogJudgeConfig>,
+    pub auto_wake_parent: bool,
+}
+
+impl Default for WatchdogConfig {
+    fn default() -> Self {
+        Self {
+            timeout_secs: Some(DEFAULT_CHILD_STALL_CHECK_TIMEOUT.as_secs()),
+            observation_secs: DEFAULT_STALL_OBSERVATION_WINDOW.as_secs(),
+            judge: None,
+            auto_wake_parent: true,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum WatchdogEntryPhase {
+    Observing { remaining_secs: u64 },
+    Judging,
+    Terminated,
+    ParentWakeAttempted,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct WatchdogAlertEntry {
+    pub thread_id: String,
+    pub parent_thread_id: Option<String>,
+    pub title: String,
+    pub is_parent: bool,
+    pub stalled_secs: u64,
+    pub phase: WatchdogEntryPhase,
+    pub detail: String,
+}
 
 /// Default Watch observation TTL (`29` minutes in milliseconds), retained for remote watch
 /// subscriber heartbeats and legacy callers. Local `delegation_watches` registered without an
@@ -406,9 +452,21 @@ pub fn can_settle_watch_for_target(ctx: &TargetSettlementContext) -> bool {
 /// settled `result_cursor_seq` cursors (`item_seq`), and brief reasons — NEVER inlines child
 /// transcripts.
 pub fn format_watch_wake_message(items: &[(WatchRecord, Option<String>)]) -> String {
-    let mut out = String::from(
-        "[workbench thread watch] Watched child thread(s) reached terminal state. Read each thread's result via `thread_read` (pass `at_seq`/`cursor_seq` to pin the settled `result_cursor_seq`) or `workbench-cli thread read --thread-id <uri> --view result --at-seq <seq>` before continuing:\n",
-    );
+    let watchdog_only = !items.is_empty()
+        && items.iter().all(|(watch, _)| {
+            watch.terminal_outcome == Some(WatchTerminalOutcome::Cancelled)
+                && watch
+                    .failure_reason
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with(WATCHDOG_STOP_PREFIX))
+        });
+    let mut out = if watchdog_only {
+        String::from("[workbench thread watch] 子会话终止通知\n")
+    } else {
+        String::from(
+            "[workbench thread watch] Watched child thread(s) reached terminal state. Read each thread's result via `thread_read` (pass `at_seq`/`cursor_seq` to pin the settled `result_cursor_seq`) or `workbench-cli thread read --thread-id <uri> --view result --at-seq <seq>` before continuing:\n",
+        )
+    };
     for (watch, title_opt) in items {
         let raw_label = title_opt
             .as_deref()
