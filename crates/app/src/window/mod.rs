@@ -3,9 +3,11 @@
 
 pub mod tray;
 
+#[cfg(not(target_os = "windows"))]
+use gpui::StatefulInteractiveElement;
 use gpui::{
     AnyElement, App, Bounds, CursorStyle, Decorations, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Pixels, ResizeEdge, StatefulInteractiveElement, Styled, Tiling,
+    MouseButton, ParentElement, Pixels, ResizeEdge, Styled, Tiling,
     TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
     WindowKind, WindowOptions, div, point, prelude::FluentBuilder as _, px, size, svg,
 };
@@ -121,8 +123,8 @@ pub const APP_ENGLISH_NAME: &str = "SchrodingerBox";
 pub const APP_SHORT_NAME: &str = "SB";
 /// Product brand slogan displayed on the empty-state welcome hero.
 pub const APP_SLOGAN: &str = "你永远不知道，你的下一个token会变成什么";
-pub const SETTINGS_WINDOW_DEFAULT_WIDTH: f32 = 1170.0;
-pub const SETTINGS_WINDOW_DEFAULT_HEIGHT: f32 = 840.0;
+pub const SETTINGS_WINDOW_DEFAULT_WIDTH: f32 = 1755.0;
+pub const SETTINGS_WINDOW_DEFAULT_HEIGHT: f32 = 1260.0;
 pub const SETTINGS_WINDOW_MIN_WIDTH: f32 = 640.0;
 pub const SETTINGS_WINDOW_MIN_HEIGHT: f32 = 460.0;
 const SETTINGS_WINDOW_WORK_AREA_MARGIN: f32 = 48.0;
@@ -308,7 +310,7 @@ pub(crate) fn settings_window_options_template(section_title: &str) -> WindowOpt
             traffic_light_position: None,
         }),
         kind: WindowKind::Normal,
-        is_resizable: true,
+        is_resizable: false,
         focus: true,
         show: true,
         ..Default::default()
@@ -421,7 +423,7 @@ fn attach_drag_behavior(el: gpui::Div, chrome_mode: WindowChromeMode) -> gpui::D
     let el = el.when(chrome_mode == WindowChromeMode::Custom, |el| {
         el.on_mouse_down(MouseButton::Left, |event, window, cx| {
             cx.stop_propagation();
-            if event.click_count >= 2 {
+            if event.click_count >= 2 && window.is_resizable() {
                 if window.is_fullscreen() {
                     window.toggle_fullscreen();
                 } else {
@@ -484,7 +486,7 @@ pub fn render_secondary_window_titlebar(
     .child(
         div()
             .truncate()
-            .text_size(px(theme.typo.ui_sm_size))
+            .text_size(px(theme.typo.ui_size.max(15.)))
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(title_color)
             .child(title.into()),
@@ -513,7 +515,7 @@ pub fn render_secondary_window_titlebar(
 /// CSD). No-ops on server-decorated windows (Windows, macOS, X11 SSD, Wayland SSD) as well as when
 /// maximized or fullscreen.
 pub fn render_client_resize_handles(window: &Window) -> Vec<AnyElement> {
-    if window.is_maximized() || window.is_fullscreen() {
+    if !window.is_resizable() || window.is_maximized() || window.is_fullscreen() {
         return Vec::new();
     }
     let Decorations::Client { tiling } = window.window_decorations() else {
@@ -599,6 +601,7 @@ fn resize_handle(edge: ResizeEdge) -> impl IntoElement {
 /// `HTMAXBUTTON` (enabling native Windows 11 Snap Layouts flyout on hover), and `HTCLOSE`.
 pub fn render_window_controls(theme: &GpuiTheme, window: &Window) -> impl IntoElement {
     let is_maximized = window.is_maximized() || window.is_fullscreen();
+    let control_count = if window.is_resizable() { 3. } else { 2. };
     let is_active = window.is_window_active();
     let icon_color = if is_active {
         theme.text_muted
@@ -620,7 +623,7 @@ pub fn render_window_controls(theme: &GpuiTheme, window: &Window) -> impl IntoEl
         .flex()
         .flex_row()
         .items_center()
-        .w(px(3. * CAPTION_WIDTH))
+        .w(px(control_count * CAPTION_WIDTH))
         .flex_shrink_0()
         .child(caption_button(
             "win-btn-min",
@@ -630,14 +633,16 @@ pub fn render_window_controls(theme: &GpuiTheme, window: &Window) -> impl IntoEl
             hover_bg,
             hover_fg,
         ))
-        .child(caption_button(
-            "win-btn-max",
-            max_icon,
-            WindowControlArea::Max,
-            icon_color,
-            hover_bg,
-            hover_fg,
-        ))
+        .when(window.is_resizable(), |controls| {
+            controls.child(caption_button(
+                "win-btn-max",
+                max_icon,
+                WindowControlArea::Max,
+                icon_color,
+                hover_bg,
+                hover_fg,
+            ))
+        })
         .child(caption_button(
             "win-btn-close",
             IconName::WindowClose,
@@ -764,7 +769,7 @@ mod tests {
     fn settings_window_template_enforces_normal_non_modal_native_titlebar() {
         let opts = settings_window_options_template("外观与动效");
         assert_eq!(opts.kind, WindowKind::Normal);
-        assert!(opts.is_resizable);
+        assert!(!opts.is_resizable);
         assert!(opts.focus);
         assert!(opts.show);
         assert_eq!(
@@ -880,37 +885,37 @@ mod tests {
 
     #[test]
     fn settings_window_default_size_is_1_5x_and_centered_on_large_displays() {
-        assert_eq!(SETTINGS_WINDOW_DEFAULT_WIDTH, 1170.0);
-        assert_eq!(SETTINGS_WINDOW_DEFAULT_HEIGHT, 840.0);
+        assert_eq!(SETTINGS_WINDOW_DEFAULT_WIDTH, 1755.0);
+        assert_eq!(SETTINGS_WINDOW_DEFAULT_HEIGHT, 1260.0);
 
-        // 1920x1080 and 1440x900 both comfortably fit 1170x840 with margin.
+        // A large display fits the full window. Full HD constrains just the height.
         let full_hd = settings_window_bounds_for_work_area(Some(Bounds::new(
             point(px(0.), px(0.)),
             size(px(1920.), px(1080.)),
         )));
-        assert_eq!(full_hd.size, size(px(1170.), px(840.)));
-        assert_eq!(full_hd.origin, point(px(375.), px(120.)));
+        assert_eq!(full_hd.size, size(px(1755.), px(1032.)));
+        assert_eq!(full_hd.origin, point(px(82.5), px(24.)));
 
-        let laptop_1440 = settings_window_bounds_for_work_area(Some(Bounds::new(
+        let large = settings_window_bounds_for_work_area(Some(Bounds::new(
             point(px(0.), px(0.)),
-            size(px(1440.), px(900.)),
+            size(px(2560.), px(1440.)),
         )));
-        assert_eq!(laptop_1440.size, size(px(1170.), px(840.)));
-        assert_eq!(laptop_1440.origin, point(px(135.), px(30.)));
+        assert_eq!(large.size, size(px(1755.), px(1260.)));
+        assert_eq!(large.origin, point(px(402.5), px(90.)));
 
         // Missing display falls back to default 1.5x size at origin.
         let no_display = settings_window_bounds_for_work_area(None);
-        assert_eq!(no_display.size, size(px(1170.), px(840.)));
+        assert_eq!(no_display.size, size(px(1755.), px(1260.)));
         assert_eq!(no_display.origin, point(px(0.), px(0.)));
     }
 
     #[test]
     fn settings_window_bounds_clamp_and_center_on_compact_displays() {
-        // 1366x768: height clamps to work area minus margin, width stays 1170.
+        // 1366x768: both axes clamp to the work area minus margin.
         let work_1366 = Bounds::new(point(px(0.), px(0.)), size(px(1366.), px(768.)));
         let b_1366 = settings_window_bounds_for_work_area(Some(work_1366));
-        assert_eq!(b_1366.size, size(px(1170.), px(720.)));
-        assert_eq!(b_1366.origin, point(px(98.), px(24.)));
+        assert_eq!(b_1366.size, size(px(1318.), px(720.)));
+        assert_eq!(b_1366.origin, point(px(24.), px(24.)));
         assert!(b_1366.origin.x >= work_1366.origin.x);
         assert!(b_1366.origin.y >= work_1366.origin.y);
         assert!(b_1366.origin.x + b_1366.size.width <= work_1366.origin.x + work_1366.size.width);
@@ -919,8 +924,8 @@ mod tests {
         // 1280x720: height clamps to 672, centered without overflowing.
         let work_1280 = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(720.)));
         let b_1280 = settings_window_bounds_for_work_area(Some(work_1280));
-        assert_eq!(b_1280.size, size(px(1170.), px(672.)));
-        assert_eq!(b_1280.origin, point(px(55.), px(24.)));
+        assert_eq!(b_1280.size, size(px(1232.), px(672.)));
+        assert_eq!(b_1280.origin, point(px(24.), px(24.)));
 
         // 1024x600: both axes clamp while staying above minimum size.
         let work_1024 = Bounds::new(point(px(0.), px(0.)), size(px(1024.), px(600.)));
@@ -940,8 +945,8 @@ mod tests {
         // Non-zero origin (secondary monitor or top panel offset): stays inside work area.
         let work_offset = Bounds::new(point(px(1920.), px(28.)), size(px(1280.), px(692.)));
         let b_offset = settings_window_bounds_for_work_area(Some(work_offset));
-        assert_eq!(b_offset.size, size(px(1170.), px(644.)));
-        assert_eq!(b_offset.origin, point(px(1975.), px(52.)));
+        assert_eq!(b_offset.size, size(px(1232.), px(644.)));
+        assert_eq!(b_offset.origin, point(px(1944.), px(52.)));
 
         // Pathological display smaller than min size: never overflows display bounds.
         let work_tiny = Bounds::new(point(px(0.), px(0.)), size(px(500.), px(400.)));
@@ -952,16 +957,17 @@ mod tests {
 
     #[test]
     fn settings_window_options_keep_min_size_within_clamped_bounds() {
-        // Normal display keeps full 640x460 min size and 1170x840 initial bounds.
+        // Normal display keeps full 640x460 min size and 1755x1032 initial bounds.
         let normal = settings_window_options_for_work_area(
             "外观与动效",
             Some(Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.)))),
         );
+        assert!(!normal.is_resizable);
         assert_eq!(
             normal.window_bounds,
             Some(WindowBounds::Windowed(Bounds::new(
-                point(px(375.), px(120.)),
-                size(px(1170.), px(840.)),
+                point(px(82.5), px(24.)),
+                size(px(1755.), px(1032.)),
             )))
         );
         assert_eq!(
@@ -977,8 +983,8 @@ mod tests {
         assert_eq!(
             compact.window_bounds,
             Some(WindowBounds::Windowed(Bounds::new(
-                point(px(55.), px(24.)),
-                size(px(1170.), px(672.)),
+                point(px(24.), px(24.)),
+                size(px(1232.), px(672.)),
             )))
         );
         assert_eq!(
@@ -1015,6 +1021,7 @@ mod tests {
                 size(px(500.), px(400.)),
             )))
         );
+        assert!(!tiny.is_resizable);
         assert_eq!(tiny.window_min_size, Some(size(px(500.), px(400.))));
     }
 }

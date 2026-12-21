@@ -4,11 +4,12 @@ pub mod background;
 pub mod engines;
 pub mod monitor;
 pub mod peers;
+pub mod usage;
 pub mod workspaces;
 
 use gpui::{
     Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement as _, Styled, Window, div, px,
+    StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::settings::{SettingsSection, SettingsWindow};
@@ -21,6 +22,7 @@ pub fn render_active_page(
     window: &mut Window,
     cx: &mut Context<SettingsWindow>,
 ) -> impl IntoElement {
+    let pinned_usage = section == SettingsSection::Usage && usage::pinned(window);
     let header = render_page_header(theme, section);
     let body = match section {
         SettingsSection::Appearance => {
@@ -41,6 +43,9 @@ pub fn render_active_page(
         SettingsSection::Peers => {
             peers::render_page(theme, window_view, window, cx).into_any_element()
         }
+        SettingsSection::Usage => {
+            usage::render_page(theme, window_view, window, cx).into_any_element()
+        }
         SettingsSection::Monitor => {
             monitor::render_page(theme, window_view, window, cx).into_any_element()
         }
@@ -51,6 +56,10 @@ pub fn render_active_page(
         .flex()
         .flex_col()
         .gap(px(16.))
+        .when(pinned_usage, |page| page.flex_1().min_h(px(0.)))
+        .when(section == SettingsSection::Usage && !pinned_usage, |page| {
+            page.flex_shrink_0()
+        })
         .child(header)
         .child(body)
 }
@@ -72,7 +81,11 @@ fn render_page_header(theme: &GpuiTheme, section: SettingsSection) -> impl IntoE
         )
         .child(
             div()
-                .text_size(px(theme.typo.ui_sm_size))
+                .text_size(px(if section == SettingsSection::Usage {
+                    theme.typo.ui_size.max(15.)
+                } else {
+                    theme.typo.ui_sm_size
+                }))
                 .text_color(theme.text_muted)
                 .child(section.subtitle()),
         )

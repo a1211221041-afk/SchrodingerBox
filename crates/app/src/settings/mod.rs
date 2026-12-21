@@ -266,6 +266,7 @@ pub struct SettingsWindow {
     tpl_harness: Option<HarnessKind>,
     tpl_thinking: Option<ThinkingLevel>,
     monitor_live: MonitorLiveCoordinator,
+    usage: pages::usage::UsageState,
     last_memory_sampled_at: Option<String>,
     selected_workspace_id: Option<String>,
     issued_pairing_code: Option<IssuedPairingCode>,
@@ -552,6 +553,7 @@ impl SettingsWindow {
             tpl_harness: None,
             tpl_thinking: None,
             monitor_live: MonitorLiveCoordinator::new(monitor_live_gate),
+            usage: pages::usage::UsageState::default(),
             last_memory_sampled_at: initial_sampled_at,
             selected_workspace_id: initial_selected_ws,
             issued_pairing_code: None,
@@ -577,7 +579,9 @@ impl SettingsWindow {
             peer_lock_frame_snapshot: BTreeMap::new(),
             _subscriptions: subscriptions,
         };
-        if initial_section == SettingsSection::Peers {
+        if initial_section == SettingsSection::Usage {
+            me.usage.refresh(cx);
+        } else if initial_section == SettingsSection::Peers {
             me.refresh_peers_section_data(cx);
         } else if initial_section == SettingsSection::Archived {
             me.refresh_archived_threads(cx);
@@ -727,7 +731,13 @@ impl SettingsWindow {
         {
             self.stop_monitor_live_polling(cx);
         }
+        if self.active_section == SettingsSection::Usage {
+            self.usage.stop();
+        }
         self.active_section = section;
+        if section == SettingsSection::Usage {
+            self.usage.refresh(cx);
+        }
         if section == SettingsSection::Engines {
             self.engine_probes = collect_engine_probes(cx);
         }
@@ -2257,7 +2267,7 @@ impl Render for SettingsWindow {
         }
 
         // V4-12: Critically-damped Spring (`response = 200ms`, `damping = 1.0`, zero overshoot)
-        // driving the 6-page left navigation indicator across all 3 groups.
+        // driving the 8-page left navigation indicator across all 3 groups.
         let indicator_y = gpui_base::motion::spring(
             ("settings-nav-ruler", "top_px"),
             settings_nav_indicator_y(active_section),
@@ -2361,7 +2371,11 @@ impl Render for SettingsWindow {
                                     .flex_1()
                                     .min_w(px(0.))
                                     .truncate()
-                                    .text_size(px(theme.typo.ui_sm_size))
+                                    .text_size(px(if section == SettingsSection::Usage {
+                                        theme.typo.ui_size.max(15.)
+                                    } else {
+                                        theme.typo.ui_sm_size
+                                    }))
                                     .font_weight(if selected {
                                         gpui::FontWeight::SEMIBOLD
                                     } else {
@@ -2430,6 +2444,7 @@ impl Render for SettingsWindow {
         );
         let (has_pref_persist, pref_persist_error) =
             crate::theme::combined_preferences_persist_status(cx);
+        let pinned_usage = active_section == SettingsSection::Usage && pages::usage::pinned(window);
         let page_content = pages::render_active_page(active_section, &theme, self, window, cx);
 
         div()
@@ -2464,7 +2479,7 @@ impl Render for SettingsWindow {
                             .h_full()
                             .min_w(px(0.))
                             .p(px(20.))
-                            .overflow_y_scroll()
+                            .when(!pinned_usage, |page| page.overflow_y_scroll())
                             .flex()
                             .flex_col()
                             .gap(px(12.))
@@ -2485,7 +2500,11 @@ impl Render for SettingsWindow {
                                     .gap(px(8.))
                                     .child(
                                         div()
-                                            .text_size(theme.fonts.meta())
+                                            .text_size(if active_section == SettingsSection::Usage {
+                                                px(theme.typo.ui_size.max(15.))
+                                            } else {
+                                                theme.fonts.meta()
+                                            })
                                             .text_color(theme.text_muted)
                                             .child(active_section.scope_note()),
                                     )
