@@ -46,12 +46,12 @@ impl SettingsGroup {
                 SettingsSection::Archived,
                 SettingsSection::Peers,
             ],
-            Self::Diagnostics => &[SettingsSection::Monitor],
+            Self::Diagnostics => &[SettingsSection::Usage, SettingsSection::Monitor],
         }
     }
 }
 
-/// All 7 sections across 3 groups inside the independent Settings window (`V4-22` / `WO-007`).
+/// All 8 sections across 3 groups inside the independent Settings window (`V4-22` / `WO-007`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum SettingsSection {
     #[default]
@@ -61,17 +61,19 @@ pub enum SettingsSection {
     Workspaces,
     Archived,
     Peers,
+    Usage,
     Monitor,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Appearance,
         Self::Engines,
         Self::Background,
         Self::Workspaces,
         Self::Archived,
         Self::Peers,
+        Self::Usage,
         Self::Monitor,
     ];
 
@@ -83,6 +85,7 @@ impl SettingsSection {
             Self::Workspaces => "workspaces",
             Self::Archived => "archived",
             Self::Peers => "peers",
+            Self::Usage => "usage",
             Self::Monitor => "monitor",
         }
     }
@@ -95,6 +98,7 @@ impl SettingsSection {
             Self::Workspaces => "settings-nav-workspaces",
             Self::Archived => "settings-nav-archived",
             Self::Peers => "settings-nav-peers",
+            Self::Usage => "settings-nav-usage",
             Self::Monitor => "settings-nav-monitor",
         }
     }
@@ -108,6 +112,7 @@ impl SettingsSection {
             "workspaces" => Some(Self::Workspaces),
             "archived" => Some(Self::Archived),
             "peers" => Some(Self::Peers),
+            "usage" => Some(Self::Usage),
             "monitor" => Some(Self::Monitor),
             _ => None,
         }
@@ -117,7 +122,7 @@ impl SettingsSection {
         match self {
             Self::Appearance | Self::Engines | Self::Background => SettingsGroup::Preferences,
             Self::Workspaces | Self::Archived | Self::Peers => SettingsGroup::Management,
-            Self::Monitor => SettingsGroup::Diagnostics,
+            Self::Usage | Self::Monitor => SettingsGroup::Diagnostics,
         }
     }
 
@@ -129,6 +134,7 @@ impl SettingsSection {
             Self::Workspaces => "工作区",
             Self::Archived => "已归档",
             Self::Peers => "多主机与中继",
+            Self::Usage => "用量统计",
             Self::Monitor => "运行监控",
         }
     }
@@ -141,6 +147,7 @@ impl SettingsSection {
             Self::Workspaces => "本地项目目录与 Git Worktree 隔离策略",
             Self::Archived => "查看与恢复已归档的本地会话及其嵌套子会话",
             Self::Peers => "本机身份、配对主机、共享工作区与云端 Relay",
+            Self::Usage => "Token 消耗、费用趋势与多维明细",
             Self::Monitor => "进程内存遥测、Job Object 子进程与空闲回收状态",
         }
     }
@@ -159,6 +166,7 @@ impl SettingsSection {
             Self::Workspaces => "生效范围：工作区目录与 Worktree 策略即时生效于后续新建与隔离会话",
             Self::Archived => "生效范围：恢复操作立即将归档会话还原至本地列表",
             Self::Peers => "生效范围：配对与共享配置立即生效；中继地址修改后需重新连接生效",
+            Self::Usage => "统计本机原生会话日志，费用按模型价目表估算，仅供参考",
             Self::Monitor => "生效范围：仅在查看本页时采样实时内存与子进程遥测",
         }
     }
@@ -175,6 +183,7 @@ impl SettingsSection {
             Self::Workspaces => IconName::Folder,
             Self::Archived => IconName::Inbox,
             Self::Peers => IconName::Server,
+            Self::Usage => IconName::Gauge,
             Self::Monitor => IconName::Activity,
         }
     }
@@ -197,7 +206,8 @@ pub const fn settings_nav_indicator_y(section: SettingsSection) -> f32 {
         SettingsSection::Workspaces => 178.0,
         SettingsSection::Archived => 214.0,
         SettingsSection::Peers => 250.0,
-        SettingsSection::Monitor => 326.0,
+        SettingsSection::Usage => 326.0,
+        SettingsSection::Monitor => 362.0,
     }
 }
 
@@ -1124,7 +1134,7 @@ mod tests {
 
     #[test]
     fn settings_section_routing_groups_labels_and_titles() {
-        assert_eq!(SettingsSection::ALL.len(), 7);
+        assert_eq!(SettingsSection::ALL.len(), 8);
         assert_eq!(SettingsGroup::ALL.len(), 3);
 
         assert_eq!(
@@ -1145,7 +1155,7 @@ mod tests {
         );
         assert_eq!(
             SettingsGroup::Diagnostics.sections(),
-            &[SettingsSection::Monitor]
+            &[SettingsSection::Usage, SettingsSection::Monitor]
         );
 
         assert_eq!(SettingsSection::Appearance.window_title(), "外观与动效 — 薛定谔的魔盒");
@@ -1154,6 +1164,7 @@ mod tests {
         assert_eq!(SettingsSection::Workspaces.window_title(), "工作区 — 薛定谔的魔盒");
         assert_eq!(SettingsSection::Archived.window_title(), "已归档 — 薛定谔的魔盒");
         assert_eq!(SettingsSection::Peers.window_title(), "多主机与中继 — 薛定谔的魔盒");
+        assert_eq!(SettingsSection::Usage.window_title(), "用量统计 — 薛定谔的魔盒");
         assert_eq!(SettingsSection::Monitor.window_title(), "运行监控 — 薛定谔的魔盒");
 
         for section in SettingsSection::ALL {
@@ -1619,7 +1630,7 @@ mod tests {
 
     #[test]
     fn v4_12_and_v4_13_settings_nav_offsets_and_peer_lock_triggers() {
-        // 1. All 7 Settings nav items match exact computed layout coordinates and never overlap.
+        // 1. All 8 Settings nav items match exact computed layout coordinates and never overlap.
         let expected_exact = [
             (SettingsSection::Appearance, 30.0),
             (SettingsSection::Engines, 66.0),
@@ -1627,7 +1638,8 @@ mod tests {
             (SettingsSection::Workspaces, 178.0),
             (SettingsSection::Archived, 214.0),
             (SettingsSection::Peers, 250.0),
-            (SettingsSection::Monitor, 326.0),
+            (SettingsSection::Usage, 326.0),
+            (SettingsSection::Monitor, 362.0),
         ];
         let mut cursor_y = 0.0_f32;
         let mut derived = Vec::new();
