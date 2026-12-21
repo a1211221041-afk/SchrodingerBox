@@ -49,12 +49,77 @@ if [[ ${1:-} == --deps-only ]]; then
 fi
 
 sha=$(git rev-parse --short HEAD)
-out="dist/gpui-harness-workbench-linux-x64-$sha"
-export CARGO_BUILD_JOBS=2
+out="dist/sb-linux-x64-$sha"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 cargo build --release --workspace --bins
 mkdir -p -- "$out"
 for binary in workbench workbench-cli workbench-relay; do
     install -m 0755 -- "$CARGO_TARGET_DIR/release/$binary" "$out/$binary"
 done
+
+if [ -f "crates/app/assets/sb-icon.svg" ]; then
+    install -m 0644 -- "crates/app/assets/sb-icon.svg" "$out/sb-icon.svg"
+fi
+if [ -f "crates/app/assets/sb-icon-512.png" ]; then
+    install -m 0644 -- "crates/app/assets/sb-icon-512.png" "$out/sb-icon-512.png"
+fi
+
+cat > "$out/sb.desktop" <<'EOF'
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=薛定谔的魔盒
+Name[en]=Schrodinger's Box (SB)
+GenericName=AI Harness Workbench
+Comment=你永远不知道，你的下一个token会变成什么
+Exec=workbench %U
+Icon=sb
+Terminal=false
+Categories=Development;Utility;
+StartupWMClass=workbench
+EOF
+
+cat > "$out/install.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [ "$(id -u)" -eq 0 ]; then
+    PREFIX="${PREFIX:-/usr/local}"
+else
+    PREFIX="${PREFIX:-$HOME/.local}"
+fi
+BIN_DIR="${PREFIX}/bin"
+SHARE_DIR="${PREFIX}/share"
+
+mkdir -p -- "${BIN_DIR}" "${SHARE_DIR}/applications"
+for binary in workbench workbench-cli workbench-relay; do
+    install -m 0755 -- "${SCRIPT_DIR}/${binary}" "${BIN_DIR}/${binary}"
+done
+
+if [ -f "${SCRIPT_DIR}/sb-icon.svg" ]; then
+    mkdir -p -- "${SHARE_DIR}/icons/hicolor/scalable/apps"
+    install -m 0644 -- "${SCRIPT_DIR}/sb-icon.svg" "${SHARE_DIR}/icons/hicolor/scalable/apps/sb.svg"
+fi
+if [ -f "${SCRIPT_DIR}/sb-icon-512.png" ]; then
+    mkdir -p -- "${SHARE_DIR}/icons/hicolor/512x512/apps"
+    install -m 0644 -- "${SCRIPT_DIR}/sb-icon-512.png" "${SHARE_DIR}/icons/hicolor/512x512/apps/sb.png"
+fi
+
+sed "s|^Exec=.*|Exec=${BIN_DIR}/workbench %U|" "${SCRIPT_DIR}/sb.desktop" \
+    > "${SHARE_DIR}/applications/sb.desktop"
+chmod 0644 -- "${SHARE_DIR}/applications/sb.desktop"
+
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "${SHARE_DIR}/applications" || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -d "${SHARE_DIR}/icons/hicolor" ]; then
+    gtk-update-icon-cache -f -t "${SHARE_DIR}/icons/hicolor" || true
+fi
+
+echo "Installed 薛定谔的魔盒 (SB) to ${BIN_DIR}"
+EOF
+chmod 0755 -- "$out/install.sh"
+
 echo "Package ready: $out/"

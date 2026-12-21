@@ -1,0 +1,143 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - '.workorders/**'
+  pull_request:
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - '.workorders/**'
+  workflow_dispatch:
+    inputs:
+      run_windows:
+        description: '运行 Windows x64 全量测试 (2x 额度)'
+        required: false
+        type: boolean
+        default: false
+      run_macos:
+        description: '运行 macOS arm64 编译检查 (10x 额度)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-x64:
+    name: Linux x64 (check + core/cli tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # 覆盖 rust-toolchain.toml 中固定的 Windows host triple
+      RUSTUP_TOOLCHAIN: 1.100.0-x86_64-unknown-linux-gnu
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Ubuntu build dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential git pkg-config cmake clang libclang-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libfontconfig1-dev libvulkan-dev libssl-dev libx11-dev libxi-dev \
+            libx11-xcb-dev libxcb-xkb-dev libxkbfile-dev libzstd-dev \
+            xdg-utils
+
+      - name: Install Rust toolchain (Linux x64)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+
+      - name: Verify Rust toolchain
+        run: |
+          rustc -vV
+          cargo -V
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-x64-ci
+
+      - name: Check workspace and tests
+        run: cargo check --workspace --tests --locked
+
+      - name: Test workbench-core library
+        run: cargo test -p workbench-core --lib --locked
+
+      - name: Test workbench-cli
+        run: cargo test -p workbench-cli --locked
+
+  windows-x64:
+    name: Windows x64 (workspace tests)
+    if: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.run_windows) }}
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.0-x86_64-pc-windows-msvc
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (Windows x64)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+
+      - name: Verify Rust toolchain
+        run: |
+          rustc -vV
+          cargo -V
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x64-ci
+
+      - name: Test workspace
+        run: cargo test --workspace --locked
+
+  macos-arm64:
+    name: macOS arm64 (workspace check)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_macos }}
+    runs-on: macos-14
+    timeout-minutes: 30
+    env:
+      # 覆盖 rust-toolchain.toml 中固定的 Windows host triple
+      RUSTUP_TOOLCHAIN: 1.100.0-aarch64-apple-darwin
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (macOS arm64)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+
+      - name: Verify Rust toolchain
+        run: |
+          rustc -vV
+          cargo -V
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-arm64-ci
+
+      - name: Check workspace
+        run: cargo check --workspace --locked
