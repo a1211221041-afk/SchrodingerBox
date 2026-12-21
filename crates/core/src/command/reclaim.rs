@@ -845,6 +845,7 @@ impl CoreWorker {
                 self.agy_auto_reclaim_blocked_kinds.remove(local_tid);
                 self.agy_aborted_prompt_ids.remove(local_tid);
                 self.agy_background_trackers.remove(local_tid);
+                self.agy_inflight_tools_by_wire_id.remove(local_tid);
                 self.agy_wake_observers.remove(local_tid);
                 self.emit_agy_background_status(local_tid, Some(AgyNativeStatus::Idle));
 

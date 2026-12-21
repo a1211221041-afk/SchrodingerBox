@@ -1713,6 +1713,7 @@ fn wo028_excludes_active_sub_delegation_without_watch_and_terminal_states() {
         agy_current_modes: HashMap::new(),
         agy_pending_mode_restore: HashMap::new(),
         active_agy_turns: HashMap::new(),
+        agy_inflight_tools_by_wire_id: HashMap::new(),
         agy_aborted_prompt_ids: HashMap::new(),
         pending_agy_interactions: HashMap::new(),
         agy_lifecycles: HashMap::new(),

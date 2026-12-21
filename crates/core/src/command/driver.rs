@@ -919,6 +919,7 @@ pub(super) fn run_worker_loop(
         agy_current_modes: HashMap::new(),
         agy_pending_mode_restore: HashMap::new(),
         active_agy_turns: HashMap::new(),
+        agy_inflight_tools_by_wire_id: HashMap::new(),
         agy_aborted_prompt_ids: HashMap::new(),
         pending_agy_interactions: HashMap::new(),
         agy_lifecycles: HashMap::new(),
