@@ -23,7 +23,11 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -65,17 +69,19 @@ jobs:
             fi
           fi
 
-          if [[ -z "$tag" ]]; then
-            echo "Error: release tag must not be empty." >&2
+          if [[ -z "$tag" || ! "$tag" =~ ^[0-9A-Za-z][0-9A-Za-z._+-]*$ || "$tag" == *..* ]]; then
+            echo "Error: invalid release tag '${tag}'. Only [0-9A-Za-z._+-] (starting with alphanumeric, without '..') is allowed." >&2
             exit 1
           fi
 
-          # Debian Version 字段必须以数字开头
+          # Debian Version 字段必须以数字开头且仅含合法字符（不含 ':' 避免误解析为 epoch）
           deb_version="${tag#v}"
-          if [[ ! "$deb_version" =~ ^[0-9] ]]; then
+          if [[ -z "$deb_version" ]]; then
+            deb_version="0.0.0"
+          elif [[ ! "$deb_version" =~ ^[0-9] ]]; then
             deb_version="0.0.0-${deb_version}"
           fi
-          deb_version="$(printf '%s' "$deb_version" | tr -c '0-9A-Za-z.+~:-' '-')"
+          deb_version="$(printf '%s' "$deb_version" | tr -c '0-9A-Za-z.+~-' '-')"
 
           matrix_json="$(python3 - "$include_macos" <<'PY'
           import json, sys
@@ -166,9 +172,11 @@ jobs:
       - name: Package Windows x64 (.zip)
         if: ${{ matrix.platform == 'windows-x64' }}
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           ./scripts/package-windows.ps1 `
-            -Version "${{ needs.prepare.outputs.tag }}" `
+            -Version "$env:RELEASE_TAG" `
             -TargetDir "target/release" `
             -OutDir "dist"
 
@@ -327,10 +335,12 @@ jobs:
       - name: Package macOS arm64 (.app.zip + .tar.gz)
         if: ${{ matrix.platform == 'macos-arm64' }}
         shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           chmod +x scripts/package-macos.sh
           ./scripts/package-macos.sh \
-            --version "${{ needs.prepare.outputs.tag }}" \
+            --version "$RELEASE_TAG" \
             --target-dir "target/release" \
             --out-dir "dist" \
             --arch "arm64"
@@ -351,6 +361,8 @@ jobs:
     if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'failure') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
       - name: Download all release artifacts
         uses: actions/download-artifact@v4
