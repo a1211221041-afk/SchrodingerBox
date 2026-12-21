@@ -554,6 +554,27 @@ impl CoreWorker {
         }
     }
 
+    // Pi may defer creating the JSONL until the first turn ends. Both delegation
+    // acceptance and watch delivery require a complete native binding.
+    pub(super) fn pi_acceptance_evidence(
+        &self,
+        thread_id: &str,
+        now: i64,
+    ) -> Option<NativeAcceptanceEvidence> {
+        let session_id = self
+            .db
+            .get_thread_metadata(thread_id, now)
+            .ok()??
+            .native_session_id
+            .filter(|s| !s.trim().is_empty())?;
+        let session_file = self.db.get_thread_native_session_file(thread_id).ok()??;
+        Some(NativeAcceptanceEvidence::Pi {
+            session_id,
+            session_file,
+            rpc_command_id: None,
+        })
+    }
+
     pub(super) fn dispatch_pi_prompt(
         &mut self,
         thread: &ThreadSummary,
@@ -763,26 +784,7 @@ impl CoreWorker {
                 let _ = self
                     .db
                     .update_thread_state_and_metrics(&thread.id, &running, &metrics, now);
-                let pi_acceptance = self
-                    .db
-                    .get_thread_metadata(&thread.id, now)
-                    .ok()
-                    .flatten()
-                    .and_then(|meta| {
-                        let sid = meta.native_session_id.filter(|s| !s.trim().is_empty())?;
-                        let sfile = self
-                            .db
-                            .get_thread_native_session_file(&thread.id)
-                            .ok()
-                            .flatten()
-                            .filter(|s| !s.trim().is_empty())?;
-                        Some(NativeAcceptanceEvidence::Pi {
-                            session_id: sid,
-                            session_file: sfile,
-                            rpc_command_id: None,
-                        })
-                    });
-                if let Some(acceptance) = pi_acceptance {
+                if let Some(acceptance) = self.pi_acceptance_evidence(&thread.id, now) {
                     self.complete_in_flight_watch_wake_delivered(&thread.id, &acceptance, now);
                     self.record_delegation_accepted_for_child(&thread.id, acceptance, now);
                 } else if self.in_flight_watch_wakes.contains_key(&thread.id) {
@@ -813,6 +815,11 @@ impl CoreWorker {
                 } else {
                     self.revert_in_flight_watch_wake_to_pending(&thread.id, &err.message, now)
                 };
+                self.emit(CoreEvent::ThreadStateUpdated {
+                    thread_id: thread.id.clone(),
+                    state: idle,
+                    turn_metrics: thread.turn_metrics.clone(),
+                });
                 self.record_delegation_terminal_for_child(
                     &thread.id,
                     DelegationPhase::Failed,
@@ -825,11 +832,6 @@ impl CoreWorker {
                     Some(&err.message),
                     now,
                 );
-                self.emit(CoreEvent::ThreadStateUpdated {
-                    thread_id: thread.id.clone(),
-                    state: idle,
-                    turn_metrics: thread.turn_metrics.clone(),
-                });
                 if watch_failure_action == WatchWakeFailureAction::NotAWatchWake {
                     self.persist_and_emit_notice(
                         &thread.id,
@@ -1629,14 +1631,30 @@ impl CoreWorker {
                         .filter(|s| !s.trim().is_empty())
                         .filter(|s| std::path::Path::new(s).is_file())
                     {
-                        let sid = (!state.session_id.trim().is_empty())
-                            .then(|| state.session_id.clone());
-                        let _ = self.db.update_thread_native_session_with_file(
-                            &local_tid,
-                            sid.as_deref(),
-                            Some(&sf),
-                            now,
-                        );
+                        if state.session_id.trim().is_empty() {
+                            // Keep the session ID already verified at launch.
+                            let _ = self.db.update_thread_native_session_file(
+                                &local_tid,
+                                Some(&sf),
+                                now,
+                            );
+                        } else {
+                            let _ = self.db.update_thread_native_session_with_file(
+                                &local_tid,
+                                Some(&state.session_id),
+                                Some(&sf),
+                                now,
+                            );
+                            self.record_delegation_accepted_for_child(
+                                &local_tid,
+                                NativeAcceptanceEvidence::Pi {
+                                    session_id: state.session_id,
+                                    session_file: sf.clone(),
+                                    rpc_command_id: None,
+                                },
+                                now,
+                            );
+                        }
                         self.emit(CoreEvent::NativeSessionFileUpdated {
                             thread_id: local_tid.clone(),
                             native_session_file: Some(sf),
@@ -1707,6 +1725,12 @@ impl CoreWorker {
                         usage: snap,
                     });
                 }
+                // Let the UI observe Running -> final before the phase refresh merges the summary.
+                self.emit(CoreEvent::ThreadStateUpdated {
+                    thread_id: local_tid.clone(),
+                    state: final_state,
+                    turn_metrics: metrics,
+                });
                 if !has_pending {
                     let (del_phase, watch_outcome, del_err) = if had_error
                         || matches!(stop_reason.as_deref(), Some("error"))
@@ -1727,13 +1751,6 @@ impl CoreWorker {
                     };
                     self.record_delegation_terminal_for_child(&local_tid, del_phase, del_err, now);
                     self.on_target_thread_terminal(&local_tid, watch_outcome, del_err, now);
-                }
-                self.emit(CoreEvent::ThreadStateUpdated {
-                    thread_id: local_tid.clone(),
-                    state: final_state,
-                    turn_metrics: metrics,
-                });
-                if !has_pending {
                     self.drain_pending_watches_for_parent(&local_tid, now);
                 }
             }
