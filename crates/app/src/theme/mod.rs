@@ -1878,6 +1878,7 @@ impl GpuiTheme {
     pub fn for_composer(&self) -> Self {
         Self {
             tokens: self.tokens.clone(),
+            humorous_process_copy: self.humorous_process_copy,
             ink: self.brand,
             ink_fg: self.brand_fg,
         }
