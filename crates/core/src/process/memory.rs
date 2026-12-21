@@ -1,4 +1,4 @@
-//! Zero-subprocess Linux procfs and Windows native Private Working Set & process-tree sampler (M0-12 & M1-03).
+//! Process-tree memory sampler using Linux procfs, macOS libproc, or Windows process counters.
 //!
 //! Reads genuine `PrivateWorkingSetSize` directly via Win32 `kernel32!K32GetProcessMemoryInfo`
 //! with `PROCESS_MEMORY_COUNTERS_EX2` (verified against Windows SDK `10.0.26100.0/um/Psapi.h`),
@@ -14,13 +14,13 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessMemorySample {
     pub pid: u32,
-    /// Genuine OS private working set (`PrivateWorkingSetSize`, matches Task Manager / PerfMon).
+    /// Private working set on Windows, anonymous RSS on Linux, physical footprint or RSS on macOS.
     pub private_working_set_bytes: u64,
     /// Total resident working set (`WorkingSetSize`, includes shared DLL pages).
     pub working_set_bytes: u64,
-    /// Peak resident working set (`PeakWorkingSetSize`).
+    /// Peak resident working set, approximated by current RSS on macOS.
     pub peak_working_set_bytes: u64,
-    /// Private committed virtual memory (`PrivateUsage`).
+    /// Private committed virtual memory, approximated by the private sample on macOS.
     pub private_commit_bytes: u64,
     /// Exact OS API path used to acquire this reading.
     pub sampled_via: String,
@@ -216,8 +216,7 @@ impl fmt::Display for MemorySampleError {
 
 impl std::error::Error for MemorySampleError {}
 
-/// Samples resident memory from Windows process counters or Linux procfs
-/// with zero external subprocess overhead.
+/// Samples current process memory using the platform's native counters.
 pub fn sample_current_process_memory() -> Result<ProcessMemorySample, MemorySampleError> {
     #[cfg(windows)]
     {
@@ -227,11 +226,14 @@ pub fn sample_current_process_memory() -> Result<ProcessMemorySample, MemorySamp
     {
         linux_memory(std::process::id())
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_memory(std::process::id())
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         Err(MemorySampleError {
-            message: "private working set sampling is only implemented for Windows and Linux"
-                .to_string(),
+            message: "private working set sampling is unsupported on this platform".into(),
         })
     }
 }
@@ -249,14 +251,74 @@ pub fn sample_process_memory(pid: u32) -> Result<ProcessMemorySample, MemorySamp
     {
         linux_memory(pid)
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = pid;
+        macos_memory(pid)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
         Err(MemorySampleError {
-            message: "external process memory sampling is only implemented for Windows and Linux"
-                .to_string(),
+            message: "external process memory sampling is unsupported on this platform".into(),
         })
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_ps_rss_bytes(stdout: &[u8]) -> Option<u64> {
+    std::str::from_utf8(stdout)
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1024)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_memory(pid: u32) -> Result<ProcessMemorySample, MemorySampleError> {
+    let native_pid = libc::c_int::try_from(pid)
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| MemorySampleError {
+            message: format!("invalid process id {pid}"),
+        })?;
+    // SAFETY: V2 contains only integer fields. Despite the void** signature, libproc
+    // writes the selected structure directly into the supplied buffer.
+    let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    let status = unsafe {
+        libc::proc_pid_rusage(
+            native_pid,
+            libc::RUSAGE_INFO_V2,
+            (&raw mut info).cast::<libc::rusage_info_t>(),
+        )
+    };
+    let (private, rss, source) = if status == 0 {
+        (
+            info.ri_phys_footprint,
+            info.ri_resident_size,
+            "macos proc_pid_rusage (phys_footprint)",
+        )
+    } else {
+        let rss = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p"])
+            .arg(pid.to_string())
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| parse_ps_rss_bytes(&out.stdout))
+            .ok_or_else(|| MemorySampleError {
+                message: format!("proc_pid_rusage and ps failed for pid {pid}"),
+            })?;
+        (rss, rss, "macos ps rss")
+    };
+    // V2 lacks peak RSS and private commit. Use the current readings as estimates.
+    Ok(ProcessMemorySample {
+        pid,
+        private_working_set_bytes: private,
+        working_set_bytes: rss,
+        peak_working_set_bytes: rss,
+        private_commit_bytes: private,
+        sampled_via: source.into(),
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -519,13 +581,21 @@ mod windows_impl {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ps_rss_converts_kib_to_bytes_and_rejects_invalid_output() {
+        assert_eq!(parse_ps_rss_bytes(b"  1234\n"), Some(1234 * 1024));
+        assert_eq!(parse_ps_rss_bytes(b""), None);
+        assert_eq!(parse_ps_rss_bytes(b"not a number"), None);
+        assert_eq!(parse_ps_rss_bytes(b"18446744073709551615"), None);
+    }
+
     #[cfg(all(windows, target_pointer_width = "64"))]
     #[test]
     fn process_memory_counters_ex2_matches_x64_windows_sdk_size() {
         assert_eq!(windows_impl::ex2_struct_size(), 96);
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
     fn current_process_private_working_set_sampling_returns_nonzero_real_bytes() {
         let sample = sample_current_process_memory()
@@ -536,6 +606,10 @@ mod tests {
             "private working set must be non-zero, got {:?}",
             sample
         );
+        // macOS physical footprint can include compressed pages outside the RSS.
+        #[cfg(target_os = "macos")]
+        assert!(sample.working_set_bytes > 0);
+        #[cfg(not(target_os = "macos"))]
         assert!(
             sample.working_set_bytes >= sample.private_working_set_bytes,
             "total working set ({}) must be >= private working set ({})",
@@ -551,7 +625,7 @@ mod tests {
         assert!(json.contains(&sample.sampled_via));
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
     fn process_tree_sampler_safely_skips_inaccessible_or_dead_pids_without_panicking() {
         let mut sampler = ProcessTreeSampler::new();

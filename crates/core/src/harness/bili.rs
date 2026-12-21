@@ -36,7 +36,7 @@ use crate::model::{
     validate_bili_endpoint,
 };
 use crate::process::ManagedProcessTree;
-use crate::process::discovery::executable_file;
+use crate::process::discovery::{executable_file, harness_search_path};
 
 /// Default bounded timeout for direct loopback HTTP probes against `bili`.
 pub const DEFAULT_BILI_HTTP_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -74,7 +74,7 @@ pub fn discover_bili_binary_detailed(override_path: Option<&Path>) -> Option<Dis
     let env_override = std::env::var_os("WORKBENCH_BILI_PATH")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    let path_var = std::env::var_os("PATH");
+    let path_var = harness_search_path();
     let appdata = std::env::var_os("APPDATA")
         .filter(|v| cfg!(windows) && !v.is_empty())
         .map(PathBuf::from);
@@ -469,6 +469,11 @@ pub fn default_bili_data_dirs() -> Vec<PathBuf> {
     if let Some(home) = std::env::home_dir() {
         push_unique(home.join(".billion-context"));
         push_unique(home.join(".bili"));
+        #[cfg(target_os = "macos")]
+        {
+            push_unique(home.join("Library/Application Support/billion-context"));
+            push_unique(home.join("Library/Caches/billion-context"));
+        }
         if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
             push_unique(PathBuf::from(xdg_data).join("billion-context"));
         } else {
