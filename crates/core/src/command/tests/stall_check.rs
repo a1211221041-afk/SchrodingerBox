@@ -664,7 +664,7 @@ fn wo080_activity_cancels_observation_and_preserves_armed_watch() {
     let mock = ControlledCodexMock::new(vec!["PARENT_INIT".into()]);
     let config = CoreRuntimeConfig::default()
         .with_control_pipe(false)
-        .with_stall_observation_window(Duration::from_millis(40))
+        .with_stall_observation_window(Duration::from_millis(120))
         .with_child_stall_check_timeout(Some(Duration::from_millis(120)));
 
     let handle = CoreRuntime::spawn_in_memory_with_all_factories(
@@ -869,7 +869,7 @@ fn wo080_pi_thinking_and_tool_activity_delay_termination() {
     let config_pi = CoreRuntimeConfig::default()
         .with_control_pipe(false)
         .with_pi_idle_reclaim_timeout(None)
-        .with_stall_observation_window(Duration::from_millis(40))
+        .with_stall_observation_window(Duration::from_millis(120))
         .with_child_stall_check_timeout(Some(Duration::from_millis(220)));
 
     let handle_pi = CoreRuntime::spawn_in_memory_with_all_factories(
@@ -1039,7 +1039,7 @@ fn wo080_agy_thought_activity_delays_termination() {
     let config_agy = CoreRuntimeConfig::default()
         .with_control_pipe(false)
         .with_agy_idle_reclaim_timeout(None)
-        .with_stall_observation_window(Duration::from_millis(40))
+        .with_stall_observation_window(Duration::from_millis(120))
         .with_child_stall_check_timeout(Some(Duration::from_millis(160)));
 
     let handle_agy = CoreRuntime::spawn_in_memory_with_all_factories(
@@ -1195,7 +1195,7 @@ fn wo080_terminated_child_notifies_busy_parent_once_when_idle() {
     let mock = ControlledCodexMock::new(Vec::new());
     let config = CoreRuntimeConfig::default()
         .with_control_pipe(false)
-        .with_stall_observation_window(Duration::from_millis(40))
+        .with_stall_observation_window(Duration::from_millis(120))
         .with_child_stall_check_timeout(Some(Duration::from_millis(120)));
 
     let handle = CoreRuntime::spawn_in_memory_with_all_factories(
@@ -1377,7 +1377,7 @@ fn wo028_excludes_listening_state_armed_watch_active_sub_delegation_and_pending_
     let mock = ControlledCodexMock::new(vec!["PARENT_INIT".into()]);
     let config = CoreRuntimeConfig::default()
         .with_control_pipe(false)
-        .with_stall_observation_window(Duration::from_millis(40))
+        .with_stall_observation_window(Duration::from_millis(120))
         .with_child_stall_check_timeout(Some(Duration::from_millis(120)));
 
     let handle = CoreRuntime::spawn_in_memory_with_all_factories(
@@ -1826,7 +1826,7 @@ fn worker_with_subdelegation() -> (CoreWorker, String, String, String) {
         watchdog: Watchdog::from_runtime(
             &CoreRuntimeConfig::default()
                 .with_child_stall_check_timeout(Some(Duration::from_secs(60)))
-                .with_stall_observation_window(Duration::from_millis(40)),
+                .with_stall_observation_window(Duration::from_millis(120)),
         ),
         child_turn_last_activity_at: HashMap::from([(
             child.id.clone(),

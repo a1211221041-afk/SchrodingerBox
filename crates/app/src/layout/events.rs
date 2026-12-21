@@ -2019,6 +2019,7 @@ impl WorkbenchShell {
                 self.last_core_error = Some(format!("{operation}: {message}"));
                 true
             }
+            CoreEvent::WatchdogStatusUpdated { .. } => false,
             CoreEvent::ShutdownComplete => false,
         }
     }
