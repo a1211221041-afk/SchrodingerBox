@@ -1674,6 +1674,7 @@ impl WorkbenchShell {
                 excerpt_draft_text,
                 worktree,
             } => {
+                let fork_toast = super::finish_fork_success(&mut self.forking_in_progress);
                 self.cold_start_ignition.interrupt();
                 self.store
                     .apply_thread_forked(thread, fork_info, excerpt_draft_text, worktree);
@@ -1688,6 +1689,7 @@ impl WorkbenchShell {
                 crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
                 self.composer_textarea
                     .update(cx, |textarea, cx| textarea.focus(window, cx));
+                self.show_toast(crate::theme::ToastTone::Success, fork_toast, cx);
                 true
             }
             CoreEvent::ThreadDescendantCount {
@@ -1877,7 +1879,23 @@ impl WorkbenchShell {
                 }
                 true
             }
+            CoreEvent::CodexConfigWarning { message } => {
+                if let Some(toast_msg) = super::record_codex_config_warning_toast(
+                    &mut self.seen_codex_config_warnings,
+                    &message,
+                ) {
+                    self.show_toast(crate::theme::ToastTone::Info, toast_msg, cx);
+                    true
+                } else {
+                    false
+                }
+            }
             CoreEvent::Error { operation, message } => {
+                if let Some(fork_err_toast) =
+                    super::finish_fork_error(&mut self.forking_in_progress, &operation, &message)
+                {
+                    self.show_toast(crate::theme::ToastTone::Error, fork_err_toast, cx);
+                }
                 let state = &mut self.right_files.panel;
                 if operation == "LoadOlderTranscriptPage" {
                     for id in std::mem::take(&mut state.fetching) {

@@ -6797,3 +6797,107 @@ fn wo_024_shell_metrics_sidebar_width_clamping_reset_and_preference_preservation
     assert!(view_src.contains("reset_sidebar_width"));
     assert!(view_src.contains("set_sidebar_width_preference"));
 }
+
+#[test]
+fn wo_057_codex_config_warning_toast_deduplicates_and_truncates() {
+    let mut seen = BTreeSet::new();
+
+    // Blank/whitespace warnings are ignored.
+    assert_eq!(record_codex_config_warning_toast(&mut seen, "   \n\t "), None);
+    assert!(seen.is_empty());
+
+    // First occurrence produces a concise single-line Info toast summary.
+    let raw = "Codex is ignoring 2 unrecognized configuration settings\nin C:\\Users\\demo\\.codex\\config.toml";
+    let first = record_codex_config_warning_toast(&mut seen, raw)
+        .expect("first config warning should emit toast");
+    assert!(first.starts_with("Codex 配置提示："));
+    assert!(!first.contains('\n'));
+
+    // Exact or whitespace-equivalent repeat in the same process lifetime is suppressed.
+    assert_eq!(record_codex_config_warning_toast(&mut seen, raw), None);
+    assert_eq!(
+        record_codex_config_warning_toast(
+            &mut seen,
+            "Codex is ignoring 2 unrecognized configuration settings in C:\\Users\\demo\\.codex\\config.toml",
+        ),
+        None
+    );
+
+    // Distinct long warning (including multi-byte UTF-8) is accepted once and truncated safely.
+    let long_warn = format!(
+        "config.toml 包含已弃用配置项：{}",
+        "重复配置说明".repeat(30)
+    );
+    let truncated = record_codex_config_warning_toast(&mut seen, &long_warn)
+        .expect("distinct warning should emit toast");
+    assert!(truncated.starts_with("Codex 配置提示："));
+    assert!(truncated.ends_with('…'));
+    assert_eq!(record_codex_config_warning_toast(&mut seen, &long_warn), None);
+
+    // Verify events.rs wires CoreEvent::CodexConfigWarning to ToastTone::Info without transcript write.
+    let events_src = include_str!("events.rs");
+    assert!(events_src.contains("CoreEvent::CodexConfigWarning"));
+    assert!(events_src.contains("record_codex_config_warning_toast"));
+}
+
+#[test]
+fn wo_057_fork_progress_guard_prevents_double_click_and_resets_on_success_or_error() {
+    let mut forking = false;
+
+    // First click enters in-flight state and emits progress toast text.
+    assert_eq!(try_begin_async_fork(&mut forking), Ok(FORK_IN_PROGRESS_TOAST));
+    assert!(forking);
+
+    // Rapid second click is rejected with busy toast while keeping in-flight state.
+    assert_eq!(try_begin_async_fork(&mut forking), Err(FORK_BUSY_TOAST));
+    assert!(forking);
+
+    // Unrelated core errors do not clear the fork guard.
+    assert_eq!(finish_fork_error(&mut forking, "RefreshModels", "timeout"), None);
+    assert!(forking);
+
+    // Matching ForkThread error resets the guard and formats error toast.
+    assert_eq!(
+        finish_fork_error(&mut forking, "ForkThread", "native rpc failed"),
+        Some("分叉失败：native rpc failed".to_string())
+    );
+    assert!(!forking);
+
+    // Subsequent fork click is allowed again and resets cleanly on ThreadForked success.
+    assert_eq!(try_begin_async_fork(&mut forking), Ok(FORK_IN_PROGRESS_TOAST));
+    assert!(forking);
+    assert_eq!(finish_fork_success(&mut forking), FORK_SUCCESS_TOAST);
+    assert!(!forking);
+
+    // Verify top context strip mounts the lightweight in-progress indicator using semantic font tokens,
+    // and assistant message quick actions live at bottom-left rather than the header row.
+    let view_src = include_str!("view.rs");
+    assert!(view_src.contains(".id(\"shell-fork-in-progress\")"));
+    assert!(view_src.contains("FORK_IN_PROGRESS_TOAST"));
+
+    let thread_src = include_str!("../thread/mod.rs");
+    let prod_end = thread_src.find("#[cfg(test)]").unwrap_or(thread_src.len());
+    let prod_src = &thread_src[..prod_end];
+    let assist_start = prod_src
+        .find("fn render_assistant_message(")
+        .expect("render_assistant_message must exist");
+    let assist_end = prod_src[assist_start..]
+        .find("fn render_process_assistant_note(")
+        .map(|off| assist_start + off)
+        .expect("render_process_assistant_note must follow render_assistant_message");
+    let assist_src = &prod_src[assist_start..assist_end];
+    let text_view_pos = assist_src
+        .find("TextView::new(&tv_state)")
+        .expect("TextView must be rendered inside render_assistant_message");
+    let actions_pos = assist_src
+        .find("message_actions(item_id)")
+        .expect("message_actions must exist inside render_assistant_message");
+    assert!(
+        actions_pos > text_view_pos,
+        "assistant quick actions (copy/fork) must be rendered below the answer body"
+    );
+    assert!(
+        assist_src[text_view_pos..].contains(".justify_start()"),
+        "assistant bottom quick actions must be left-aligned"
+    );
+}

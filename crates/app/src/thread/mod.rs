@@ -7021,6 +7021,7 @@ fn render_assistant_message(
     let copied = copied_key == Some(feedback_key.as_str());
     let link_shell = shell.clone();
     let code_shell = shell.clone();
+    let actions_shell = shell.clone();
     let code_item_id = item_id.to_string();
 
     div()
@@ -7038,14 +7039,13 @@ fn render_assistant_message(
         .flex()
         .flex_col()
         .gap(px(10.))
-        // Left-aligned AI agent header: Harness icon + Model name + Timestamp + right-side actions
+        // Left-aligned AI agent header: Harness icon + Model name + Timestamp + status tags
         .child(
             div()
                 .w_full()
                 .flex()
                 .flex_row()
                 .items_center()
-                .justify_between()
                 .gap(px(8.))
                 .child(
                     div()
@@ -7113,31 +7113,6 @@ fn render_assistant_message(
                                             .child("流式输出中"),
                                     ),
                             )
-                        }),
-                )
-                .child(
-                    message_actions(item_id)
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.))
-                        .child(render_message_copy_button(
-                            theme,
-                            item_id,
-                            feedback_key,
-                            raw_content.to_string(),
-                            copied,
-                            false,
-                            shell.clone(),
-                        ))
-                        .when(!is_streaming && allow_fork, |row| {
-                            row.child(render_message_fork_button(
-                                theme,
-                                thread_id,
-                                item_id,
-                                shell.clone(),
-                            ))
                         }),
                 ),
         )
@@ -7266,6 +7241,42 @@ fn render_assistant_message(
                     shell,
                 ))
             },
+        )
+        // Bottom-left quick actions (Copy / Fork from here) below the rendered answer (`WO-057`)
+        .child(
+            div()
+                .w_full()
+                .mt(px(2.))
+                .pt(px(4.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_start()
+                .child(
+                    message_actions(item_id)
+                        .when(copied, |el| el.opacity(1.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(render_message_copy_button(
+                            theme,
+                            item_id,
+                            feedback_key,
+                            raw_content.to_string(),
+                            copied,
+                            false,
+                            actions_shell.clone(),
+                        ))
+                        .when(!is_streaming && allow_fork, |row| {
+                            row.child(render_message_fork_button(
+                                theme,
+                                thread_id,
+                                item_id,
+                                actions_shell,
+                            ))
+                        }),
+                ),
         )
 }
 
