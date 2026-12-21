@@ -3662,6 +3662,7 @@ fn wo_001_auto_sync_dedup_and_new_session_default_model_policies() {
             harness: HarnessKind::Agy,
             context_window_tokens: Some(128_000),
             supports_image: Some(true),
+            supported_thinking_levels: Vec::new(),
         },
         ModelOption {
             id: "gemini-4-neon".into(),
@@ -3669,6 +3670,7 @@ fn wo_001_auto_sync_dedup_and_new_session_default_model_policies() {
             harness: HarnessKind::Agy,
             context_window_tokens: Some(1_000_000),
             supports_image: Some(true),
+            supported_thinking_levels: Vec::new(),
         },
         ModelOption {
             id: "agy-user-choice".into(),
@@ -3676,6 +3678,7 @@ fn wo_001_auto_sync_dedup_and_new_session_default_model_policies() {
             harness: HarnessKind::Agy,
             context_window_tokens: Some(256_000),
             supports_image: Some(true),
+            supported_thinking_levels: Vec::new(),
         },
     ];
     store.apply_models_loaded(HarnessKind::Agy, live_agy_models.clone());
@@ -3710,6 +3713,7 @@ fn wo_001_auto_sync_dedup_and_new_session_default_model_policies() {
             harness: HarnessKind::Pi,
             context_window_tokens: Some(128_000),
             supports_image: Some(false),
+            supported_thinking_levels: Vec::new(),
         },
         ModelOption {
             id: "pi-sonnet-live".into(),
@@ -3717,6 +3721,7 @@ fn wo_001_auto_sync_dedup_and_new_session_default_model_policies() {
             harness: HarnessKind::Pi,
             context_window_tokens: Some(200_000),
             supports_image: Some(true),
+            supported_thinking_levels: Vec::new(),
         },
     ];
     store.apply_models_loaded(HarnessKind::Pi, live_pi_models);
@@ -4516,6 +4521,7 @@ fn wo_012_per_harness_default_model_and_thinking_inheritance() {
                 harness: HarnessKind::Codex,
                 context_window_tokens: Some(128_000),
                 supports_image: Some(true),
+                supported_thinking_levels: Vec::new(),
             },
             ModelOption {
                 id: "gpt-5.3-codex".into(),
@@ -4523,6 +4529,7 @@ fn wo_012_per_harness_default_model_and_thinking_inheritance() {
                 harness: HarnessKind::Codex,
                 context_window_tokens: Some(200_000),
                 supports_image: Some(true),
+                supported_thinking_levels: Vec::new(),
             },
         ],
     );
@@ -4534,6 +4541,7 @@ fn wo_012_per_harness_default_model_and_thinking_inheritance() {
             harness: HarnessKind::Pi,
             context_window_tokens: Some(200_000),
             supports_image: Some(true),
+            supported_thinking_levels: Vec::new(),
         }],
     );
     store.apply_models_loaded(
@@ -4544,6 +4552,7 @@ fn wo_012_per_harness_default_model_and_thinking_inheritance() {
             harness: HarnessKind::Agy,
             context_window_tokens: Some(1_000_000),
             supports_image: Some(true),
+            supported_thinking_levels: Vec::new(),
         }],
     );
 
@@ -4884,6 +4893,7 @@ fn wo034_resolve_known_model_id_for_harness_supports_pi_provider_prefix_compat()
                 harness: HarnessKind::Pi,
                 context_window_tokens: Some(1_000_000),
                 supports_image: Some(true),
+                supported_thinking_levels: Vec::new(),
             },
             ModelOption {
                 id: "group/deepseek-flash".into(),
@@ -4891,6 +4901,7 @@ fn wo034_resolve_known_model_id_for_harness_supports_pi_provider_prefix_compat()
                 harness: HarnessKind::Pi,
                 context_window_tokens: Some(128_000),
                 supports_image: Some(false),
+                supported_thinking_levels: Vec::new(),
             },
         ],
     );
@@ -4924,6 +4935,7 @@ fn wo034_resolve_known_model_id_for_harness_supports_pi_provider_prefix_compat()
                 harness: HarnessKind::Pi,
                 context_window_tokens: Some(1_000_000),
                 supports_image: Some(true),
+                supported_thinking_levels: Vec::new(),
             },
             ModelOption {
                 id: "magpie/group/deepseek-flash".into(),
@@ -4931,6 +4943,7 @@ fn wo034_resolve_known_model_id_for_harness_supports_pi_provider_prefix_compat()
                 harness: HarnessKind::Pi,
                 context_window_tokens: Some(128_000),
                 supports_image: Some(false),
+                supported_thinking_levels: Vec::new(),
             },
         ],
     );

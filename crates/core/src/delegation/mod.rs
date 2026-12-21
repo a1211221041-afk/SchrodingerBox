@@ -1550,6 +1550,10 @@ mod tests {
             .input_schema["properties"];
         assert!(delegate_schema.get("model_id").is_some());
         assert!(delegate_schema.get("thinking_level").is_some());
+        assert_eq!(
+            delegate_schema["thinking_level"]["enum"],
+            json!(["off", "low", "medium", "high", "xhigh", "max", "ultra"])
+        );
 
         let read_schema = &tools
             .iter()
@@ -1584,12 +1588,45 @@ mod tests {
                 "request_id": "req-bad-thinking",
                 "prompt": "do work",
                 "harness": "codex",
-                "thinking_level": "ultra"
+                "thinking_level": "turbo"
             }),
             t0 + 1,
         );
         assert!(!bad.success);
         assert_eq!(parse_body(bad)["status_code"], 400);
+
+        // WO-058: `xhigh` and `ultra` are valid first-class thinking levels.
+        let xhigh_reg = execute_dynamic_tool_call(
+            &mut db,
+            &caller,
+            "delegate_start",
+            &json!({
+                "request_id": "req-wo058-xhigh",
+                "prompt": "do work at xhigh",
+                "harness": "codex",
+                "model_id": "gpt-6.3-astra",
+                "thinking_level": "xhigh"
+            }),
+            t0 + 1,
+        );
+        assert!(xhigh_reg.success);
+        assert_eq!(parse_body(xhigh_reg)["thinking_level"], "xhigh");
+
+        let ultra_reg = execute_dynamic_tool_call(
+            &mut db,
+            &caller,
+            "delegate_start",
+            &json!({
+                "request_id": "req-wo058-ultra",
+                "prompt": "do work at ultra",
+                "harness": "codex",
+                "model_id": "gpt-6.3-astra",
+                "thinking_level": "ultra"
+            }),
+            t0 + 1,
+        );
+        assert!(ultra_reg.success);
+        assert_eq!(parse_body(ultra_reg)["thinking_level"], "ultra");
 
         // First registration with model_id + thinking_level succeeds.
         let first = execute_dynamic_tool_call(

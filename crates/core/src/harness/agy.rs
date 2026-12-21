@@ -343,6 +343,7 @@ pub fn project_agy_config_options(
                 harness: HarnessKind::Agy,
                 context_window_tokens: None,
                 supports_image: choice.supports_image,
+                supported_thinking_levels: Vec::new(),
             });
         }
     }
@@ -359,6 +360,7 @@ pub fn project_agy_config_options(
                 harness: HarnessKind::Agy,
                 context_window_tokens: None,
                 supports_image: avail.supports_image,
+                supported_thinking_levels: Vec::new(),
             });
         }
     }

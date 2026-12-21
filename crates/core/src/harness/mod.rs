@@ -93,7 +93,7 @@ pub const WORKBENCH_CLI_SYSTEM_INSTRUCTIONS: &str = concat!(
     "at $WORKBENCH_CLI_PATH (in PowerShell use $env:WORKBENCH_CLI_PATH) through your shell tool rather than ",
     "any external host CLI. ",
     "Real workbench-cli subcommands: ",
-    "delegate start --prompt TEXT [--harness codex/pi/agy] [--model ID] [--thinking off/low/medium/high/max] [--request-id ID] [--workspace ID] [--host ID] [--watch true] [--watch-timeout-ms MS]; ",
+    "delegate start --prompt TEXT [--harness codex/pi/agy] [--model ID] [--thinking off/low/medium/high/xhigh/max/ultra] [--request-id ID] [--workspace ID] [--host ID] [--watch true] [--watch-timeout-ms MS]; ",
     "thread status [--delegation-id ID] [--request-id ID] [--thread-id ID] [--limit N]; ",
     "thread read --thread-id ID_OR_URI [--view result/messages] [--at-seq SEQ] [--expected-sha256 HEX] [--host ID] [--workspace ID] [--before-seq SEQ] [--after-seq SEQ] [--limit N] [--max-bytes N]; ",
     "thread send --thread-id ID_OR_URI --message TEXT [--host ID] [--workspace ID]; ",
@@ -761,7 +761,8 @@ pub(crate) fn parse_gnome_system_proxy_gsettings(output: &str) -> Vec<(String, S
 /// Maps workbench [`ThinkingLevel`] to Codex `ReasoningEffort` strings accepted by `turn/start`.
 ///
 /// Explicitly distinguishes `Some(ThinkingLevel::Off)` (`Some("none")`) from `None` (`None`,
-/// meaning unspecified so Codex uses the model default).
+/// meaning unspecified so Codex uses the model default), and maps `XHigh` / `Max` / `Ultra`
+/// independently (`xhigh` / `max` / `ultra`).
 pub const fn codex_reasoning_effort(level: Option<ThinkingLevel>) -> Option<&'static str> {
     match level {
         None => None,
@@ -769,13 +770,52 @@ pub const fn codex_reasoning_effort(level: Option<ThinkingLevel>) -> Option<&'st
         Some(ThinkingLevel::Low) => Some("low"),
         Some(ThinkingLevel::Medium) => Some("medium"),
         Some(ThinkingLevel::High) => Some("high"),
-        Some(ThinkingLevel::Max) => Some("xhigh"),
+        Some(ThinkingLevel::XHigh) => Some("xhigh"),
+        Some(ThinkingLevel::Max) => Some("max"),
+        Some(ThinkingLevel::Ultra) => Some("ultra"),
     }
 }
 
+/// Parses a Codex `ReasoningEffort` wire string into a workbench [`ThinkingLevel`].
+pub fn thinking_level_from_codex_effort(raw: &str) -> Option<ThinkingLevel> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" => Some(ThinkingLevel::Off),
+        "low" => Some(ThinkingLevel::Low),
+        "medium" => Some(ThinkingLevel::Medium),
+        "high" => Some(ThinkingLevel::High),
+        "xhigh" | "extra_high" | "extra-high" => Some(ThinkingLevel::XHigh),
+        "max" => Some(ThinkingLevel::Max),
+        "ultra" => Some(ThinkingLevel::Ultra),
+        _ => None,
+    }
+}
+
+/// Derives the UI-selectable [`ThinkingLevel`] list for a Codex model from its
+/// `supported_reasoning_efforts` list, deduplicated and ordered canonically by `ThinkingLevel::ALL`.
+pub fn codex_supported_thinking_levels(supported_efforts: &[String]) -> Vec<ThinkingLevel> {
+    let mut parsed = Vec::new();
+    for raw in supported_efforts {
+        if let Some(level) = thinking_level_from_codex_effort(raw)
+            && !parsed.contains(&level)
+        {
+            parsed.push(level);
+        }
+    }
+    ThinkingLevel::ALL
+        .iter()
+        .copied()
+        .filter(|lvl| parsed.contains(lvl))
+        .collect()
+}
+
 /// Validates an explicit Codex [`ThinkingLevel`] against one [`codex::CodexModelInfo`]'s
-/// `supported_reasoning_efforts` list (`V3-04`), returning the exact wire effort string or a
-/// descriptive error (never silently downgrading or ignoring unsupported efforts).
+/// `supported_reasoning_efforts` list (`V3-04` / `WO-058`), returning the exact wire effort string
+/// or a descriptive error (never silently downgrading or ignoring unsupported efforts).
+///
+/// - `XHigh` matches `"xhigh"` / `"extra_high"` / `"extra-high"`.
+/// - `Max` matches `"max"` first, falling back to `"xhigh"` / `"extra_high"` / `"extra-high"` ONLY
+///   when the model does not advertise `"max"`.
+/// - `Ultra` matches `"ultra"`.
 pub fn resolve_codex_reasoning_effort_for_model(
     model: &codex::CodexModelInfo,
     level: Option<ThinkingLevel>,
@@ -794,16 +834,24 @@ pub fn resolve_codex_reasoning_effort_for_model(
         }
         return Ok(Some(desired.to_string()));
     }
-    let matched = model.supported_reasoning_efforts.iter().find(|candidate| {
-        let c = candidate.trim().to_ascii_lowercase();
-        match level {
-            ThinkingLevel::Off => c == "none" || c == "off",
-            ThinkingLevel::Low => c == "low",
-            ThinkingLevel::Medium => c == "medium",
-            ThinkingLevel::High => c == "high",
-            ThinkingLevel::Max => c == "xhigh" || c == "max",
+    let find_effort = |pred: fn(&str) -> bool| -> Option<&String> {
+        model
+            .supported_reasoning_efforts
+            .iter()
+            .find(|candidate| pred(&candidate.trim().to_ascii_lowercase()))
+    };
+    let matched = match level {
+        ThinkingLevel::Off => find_effort(|c| c == "none" || c == "off"),
+        ThinkingLevel::Low => find_effort(|c| c == "low"),
+        ThinkingLevel::Medium => find_effort(|c| c == "medium"),
+        ThinkingLevel::High => find_effort(|c| c == "high"),
+        ThinkingLevel::XHigh => {
+            find_effort(|c| c == "xhigh" || c == "extra_high" || c == "extra-high")
         }
-    });
+        ThinkingLevel::Max => find_effort(|c| c == "max")
+            .or_else(|| find_effort(|c| c == "xhigh" || c == "extra_high" || c == "extra-high")),
+        ThinkingLevel::Ultra => find_effort(|c| c == "ultra"),
+    };
     match matched {
         Some(wire) => Ok(Some(wire.clone())),
         None => Err(HarnessError::new(format!(
@@ -984,11 +1032,11 @@ pub const fn pi_thinking_level_str(level: ThinkingLevel) -> &'static str {
         ThinkingLevel::Low => "low",
         ThinkingLevel::Medium => "medium",
         ThinkingLevel::High => "high",
-        ThinkingLevel::Max => "xhigh",
+        ThinkingLevel::XHigh | ThinkingLevel::Max | ThinkingLevel::Ultra => "xhigh",
     }
 }
 
-/// Parses Pi RPC thinking-level strings (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
+/// Parses Pi RPC thinking-level strings (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`).
 pub fn thinking_level_from_pi(raw: &str) -> Option<ThinkingLevel> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "off" => Some(ThinkingLevel::Off),
@@ -996,6 +1044,7 @@ pub fn thinking_level_from_pi(raw: &str) -> Option<ThinkingLevel> {
         "medium" => Some(ThinkingLevel::Medium),
         "high" => Some(ThinkingLevel::High),
         "xhigh" | "max" => Some(ThinkingLevel::Max),
+        "ultra" => Some(ThinkingLevel::Ultra),
         _ => None,
     }
 }
@@ -1007,11 +1056,11 @@ pub const fn agy_thought_level_str(level: ThinkingLevel) -> &'static str {
         ThinkingLevel::Low => "low",
         ThinkingLevel::Medium => "medium",
         ThinkingLevel::High => "high",
-        ThinkingLevel::Max => "xhigh",
+        ThinkingLevel::XHigh | ThinkingLevel::Max | ThinkingLevel::Ultra => "xhigh",
     }
 }
 
-/// Parses agy ACP `thought_level` values (`off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
+/// Parses agy ACP `thought_level` values (`off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`).
 pub fn thinking_level_from_agy(raw: &str) -> Option<ThinkingLevel> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "off" | "none" => Some(ThinkingLevel::Off),
@@ -1019,6 +1068,7 @@ pub fn thinking_level_from_agy(raw: &str) -> Option<ThinkingLevel> {
         "medium" | "med" => Some(ThinkingLevel::Medium),
         "high" => Some(ThinkingLevel::High),
         "xhigh" | "max" => Some(ThinkingLevel::Max),
+        "ultra" => Some(ThinkingLevel::Ultra),
         _ => None,
     }
 }
@@ -1303,8 +1353,16 @@ mod tests {
             Some("high")
         );
         assert_eq!(
-            codex_reasoning_effort(Some(ThinkingLevel::Max)),
+            codex_reasoning_effort(Some(ThinkingLevel::XHigh)),
             Some("xhigh")
+        );
+        assert_eq!(
+            codex_reasoning_effort(Some(ThinkingLevel::Max)),
+            Some("max")
+        );
+        assert_eq!(
+            codex_reasoning_effort(Some(ThinkingLevel::Ultra)),
+            Some("ultra")
         );
 
         let catalog = vec![
@@ -1688,5 +1746,143 @@ org.gnome.system.proxy.https port 8443
             "stdout read must honor the same deadline instead of blocking on descendant, took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn wo_058_codex_xhigh_max_ultra_independent_mapping_dynamic_levels_and_legacy_fallback() {
+        let astra = codex::CodexModelInfo {
+            id: "gpt-6.3-astra".into(),
+            model: "gpt-6.3-astra".into(),
+            display_name: "GPT-6.3 Astra".into(),
+            description: String::new(),
+            default_reasoning_effort: Some("high".into()),
+            supported_reasoning_efforts: vec![
+                "low".into(),
+                "medium".into(),
+                "high".into(),
+                "xhigh".into(),
+                "max".into(),
+                "ultra".into(),
+            ],
+            supports_image: Some(true),
+            is_default: true,
+            hidden: false,
+        };
+        let legacy_xhigh_only = codex::CodexModelInfo {
+            id: "gpt-5.3-codex-legacy".into(),
+            model: "gpt-5.3-codex-legacy".into(),
+            display_name: "GPT-5.3 Codex Legacy".into(),
+            description: String::new(),
+            default_reasoning_effort: Some("high".into()),
+            supported_reasoning_efforts: vec![
+                "low".into(),
+                "medium".into(),
+                "high".into(),
+                "xhigh".into(),
+            ],
+            supports_image: Some(true),
+            is_default: false,
+            hidden: false,
+        };
+        let three_level = codex::CodexModelInfo {
+            id: "gpt-5.2-codex".into(),
+            model: "gpt-5.2-codex".into(),
+            display_name: "GPT-5.2 Codex".into(),
+            description: String::new(),
+            default_reasoning_effort: Some("medium".into()),
+            supported_reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
+            supports_image: Some(true),
+            is_default: false,
+            hidden: false,
+        };
+        let catalog = vec![
+            astra.clone(),
+            legacy_xhigh_only.clone(),
+            three_level.clone(),
+        ];
+
+        // 1. GPT-6.3 Astra maps XHigh / Max / Ultra independently without `xhigh` preempting `max`.
+        assert_eq!(
+            validate_codex_model_and_effort(
+                &catalog,
+                Some("gpt-6.3-astra"),
+                Some(ThinkingLevel::XHigh),
+            )
+            .unwrap(),
+            (Some("gpt-6.3-astra".into()), Some("xhigh".into()))
+        );
+        assert_eq!(
+            validate_codex_model_and_effort(
+                &catalog,
+                Some("gpt-6.3-astra"),
+                Some(ThinkingLevel::Max),
+            )
+            .unwrap(),
+            (Some("gpt-6.3-astra".into()), Some("max".into()))
+        );
+        assert_eq!(
+            validate_codex_model_and_effort(
+                &catalog,
+                Some("gpt-6.3-astra"),
+                Some(ThinkingLevel::Ultra),
+            )
+            .unwrap(),
+            (Some("gpt-6.3-astra".into()), Some("ultra".into()))
+        );
+
+        // 2. Dynamic ModelOption thinking levels reflect exact model/list capabilities.
+        assert_eq!(
+            astra.to_model_option().supported_thinking_levels,
+            vec![
+                ThinkingLevel::Low,
+                ThinkingLevel::Medium,
+                ThinkingLevel::High,
+                ThinkingLevel::XHigh,
+                ThinkingLevel::Max,
+                ThinkingLevel::Ultra,
+            ]
+        );
+        assert_eq!(
+            three_level.to_model_option().supported_thinking_levels,
+            vec![
+                ThinkingLevel::Low,
+                ThinkingLevel::Medium,
+                ThinkingLevel::High,
+            ]
+        );
+
+        // 3. Legacy model with only `xhigh` (no `max`) maps XHigh -> xhigh and safely falls back Max -> xhigh.
+        assert_eq!(
+            validate_codex_model_and_effort(
+                &catalog,
+                Some("gpt-5.3-codex-legacy"),
+                Some(ThinkingLevel::XHigh),
+            )
+            .unwrap(),
+            (Some("gpt-5.3-codex-legacy".into()), Some("xhigh".into()))
+        );
+        assert_eq!(
+            validate_codex_model_and_effort(
+                &catalog,
+                Some("gpt-5.3-codex-legacy"),
+                Some(ThinkingLevel::Max),
+            )
+            .unwrap(),
+            (Some("gpt-5.3-codex-legacy".into()), Some("xhigh".into()))
+        );
+        assert!(
+            validate_codex_model_and_effort(
+                &catalog,
+                Some("gpt-5.3-codex-legacy"),
+                Some(ThinkingLevel::Ultra),
+            )
+            .is_err()
+        );
+
+        // 4. Pi & agy retain their original xhigh <-> Max mapping untouched.
+        assert_eq!(pi_thinking_level_str(ThinkingLevel::Max), "xhigh");
+        assert_eq!(thinking_level_from_pi("xhigh"), Some(ThinkingLevel::Max));
+        assert_eq!(agy_thought_level_str(ThinkingLevel::Max), "xhigh");
+        assert_eq!(thinking_level_from_agy("xhigh"), Some(ThinkingLevel::Max));
     }
 }

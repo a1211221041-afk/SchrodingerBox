@@ -716,7 +716,7 @@ pub fn parse_slash_template_markdown(
                     if !val.is_empty() {
                         thinking = Some(ThinkingLevel::from_code(val).ok_or_else(|| {
                             format!(
-                                "模板头 thinking 值 '{val}' 无效（仅支持 off / low / medium / high / max）"
+                                "模板头 thinking 值 '{val}' 无效（仅支持 off / low / medium / high / xhigh / max / ultra）"
                             )
                         })?);
                     }

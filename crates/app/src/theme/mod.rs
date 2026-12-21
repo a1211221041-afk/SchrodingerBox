@@ -4275,6 +4275,42 @@ mod tests {
     }
 
     #[test]
+    fn wo_058_default_thinking_xhigh_max_ultra_persistence_and_legacy_conf_compat() {
+        let mut prefs = UiPreferences::default();
+        assert!(prefs.set_default_thinking_level(HarnessKind::Codex, Some(ThinkingLevel::Ultra)));
+        assert!(prefs.set_default_thinking_level(HarnessKind::Pi, Some(ThinkingLevel::XHigh)));
+        assert!(prefs.set_default_thinking_level(HarnessKind::Agy, Some(ThinkingLevel::Max)));
+
+        let serialized = prefs.to_conf_string();
+        assert!(serialized.contains("default_thinking_codex=ultra\n"));
+        assert!(serialized.contains("default_thinking_pi=xhigh\n"));
+        assert!(serialized.contains("default_thinking_agy=max\n"));
+
+        let reparsed = UiPreferences::from_conf_str(&serialized);
+        assert_eq!(reparsed, prefs);
+
+        // Legacy / alias config values remain 100% compatible.
+        let alias_conf = concat!(
+            "default_thinking_codex=extra_high\n",
+            "default_thinking_pi=max\n",
+            "default_thinking_agy=ultra\n"
+        );
+        let parsed = UiPreferences::from_conf_str(alias_conf);
+        assert_eq!(
+            parsed.default_thinking_level(HarnessKind::Codex),
+            Some(ThinkingLevel::XHigh)
+        );
+        assert_eq!(
+            parsed.default_thinking_level(HarnessKind::Pi),
+            Some(ThinkingLevel::Max)
+        );
+        assert_eq!(
+            parsed.default_thinking_level(HarnessKind::Agy),
+            Some(ThinkingLevel::Ultra)
+        );
+    }
+
+    #[test]
     fn wo_017_per_harness_last_new_session_mode_persistence_legacy_and_auto_guard() {
         use std::sync::{Arc, Mutex};
         use workbench_core::model::AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS;

@@ -772,9 +772,11 @@ fn normalize_thinking_level_flag(raw: &str, flag: &str) -> Result<&'static str, 
         "low" => Ok("low"),
         "medium" => Ok("medium"),
         "high" => Ok("high"),
+        "xhigh" | "extra_high" | "extra-high" => Ok("xhigh"),
         "max" => Ok("max"),
+        "ultra" => Ok("ultra"),
         other => Err(CliError::usage(format!(
-            "invalid thinking level '{other}' for '{flag}' (expected off, low, medium, high, or max)"
+            "invalid thinking level '{other}' for '{flag}' (expected off, low, medium, high, xhigh, max, or ultra)"
         ))),
     }
 }
@@ -846,7 +848,7 @@ fn print_usage() {
             "  -h, --help               Show this help\n",
             "  -V, --version            Show version\n\n",
             "SUBCOMMANDS:\n",
-            "  delegate start --prompt <text> [--request-id <id>] [--harness codex|pi|agy] [--model <id>] [--thinking off|low|medium|high|max] [--workspace <id>] [--host <id>] [--worktree <branch> [--base <ref>]] [--watch [true|false]] [--watch-timeout-ms <ms>]\n",
+            "  delegate start --prompt <text> [--request-id <id>] [--harness codex|pi|agy] [--model <id>] [--thinking off|low|medium|high|xhigh|max|ultra] [--workspace <id>] [--host <id>] [--worktree <branch> [--base <ref>]] [--watch [true|false]] [--watch-timeout-ms <ms>]\n",
             "  thread read    --thread-id <id|uri> [--host <id>] [--workspace <id>] [--view result|messages] [--at-seq <seq>|--cursor-seq <seq>] [--expected-sha256 <hex>] [--before-seq <seq>] [--after-seq <seq>] [--limit <n>] [--max-bytes <n>]\n",
             "  thread send    --thread-id <id|uri> [--host <id>] [--workspace <id>] --message <text>\n",
             "  thread status  [--delegation-id <id>] [--request-id <id>] [--thread-id <id>] [--limit <n>]\n",
@@ -1573,6 +1575,7 @@ mod tests {
         // Also assert every subcommand phrase actually appears in the injected instructions.
         for phrase in [
             "delegate start --prompt",
+            "--thinking off/low/medium/high/xhigh/max/ultra",
             "thread status",
             "thread read --thread-id",
             "thread send --thread-id",
@@ -1586,6 +1589,44 @@ mod tests {
                 instructions.contains(phrase),
                 "instructions missing CLI phrase: {phrase}"
             );
+        }
+    }
+
+    #[test]
+    fn wo_058_cli_parses_xhigh_max_and_ultra_thinking_flags() {
+        for (input, expected) in [
+            ("xhigh", "xhigh"),
+            ("XHIGH", "xhigh"),
+            ("extra_high", "xhigh"),
+            ("extra-high", "xhigh"),
+            ("max", "max"),
+            ("ultra", "ultra"),
+            ("ULTRA", "ultra"),
+        ] {
+            let parsed = parse_args(&to_args(&[
+                "delegate",
+                "start",
+                "--prompt",
+                "deep reasoning audit",
+                "--harness",
+                "codex",
+                "--model",
+                "gpt-6.3-astra",
+                "--thinking",
+                input,
+                "--request-id",
+                "req-wo058",
+            ]))
+            .unwrap_or_else(|err| panic!("failed to parse --thinking {input}: {err}"));
+            match parsed.action {
+                CliAction::Command {
+                    command_name, args, ..
+                } => {
+                    assert_eq!(command_name, "delegate_start");
+                    assert_eq!(args["thinking_level"], expected);
+                }
+                other => panic!("unexpected action for --thinking {input}: {other:?}"),
+            }
         }
     }
 

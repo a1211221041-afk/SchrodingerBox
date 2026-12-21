@@ -21,6 +21,10 @@ pub struct ModelOption {
     /// `None` = catalog did not advertise modality capabilities).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_image: Option<bool>,
+    /// Model-specific supported thinking levels advertised by the Harness catalog (e.g. Codex
+    /// `model/list` `supportedReasoningEfforts`). Empty means fall back to harness-level levels.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_thinking_levels: Vec<ThinkingLevel>,
 }
 
 impl ModelOption {
@@ -33,6 +37,7 @@ impl ModelOption {
                 harness: HarnessKind::Codex,
                 context_window_tokens: Some(200_000),
                 supports_image: Some(true),
+                supported_thinking_levels: Vec::new(),
             },
             Self {
                 id: "gpt-5.2-codex".into(),
@@ -40,6 +45,7 @@ impl ModelOption {
                 harness: HarnessKind::Codex,
                 context_window_tokens: Some(200_000),
                 supports_image: Some(true),
+                supported_thinking_levels: Vec::new(),
             },
             Self {
                 id: "o4-mini".into(),
@@ -47,6 +53,7 @@ impl ModelOption {
                 harness: HarnessKind::Codex,
                 context_window_tokens: Some(128_000),
                 supports_image: Some(true),
+                supported_thinking_levels: Vec::new(),
             },
             Self {
                 id: "claude-sonnet-4".into(),
@@ -54,6 +61,7 @@ impl ModelOption {
                 harness: HarnessKind::Pi,
                 context_window_tokens: Some(200_000),
                 supports_image: Some(true),
+                supported_thinking_levels: Vec::new(),
             },
             Self {
                 id: "gemini-2.5-pro".into(),
@@ -61,6 +69,7 @@ impl ModelOption {
                 harness: HarnessKind::Agy,
                 context_window_tokens: Some(1_000_000),
                 supports_image: Some(true),
+                supported_thinking_levels: Vec::new(),
             },
         ]
     }
@@ -74,7 +83,9 @@ pub enum ThinkingLevel {
     Medium,
     #[default]
     High,
+    XHigh,
     Max,
+    Ultra,
 }
 
 impl ThinkingLevel {
@@ -83,7 +94,9 @@ impl ThinkingLevel {
         Self::Low,
         Self::Medium,
         Self::High,
+        Self::XHigh,
         Self::Max,
+        Self::Ultra,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -92,7 +105,9 @@ impl ThinkingLevel {
             Self::Low => "低",
             Self::Medium => "中",
             Self::High => "高",
-            Self::Max => "极高",
+            Self::XHigh => "极高",
+            Self::Max => "最大",
+            Self::Ultra => "Ultra",
         }
     }
 
@@ -102,8 +117,14 @@ impl ThinkingLevel {
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::XHigh => "xhigh",
             Self::Max => "max",
+            Self::Ultra => "ultra",
         }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        self.code()
     }
 
     pub fn from_code(code: &str) -> Option<Self> {
@@ -112,7 +133,9 @@ impl ThinkingLevel {
             "low" => Some(Self::Low),
             "medium" => Some(Self::Medium),
             "high" => Some(Self::High),
+            "xhigh" | "extra_high" | "extra-high" => Some(Self::XHigh),
             "max" => Some(Self::Max),
+            "ultra" => Some(Self::Ultra),
             _ => None,
         }
     }
@@ -122,9 +145,24 @@ impl ThinkingLevel {
             Self::Off => Self::Low,
             Self::Low => Self::Medium,
             Self::Medium => Self::High,
-            Self::High => Self::Max,
-            Self::Max => Self::Off,
+            Self::High => Self::XHigh,
+            Self::XHigh => Self::Max,
+            Self::Max => Self::Ultra,
+            Self::Ultra => Self::Off,
         }
+    }
+}
+
+impl std::str::FromStr for ThinkingLevel {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_code(s).ok_or_else(|| {
+            format!(
+                "unsupported thinking level '{}' (expected off, low, medium, high, xhigh, max, or ultra)",
+                s.trim()
+            )
+        })
     }
 }
 
@@ -631,7 +669,7 @@ mod tests {
     }
 
     #[test]
-    fn thinking_level_cycles_through_all_five_levels_and_returns_to_start() {
+    fn thinking_level_cycles_through_all_seven_levels_and_returns_to_start() {
         let mut level = ThinkingLevel::Off;
         let mut seen = Vec::new();
         for _ in 0..ThinkingLevel::ALL.len() {
@@ -639,7 +677,63 @@ mod tests {
             level = level.next();
         }
         assert_eq!(seen.as_slice(), ThinkingLevel::ALL);
+        assert_eq!(ThinkingLevel::ALL.len(), 7);
         assert_eq!(level, ThinkingLevel::Off);
+    }
+
+    #[test]
+    fn wo_058_thinking_level_parses_xhigh_max_ultra_and_preserves_legacy_codes() {
+        assert_eq!(ThinkingLevel::from_code("off"), Some(ThinkingLevel::Off));
+        assert_eq!(ThinkingLevel::from_code("low"), Some(ThinkingLevel::Low));
+        assert_eq!(
+            ThinkingLevel::from_code("medium"),
+            Some(ThinkingLevel::Medium)
+        );
+        assert_eq!(ThinkingLevel::from_code("high"), Some(ThinkingLevel::High));
+        assert_eq!(
+            ThinkingLevel::from_code("xhigh"),
+            Some(ThinkingLevel::XHigh)
+        );
+        assert_eq!(
+            ThinkingLevel::from_code("extra_high"),
+            Some(ThinkingLevel::XHigh)
+        );
+        assert_eq!(
+            ThinkingLevel::from_code("extra-high"),
+            Some(ThinkingLevel::XHigh)
+        );
+        assert_eq!(
+            ThinkingLevel::from_code(" EXTRA-HIGH "),
+            Some(ThinkingLevel::XHigh)
+        );
+        assert_eq!(ThinkingLevel::from_code("max"), Some(ThinkingLevel::Max));
+        assert_eq!(
+            ThinkingLevel::from_code("ultra"),
+            Some(ThinkingLevel::Ultra)
+        );
+        assert_eq!(
+            "ULTRA".parse::<ThinkingLevel>().ok(),
+            Some(ThinkingLevel::Ultra)
+        );
+        assert_eq!(
+            "extra_high".parse::<ThinkingLevel>().ok(),
+            Some(ThinkingLevel::XHigh)
+        );
+        assert!("turbo".parse::<ThinkingLevel>().is_err());
+
+        assert_eq!(ThinkingLevel::XHigh.as_str(), "xhigh");
+        assert_eq!(ThinkingLevel::Max.as_str(), "max");
+        assert_eq!(ThinkingLevel::Ultra.as_str(), "ultra");
+        assert_ne!(ThinkingLevel::XHigh.label(), ThinkingLevel::Max.label());
+        assert_ne!(ThinkingLevel::Max.label(), ThinkingLevel::Ultra.label());
+
+        for &lvl in ThinkingLevel::ALL {
+            let json = serde_json::to_string(&lvl).expect("serialize ThinkingLevel");
+            let decoded: ThinkingLevel =
+                serde_json::from_str(&json).expect("deserialize ThinkingLevel");
+            assert_eq!(decoded, lvl);
+            assert_eq!(ThinkingLevel::from_code(lvl.code()), Some(lvl));
+        }
     }
 
     #[test]

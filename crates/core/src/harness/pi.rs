@@ -642,6 +642,7 @@ impl PiNativeModel {
             harness: HarnessKind::Pi,
             context_window_tokens: self.context_window,
             supports_image: self.supports_image,
+            supported_thinking_levels: Vec::new(),
         }
     }
 }
