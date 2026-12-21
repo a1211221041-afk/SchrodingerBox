@@ -1,5 +1,6 @@
 pub mod pages;
 pub mod state;
+pub mod updater;
 
 use std::collections::BTreeMap;
 use std::path::Path;

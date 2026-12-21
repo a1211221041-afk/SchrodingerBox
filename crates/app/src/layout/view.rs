@@ -34,6 +34,8 @@ use crate::composer::{
 use crate::right_panel::{
     ChangeSource, InspectorPage, RightPanelRenderProps, RightPanelViewTab, render_right_panel,
 };
+use crate::settings::SettingsSection;
+use crate::settings::updater::{format_update_pill_label, update_status};
 use crate::sidebar::{
     SidebarRenderProps, SidebarRowPressTarget, render_archive_thread_confirm_modal,
     render_new_thread_harness_menu, render_rename_thread_modal, render_sidebar,
@@ -115,6 +117,8 @@ enum SignalTab {
     Pending,
     Changes,
 }
+
+const UPDATE_PILL_MAX_WIDTH: f32 = 152.0;
 
 /// Pure topbar layout & density budget projection (`005` / A2).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1495,6 +1499,7 @@ impl WorkbenchShell {
         theme: &GpuiTheme,
         metrics: &LayoutMetrics,
         plan: HeaderPlan,
+        update_label: Option<String>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2058,6 +2063,33 @@ impl WorkbenchShell {
                     }),
             )
             .when(plan.show_memory, |bar| bar.child(mem_pill))
+            .when_some(update_label, |bar, label| {
+                let pill = div()
+                    .id("shell-update-pill")
+                    .ml(px(8.))
+                    .h(px(28.))
+                    .max_w(px(UPDATE_PILL_MAX_WIDTH))
+                    .px(px(10.))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .bg(theme.accent_soft)
+                    .text_color(theme.brand)
+                    .text_size(px(theme.typo.ui_sm_size.max(15.0)))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .active(|s| s.bg(theme.active))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_settings_section(SettingsSection::Appearance, cx);
+                    }))
+                    .child(div().min_w(px(0.)).truncate().child(label));
+                bar.child(crate::theme::with_neutral_focus(
+                    pill,
+                    &self.focus_rings.handle("shell-update-pill", cx),
+                    theme,
+                ))
+            })
             .when(chrome == WindowChromeMode::Custom, |bar| {
                 bar.pr(px(3. * CAPTION_WIDTH + 16.)).child(
                     div()
@@ -3721,8 +3753,14 @@ impl Render for WorkbenchShell {
         let toast_undo_tab_pending = self.toast_undo_tab_pending;
 
         let local_action_path = self.active_session_local_path();
+        let update_label = format_update_pill_label(update_status(cx));
+        let update_width = if update_label.is_some() {
+            UPDATE_PILL_MAX_WIDTH + 8.0
+        } else {
+            0.0
+        };
         let header_plan = compute_header_plan(
-            vw,
+            vw - update_width,
             chrome_mode,
             store.pending_interaction_count(),
             store.active_display_thread().map_or(0, confirmed_count),
@@ -3732,7 +3770,7 @@ impl Render for WorkbenchShell {
         let runtime_monitor_modal = self
             .runtime_monitor_open
             .then(|| self.render_runtime_monitor_modal(&theme, vh, cx));
-        let topbar = self.render_topbar(&theme, &metrics, header_plan, window, cx);
+        let topbar = self.render_topbar(&theme, &metrics, header_plan, update_label, window, cx);
         let context = context_strip(
             &theme,
             store,
