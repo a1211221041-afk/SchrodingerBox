@@ -21,6 +21,7 @@ use gpui_base::{
 use gpui_component::highlighter::HighlightTheme;
 use gpui_component::text::{TextViewMotion, TextViewStyle};
 use gpui_kit_assets::IconName;
+use workbench_core::command::{WatchdogConfig, WatchdogJudgeConfig};
 use workbench_core::layout::{
     normalize_main_content_desired_width, normalize_sidebar_desired_width,
 };
@@ -556,6 +557,10 @@ pub struct UiPreferences {
     pub motion: MotionPreference,
     pub humorous_process_copy: bool,
     pub auto_check_updates: bool,
+    pub watchdog_timeout_secs: Option<u64>,
+    pub watchdog_judge_harness: Option<String>,
+    pub watchdog_judge_model: Option<String>,
+    pub watchdog_auto_wake_parent: bool,
     pub default_harness: HarnessKind,
     pub codex_path: Option<String>,
     pub pi_path: Option<String>,
@@ -597,6 +602,10 @@ impl Default for UiPreferences {
             motion: MotionPreference::System,
             humorous_process_copy: true,
             auto_check_updates: true,
+            watchdog_timeout_secs: Some(300),
+            watchdog_judge_harness: None,
+            watchdog_judge_model: None,
+            watchdog_auto_wake_parent: true,
             default_harness: HarnessKind::Codex,
             codex_path: None,
             pi_path: None,
@@ -621,6 +630,22 @@ impl Default for UiPreferences {
 }
 
 impl UiPreferences {
+    pub fn watchdog_config(&self) -> WatchdogConfig {
+        WatchdogConfig {
+            timeout_secs: self.watchdog_timeout_secs,
+            judge: self
+                .watchdog_judge_harness
+                .as_deref()
+                .and_then(HarnessKind::from_code)
+                .map(|harness| WatchdogJudgeConfig {
+                    harness,
+                    model_id: self.watchdog_judge_model.clone(),
+                }),
+            auto_wake_parent: self.watchdog_auto_wake_parent,
+            ..WatchdogConfig::default()
+        }
+    }
+
     pub fn custom_binary_path(&self, harness: HarnessKind) -> Option<&str> {
         match harness {
             HarnessKind::Codex => self.codex_path.as_deref(),
@@ -1187,6 +1212,10 @@ impl UiPreferences {
                 "reduce_motion={}\n",
                 "humorous_process_copy={}\n",
                 "auto_check_updates={}\n",
+                "watchdog_timeout_secs={}\n",
+                "watchdog_judge_harness={}\n",
+                "watchdog_judge_model={}\n",
+                "watchdog_auto_wake_parent={}\n",
                 "default_harness={}\n",
                 "codex_path={}\n",
                 "pi_path={}\n",
@@ -1221,6 +1250,11 @@ impl UiPreferences {
             self.motion.key(),
             self.humorous_process_copy,
             self.auto_check_updates,
+            self.watchdog_timeout_secs
+                .map_or_else(|| "off".to_string(), |secs| secs.to_string()),
+            sanitize_single_line(self.watchdog_judge_harness.as_deref().unwrap_or("")),
+            sanitize_single_line(self.watchdog_judge_model.as_deref().unwrap_or("")),
+            self.watchdog_auto_wake_parent,
             self.default_harness.code(),
             sanitize_single_line(self.codex_path.as_deref().unwrap_or("")),
             sanitize_single_line(self.pi_path.as_deref().unwrap_or("")),
@@ -1359,6 +1393,26 @@ impl UiPreferences {
                 "auto_check_updates" => {
                     if let Some(enabled) = parse_conf_bool(val) {
                         prefs.auto_check_updates = enabled;
+                    }
+                }
+                "watchdog_timeout_secs" => {
+                    if val.eq_ignore_ascii_case("off") {
+                        prefs.watchdog_timeout_secs = None;
+                    } else if let Ok(secs) = val.parse::<u64>()
+                        && secs > 0
+                    {
+                        prefs.watchdog_timeout_secs = Some(secs);
+                    }
+                }
+                "watchdog_judge_harness" => {
+                    prefs.watchdog_judge_harness = (!val.is_empty()).then(|| val.to_string());
+                }
+                "watchdog_judge_model" => {
+                    prefs.watchdog_judge_model = (!val.is_empty()).then(|| val.to_string());
+                }
+                "watchdog_auto_wake_parent" => {
+                    if let Some(enabled) = parse_conf_bool(val) {
+                        prefs.watchdog_auto_wake_parent = enabled;
                     }
                 }
                 "default_harness" => {
@@ -2552,6 +2606,19 @@ pub fn set_ui_density(density: UiDensity, cx: &mut App) {
 
 pub fn set_humorous_process_copy(enabled: bool, cx: &mut App) {
     update_ui_preferences(cx, |prefs, _| prefs.humorous_process_copy = enabled);
+}
+
+pub fn set_watchdog_prefs(config: &WatchdogConfig, cx: &mut App) -> bool {
+    update_ui_preferences_if_changed(cx, |prefs| {
+        if prefs.watchdog_config() == *config {
+            return false;
+        }
+        prefs.watchdog_timeout_secs = config.timeout_secs;
+        prefs.watchdog_auto_wake_parent = config.auto_wake_parent;
+        prefs.watchdog_judge_harness = config.judge.as_ref().map(|j| j.harness.code().to_owned());
+        prefs.watchdog_judge_model = config.judge.as_ref().and_then(|j| j.model_id.clone());
+        true
+    })
 }
 
 pub fn set_auto_check_updates(enabled: bool, cx: &mut App) {
@@ -3812,6 +3879,44 @@ mod tests {
     }
 
     #[test]
+    fn wo_081_watchdog_defaults_match_core_and_legacy_preferences() {
+        let prefs = UiPreferences::from_conf_str("density=compact\n");
+        assert_eq!(prefs.watchdog_timeout_secs, Some(300));
+        assert_eq!(prefs.watchdog_judge_harness, None);
+        assert_eq!(prefs.watchdog_judge_model, None);
+        assert!(prefs.watchdog_auto_wake_parent);
+        assert_eq!(prefs.watchdog_config(), WatchdogConfig::default());
+        assert_eq!(prefs.watchdog_config().observation_secs, 30);
+    }
+
+    #[test]
+    fn wo_081_watchdog_preferences_roundtrip_including_disabled() {
+        for timeout in [None, Some(60), Some(900)] {
+            let prefs = UiPreferences {
+                watchdog_timeout_secs: timeout,
+                watchdog_judge_harness: Some("codex".into()),
+                watchdog_judge_model: Some("gpt-5.4-mini".into()),
+                watchdog_auto_wake_parent: false,
+                ..UiPreferences::default()
+            };
+            let loaded = UiPreferences::from_conf_str(&prefs.to_conf_string());
+            assert_eq!(loaded, prefs);
+            assert_eq!(
+                loaded.watchdog_config(),
+                WatchdogConfig {
+                    timeout_secs: timeout,
+                    observation_secs: 30,
+                    judge: Some(WatchdogJudgeConfig {
+                        harness: HarnessKind::Codex,
+                        model_id: Some("gpt-5.4-mini".into()),
+                    }),
+                    auto_wake_parent: false,
+                }
+            );
+        }
+    }
+
+    #[test]
     fn v4_27_ui_preferences_persist_roundtrip_and_scale_gpui_theme() {
         let unique = format!(
             "sb-ui-pref-{}-{}",
@@ -3879,6 +3984,7 @@ mod tests {
             ],
             session_tab_active: Some(local_thread_pref_key("thr-tab-1")),
             bili_config: BiliConfig::default(),
+            ..UiPreferences::default()
         };
         persist_ui_preferences_to_path(&pref_path, &custom).expect("persist ui prefs");
         let reloaded = load_persisted_ui_preferences(Some(&pref_path)).expect("reload ui prefs");

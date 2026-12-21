@@ -11,7 +11,8 @@ use gpui::{
 use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
 use workbench_core::model::{
-    InteractionResolution, PendingInteractionKind, ThreadSummary, TranscriptItem, WorkbenchStore,
+    InteractionResolution, PendingInteractionKind, ThreadSummary, TranscriptItem,
+    WORKBENCH_CHILD_STALL_CHECK_PREFIX, WorkbenchStore, is_child_stall_check_user_message,
     is_watch_wake_user_message,
 };
 
@@ -148,6 +149,106 @@ pub(crate) struct WatchNoticeRenderState {
     pub branches: Vec<WatchBranch>,
     pub raw_expanded: bool,
     pub entries_collapsed: bool,
+}
+
+struct StallCheckEntry<'a> {
+    title: &'a str,
+    uri: &'a str,
+    seconds: Option<u64>,
+}
+
+fn parse_child_stall_check(raw: &str) -> Vec<StallCheckEntry<'_>> {
+    if !is_child_stall_check_user_message(raw) {
+        return Vec::new();
+    }
+    // Single notices put the link on the header line, batches use one bullet per child.
+    raw.trim_start()[WORKBENCH_CHILD_STALL_CHECK_PREFIX.len()..]
+        .lines()
+        .filter_map(|line| {
+            let (_, link) = line.split_once('[')?;
+            let (title, target) = link.rsplit_once("](")?;
+            let (uri, tail) = target.split_once(')')?;
+            let uri = uri.trim();
+            if !uri.starts_with("thread://")
+                || uri.chars().any(char::is_whitespace)
+                || parse_notice_uri_target(uri) == (None, None)
+            {
+                return None;
+            }
+            let seconds = tail
+                .trim_start()
+                .strip_prefix("已超过")
+                .and_then(|text| text.trim_start().split_once('s'))
+                .and_then(|(secs, _)| secs.parse().ok());
+            Some(StallCheckEntry {
+                title: title.trim(),
+                uri,
+                seconds,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn render_child_stall_check(
+    theme: &GpuiTheme,
+    item_id: &str,
+    raw: &str,
+    shell: WeakEntity<WorkbenchShell>,
+) -> gpui::Div {
+    let entries = parse_child_stall_check(raw);
+    let mut rail = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .text_size(px(theme.typo.ui_size))
+        .text_color(theme.text_muted);
+    if entries.is_empty() {
+        return rail.child(div().pl(px(32.)).child(raw.to_owned()));
+    }
+    for (index, entry) in entries.iter().enumerate() {
+        let uri = entry.uri.to_owned();
+        let click_shell = shell.clone();
+        let title = if entry.title.is_empty() {
+            uri.clone()
+        } else {
+            clean_watch_display_title(entry.title)
+        };
+        let dot = div().size(px(6.)).rounded_full().bg(theme.text_faint);
+        rail = rail.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .child(render_rail_gutter(
+                    dot.into_any_element(),
+                    index > 0,
+                    index + 1 < entries.len(),
+                    theme.line,
+                ))
+                .child(div().flex_shrink_0().child("子会话巡检"))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("stall-check-{item_id}-{index}")))
+                        .mx(px(8.))
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_color(theme.accent_ink)
+                        .cursor_pointer()
+                        .hover(|s| s.underline())
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            let _ = click_shell.update(cx, |this, cx| {
+                                this.open_transcript_link(&uri, false, window, cx);
+                            });
+                        })
+                        .child(title),
+                )
+                .when_some(entry.seconds, |row, secs| {
+                    row.child(div().flex_shrink_0().child(format!("已静默 {secs} 秒")))
+                }),
+        );
+    }
+    rail
 }
 
 /// Parses a `[workbench thread watch]` wake user message into structured entries.
@@ -1433,6 +1534,45 @@ mod tests {
     use super::{WatchNoticeOutcome, WatchWakeNotice, parse_watch_wake_notice};
 
     const HEADER: &str = "[workbench thread watch] Watched child thread(s) reached terminal state. Read each thread's result via `thread_read` (pass `at_seq`/`cursor_seq` to pin the settled `result_cursor_seq`) or `workbench-cli thread read --thread-id <uri> --view result --at-seq <seq>` before continuing:";
+
+    #[test]
+    fn wo081_stall_check_extracts_single_title_and_uri() {
+        let raw = workbench_core::watch::format_child_stall_check_message(
+            "thr-81",
+            Some("审查代码"),
+            300,
+        );
+        let entries = super::parse_child_stall_check(&raw);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].title, "审查代码");
+        assert_eq!(entries[0].uri, "thread://thr-81");
+        assert_eq!(entries[0].seconds, Some(300));
+        assert!(super::parse_child_stall_check("请查看 [代码](thread://thr-81)").is_empty());
+    }
+
+    #[test]
+    fn wo081_stall_check_keeps_links_without_a_duration() {
+        let entries = super::parse_child_stall_check(
+            " [workbench child stall check] [旧消息](thread://local/thr-old)",
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].uri, "thread://local/thr-old");
+        assert_eq!(entries[0].seconds, None);
+    }
+
+    #[test]
+    fn wo081_stall_check_preserves_batch_targets() {
+        let raw = workbench_core::watch::format_child_stall_check_batch_message(&[
+            ("thr-a".into(), Some("第一项".into()), 180),
+            ("peer/thr-b".into(), Some("第二项".into()), 420),
+        ]);
+        let entries = super::parse_child_stall_check(&raw);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].uri, "thread://thr-a");
+        assert_eq!(entries[1].title, "第二项");
+        assert_eq!(entries[1].uri, "thread://peer/thr-b");
+        assert_eq!(entries[1].seconds, Some(420));
+    }
 
     #[test]
     fn wo037_pending_sibling_uses_family_number_and_exact_request() {

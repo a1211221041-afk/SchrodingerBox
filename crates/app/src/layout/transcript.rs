@@ -9,7 +9,7 @@ use workbench_core::model::{
     DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, HarnessKind, InteractionPayload,
     InteractionResolution, PayloadSliceRange, QuestionPromptAnswer, StreamBatchFlush,
     ThreadRunState, TranscriptItem, WorkbenchStore, find_highlight_spans,
-    is_watch_wake_user_message, parse_file_preview_annotation_target,
+    is_system_watch_wake_message, parse_file_preview_annotation_target,
     resolve_assistant_annotation_context, split_search_terms,
 };
 use workbench_core::peer::RemoteInteractionAction;
@@ -1868,7 +1868,7 @@ impl WorkbenchShell {
         if self.store.active_remote_thread.is_some()
             || self.store.is_viewing_archived_thread()
             || self.store.is_thread_archived(&thread_id)
-            || is_watch_wake_user_message(&original_content)
+            || is_system_watch_wake_message(&original_content)
         {
             return;
         }

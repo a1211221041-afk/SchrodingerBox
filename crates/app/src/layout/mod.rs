@@ -49,7 +49,8 @@ use crate::theme::motion::{
     BottomEdgeSweepState, ColdStartIgnitionClaimed, ColdStartIgnitionState, TurnStartSweepState,
 };
 use workbench_core::command::{
-    CoreHandle, DEFAULT_EVENT_CHANNEL_CAPACITY, EventSeqGuard, UiCommand,
+    CoreHandle, DEFAULT_EVENT_CHANNEL_CAPACITY, EventSeqGuard, UiCommand, WatchdogAlertEntry,
+    WatchdogEntryPhase,
 };
 use workbench_core::control::SubscriberFrame;
 use workbench_core::layout::{LayoutState, MainContentResizeSide};
@@ -1124,6 +1125,9 @@ pub struct WorkbenchShell {
     user_message_edit_textarea: Entity<TextareaState>,
     collapsed_diff_files: BTreeSet<String>,
     expanded_agy_plan_threads: BTreeSet<String>,
+    watchdog_alerts: Vec<WatchdogAlertEntry>,
+    ignored_watchdog_alerts: HashSet<(String, std::mem::Discriminant<WatchdogEntryPhase>)>,
+    watchdog_alert_index: usize,
     expanded_watch_notice_raw_ids: HashSet<String>,
     collapsed_watch_notice_ids: HashSet<String>,
     expanded_user_messages: HashSet<String>,
@@ -2131,6 +2135,9 @@ impl WorkbenchShell {
             user_message_edit_textarea,
             collapsed_diff_files: BTreeSet::new(),
             expanded_agy_plan_threads: BTreeSet::new(),
+            watchdog_alerts: Vec::new(),
+            ignored_watchdog_alerts: HashSet::new(),
+            watchdog_alert_index: 0,
             expanded_watch_notice_raw_ids: HashSet::new(),
             collapsed_watch_notice_ids: HashSet::new(),
             expanded_user_messages: HashSet::new(),
