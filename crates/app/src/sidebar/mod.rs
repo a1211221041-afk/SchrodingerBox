@@ -641,21 +641,7 @@ fn is_local_child_protected(
     unread_threads: &BTreeMap<String, TurnOutcome>,
     is_selected: bool,
 ) -> bool {
-    let pref_key = local_thread_pref_key(&thread.id);
-    is_selected
-        || thread.has_pending_interactions()
-        || thread.state == ThreadRunState::NeedsAttention
-        || thread.state.is_running()
-        || matches!(
-            thread.delegation_phase,
-            Some(
-                DelegationPhase::Registered
-                    | DelegationPhase::Dispatching
-                    | DelegationPhase::Accepted
-            )
-        )
-        || unread_threads.contains_key(&pref_key)
-        || classify_local_thread_activity(thread, store, unread_threads).is_some()
+    is_selected || classify_local_thread_activity(thread, store, unread_threads).is_some()
 }
 
 fn is_remote_child_protected(
@@ -690,13 +676,42 @@ pub enum DescendantProgressBucket {
     Idle,
 }
 
+fn delegation_blocks_running(phase: DelegationPhase) -> bool {
+    phase.is_terminal() || phase == DelegationPhase::UnknownDispatch
+}
+
+// A stale local Running snapshot must not override a settled or interrupted delegation.
+fn local_sidebar_state(thread: &ThreadSummary) -> &ThreadRunState {
+    if thread.state.is_running()
+        && thread
+            .delegation_phase
+            .is_some_and(delegation_blocks_running)
+    {
+        return &ThreadRunState::Idle;
+    }
+    &thread.state
+}
+
+fn local_thread_is_running(thread: &ThreadSummary, store: &WorkbenchStore) -> bool {
+    match thread.delegation_phase {
+        Some(phase) => !delegation_blocks_running(phase),
+        None => {
+            thread.state.is_running()
+                || store
+                    .agy_background_statuses
+                    .get(&thread.id)
+                    .is_some_and(|st| st.is_listening())
+        }
+    }
+}
+
 /// Classifies one descendant thread into a mutually-exclusive progress bucket (`WO-026`).
 ///
 /// Priority order: `Pending` > `Running` > `Failed` > `Completed` > `Idle`.
 pub fn classify_descendant_progress(thread: &ThreadSummary) -> DescendantProgressBucket {
     if thread.has_pending_interactions() || thread.state == ThreadRunState::NeedsAttention {
         DescendantProgressBucket::Pending
-    } else if thread.state.is_running() {
+    } else if local_sidebar_state(thread).is_running() {
         DescendantProgressBucket::Running
     } else if thread.delegation_phase == Some(DelegationPhase::Failed) {
         DescendantProgressBucket::Failed
@@ -1992,19 +2007,7 @@ pub(crate) fn format_local_sidebar_status_tooltip(
         }
         return "待审批".to_string();
     }
-    let agy_listening = store
-        .agy_background_statuses
-        .get(&thread.id)
-        .is_some_and(|st| st.is_listening());
-    let active_delegation = matches!(
-        thread.delegation_phase,
-        Some(
-            DelegationPhase::Registered
-                | DelegationPhase::Dispatching
-                | DelegationPhase::Accepted
-        )
-    );
-    if thread.state.is_running() || agy_listening || active_delegation {
+    if local_thread_is_running(thread, store) {
         let mut parts = vec!["运行中".to_string()];
         if let ThreadRunState::Running { action_summary } = &thread.state {
             let summary = action_summary.trim();
@@ -2142,19 +2145,7 @@ pub fn classify_local_thread_activity(
     if thread.has_pending_interactions() || thread.state == ThreadRunState::NeedsAttention {
         return Some(ActiveSessionBadge::PendingApproval);
     }
-    let agy_listening = store
-        .agy_background_statuses
-        .get(&thread.id)
-        .is_some_and(|st| st.is_listening());
-    let active_delegation = matches!(
-        thread.delegation_phase,
-        Some(
-            DelegationPhase::Registered
-                | DelegationPhase::Dispatching
-                | DelegationPhase::Accepted
-        )
-    );
-    if thread.state.is_running() || agy_listening || active_delegation {
+    if local_thread_is_running(thread, store) {
         return Some(ActiveSessionBadge::Running);
     }
     match unread_threads.get(&local_thread_pref_key(&thread.id)).copied() {
@@ -3694,7 +3685,7 @@ pub(crate) fn render_rail(
                 "{} · {} · {}",
                 thread.title,
                 harness_icon.label(),
-                thread.state.label()
+                local_sidebar_state(thread).label()
             );
             let cell: AnyElement = if index == 0 {
                 render_harness_icon(theme, harness_icon, 16.0).into_any_element()
@@ -3732,7 +3723,7 @@ pub(crate) fn render_rail(
                     .child(cell)
                     .when_some(
                         tree_status(
-                            &thread.state,
+                            local_sidebar_state(thread),
                             thread.has_pending_interactions(),
                             thread.delegation_phase,
                         )
@@ -10798,6 +10789,41 @@ mod tests {
                 .primary(),
             ParentChipPrimary::Idle
         );
+    }
+
+    #[test]
+    fn wo_065_stale_running_child_does_not_mark_the_family_running() {
+        let store = WorkbenchStore::empty_state();
+        let workspace = WorkspaceProject::from_local_path("ws-1", r"D:\wo-065");
+        let parent = make_thread("parent", None, None);
+        for phase in [
+            DelegationPhase::Succeeded,
+            DelegationPhase::Failed,
+            DelegationPhase::Cancelled,
+            DelegationPhase::UnknownDispatch,
+        ] {
+            let mut child = make_thread("child", Some("parent"), Some(phase));
+            child.state = ThreadRunState::Running {
+                action_summary: "stale".into(),
+            };
+            let unread = BTreeMap::new();
+            assert_eq!(
+                classify_local_thread_activity(&child, &store, &unread),
+                None
+            );
+            let families = build_local_workspace_family_entries(
+                &store,
+                &workspace,
+                &[&parent, &child],
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &unread,
+            );
+            assert_eq!(families[0].activity, None);
+            assert_eq!(families[0].family.root.running_descendant_count, 0);
+            let tip = format_local_sidebar_status_tooltip(&child, &store, None, None);
+            assert!(!tip.contains("运行中"));
+        }
     }
 
     #[test]

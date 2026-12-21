@@ -2818,6 +2818,21 @@ impl WorkbenchDb {
         Ok(collected)
     }
 
+    /// Cold start only: the previous runtime's local processes are gone.
+    pub fn reconcile_stale_running_threads_on_startup(
+        &mut self,
+        now_ms: i64,
+    ) -> Result<usize, StoreError> {
+        self.conn
+            .execute(
+                "UPDATE threads
+                 SET status_kind = 'idle', status_summary = NULL, updated_at_ms = ?1
+                 WHERE status_kind = 'running'",
+                params![now_ms],
+            )
+            .map_err(StoreError::from)
+    }
+
     /// Updates a thread's run state and turn metrics in SQLite, returning the refreshed metadata.
     pub fn update_thread_state_and_metrics(
         &mut self,
