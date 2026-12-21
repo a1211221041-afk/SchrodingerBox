@@ -11,7 +11,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, canvas, div, fill, point,
     prelude::FluentBuilder as _, px, size, svg,
 };
-use gpui_base::TextSelection;
+use gpui_base::{GlobalState, TextSelection};
 use gpui_component::input::Input;
 use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
@@ -913,6 +913,7 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        GlobalState::suppress_text_selection(cx);
         cx.stop_propagation();
         if event.click_count >= 2 {
             self.reset_main_content_width(window, cx);
@@ -1294,6 +1295,7 @@ impl WorkbenchShell {
         self.drag_tracker
             .record_move(f32::from(event.position.x), f32::from(event.position.y));
         if let Some(side) = self.resizing_main_content {
+            GlobalState::suppress_text_selection(cx);
             let vw = f32::from(window.viewport_size().width);
             let vh = f32::from(window.viewport_size().height);
             let main_width = shell_metrics(&self.layout, vw, vh).main_width;

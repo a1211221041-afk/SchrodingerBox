@@ -6501,20 +6501,62 @@ fn wo_009_main_content_resize_shell_metrics_and_rail_clearance() {
     assert_eq!(narrow.main_content_width, narrow.main_width - 64.);
     assert_eq!(state.main_content_desired_width, Some(1080.));
 
-    // Resizer handle never overlaps the 24 DIP Prompt Anchor Rail across the full resize range.
+    // Resizer handles preserve >= 20 DIP safe buffer from prose edges and never overlap
+    // the 24 DIP Prompt Anchor Rail across the full resize range (`WO-009` / `WO-063`).
+    use crate::thread::{
+        MAIN_CONTENT_RESIZER_HIT_WIDTH, MAIN_CONTENT_RESIZER_MIN_SAFE_BUFFER,
+        MAIN_CONTENT_RESIZER_SAFE_BUFFER,
+    };
     for main_w in [784., 912., 1192., 1600.] {
         let max_w = main_w - 64.;
-        for content_w in [MAIN_CONTENT_MIN_WIDTH, 720., (MAIN_CONTENT_MIN_WIDTH + max_w) * 0.5, max_w]
-        {
-            let (left_off, right_off) = main_content_resizer_offsets(main_w, content_w);
-            assert_eq!(left_off, right_off);
-            let rail_left_from_right = rail_right(main_w, content_w) + 24.;
+        for content_w in [
+            MAIN_CONTENT_MIN_WIDTH,
+            720.,
+            (MAIN_CONTENT_MIN_WIDTH + max_w) * 0.5,
+            max_w,
+        ] {
+            let side_gutter = (main_w - content_w) * 0.5;
+            let (left_opt, right_opt) = main_content_resizer_offsets(main_w, content_w);
+            let left_off = left_opt.expect("left resizer must exist whenever side_gutter >= 30");
+            let left_safe_buffer = side_gutter - (left_off + MAIN_CONTENT_RESIZER_HIT_WIDTH);
             assert!(
-                right_off >= rail_left_from_right,
-                "right resizer ({right_off}) must stay clear of prompt rail ({rail_left_from_right}) at main={main_w}, content={content_w}"
+                left_safe_buffer >= MAIN_CONTENT_RESIZER_MIN_SAFE_BUFFER,
+                "left safe buffer ({left_safe_buffer}) must be >= 20 DIP at main={main_w}, content={content_w}"
             );
+
+            let rail_left_from_right = rail_right(main_w, content_w) + 24.;
+            if let Some(right_off) = right_opt {
+                assert!(
+                    right_off >= rail_left_from_right,
+                    "right resizer ({right_off}) must stay clear of prompt rail ({rail_left_from_right}) at main={main_w}, content={content_w}"
+                );
+                let right_safe_buffer = side_gutter - (right_off + MAIN_CONTENT_RESIZER_HIT_WIDTH);
+                assert!(
+                    right_safe_buffer >= MAIN_CONTENT_RESIZER_MIN_SAFE_BUFFER,
+                    "right safe buffer ({right_safe_buffer}) must be >= 20 DIP at main={main_w}, content={content_w}"
+                );
+            } else {
+                // Right handle only yields when fitting both the 24 DIP rail and a >= 20 DIP buffer is impossible.
+                assert!(
+                    side_gutter
+                        < rail_left_from_right
+                            + MAIN_CONTENT_RESIZER_HIT_WIDTH
+                            + MAIN_CONTENT_RESIZER_MIN_SAFE_BUFFER,
+                    "right resizer yielded unnecessarily at main={main_w}, content={content_w}"
+                );
+            }
         }
     }
+
+    // At comfortable desktop gutters (e.g. main=1352, content=720), both handles are symmetric
+    // with exact 23 DIP safe buffer (28 DIP center outset, 10 DIP hit width).
+    let (sym_l, sym_r) = main_content_resizer_offsets(1352., 720.);
+    assert_eq!(sym_l, sym_r);
+    let sym_off = sym_l.expect("symmetric handle");
+    assert_eq!(
+        (1352. - 720.) * 0.5 - (sym_off + MAIN_CONTENT_RESIZER_HIT_WIDTH),
+        MAIN_CONTENT_RESIZER_SAFE_BUFFER
+    );
 }
 
 #[test]
@@ -6913,4 +6955,170 @@ fn wo_057_fork_progress_guard_prevents_double_click_and_resets_on_success_or_err
         assist_src[text_view_pos..].contains(".justify_start()"),
         "assistant bottom quick actions must be left-aligned"
     );
+}
+
+#[test]
+fn wo_063_main_content_resizer_safe_buffer_and_silent_opacity_guard() {
+    use crate::thread::{
+        MAIN_CONTENT_RESIZER_CENTER_OUTSET, MAIN_CONTENT_RESIZER_HIT_WIDTH,
+        MAIN_CONTENT_RESIZER_MIN_SAFE_BUFFER, MAIN_CONTENT_RESIZER_OUTER_OUTSET,
+        MAIN_CONTENT_RESIZER_SAFE_BUFFER, main_content_resizer_offsets,
+    };
+    use crate::thread::prompt_rail::rail_right;
+
+    // Exact WO-056 / WO-063 resizer hit-zone geometry constants.
+    assert_eq!(MAIN_CONTENT_RESIZER_HIT_WIDTH, 10.0);
+    assert_eq!(MAIN_CONTENT_RESIZER_CENTER_OUTSET, 28.0);
+    assert_eq!(MAIN_CONTENT_RESIZER_SAFE_BUFFER, 23.0);
+    assert_eq!(MAIN_CONTENT_RESIZER_OUTER_OUTSET, 33.0);
+    assert!(MAIN_CONTENT_RESIZER_MIN_SAFE_BUFFER >= 20.0);
+
+    // Verify first-character safety across realistic viewports and reading widths:
+    // the left handle inner edge NEVER intrudes within 20 DIP of the prose first character.
+    for (main_w, content_w) in [
+        (784., 480.),
+        (784., 720.),
+        (852., 720.),
+        (912., 720.),
+        (1032., 720.),
+        (1192., 760.),
+        (1352., 760.),
+        (1600., 1080.),
+        (1600., 1536.),
+    ] {
+        let prose_left = (main_w - content_w) * 0.5;
+        let (left_opt, right_opt) = main_content_resizer_offsets(main_w, content_w);
+        let left_off = left_opt.expect("left handle available");
+        let left_inner_edge = left_off + MAIN_CONTENT_RESIZER_HIT_WIDTH;
+        let left_buffer = prose_left - left_inner_edge;
+        assert!(
+            left_buffer >= 20.0,
+            "left resizer inner edge ({left_inner_edge}) encroaches on prose_left ({prose_left}), buffer={left_buffer}"
+        );
+        if prose_left >= MAIN_CONTENT_RESIZER_OUTER_OUTSET {
+            assert_eq!(left_buffer, 23.0);
+            assert_eq!(
+                prose_left - (left_off + MAIN_CONTENT_RESIZER_HIT_WIDTH * 0.5),
+                28.0
+            );
+        }
+
+        if let Some(right_off) = right_opt {
+            let rail_left_from_right = rail_right(main_w, content_w) + 24.0;
+            assert!(right_off >= rail_left_from_right);
+            let right_buffer = prose_left - (right_off + MAIN_CONTENT_RESIZER_HIT_WIDTH);
+            assert!(right_buffer >= 20.0);
+        }
+    }
+
+    // Structural guards: silent state uses opacity(0.0), width pill formats `{live_width}px`,
+    // and view.rs suppresses text selection while dragging the resizer.
+    let thread_src = include_str!("../thread/mod.rs");
+    let thread_prod = thread_src.split("#[cfg(test)]").next().unwrap_or(thread_src);
+    let resizer_start = thread_prod
+        .find("fn render_main_content_resizers(")
+        .expect("render_main_content_resizers must exist");
+    let resizer_end = thread_prod[resizer_start..]
+        .find("fn classify_display_row(")
+        .map(|off| resizer_start + off)
+        .expect("classify_display_row follows resizer section");
+    let resizer_src = &thread_prod[resizer_start..resizer_end];
+    assert!(resizer_src.contains("MAIN_CONTENT_RESIZER_HIT_WIDTH"));
+    assert!(resizer_src.contains("opacity(if is_dragging { 1.0 } else { 0.0 })"));
+    assert!(resizer_src.contains("format!(\"{live_width}px\")"));
+
+    let view_src = include_str!("view.rs");
+    let view_prod = view_src.split("#[cfg(test)]").next().unwrap_or(view_src);
+    let mdown_start = view_prod
+        .find("fn on_main_content_resizer_mouse_down(")
+        .expect("on_main_content_resizer_mouse_down must exist");
+    let mdown_slice = &view_prod[mdown_start..(mdown_start + 520).min(view_prod.len())];
+    assert!(mdown_slice.contains("GlobalState::suppress_text_selection(cx)"));
+}
+
+#[test]
+fn wo_063_chat_flow_hierarchy_vertical_rhythm_and_watch_title_cleanup() {
+    use crate::thread::{TranscriptRowKind, transcript_row_vertical_padding};
+    use crate::thread::watch_notice::clean_watch_display_title;
+
+    // Three-tier vertical rhythm:
+    // 1. Adjacent process / sub-session rows within a turn stay compact (2–4 DIP).
+    let (p_top, p_bot) = transcript_row_vertical_padding(
+        TranscriptRowKind::Process,
+        Some(TranscriptRowKind::Process),
+        false,
+        false,
+    );
+    assert_eq!(p_top, 0.0);
+    assert!((2.0..=4.0).contains(&p_bot), "process->process gap={p_bot}");
+
+    // 2. Process group to AI Hero prose leaves a clear 12–14 DIP transition.
+    let (_, p_to_ai) = transcript_row_vertical_padding(
+        TranscriptRowKind::Process,
+        Some(TranscriptRowKind::AssistantProse),
+        false,
+        false,
+    );
+    assert!(
+        (12.0..=14.0).contains(&p_to_ai),
+        "process->assistant gap={p_to_ai}"
+    );
+
+    // 3. Adjacent turns (AI prose -> next watch notice / process OR next user prompt)
+    //    separate cleanly by 28–36 DIP so turns never visually stick together.
+    let (_, ai_to_next_proc) = transcript_row_vertical_padding(
+        TranscriptRowKind::AssistantProse,
+        Some(TranscriptRowKind::Process),
+        false,
+        false,
+    );
+    let (_, ai_to_next_user) = transcript_row_vertical_padding(
+        TranscriptRowKind::AssistantProse,
+        Some(TranscriptRowKind::UserPrompt),
+        false,
+        false,
+    );
+    let (_, proc_to_next_user) = transcript_row_vertical_padding(
+        TranscriptRowKind::Process,
+        Some(TranscriptRowKind::UserPrompt),
+        false,
+        false,
+    );
+    assert!((28.0..=36.0).contains(&ai_to_next_proc));
+    assert!((28.0..=36.0).contains(&ai_to_next_user));
+    assert!((28.0..=36.0).contains(&proc_to_next_user));
+
+    // Watch display title strips `**` markers cleanly.
+    assert_eq!(
+        clean_watch_display_title("子会话 **WO-063** 重构"),
+        "子会话 WO-063 重构"
+    );
+
+    // Structural guards on cards/mod.rs and thread/watch_notice.rs:
+    // process summary rows use NORMAL weight + muted/faint ink; watch rows use 6px dots + NORMAL weight.
+    let cards_src = include_str!("../cards/mod.rs");
+    let cards_prod = cards_src.split("#[cfg(test)]").next().unwrap_or(cards_src);
+    let summary_start = cards_prod
+        .find("fn compact_rail_summary_row(")
+        .expect("compact_rail_summary_row must exist");
+    let summary_end = cards_prod[summary_start..]
+        .find("fn group_sentence(")
+        .map(|off| summary_start + off)
+        .expect("group_sentence follows compact_rail_summary_row");
+    let summary_src = &cards_prod[summary_start..summary_end];
+    assert!(summary_src.contains("FontWeight::NORMAL"));
+    assert!(!summary_src.contains("FontWeight::MEDIUM"));
+    assert!(summary_src.contains("theme.text_faint"));
+    assert!(summary_src.contains(".group_hover(row_group"));
+
+    let watch_src = include_str!("../thread/watch_notice.rs");
+    let watch_prod = watch_src.split("#[cfg(test)]").next().unwrap_or(watch_src);
+    let branch_start = watch_prod
+        .find("fn render_watch_branch_row(")
+        .expect("render_watch_branch_row must exist");
+    let branch_src = &watch_prod[branch_start..];
+    assert!(branch_src.contains(".size(px(6.))"));
+    assert!(branch_src.contains("clean_watch_display_title("));
+    assert!(branch_src.contains("FontWeight::NORMAL"));
+    assert!(branch_src.contains("theme.text_faint"));
 }

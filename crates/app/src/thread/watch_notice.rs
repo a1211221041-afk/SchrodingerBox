@@ -325,6 +325,7 @@ impl BranchFact {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) const fn icon(self) -> IconName {
         match self {
             Self::Delivered => IconName::CircleCheck,
@@ -463,9 +464,24 @@ pub(crate) fn branches_summary(branches: &[WatchBranch]) -> WatchNoticeSummary {
     }
 }
 
+/// Strips lightweight Markdown bold markers (`**`) from a child-thread display title
+/// without mutating underlying transcript data or navigation targets (`WO-063`).
+pub(crate) fn clean_watch_display_title(raw: &str) -> String {
+    raw.replace("**", "")
+}
+
+/// Restrained `6px` semantic dot color rendered in the left gutter for a watch branch row (`WO-063`).
+fn branch_status_dot_color(branch: &WatchBranch, theme: &GpuiTheme) -> Hsla {
+    if branch.is_live && branch.fact == BranchFact::Waiting {
+        theme.signal_running
+    } else {
+        branch.fact.icon_color(theme)
+    }
+}
+
 fn format_branch_tooltip(branch: &WatchBranch, timestamp: &str) -> String {
     let mut parts: Vec<String> = Vec::with_capacity(4);
-    parts.push(branch.title.clone());
+    parts.push(clean_watch_display_title(&branch.title));
     if !branch.engine.trim().is_empty() {
         parts.push(branch.engine.clone());
     }
@@ -744,9 +760,10 @@ pub(crate) fn render_watch_wake_notice(
 
         let summary_icon = svg()
             .path(IconName::GitMerge.path())
-            .size(px(15.))
+            .size(px(14.))
             .flex_shrink_0()
-            .text_color(theme.text_muted)
+            .text_color(theme.text_ghost.opacity(0.75))
+            .group_hover(header_group.clone(), |s| s.text_color(theme.text_muted))
             .into_any_element();
 
         let suffix_color = match severity {
@@ -810,21 +827,18 @@ pub(crate) fn render_watch_wake_notice(
                     .gap(px(8.))
                     .child(
                         div()
-                            .text_size(px(theme.typo.ui_sm_size))
-                            .line_height(px(theme.typo.ui_sm_line_height))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if collapsed {
-                                theme.text
-                            } else {
-                                theme.text_muted
-                            })
+                            .text_size(px(theme.typo.caption_size))
+                            .line_height(px(theme.typo.caption_line_height))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(theme.text_faint)
+                            .group_hover(header_group.clone(), |s| s.text_color(theme.text_muted))
                             .truncate()
                             .child(summary.headline),
                     )
                     .when_some(summary.attention_suffix, |row, suffix| {
                         row.child(
                             div()
-                                .text_size(px(theme.typo.caption_size))
+                                .text_size(theme.fonts.meta())
                                 .line_height(px(theme.typo.caption_line_height))
                                 .text_color(suffix_color)
                                 .flex_shrink_0()
@@ -855,9 +869,13 @@ pub(crate) fn render_watch_wake_notice(
                                 } else {
                                     IconName::ChevronDown.path()
                                 })
-                                .size(px(14.))
+                                .size(px(13.))
                                 .flex_shrink_0()
-                                .text_color(theme.text_faint),
+                                .text_color(theme.text_ghost)
+                                .opacity(if collapsed { 0.0 } else { 1.0 })
+                                .group_hover(header_group.clone(), |s| {
+                                    s.opacity(1.0).text_color(theme.text_muted)
+                                }),
                         )
                     })
                     .child(div().flex_1().min_w(px(8.)))
@@ -932,7 +950,7 @@ fn render_rail_gutter(
                     .absolute()
                     .left(px(15.5))
                     .top(px(-2.))
-                    .h(px(6.))
+                    .h(px(9.))
                     .w(px(1.))
                     .bg(line_color),
             )
@@ -942,7 +960,7 @@ fn render_rail_gutter(
                 div()
                     .absolute()
                     .left(px(15.5))
-                    .top(px(22.))
+                    .top(px(19.))
                     .bottom(px(-2.))
                     .w(px(1.))
                     .bg(line_color),
@@ -1193,21 +1211,21 @@ fn render_watch_branch_row(
         && (has_pending_interaction
             || matches!(branch.fact, BranchFact::Pending | BranchFact::Waiting));
     let is_clickable = branch.target.is_some();
-    let is_muted_title = !is_clickable || branch.fact == BranchFact::Cancelled;
+    let is_error = matches!(branch.fact, BranchFact::Failed | BranchFact::Rejected);
 
-    let icon_name = if branch.is_live {
-        IconName::CircleDashed
-    } else {
-        branch.fact.icon()
-    };
-    let icon_color = branch.fact.icon_color(theme);
+    let dot_color = branch_status_dot_color(branch, theme);
     let ink_color = branch.fact.ink_color(theme);
+    let status_ink_color = if branch.fact == BranchFact::Delivered {
+        ink_color.opacity(0.85)
+    } else {
+        ink_color
+    };
 
-    let icon_svg = svg()
-        .path(icon_name.path())
-        .size(px(15.))
+    let dot = div()
+        .size(px(6.))
+        .rounded_full()
         .flex_shrink_0()
-        .text_color(icon_color);
+        .bg(dot_color);
     let icon_el: AnyElement =
         if matches!(branch.fact, BranchFact::Pending | BranchFact::Waiting) && !theme.reduce_motion
         {
@@ -1215,7 +1233,7 @@ fn render_watch_branch_row(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon_svg)
+                .child(dot)
                 .with_animation(
                     SharedString::from(format!("watch-pulse-{item_id}-{idx}")),
                     Animation::new(Duration::from_millis(1600))
@@ -1225,10 +1243,11 @@ fn render_watch_branch_row(
                 )
                 .into_any_element()
         } else {
-            icon_svg.into_any_element()
+            dot.into_any_element()
         };
 
     let row_group = SharedString::from(format!("watch-row-grp-{item_id}-{idx}"));
+    let display_title = clean_watch_display_title(&branch.title);
     let tooltip_text = format_branch_tooltip(branch, timestamp);
     let remote_host_tail = branch
         .target
@@ -1302,9 +1321,9 @@ fn render_watch_branch_row(
                         .when(show_prefix, |row| {
                             row.child(
                                 div()
-                                    .text_size(px(theme.typo.caption_size))
+                                    .text_size(theme.fonts.meta())
                                     .line_height(px(theme.typo.caption_line_height))
-                                    .text_color(theme.text_faint)
+                                    .text_color(theme.text_ghost)
                                     .flex_shrink_0()
                                     .child("子会话"),
                             )
@@ -1313,35 +1332,34 @@ fn render_watch_branch_row(
                             div()
                                 .min_w(px(0.))
                                 .truncate()
-                                .text_size(px(theme.typo.ui_sm_size))
-                                .line_height(px(theme.typo.ui_sm_line_height))
-                                .font_weight(if is_muted_title {
-                                    FontWeight::NORMAL
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(if is_muted_title {
+                                .text_size(px(theme.typo.caption_size))
+                                .line_height(px(theme.typo.caption_line_height))
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(if is_error {
                                     theme.text_muted
                                 } else {
-                                    theme.text
+                                    theme.text_faint
                                 })
-                                .child(branch.title.clone()),
+                                .group_hover(row_group.clone(), |s| {
+                                    s.text_color(theme.text_muted)
+                                })
+                                .child(display_title),
                         )
                         .when_some(remote_host_tail, |row, host_tail| {
                             row.child(
                                 div()
-                                    .text_size(px(theme.typo.caption_size))
+                                    .text_size(theme.fonts.meta())
                                     .line_height(px(theme.typo.caption_line_height))
-                                    .text_color(theme.text_faint)
+                                    .text_color(theme.text_ghost)
                                     .flex_shrink_0()
                                     .child(host_tail),
                             )
                         })
                         .child(
                             div()
-                                .text_size(px(theme.typo.caption_size))
+                                .text_size(theme.fonts.meta())
                                 .line_height(px(theme.typo.caption_line_height))
-                                .text_color(ink_color)
+                                .text_color(status_ink_color)
                                 .flex_shrink_0()
                                 .child(branch.fact.label()),
                         )
@@ -1355,7 +1373,7 @@ fn render_watch_branch_row(
                                     .bg(theme.signal_pending.opacity(0.14))
                                     .border_1()
                                     .border_color(theme.signal_pending.opacity(0.32))
-                                    .text_size(px(theme.typo.caption_size))
+                                    .text_size(theme.fonts.meta())
                                     .line_height(px(theme.typo.caption_line_height))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.signal_pending_ink)
@@ -1367,11 +1385,13 @@ fn render_watch_branch_row(
                             row.child(
                                 svg()
                                     .path(IconName::ArrowUpRight.path())
-                                    .size(px(14.))
+                                    .size(px(13.))
                                     .flex_shrink_0()
-                                    .text_color(theme.text_faint)
+                                    .text_color(theme.text_ghost)
                                     .opacity(0.)
-                                    .group_hover(row_group.clone(), |s| s.opacity(1.)),
+                                    .group_hover(row_group.clone(), |s| {
+                                        s.opacity(1.).text_color(theme.text_muted)
+                                    }),
                             )
                         })
                         .when(show_raw_toggle, |row| {
@@ -1908,5 +1928,31 @@ mod tests {
             multi_mixed.summary().full_text(),
             "4 个子会话已回传 · 3 项异常"
         );
+    }
+
+    #[test]
+    fn wo063_clean_watch_display_title_strips_bold_markers_preserving_raw_entry() {
+        use super::clean_watch_display_title;
+
+        let raw = format!(
+            "{HEADER}\n- [你是工单 **WO-056**（SB 布局层级重构）](thread://thr-wo056): succeeded"
+        );
+        let parsed = parse_watch_wake_notice(&raw).expect("parse notice");
+        assert_eq!(parsed.entries.len(), 1);
+        // Raw entry data and navigation target stay intact.
+        assert_eq!(
+            parsed.entries[0].label,
+            "你是工单 **WO-056**（SB 布局层级重构）"
+        );
+        assert_eq!(
+            parsed.entries[0].target_thread_id.as_deref(),
+            Some("thr-wo056")
+        );
+        // Display title strips redundant `**` markers cleanly.
+        assert_eq!(
+            clean_watch_display_title(&parsed.entries[0].label),
+            "你是工单 WO-056（SB 布局层级重构）"
+        );
+        assert_eq!(clean_watch_display_title("普通标题"), "普通标题");
     }
 }

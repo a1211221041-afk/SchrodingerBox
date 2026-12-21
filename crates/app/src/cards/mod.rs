@@ -590,6 +590,34 @@ pub fn render_diff_stat_pair(
         .child(div().text_color(theme.bad).child(format!("-{deletions}")))
 }
 
+/// Subdued diff stats pair for de-emphasized process trajectory summary rows (`WO-063`).
+fn render_muted_diff_stat_pair(
+    theme: &GpuiTheme,
+    additions: usize,
+    deletions: usize,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.))
+        .flex_shrink_0()
+        .font(theme.fonts.mono_font.clone())
+        .font_features(theme.tabular_nums())
+        .text_size(theme.fonts.meta())
+        .font_weight(FontWeight::NORMAL)
+        .child(
+            div()
+                .text_color(theme.good_ink.opacity(0.85))
+                .child(format!("+{additions}")),
+        )
+        .child(
+            div()
+                .text_color(theme.bad.opacity(0.85))
+                .child(format!("-{deletions}")),
+        )
+}
+
 /// Hard limits for each user-requested page, including the first one.
 pub(crate) const OUTPUT_PAGE_BYTES: usize = 32 * 1024;
 const OUTPUT_PAGE_LINES: usize = 200;
@@ -874,24 +902,29 @@ fn render_tool_call_rail_item(
         item_line_color
     };
 
+    let row_group = SharedString::from(format!("tool-row-grp-{}", record.id));
     let resolved_icon = ctx_tool.map_or_else(|| kind.icon(), ContextToolKind::icon);
-    let (icon_name, icon_color) = match record.status {
-        ToolStatus::Failed => (IconName::CircleX, theme.signal_error),
-        ToolStatus::Running => (resolved_icon, theme.signal_running),
+    let (icon_name, icon_color, icon_hover_brighten) = match record.status {
+        ToolStatus::Failed => (IconName::CircleX, theme.signal_error, false),
+        ToolStatus::Running => (resolved_icon, theme.signal_running, false),
         ToolStatus::Succeeded => (
             resolved_icon,
             if is_quiet_context {
-                theme.text_faint
+                theme.text_ghost.opacity(0.65)
             } else {
-                theme.text_muted
+                theme.text_ghost.opacity(0.75)
             },
+            true,
         ),
     };
     let icon_svg = svg()
         .path(icon_name.path())
-        .size(px(15.))
+        .size(px(14.))
         .flex_shrink_0()
         .text_color(icon_color)
+        .when(icon_hover_brighten, |el| {
+            el.group_hover(row_group.clone(), |s| s.text_color(theme.text_muted))
+        })
         .into_any_element();
     let icon_el = pulse_icon_if_animated(
         theme,
@@ -921,6 +954,7 @@ fn render_tool_call_rail_item(
         .child(
             div()
                 .id(SharedString::from(format!("tool-card-hdr-{}", record.id)))
+                .group(row_group.clone())
                 .w_full()
                 .rounded(theme.r_control)
                 .focusable()
@@ -956,9 +990,9 @@ fn render_tool_call_rail_item(
                         .gap(px(8.))
                         .child(
                             div()
-                                .text_size(px(theme.typo.caption_size))
+                                .text_size(theme.fonts.meta())
                                 .line_height(px(theme.typo.caption_line_height))
-                                .text_color(theme.text_faint)
+                                .text_color(theme.text_ghost)
                                 .flex_shrink_0()
                                 .child(verb),
                         )
@@ -967,21 +1001,36 @@ fn render_tool_call_rail_item(
                                 .min_w(px(0.))
                                 .flex_1()
                                 .truncate()
+                                .font_weight(FontWeight::NORMAL)
                                 .when(!is_quiet_context, |el| {
                                     el.font(theme.fonts.mono_font.clone())
                                         .text_size(px(theme.typo.code_size))
                                         .line_height(px(theme.typo.code_line_height))
-                                        .text_color(theme.text)
+                                        .text_color(
+                                            if record.expanded
+                                                || record.status == ToolStatus::Failed
+                                            {
+                                                theme.text_muted
+                                            } else {
+                                                theme.text_faint
+                                            },
+                                        )
+                                        .group_hover(row_group.clone(), |s| {
+                                            s.text_color(theme.text_muted)
+                                        })
                                 })
                                 .when(is_quiet_context, |el| {
                                     el.text_size(px(theme.typo.caption_size))
                                         .line_height(px(theme.typo.caption_line_height))
-                                        .text_color(theme.text_muted)
+                                        .text_color(theme.text_faint)
+                                        .group_hover(row_group.clone(), |s| {
+                                            s.text_color(theme.text_muted)
+                                        })
                                 })
                                 .child(object),
                         )
                         .when_some(diff_stats, |row, (add, del)| {
-                            row.child(render_diff_stat_pair(theme, add, del))
+                            row.child(render_muted_diff_stat_pair(theme, add, del))
                         })
                         .when_some(failure, |row, label| {
                             row.child(
@@ -1007,10 +1056,14 @@ fn render_tool_call_rail_item(
                             row.child(
                                 div()
                                     .flex_shrink_0()
+                                    .font(theme.fonts.mono_font.clone())
                                     .font_features(theme.tabular_nums())
-                                    .text_size(px(theme.typo.caption_size))
+                                    .text_size(theme.fonts.meta())
                                     .line_height(px(theme.typo.caption_line_height))
-                                    .text_color(theme.text_faint)
+                                    .text_color(theme.text_ghost)
+                                    .group_hover(row_group.clone(), |s| {
+                                        s.text_color(theme.text_faint)
+                                    })
                                     .child(stat),
                             )
                         })
@@ -1064,6 +1117,7 @@ fn render_tool_call_rail_item(
                             theme,
                             record.status,
                             record.expanded,
+                            row_group,
                         )),
                 ),
         )
@@ -1349,8 +1403,9 @@ fn compact_rail_summary_row(
     thread: &str,
     on_toggle_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
-    let (gutter_icon, gutter_color) = match severity {
-        CardRailSeverity::Error => (IconName::CircleX, theme.signal_error),
+    let row_group = SharedString::from(format!("proc-row-grp-{id}"));
+    let (gutter_icon, gutter_color, neutral_hover_brighten) = match severity {
+        CardRailSeverity::Error => (IconName::CircleX, theme.signal_error, false),
         CardRailSeverity::Warning => (
             icon,
             if is_running {
@@ -1358,21 +1413,26 @@ fn compact_rail_summary_row(
             } else {
                 theme.signal_pending
             },
+            false,
         ),
         CardRailSeverity::Neutral => (
             icon,
             if quiet {
-                theme.text_faint
+                theme.text_ghost.opacity(0.65)
             } else {
-                theme.text_muted
+                theme.text_ghost.opacity(0.75)
             },
+            true,
         ),
     };
     let icon_svg = svg()
         .path(gutter_icon.path())
-        .size(px(15.))
+        .size(px(14.))
         .flex_shrink_0()
         .text_color(gutter_color)
+        .when(neutral_hover_brighten, |el| {
+            el.group_hover(row_group.clone(), |s| s.text_color(theme.text_muted))
+        })
         .into_any_element();
     let icon_el = pulse_icon_if_animated(
         theme,
@@ -1383,6 +1443,7 @@ fn compact_rail_summary_row(
 
     div()
         .id(SharedString::from(id))
+        .group(row_group.clone())
         .w_full()
         .rounded(theme.r_control)
         .when(search_hit, |el| {
@@ -1422,30 +1483,19 @@ fn compact_rail_summary_row(
                         .flex_1()
                         .min_w(px(0.))
                         .truncate()
-                        .text_size(px(if quiet {
-                            theme.typo.caption_size
-                        } else {
-                            theme.typo.ui_sm_size
-                        }))
-                        .line_height(px(if quiet {
-                            theme.typo.caption_line_height
-                        } else {
-                            theme.typo.ui_sm_line_height
-                        }))
-                        .font_weight(if quiet {
-                            FontWeight::NORMAL
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if quiet {
+                        .text_size(px(theme.typo.caption_size))
+                        .line_height(px(theme.typo.caption_line_height))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(if severity == CardRailSeverity::Error {
                             theme.text_muted
                         } else {
-                            theme.text
+                            theme.text_faint
                         })
+                        .group_hover(row_group.clone(), |s| s.text_color(theme.text_muted))
                         .child(sentence),
                 )
                 .when_some(diff_stats, |row, (add, del)| {
-                    row.child(render_diff_stat_pair(theme, add, del))
+                    row.child(render_muted_diff_stat_pair(theme, add, del))
                 })
                 .when_some(failure, |row, (fail_id, label)| {
                     let tid = thread.to_owned();
@@ -1485,7 +1535,7 @@ fn compact_rail_summary_row(
                 .when(is_running, |row| {
                     row.child(
                         div()
-                            .text_size(px(theme.typo.caption_size))
+                            .text_size(theme.fonts.meta())
                             .line_height(px(theme.typo.caption_line_height))
                             .text_color(theme.signal_running_ink)
                             .flex_shrink_0()
@@ -1495,10 +1545,12 @@ fn compact_rail_summary_row(
                 .when_some(duration, |row, d| {
                     row.child(
                         div()
+                            .font(theme.fonts.mono_font.clone())
                             .font_features(theme.tabular_nums())
-                            .text_size(px(theme.typo.caption_size))
+                            .text_size(theme.fonts.meta())
                             .line_height(px(theme.typo.caption_line_height))
-                            .text_color(theme.text_faint)
+                            .text_color(theme.text_ghost)
+                            .group_hover(row_group.clone(), |s| s.text_color(theme.text_faint))
                             .flex_shrink_0()
                             .child(d),
                     )
@@ -1506,9 +1558,13 @@ fn compact_rail_summary_row(
                 .child(
                     svg()
                         .path(IconName::ChevronRight.path())
-                        .size(px(14.))
+                        .size(px(13.))
                         .flex_shrink_0()
-                        .text_color(theme.text_faint),
+                        .text_color(theme.text_ghost)
+                        .opacity(if search_hit { 0.85 } else { 0.0 })
+                        .group_hover(row_group, |s| {
+                            s.opacity(1.0).text_color(theme.text_muted)
+                        }),
                 ),
         )
         .into_any_element()
@@ -1614,9 +1670,9 @@ pub fn render_tool_call_group_card(
         CardRailSeverity::Warning => theme.signal_running,
         CardRailSeverity::Neutral => {
             if quiet_group {
-                theme.text_faint
+                theme.text_ghost.opacity(0.75)
             } else {
-                theme.text_muted
+                theme.text_ghost
             }
         }
     };
@@ -1626,7 +1682,7 @@ pub fn render_tool_call_group_card(
         summary.running_count > 0,
         svg()
             .path(group_icon.path())
-            .size(px(15.))
+            .size(px(14.))
             .flex_shrink_0()
             .text_color(header_icon_color)
             .into_any_element(),
@@ -1679,9 +1735,9 @@ pub fn render_tool_call_group_card(
                         .child(
                             div()
                                 .font_features(theme.tabular_nums())
-                                .text_size(px(theme.typo.ui_sm_size))
-                                .line_height(px(theme.typo.ui_sm_line_height))
-                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(theme.typo.caption_size))
+                                .line_height(px(theme.typo.caption_line_height))
+                                .font_weight(FontWeight::NORMAL)
                                 .text_color(if quiet_group {
                                     theme.text_faint
                                 } else {
@@ -2023,7 +2079,7 @@ pub fn render_turn_process_card(
     let (header_icon_name, header_icon_color) = match severity {
         CardRailSeverity::Error => (IconName::CircleX, theme.signal_error),
         CardRailSeverity::Warning => (IconName::Sparkles, theme.signal_pending),
-        CardRailSeverity::Neutral => (IconName::Sparkles, theme.text_muted),
+        CardRailSeverity::Neutral => (IconName::Sparkles, theme.text_ghost),
     };
     let header_icon = pulse_icon_if_animated(
         theme,
@@ -2031,7 +2087,7 @@ pub fn render_turn_process_card(
         summary.running_count > 0 || summary.pending_interaction_count > 0,
         svg()
             .path(header_icon_name.path())
-            .size(px(15.))
+            .size(px(14.))
             .flex_shrink_0()
             .text_color(header_icon_color)
             .into_any_element(),
@@ -2072,9 +2128,9 @@ pub fn render_turn_process_card(
                         .flex_1()
                         .min_w(px(0.))
                         .truncate()
-                        .text_size(px(theme.typo.ui_sm_size))
-                        .line_height(px(theme.typo.ui_sm_line_height))
-                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(theme.typo.caption_size))
+                        .line_height(px(theme.typo.caption_line_height))
+                        .font_weight(FontWeight::NORMAL)
                         .text_color(theme.text_muted)
                         .child(if summary.breakdown.is_empty() {
                             "思考与执行过程".to_string()
@@ -2095,31 +2151,32 @@ pub fn render_turn_process_card(
                     )
                 })
                 .when_some(summary.diff_stats, |row, (add, del)| {
-                    row.child(render_diff_stat_pair(theme, add, del))
+                    row.child(render_muted_diff_stat_pair(theme, add, del))
                 })
                 .when_some(summary.total_duration_label.clone(), |row, d| {
                     row.child(
                         div()
+                            .font(theme.fonts.mono_font.clone())
                             .font_features(theme.tabular_nums())
-                            .text_size(px(theme.typo.caption_size))
+                            .text_size(theme.fonts.meta())
                             .line_height(px(theme.typo.caption_line_height))
-                            .text_color(theme.text_faint)
+                            .text_color(theme.text_ghost)
                             .flex_shrink_0()
                             .child(d),
                     )
                 })
                 .child(
                     div()
-                        .text_size(px(theme.typo.caption_size))
+                        .text_size(theme.fonts.meta())
                         .line_height(px(theme.typo.caption_line_height))
-                        .text_color(theme.text_faint)
+                        .text_color(theme.text_ghost)
                         .flex_shrink_0()
                         .child("收起"),
                 )
                 .child(
                     svg()
                         .path(IconName::ChevronDown.path())
-                        .size(px(14.))
+                        .size(px(13.))
                         .flex_shrink_0()
                         .text_color(theme.text_faint),
                 ),
@@ -2216,6 +2273,7 @@ fn render_tool_status_cluster(
     theme: &GpuiTheme,
     status: ToolStatus,
     expanded: bool,
+    row_group: SharedString,
 ) -> impl IntoElement {
     div()
         .flex()
@@ -2226,7 +2284,7 @@ fn render_tool_status_cluster(
         .when(status == ToolStatus::Running, |el| {
             el.child(
                 div()
-                    .text_size(px(theme.typo.caption_size))
+                    .text_size(theme.fonts.meta())
                     .line_height(px(theme.typo.caption_line_height))
                     .text_color(theme.signal_running_ink)
                     .child(status.label()),
@@ -2235,7 +2293,7 @@ fn render_tool_status_cluster(
         .when(status == ToolStatus::Failed, |el| {
             el.child(
                 div()
-                    .text_size(px(theme.typo.caption_size))
+                    .text_size(theme.fonts.meta())
                     .line_height(px(theme.typo.caption_line_height))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.signal_error_ink)
@@ -2249,9 +2307,21 @@ fn render_tool_status_cluster(
                 } else {
                     IconName::ChevronRight.path()
                 })
-                .size(px(14.))
+                .size(px(13.))
                 .flex_shrink_0()
-                .text_color(theme.text_faint),
+                .text_color(if expanded {
+                    theme.text_faint
+                } else {
+                    theme.text_ghost
+                })
+                .opacity(if expanded || status != ToolStatus::Succeeded {
+                    1.0
+                } else {
+                    0.0
+                })
+                .group_hover(row_group, |s| {
+                    s.opacity(1.0).text_color(theme.text_muted)
+                }),
         )
 }
 
