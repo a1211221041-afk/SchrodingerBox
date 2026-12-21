@@ -1424,6 +1424,8 @@ struct CoreWorker {
     agy_current_modes: HashMap<String, String>,
     agy_pending_mode_restore: HashMap<String, String>,
     active_agy_turns: HashMap<String, ActiveAgyTurn>,
+    // Running cards outlive a prompt. Completed tools and plan snapshots stay turn-local.
+    agy_inflight_tools_by_wire_id: HashMap<String, HashMap<String, ActiveAgyToolState>>,
     agy_aborted_prompt_ids: HashMap<String, HashSet<i64>>,
     pending_agy_interactions: HashMap<String, PendingAgyInteraction>,
     agy_lifecycles: HashMap<String, ProcessLifecycleQueue<QueuedAgyPrompt>>,

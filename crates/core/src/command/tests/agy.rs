@@ -6889,6 +6889,7 @@ fn wo_007_r007_p1_6_codex_model_switch_bills_incrementally() {
         agy_current_modes: HashMap::new(),
         agy_pending_mode_restore: HashMap::new(),
         active_agy_turns: HashMap::new(),
+        agy_inflight_tools_by_wire_id: HashMap::new(),
         agy_aborted_prompt_ids: HashMap::new(),
         pending_agy_interactions: HashMap::new(),
         agy_lifecycles: HashMap::new(),
@@ -7125,9 +7126,7 @@ fn wo_007_r007_round2_shutdown_cancels_inflight_quota_query_promptly() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-#[test]
-fn wo_007_r007_final_prompt_completed_commits_immediately_and_survives_select_thread_supersede() {
-    use crate::harness::agy::{AgyEvent, AgyPromptUsage};
+fn agy_worker_with_active_turn() -> (CoreWorker, ThreadSummary, i64) {
     use crate::harness::pricing::ModelPriceCatalog;
 
     let mut db = WorkbenchDb::open_in_memory().unwrap();
@@ -7206,6 +7205,7 @@ fn wo_007_r007_final_prompt_completed_commits_immediately_and_survives_select_th
         agy_current_modes: HashMap::new(),
         agy_pending_mode_restore: HashMap::new(),
         active_agy_turns: HashMap::new(),
+        agy_inflight_tools_by_wire_id: HashMap::new(),
         agy_aborted_prompt_ids: HashMap::new(),
         pending_agy_interactions: HashMap::new(),
         agy_lifecycles: HashMap::new(),
@@ -7300,9 +7300,7 @@ fn wo_007_r007_final_prompt_completed_commits_immediately_and_survives_select_th
     worker.agy_usage_in_flight.insert(thread.id.clone());
     worker.agy_usage_generations.insert(thread.id.clone(), 1);
 
-    // Latch Turn 1's executed model (`gemini-4-neon-high`) in `ActiveAgyTurn`, then mutate the
-    // DB thread config mid-turn to `claude-sonnet-5-5` BEFORE Turn 1 completes: Turn 1 MUST still
-    // be billed at its latched `executed_model_id` (`gemini-4-neon-high`), NOT the mutated DB model!
+    // Latch the executed model independently of any later DB config changes.
     let mut t1_prompts = HashSet::new();
     t1_prompts.insert(1);
     worker.active_agy_turns.insert(
@@ -7325,6 +7323,230 @@ fn wo_007_r007_final_prompt_completed_commits_immediately_and_survives_select_th
             confirmed_file_changes: Vec::new(),
         },
     );
+    (worker, thread, now)
+}
+
+struct FixedAgyStatus(AgyNativeStatus);
+
+impl AgyNativeStateReader for FixedAgyStatus {
+    fn read_conversation_status(&self, _: &str) -> AgyNativeStatus {
+        self.0
+    }
+
+    fn read_subagent_status(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> crate::harness::agy_background::AgyNativeSubagentStatus {
+        crate::harness::agy_background::AgyNativeSubagentStatus::Unknown
+    }
+
+    fn read_session_fingerprint(&self, _: &str) -> Option<String> {
+        None
+    }
+
+    fn read_task_log_delta(&self, _: &str, _: &str, _: u64) -> Option<(String, u64)> {
+        None
+    }
+
+    fn read_transcript_snapshot(
+        &self,
+        _: &str,
+    ) -> Option<crate::harness::agy_background::AgyNativeTranscriptSnapshot> {
+        None
+    }
+}
+
+fn agy_tool_event(raw: serde_json::Value) -> AgyEvent {
+    AgyEvent::SessionUpdate {
+        session_id: "native-agy-final".into(),
+        update: crate::harness::agy::parse_session_update(&raw).unwrap(),
+    }
+}
+
+fn start_agy_command(status: AgyNativeStatus) -> (CoreWorker, String) {
+    let (mut worker, thread, _) = agy_worker_with_active_turn();
+    worker.agy_native_reader = Arc::new(FixedAgyStatus(status));
+    worker.handle_agy_event(
+        thread.id.clone(),
+        agy_tool_event(serde_json::json!({
+            "sessionUpdate": "tool_call", "toolCallId": "tc-bg-1",
+            "name": "run_command", "kind": "execute", "status": "in_progress",
+            "rawInput": {"CommandLine": "echo hello"}
+        })),
+    );
+    (worker, thread.id)
+}
+
+fn complete_agy_prompt(worker: &mut CoreWorker, tid: &str) {
+    worker.handle_agy_event(
+        tid.to_string(),
+        AgyEvent::PromptCompleted {
+            request_id: 1,
+            session_id: "native-agy-final".into(),
+            stop_reason: "end_turn".into(),
+            message_id: None,
+            usage: None,
+            error: None,
+        },
+    );
+    assert!(!worker.active_agy_turns.contains_key(tid));
+}
+
+fn only_agy_tool(worker: &CoreWorker, tid: &str) -> ToolCallRecord {
+    let page = worker.db.load_transcript_tail(tid, 20).unwrap();
+    let mut tools = page.items.into_iter().filter_map(|item| match item.item {
+        TranscriptItem::ToolCall(tool) => Some(tool),
+        _ => None,
+    });
+    let tool = tools.next().expect("missing tool card");
+    assert!(tools.next().is_none(), "duplicate tool card");
+    tool
+}
+
+#[test]
+fn wo068_agy_late_tool_update_reuses_running_card_after_prompt_completion() {
+    let (mut worker, tid) = start_agy_command(AgyNativeStatus::Running);
+    let original = only_agy_tool(&worker, &tid);
+    let state = worker.agy_inflight_tools_by_wire_id.get_mut(&tid).unwrap();
+    state.get_mut("tc-bg-1").unwrap().started_at = Instant::now() - Duration::from_secs(2);
+    complete_agy_prompt(&mut worker, &tid);
+    assert_eq!(only_agy_tool(&worker, &tid).status, ToolStatus::Running);
+
+    worker.handle_agy_event(
+        tid.clone(),
+        agy_tool_event(serde_json::json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "tc-bg-1",
+            "status": "completed", "rawOutput": "hello"
+        })),
+    );
+    let tool = only_agy_tool(&worker, &tid);
+    assert_eq!(tool.id, original.id);
+    assert_eq!(tool.status, ToolStatus::Succeeded);
+    assert!(tool.duration_ms.is_some_and(|ms| ms >= 2_000));
+    assert!(!worker.agy_inflight_tools_by_wire_id.contains_key(&tid));
+    assert!(matches!(
+        tool.payload,
+        ToolPayload::Command { command, output, .. } if command == "echo hello" && output == "hello"
+    ));
+}
+
+#[test]
+fn wo068_agy_idle_completion_settles_orphan_without_failing_it() {
+    let (mut worker, tid) = start_agy_command(AgyNativeStatus::Idle);
+    let original = only_agy_tool(&worker, &tid);
+    assert_eq!(original.status, ToolStatus::Running);
+    let events = CoreEventReceiver {
+        subscription: worker.subscriptions.subscribe(32),
+    };
+    complete_agy_prompt(&mut worker, &tid);
+    let tool = only_agy_tool(&worker, &tid);
+    assert_eq!(tool.id, original.id);
+    assert_eq!(tool.status, ToolStatus::Succeeded);
+    assert!(tool.duration_ms.is_some());
+    assert!(!worker.agy_inflight_tools_by_wire_id.contains_key(&tid));
+    assert!(events.drain_ready().into_iter().any(|ev| matches!(
+        ev.event, CoreEvent::TranscriptItemUpserted { thread_id, item }
+            if thread_id == tid && item.item == TranscriptItem::ToolCall(tool.clone())
+    )));
+}
+
+#[test]
+fn wo068_agy_unknown_status_keeps_card_until_stop() {
+    let (mut worker, tid) = start_agy_command(AgyNativeStatus::Unknown);
+    complete_agy_prompt(&mut worker, &tid);
+    assert_eq!(only_agy_tool(&worker, &tid).status, ToolStatus::Running);
+    assert!(worker.agy_inflight_tools_by_wire_id[&tid].contains_key("tc-bg-1"));
+    worker.handle_command(UiCommand::StopTurn {
+        thread_id: tid.clone(),
+    });
+    assert!(!worker.agy_inflight_tools_by_wire_id.contains_key(&tid));
+}
+
+#[test]
+fn wo068_agy_idle_completion_preserves_tracked_command_until_kill() {
+    let (mut worker, tid) = start_agy_command(AgyNativeStatus::Idle);
+    let original = only_agy_tool(&worker, &tid);
+    worker.handle_agy_event(
+        tid.clone(),
+        agy_tool_event(serde_json::json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "tc-bg-1",
+            "status": "completed",
+            "rawOutput": "Tool is running as a background task with task id: native-agy-final/task-1"
+        })),
+    );
+    complete_agy_prompt(&mut worker, &tid);
+    assert!(worker.agy_background_trackers[&tid].has_active_work());
+    assert_eq!(only_agy_tool(&worker, &tid).status, ToolStatus::Running);
+    worker.handle_agy_event(
+        tid.clone(),
+        agy_tool_event(serde_json::json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "tc-bg-1",
+            "status": "completed", "rawOutput": "more output"
+        })),
+    );
+    assert_eq!(only_agy_tool(&worker, &tid).status, ToolStatus::Running);
+    assert_eq!(
+        worker.agy_inflight_tools_by_wire_id[&tid]["tc-bg-1"].item_id,
+        original.id
+    );
+    worker.handle_agy_event(
+        tid.clone(),
+        agy_tool_event(serde_json::json!({
+            "sessionUpdate": "tool_call", "toolCallId": "kill-1",
+            "name": "manage_task", "status": "completed",
+            "rawInput": {"Action": "kill", "TaskId": "native-agy-final/task-1"}
+        })),
+    );
+    assert!(!worker.agy_background_trackers[&tid].has_active_work());
+    assert!(!worker.agy_inflight_tools_by_wire_id.contains_key(&tid));
+    let page = worker.db.load_transcript_tail(&tid, 20).unwrap();
+    assert!(page.items.iter().any(|item| matches!(
+        &item.item, TranscriptItem::ToolCall(tool)
+            if tool.id == original.id && tool.status == ToolStatus::Failed
+    )));
+}
+
+#[test]
+fn wo068_agy_tracked_subagent_and_command_keep_distinct_cards() {
+    let (mut worker, tid) = start_agy_command(AgyNativeStatus::Idle);
+    let command = only_agy_tool(&worker, &tid);
+    worker.handle_agy_event(
+        tid.clone(),
+        agy_tool_event(serde_json::json!({
+            "sessionUpdate": "tool_call", "toolCallId": "tc-sub",
+            "name": "invoke_subagent", "status": "completed",
+            "rawOutput": {"conversationId": "child-1"}
+        })),
+    );
+    complete_agy_prompt(&mut worker, &tid);
+    let tools = &worker.agy_inflight_tools_by_wire_id[&tid];
+    assert_eq!(tools["tc-bg-1"].item_id, command.id);
+    assert_ne!(tools["tc-sub"].item_id, command.id);
+    let page = worker.db.load_transcript_tail(&tid, 20).unwrap();
+    let running = page.items.iter().filter(
+        |item| matches!(&item.item, TranscriptItem::ToolCall(tool) if tool.status.is_running()),
+    );
+    assert_eq!(running.count(), 2);
+
+    worker.handle_agy_event(
+        tid.clone(),
+        agy_tool_event(serde_json::json!({
+            "sessionUpdate": "tool_call", "toolCallId": "kill-sub",
+            "name": "manage_subagents", "status": "completed",
+            "rawInput": {"Action": "kill_all"}
+        })),
+    );
+    let tools = &worker.agy_inflight_tools_by_wire_id[&tid];
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools["tc-bg-1"].item_id, command.id);
+}
+
+#[test]
+fn wo_007_r007_final_prompt_completed_commits_immediately_and_survives_select_thread_supersede() {
+    use crate::harness::agy::{AgyEvent, AgyPromptUsage};
+
+    let (mut worker, thread, now) = agy_worker_with_active_turn();
     worker
         .db
         .update_thread_config(&thread.id, Some("claude-sonnet-5-5"), None, now + 200)

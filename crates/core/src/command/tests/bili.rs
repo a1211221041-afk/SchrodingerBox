@@ -830,6 +830,7 @@ fn p1_managed_port_change_while_managed_running_flags_needs_engine_restart_e2e()
         agy_current_modes: HashMap::new(),
         agy_pending_mode_restore: HashMap::new(),
         active_agy_turns: HashMap::new(),
+        agy_inflight_tools_by_wire_id: HashMap::new(),
         agy_aborted_prompt_ids: HashMap::new(),
         pending_agy_interactions: HashMap::new(),
         agy_lifecycles: HashMap::new(),

@@ -458,6 +458,7 @@ impl CoreWorker {
         self.agy_aborted_prompt_ids.clear();
         self.pending_agy_interactions.clear();
         self.agy_background_trackers.clear();
+        self.agy_inflight_tools_by_wire_id.clear();
         self.agy_wake_observers.clear();
         self.agy_bili_fingerprints.clear();
         self.agy_last_emitted_bg_status.clear();
@@ -1523,6 +1524,7 @@ impl CoreWorker {
         self.agy_last_activity_at.remove(&local_tid);
         self.agy_auto_reclaim_blocked_kinds.remove(&local_tid);
         self.agy_background_trackers.remove(&local_tid);
+        self.agy_inflight_tools_by_wire_id.remove(&local_tid);
         self.agy_wake_observers.remove(&local_tid);
         if let Some(lifecycle) = self.agy_lifecycles.get_mut(&local_tid) {
             lifecycle.mark_stopped();
@@ -1613,6 +1615,88 @@ impl CoreWorker {
         );
     }
 
+    fn agy_tool_fallback_cwd(&self, local_tid: &str, now: i64) -> Option<String> {
+        self.db
+            .get_thread_working_dir(local_tid)
+            .ok()
+            .flatten()
+            .or_else(|| {
+                self.db
+                    .get_thread_metadata(local_tid, now)
+                    .ok()
+                    .flatten()
+                    .and_then(|m| self.db.get_project_path(&m.workspace_id).ok().flatten())
+            })
+    }
+
+    fn agy_tool_item_id(&self, local_tid: &str, wire_id: &str) -> Option<String> {
+        self.agy_inflight_tools_by_wire_id
+            .get(local_tid)
+            .and_then(|tools| tools.get(wire_id))
+            .or_else(|| {
+                self.active_agy_turns
+                    .get(local_tid)?
+                    .tools_by_wire_id
+                    .get(wire_id)
+            })
+            .map(|state| state.item_id.clone())
+    }
+
+    fn persist_agy_tool_card(&mut self, local_tid: &str, record: ToolCallRecord, now: i64) {
+        let item = TranscriptItem::tool_call(record);
+        if let Ok((seq_item, blob_meta)) = self.db.upsert_transcript_item(local_tid, &item, now) {
+            if let Some(meta) = blob_meta {
+                self.emit(CoreEvent::PayloadBlobStored { meta });
+            }
+            self.emit(CoreEvent::TranscriptItemUpserted {
+                thread_id: local_tid.to_string(),
+                item: seq_item,
+            });
+        }
+    }
+
+    fn agy_tool_is_tracked(&self, local_tid: &str, item_id: &str) -> bool {
+        self.agy_background_trackers
+            .get(local_tid)
+            .is_some_and(|tracker| {
+                tracker
+                    .active_tasks()
+                    .values()
+                    .any(|task| task.tool_item_id == item_id)
+                    || tracker
+                        .running_subagents()
+                        .values()
+                        .any(|sub| sub.tool_item_id == item_id)
+            })
+    }
+
+    fn forget_tracked_agy_tool(&mut self, local_tid: &str, item_id: &str) {
+        if let Some(tools) = self.agy_inflight_tools_by_wire_id.get_mut(local_tid) {
+            tools.retain(|_, state| state.item_id != item_id);
+            if tools.is_empty() {
+                self.agy_inflight_tools_by_wire_id.remove(local_tid);
+            }
+        }
+    }
+
+    fn settle_idle_agy_tools(&mut self, local_tid: &str, now: i64) {
+        let Some(tools) = self.agy_inflight_tools_by_wire_id.remove(local_tid) else {
+            return;
+        };
+        let fallback_cwd = self.agy_tool_fallback_cwd(local_tid, now);
+        for state in tools.into_values() {
+            let (mut record, _) = build_agy_tool_call_record(
+                &state.item_id,
+                &state.update,
+                fallback_cwd.as_deref(),
+                Some(state.started_at.elapsed().as_millis() as u64),
+            );
+            // Idle confirms completion, but supplies neither an exit code nor a confirmed diff.
+            record.status = ToolStatus::Succeeded;
+            self.persist_agy_tool_card(local_tid, record, now);
+        }
+    }
+
     pub(super) fn settle_agy_detached_task_card(
         &mut self,
         local_tid: &str,
@@ -1659,16 +1743,8 @@ impl CoreWorker {
                 expanded: false,
             }
         };
-        let item = TranscriptItem::tool_call(record);
-        if let Ok((seq_item, blob_meta)) = self.db.upsert_transcript_item(local_tid, &item, now) {
-            if let Some(meta) = blob_meta {
-                self.emit(CoreEvent::PayloadBlobStored { meta });
-            }
-            self.emit(CoreEvent::TranscriptItemUpserted {
-                thread_id: local_tid.to_string(),
-                item: seq_item,
-            });
-        }
+        self.forget_tracked_agy_tool(local_tid, &record.id);
+        self.persist_agy_tool_card(local_tid, record, now);
     }
 
     pub(super) fn settle_agy_subagent_card(
@@ -1695,16 +1771,8 @@ impl CoreWorker {
             payload: ToolPayload::Text { detail },
             expanded: false,
         };
-        let item = TranscriptItem::tool_call(record);
-        if let Ok((seq_item, blob_meta)) = self.db.upsert_transcript_item(local_tid, &item, now) {
-            if let Some(meta) = blob_meta {
-                self.emit(CoreEvent::PayloadBlobStored { meta });
-            }
-            self.emit(CoreEvent::TranscriptItemUpserted {
-                thread_id: local_tid.to_string(),
-                item: seq_item,
-            });
-        }
+        self.forget_tracked_agy_tool(local_tid, &record.id);
+        self.persist_agy_tool_card(local_tid, record, now);
     }
 
     pub(super) fn handle_agy_event(&mut self, local_tid: String, event: AgyEvent) {
@@ -1900,53 +1968,33 @@ impl CoreWorker {
                     self.flush_agy_text_block(&local_tid, now);
 
                     let wire_id = incoming.tool_call_id.clone();
-                    let fallback_cwd = self
-                        .db
-                        .get_thread_working_dir(&local_tid)
-                        .ok()
-                        .flatten()
+                    let fallback_cwd = self.agy_tool_fallback_cwd(&local_tid, now);
+                    let previous = self
+                        .agy_inflight_tools_by_wire_id
+                        .get_mut(&local_tid)
+                        .and_then(|tools| tools.remove(&wire_id))
                         .or_else(|| {
-                            self.db
-                                .get_thread_metadata(&local_tid, now)
-                                .ok()
-                                .flatten()
-                                .and_then(|m| self.db.get_project_path(&m.workspace_id).ok().flatten())
+                            self.active_agy_turns
+                                .get_mut(&local_tid)?
+                                .tools_by_wire_id
+                                .remove(&wire_id)
                         });
-
-                    let needs_tool_id = self
-                        .active_agy_turns
-                        .get(&local_tid)
-                        .is_none_or(|t| !t.tools_by_wire_id.contains_key(&wire_id));
-                    let allocated_tool_id =
-                        needs_tool_id.then(|| self.next_notice_id("agy-tool"));
-                    let (item_id, merged_update, duration_ms) =
-                        if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
-                            if let Some(existing) = turn.tools_by_wire_id.get_mut(&wire_id) {
-                                existing.update.merge_from(incoming);
-                                let dur = (!existing.update.tool_status().is_running())
-                                    .then(|| existing.started_at.elapsed().as_millis() as u64);
-                                (existing.item_id.clone(), existing.update.clone(), dur)
-                            } else {
-                                let new_item_id = allocated_tool_id.expect("allocated tool id");
-                                let dur = (!incoming.tool_status().is_running()).then_some(0);
-                                let state = ActiveAgyToolState {
-                                    item_id: new_item_id.clone(),
-                                    update: incoming.clone(),
-                                    started_at: Instant::now(),
-                                };
-                                turn.tools_by_wire_id.insert(wire_id, state);
-                                (new_item_id, incoming, dur)
-                            }
-                        } else {
-                            let new_item_id = allocated_tool_id
-                                .unwrap_or_else(|| self.next_notice_id("agy-tool"));
-                            let dur = (!incoming.tool_status().is_running()).then_some(0);
-                            (new_item_id, incoming, dur)
-                        };
-
+                    let state = if let Some(mut existing) = previous {
+                        existing.update.merge_from(incoming);
+                        existing
+                    } else {
+                        ActiveAgyToolState {
+                            item_id: self.next_notice_id("agy-tool"),
+                            update: incoming,
+                            started_at: Instant::now(),
+                        }
+                    };
+                    let merged_update = &state.update;
+                    let duration_ms = (!merged_update.tool_status().is_running())
+                        .then(|| state.started_at.elapsed().as_millis() as u64);
                     let (mut record, confirmed_changes) = build_agy_tool_call_record(
-                        &item_id,
-                        &merged_update,
+                        &state.item_id,
+                        merged_update,
                         fallback_cwd.as_deref(),
                         duration_ms,
                     );
@@ -1970,17 +2018,8 @@ impl CoreWorker {
                             native_sid.as_deref(),
                         )
                     {
-                        // Foreground tool returned task ID -> detached background task is still running!
-                        record.status = ToolStatus::Running;
-                        record.duration_ms = None;
-                        let (is_command, command, cwd) = match &mut record.payload {
-                            ToolPayload::Command {
-                                command,
-                                exit_code,
-                                cwd,
-                                ..
-                            } => {
-                                *exit_code = None;
+                        let (is_command, command, cwd) = match &record.payload {
+                            ToolPayload::Command { command, cwd, .. } => {
                                 (true, Some(command.clone()), cwd.clone())
                             }
                             _ => (false, None, fallback_cwd.clone()),
@@ -1996,7 +2035,7 @@ impl CoreWorker {
                             is_command,
                             log_offset: 0,
                             accumulated_output: output_text.clone(),
-                            started_at: Instant::now(),
+                            started_at: state.started_at,
                         };
                         if self
                             .agy_background_trackers
@@ -2058,14 +2097,12 @@ impl CoreWorker {
                             &output_text,
                         )
                     {
-                        record.status = ToolStatus::Running;
-                        record.duration_ms = None;
                         let tracked_sub = TrackedSubagent {
                             subagent_id: sub.subagent_id.clone(),
                             tool_item_id: record.id.clone(),
                             description: sub.description.clone(),
                             role: sub.role.clone(),
-                            started_at: Instant::now(),
+                            started_at: state.started_at,
                         };
                         if self
                             .agy_background_trackers
@@ -2109,25 +2146,41 @@ impl CoreWorker {
                         self.emit_agy_background_status(&local_tid, None);
                     }
 
+                    // A later ACP update may omit the spawn marker. Only the tracker
+                    // can settle a card it owns, even after the foreground call completes.
+                    if !record.status.is_running()
+                        && self.agy_tool_is_tracked(&local_tid, &record.id)
+                    {
+                        record.status = ToolStatus::Running;
+                        record.duration_ms = None;
+                        if let ToolPayload::Command { exit_code, .. } = &mut record.payload {
+                            *exit_code = None;
+                        }
+                    }
                     if record.status.is_running() {
                         self.update_agy_running_action_summary(
                             &local_tid,
                             merged_update.running_action_summary(),
                             now,
                         );
-                    }
-                    let t_item = TranscriptItem::tool_call(record);
-                    if let Ok((seq_item, blob_meta)) =
-                        self.db.upsert_transcript_item(&local_tid, &t_item, now)
-                    {
-                        if let Some(meta) = blob_meta {
-                            self.emit(CoreEvent::PayloadBlobStored { meta });
+                        self.agy_inflight_tools_by_wire_id
+                            .entry(local_tid.clone())
+                            .or_default()
+                            .insert(wire_id, state);
+                    } else {
+                        if self
+                            .agy_inflight_tools_by_wire_id
+                            .get(&local_tid)
+                            .is_some_and(HashMap::is_empty)
+                        {
+                            self.agy_inflight_tools_by_wire_id.remove(&local_tid);
                         }
-                        self.emit(CoreEvent::TranscriptItemUpserted {
-                            thread_id: local_tid.clone(),
-                            item: seq_item,
-                        });
+                        // Keep same-turn follow-up output and permission links on the original card.
+                        if let Some(turn) = self.active_agy_turns.get_mut(&local_tid) {
+                            turn.tools_by_wire_id.insert(wire_id, state);
+                        }
                     }
+                    self.persist_agy_tool_card(&local_tid, record, now);
                     if !confirmed_changes.is_empty() {
                         let (merged, changed) = if let Some(turn) =
                             self.active_agy_turns.get_mut(&local_tid)
@@ -2413,12 +2466,10 @@ impl CoreWorker {
                 if self.active_agy_turns.contains_key(&local_tid) {
                     self.record_child_turn_activity(&local_tid);
                 }
-                let related_tool_id = req.tool_call_id.as_deref().and_then(|wid| {
-                    self.active_agy_turns
-                        .get(&local_tid)
-                        .and_then(|t| t.tools_by_wire_id.get(wid))
-                        .map(|st| st.item_id.clone())
-                });
+                let related_tool_id = req
+                    .tool_call_id
+                    .as_deref()
+                    .and_then(|wid| self.agy_tool_item_id(&local_tid, wid));
                 let interaction_id = self.next_notice_id("agy-ui");
                 let (card, pending_ref) =
                     req.to_interaction_card(interaction_id.clone(), related_tool_id);
@@ -2481,12 +2532,10 @@ impl CoreWorker {
                 if self.active_agy_turns.contains_key(&local_tid) {
                     self.record_child_turn_activity(&local_tid);
                 }
-                let related_tool_id = req.tool_call_id.as_deref().and_then(|wid| {
-                    self.active_agy_turns
-                        .get(&local_tid)
-                        .and_then(|t| t.tools_by_wire_id.get(wid))
-                        .map(|st| st.item_id.clone())
-                });
+                let related_tool_id = req
+                    .tool_call_id
+                    .as_deref()
+                    .and_then(|wid| self.agy_tool_item_id(&local_tid, wid));
                 let interaction_id = self.next_notice_id("agy-ui");
                 let (card, pending_ref) =
                     req.to_interaction_card(interaction_id.clone(), related_tool_id);
@@ -2737,10 +2786,6 @@ impl CoreWorker {
 
                 let is_cancelled = stop_reason == "cancelled";
                 let had_error = error.is_some();
-                if is_cancelled || had_error {
-                    self.settle_running_tools_for_thread(&local_tid, now);
-                }
-
                 let native_status = self
                     .agy_session_ids
                     .get(&local_tid)
@@ -2755,6 +2800,13 @@ impl CoreWorker {
                         .agy_wake_observers
                         .get(&local_tid)
                         .is_some_and(AgyWakeObserver::is_observing);
+
+                if is_cancelled || had_error {
+                    self.agy_inflight_tools_by_wire_id.remove(&local_tid);
+                    self.settle_running_tools_for_thread(&local_tid, now);
+                } else if !has_active_bg_work && native_status == AgyNativeStatus::Idle {
+                    self.settle_idle_agy_tools(&local_tid, now);
+                }
 
                 let has_pending_interactions = self
                     .db
@@ -3214,6 +3266,7 @@ impl CoreWorker {
 
         let native_sid = self.agy_session_ids.remove(local_tid);
         self.agy_background_trackers.remove(local_tid);
+        self.agy_inflight_tools_by_wire_id.remove(local_tid);
         self.agy_wake_observers.remove(local_tid);
         self.agy_last_emitted_bg_status.remove(local_tid);
         self.agy_last_activity_at.remove(local_tid);
@@ -3271,6 +3324,7 @@ impl CoreWorker {
         self.pending_agy_interactions
             .retain(|_, p| p.local_thread_id != local_tid);
         self.agy_background_trackers.remove(local_tid);
+        self.agy_inflight_tools_by_wire_id.remove(local_tid);
         self.agy_wake_observers.remove(local_tid);
         self.agy_last_emitted_bg_status.remove(local_tid);
         self.agy_last_activity_at.remove(local_tid);
