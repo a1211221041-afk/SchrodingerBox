@@ -11,7 +11,7 @@ use crate::{
     App, Asset, Bounds, Element, GlobalElementId, Hitbox, InspectorElementId, InteractiveElement,
     Interactivity, LayoutId, Pixels, Point, Radians, SharedString, Size, SpriteAnimation,
     StyleRefinement, Styled, TransformationMatrix, Window, ease_in_out, ease_out_quint, heartbeat,
-    linear, point, px, quadratic, radians, size,
+    linear, point, px, quadratic, radians, size, surge,
 };
 use gpui_util::ResultExt;
 
@@ -352,6 +352,10 @@ pub enum Easing {
     /// Unlike the other easings it ends where it started, so the value
     /// reaches `to` at the first beat and is back at `from` by the end.
     Heartbeat,
+    /// Rises with an ease-out cubic over the first 24%, settles back with a
+    /// raised cosine by 80%, then rests. Unlike linear/quadratic easings, it
+    /// starts and ends at `from` like [`Self::Heartbeat`].
+    Surge,
 }
 
 impl Easing {
@@ -362,6 +366,7 @@ impl Easing {
             Easing::EaseInOut => ease_in_out(delta),
             Easing::EaseOutQuint => ease_out_quint()(delta),
             Easing::Heartbeat => heartbeat(delta),
+            Easing::Surge => surge(delta),
         }
     }
 }
@@ -381,6 +386,7 @@ pub struct TimedTransformation {
     rotation_easing: Easing,
     alpha_easing: Easing,
     alternate: bool,
+    phase: f32,
     min_frame_interval: Option<Duration>,
 }
 
@@ -397,6 +403,7 @@ impl TimedTransformation {
             rotation_easing: Easing::Linear,
             alpha_easing: Easing::Linear,
             alternate: false,
+            phase: 0.0,
             min_frame_interval: None,
         }
     }
@@ -465,6 +472,16 @@ impl TimedTransformation {
         self
     }
 
+    /// Shift this animation along the shared clock by `fraction` of its
+    /// period, so siblings form a travelling wave while staying phase-locked.
+    /// Values that are not finite are ignored.
+    pub fn with_phase(mut self, fraction: f32) -> Self {
+        if fraction.is_finite() {
+            self.phase = fraction.rem_euclid(1.0);
+        }
+        self
+    }
+
     /// Present at most `max_fps` frames per second while nothing but timed
     /// transformations needs a frame. The least restrictive limit in a window
     /// wins. Values that are not finite and positive are ignored.
@@ -485,6 +502,7 @@ impl TimedTransformation {
         if period_nanos == 0 {
             return self.from;
         }
+        let elapsed = elapsed.saturating_add(self.period.mul_f32(self.phase));
         let mut delta = Duration::from_nanos((elapsed.as_nanos() % period_nanos) as u64)
             .as_secs_f32()
             / self.period.as_secs_f32();
@@ -725,5 +743,74 @@ mod tests {
                 .child(icon().with_timed_transformation(self.spin.with_max_fps(20.)))
                 .child(icon().with_transformation(Transformation::alpha(0.5)))
         }
+    }
+
+    #[test]
+    fn test_timed_transformation_phase_offset_and_reduce_motion_start_pose() {
+        let period = Duration::from_millis(1500);
+        let from = Transformation::scale(size(1.0, 0.66)).with_alpha(0.30);
+        let to = Transformation::scale(size(1.0, 0.80)).with_alpha(1.0);
+        let base = TimedTransformation::new(period)
+            .from(from)
+            .to(to)
+            .alternate()
+            .with_scale_easing(Easing::Quadratic)
+            .with_alpha_easing(Easing::Quadratic);
+
+        // Phase shift by 0.5 at t=0 matches unphased pose at t=period/2.
+        let half_shifted = base.with_phase(0.5);
+        let at_zero = half_shifted.at(Duration::ZERO);
+        let base_mid = base.at(period / 2);
+        assert!((at_zero.scale.height - base_mid.scale.height).abs() < 1e-5);
+        assert!((at_zero.alpha - base_mid.alpha).abs() < 1e-5);
+        assert!((at_zero.scale.height - 0.80).abs() < 1e-5);
+        assert!((at_zero.alpha - 1.0).abs() < 1e-5);
+
+        // Negative & >1 phase fractions wrap via rem_euclid(1.0), and non-finite inputs are ignored.
+        let neg_quarter = base.with_phase(-0.25);
+        let pos_three_quarters = base.with_phase(0.75);
+        assert!((neg_quarter.at(Duration::ZERO).alpha - pos_three_quarters.at(Duration::ZERO).alpha).abs() < 1e-5);
+        let nan_ignored = base.with_phase(f32::NAN).with_phase(f32::INFINITY);
+        assert_eq!(nan_ignored.phase, 0.0);
+        assert!(!nan_ignored.at(Duration::ZERO).alpha.is_nan());
+
+        // Reduce Motion paints `timed.from` directly (independent of phase), and zero period stays at `from`.
+        assert_eq!(half_shifted.from, from);
+        assert_eq!(
+            TimedTransformation::new(Duration::ZERO)
+                .from(from)
+                .to(to)
+                .with_phase(0.24)
+                .at(Duration::from_millis(500)),
+            from
+        );
+    }
+
+    #[test]
+    fn test_easing_surge_bounds_and_no_nan() {
+        for step in 0..=1000 {
+            let delta = step as f32 / 1000.0;
+            let value = Easing::Surge.apply(delta);
+            assert!(
+                value.is_finite() && (0.0..=1.0).contains(&value),
+                "Easing::Surge({delta}) out of [0, 1]: {value}"
+            );
+        }
+
+        // Exact boundary behavior & non-finite / out-of-range safety.
+        assert_eq!(Easing::Surge.apply(0.0), 0.0);
+        assert!((Easing::Surge.apply(0.24) - 1.0).abs() < 1e-6);
+        assert_eq!(Easing::Surge.apply(0.80), 0.0);
+        assert_eq!(Easing::Surge.apply(1.0), 0.0);
+        assert_eq!(Easing::Surge.apply(-0.5), 0.0);
+        assert_eq!(Easing::Surge.apply(1.5), 0.0);
+        assert_eq!(Easing::Surge.apply(f32::NAN), 0.0);
+        assert_eq!(Easing::Surge.apply(f32::INFINITY), 0.0);
+
+        // Rising phase [0, 0.24] increases; settling phase [0.24, 0.80] decreases.
+        assert!(Easing::Surge.apply(0.12) > Easing::Surge.apply(0.06));
+        assert!(Easing::Surge.apply(0.24) > Easing::Surge.apply(0.12));
+        assert!(Easing::Surge.apply(0.52) < Easing::Surge.apply(0.24));
+        assert!(Easing::Surge.apply(0.52) > Easing::Surge.apply(0.75));
     }
 }
