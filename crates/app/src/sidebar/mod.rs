@@ -8316,7 +8316,7 @@ fn render_remote_pending_row(
         .into_any_element()
 }
 
-/// Renders the lightweight Oryn floating right-click context menu for a sidebar thread row (`M4-07`, `WO-018`, `WO-029`).
+/// Renders the lightweight floating right-click context menu for a sidebar thread row (`M4-07`, `WO-018`, `WO-029`).
 #[allow(clippy::too_many_arguments)]
 pub fn render_thread_context_menu(
     theme: &GpuiTheme,

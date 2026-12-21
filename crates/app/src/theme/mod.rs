@@ -1669,7 +1669,7 @@ pub struct ThemeTokens {
     pub reduce_motion: bool,
 }
 
-/// Oryn Wish Slip warm-charcoal / warm-paper background RGB constants (`WO-027`).
+/// Wish Slip warm-charcoal / warm-paper background RGB constants (`WO-027`).
 pub const WISH_SLIP_DARK_BG_RGB: u32 = 0x262321;
 pub const WISH_SLIP_LIGHT_BG_RGB: u32 = 0xf6f1e7;
 
@@ -3587,7 +3587,7 @@ mod tests {
     #[test]
     fn theme_preference_persists_and_reloads_roundtrip() {
         let unique = format!(
-            "wishing-machine-theme-pref-{}-{}",
+            "sb-theme-pref-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -3618,7 +3618,7 @@ mod tests {
     #[test]
     fn ephemeral_cli_theme_override_does_not_overwrite_persisted_preference() {
         let unique = format!(
-            "wishing-machine-theme-ephemeral-{}-{}",
+            "sb-theme-ephemeral-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -3748,7 +3748,7 @@ mod tests {
     #[test]
     fn v4_27_ui_preferences_persist_roundtrip_and_scale_gpui_theme() {
         let unique = format!(
-            "wishing-machine-ui-pref-{}-{}",
+            "sb-ui-pref-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -3849,7 +3849,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         let unique = format!(
-            "wishing-machine-gpui-pref-{}-{}",
+            "sb-gpui-pref-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -3952,7 +3952,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         let unique = format!(
-            "wishing-machine-motion-sync-{}-{}",
+            "sb-motion-sync-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4060,7 +4060,7 @@ mod tests {
 
         // 3. Headless GPUI global setters persist immediately to ui-preferences.conf.
         let unique = format!(
-            "wishing-machine-wo001-model-pref-{}-{}",
+            "sb-wo001-model-pref-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4200,7 +4200,7 @@ mod tests {
 
         // 3. Headless GPUI setter persists immediately to `ui-preferences.conf`.
         let unique = format!(
-            "wishing-machine-wo012-thinking-pref-{}-{}",
+            "sb-wo012-thinking-pref-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4358,7 +4358,7 @@ mod tests {
 
         // 3. Headless GPUI setter persists immediately to `ui-preferences.conf` and blocks `auto`.
         let unique = format!(
-            "wishing-machine-wo017-mode-pref-{}-{}",
+            "sb-wo017-mode-pref-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4874,7 +4874,7 @@ mod tests {
 
         // Headless GPUI setter persists immediately to `ui-preferences.conf` and reloads cleanly.
         let unique = format!(
-            "wishing-machine-wo009-width-pref-{}-{}",
+            "sb-wo009-width-pref-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

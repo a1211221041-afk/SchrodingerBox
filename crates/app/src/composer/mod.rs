@@ -38,7 +38,7 @@ use crate::theme::GpuiTheme;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraggedThreadRef(pub ThreadReference);
 
-/// Compact Oryn-styled floating drag ghost displayed while dragging a thread (local or remote)
+/// Compact floating drag ghost displayed while dragging a thread (local or remote)
 /// into the composer (`M4-08`/`M6-06`).
 pub struct ThreadDragPreview {
     reference: ThreadReference,
@@ -738,7 +738,7 @@ pub struct ComposerCardProps<'a> {
     pub status_right: String,
 }
 
-/// Builds the truthful left & right strings for the `11 DIP` Oryn composer bottom status row.
+/// Builds the truthful left & right strings for the `11 DIP` composer bottom status row.
 ///
 /// Missing metrics (`None`) are strictly omitted rather than fabricated.
 pub fn format_composer_status_strip(

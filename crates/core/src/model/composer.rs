@@ -128,7 +128,7 @@ impl ThinkingLevel {
     }
 }
 
-/// Truthful turn metrics displayed on the Oryn-style `11 DIP` composer bottom status row.
+/// Truthful turn metrics displayed on the `11 DIP` composer bottom status row.
 ///
 /// Any unmeasured or unreported field MUST remain `None` rather than fabricating zero/mock values.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

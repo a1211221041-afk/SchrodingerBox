@@ -4,7 +4,7 @@
 pub const TINT_HUE_DEG: u16 = 235;
 /// Default teal accent hue in OKLCH degrees (`--accent-h`).
 pub const ACCENT_HUE_DEG: u16 = 205;
-/// Envelope scale factor converting Oryn `superellipse(1.6)` radii to standard GPUI circular radii.
+/// Envelope scale factor converting `superellipse(1.6)` radii to standard GPUI circular radii.
 pub const RADIUS_FALLBACK_SCALE: f32 = 0.70;
 
 /// Unified 5-level visual priority for semantic status indicators (`V4-06`).
@@ -367,9 +367,9 @@ impl ArchitecturalRadii {
     };
 }
 
-/// Converts an Oryn `superellipse(1.6)` radius into its GPUI circular fallback radius (`* 0.70`, rounded).
-pub fn fallback_radius(oryn_radius_dip: f32) -> f32 {
-    (oryn_radius_dip * RADIUS_FALLBACK_SCALE).round()
+/// Converts a `superellipse(1.6)` radius into its GPUI circular fallback radius (`* 0.70`, rounded).
+pub fn fallback_radius(base_radius_dip: f32) -> f32 {
+    (base_radius_dip * RADIUS_FALLBACK_SCALE).round()
 }
 
 /// GPUI circular radius scale (DIP) derived via the 0.70 envelope fallback.
@@ -390,7 +390,7 @@ pub struct RadiusScale {
 }
 
 impl RadiusScale {
-    pub const ORYN_GPUI_FALLBACK: Self = Self {
+    pub const SB_GPUI_FALLBACK: Self = Self {
         xs: 4.0,
         sm: 6.0,
         md: 8.0,
@@ -541,8 +541,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fallback_radius_matches_oryn_0_70_table() {
-        let scale = RadiusScale::ORYN_GPUI_FALLBACK;
+    fn fallback_radius_matches_0_70_table() {
+        let scale = RadiusScale::SB_GPUI_FALLBACK;
         assert_eq!(fallback_radius(6.0), scale.xs);
         assert_eq!(fallback_radius(9.0), scale.sm);
         assert_eq!(fallback_radius(12.0), scale.md);

@@ -178,7 +178,7 @@ pub fn render_page(
                         .child(render_tnum_metric_tile(
                             theme,
                             IconName::MemoryStick,
-                            "许愿机私有工作集",
+                            "薛定谔的魔盒私有工作集",
                             MemoryReadings::format_mib(readings.app_private_ws_kib),
                             if cfg!(target_os = "linux") {
                                 "workbench · RssAnon"

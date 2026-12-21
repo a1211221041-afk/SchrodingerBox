@@ -431,13 +431,9 @@ pub struct ThreadPromptAnchor {
 pub fn is_watch_wake_prompt_text(content: &str) -> bool {
     let trimmed = content.trim_start();
     const WORKBENCH_PREFIX: &str = "[workbench thread watch]";
-    const CODEXHOST_PREFIX: &str = "[codexhost thread watch]";
     trimmed
         .get(..WORKBENCH_PREFIX.len())
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(WORKBENCH_PREFIX))
-        || trimmed
-            .get(..CODEXHOST_PREFIX.len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(CODEXHOST_PREFIX))
         || is_child_stall_check_user_message(trimmed)
 }
 
@@ -2355,7 +2351,7 @@ impl WorkbenchStore {
                     vec![
                         TranscriptItem::user(
                             "msg-hist-0a",
-                            "先把 Oryn v0.2.7 D 稿的深浅青碧令牌与 0.70 圆角回退表固化到 core crate。",
+                            "先把 SB 深浅青碧令牌与 0.70 圆角回退表固化到 core crate。",
                             "13:20",
                         ),
                         TranscriptItem::assistant(
@@ -2419,12 +2415,12 @@ impl WorkbenchStore {
                         id: "tool-web-1".into(),
                         category: ToolCategory::Web,
                         tool_name: "web".into(),
-                        summary: "对照 Oryn v0.2.7 D 稿工具卡圆角与 Diff 着色令牌".into(),
+                        summary: "对照 SB 视觉规范工具卡圆角与 Diff 着色令牌".into(),
                         status: ToolStatus::Succeeded,
                         line_count: None,
                         duration_ms: Some(640),
                         payload: ToolPayload::Text {
-                            detail: "source: ref-oryn/docs/assets/tool-cards-light.png\n- 工具卡圆角: r-lg = 13 DIP (18 * 0.70)\n- 展开井: --inset 背景 + 等宽行号列 + 柔绿新增 / 柔红删除底色".into(),
+                            detail: "source: docs/assets/tool-cards-light.png\n- 工具卡圆角: r-lg = 13 DIP (18 * 0.70)\n- 展开井: --inset 背景 + 等宽行号列 + 柔绿新增 / 柔红删除底色".into(),
                         },
                         expanded: false,
                     }),
@@ -2784,7 +2780,7 @@ impl WorkbenchStore {
                                     QuestionOption {
                                         id: "opt-custom-default".into(),
                                         label: "默认无边框自绘（保留 --native-titlebar 回退）".into(),
-                                        description: Some("贴合 Oryn 页头与右栏窗口控件位置，异常时支持命令行切换".into()),
+                                        description: Some("贴合自定义页头与右栏窗口控件位置，异常时支持命令行切换".into()),
                                     },
                                     QuestionOption {
                                         id: "opt-native-fallback".into(),
@@ -9640,7 +9636,7 @@ mod tests {
             "[workbench thread watch] 子会话已完成"
         ));
         assert!(is_watch_wake_prompt_text(
-            "   [codexhost thread watch] wake payload"
+            "   [workbench thread watch] wake payload"
         ));
         assert!(is_watch_wake_prompt_text(
             "\n  [Workbench Thread Watch] mixed case"
@@ -9695,7 +9691,7 @@ mod tests {
                 5,
                 TranscriptItem::user(
                     "u-wake-2",
-                    "  [codexhost thread watch] background wake",
+                    "  [Workbench Thread Watch] background wake",
                     "10:03",
                 ),
             ),

@@ -2,7 +2,7 @@
 
 > **交付范围**：M0–M3 全量原型（Windows 单文件 Rust + GPUI 多 Harness 本地工作台）  
 > **交付日期**：2026-12-14  
-> **UI 基线**：Oryn v0.2.7 D 稿「晴·手作」（提交 `91bcdba95f875eb13094d94233a499ccc8c605c8`，独立重写、零 AGPL 源码复制）  
+> **UI 基线**：首版视觉基线「晴·手作」（独立重写、零 AGPL 源码复制）  
 > **工具链**：`1.100.0-x86_64-pc-windows-msvc` · `gpui-pre 0.3.16` · `gpui-component 0.13.0` · `rusqlite 0.44`（bundled）
 
 ---
@@ -11,7 +11,7 @@
 
 | 里程碑 | 覆盖范围 | 原子项 | 核心交付内容 |
 |---|---|---|---|
-| **M0 · Windows 高保真工作台** | 12 项 (`M0-01`–`M0-12`) | 12 / 12 | Windows MSVC 单 exe 骨架；Oryn 青碧默认深/浅双主题令牌（`--tint-h: 235` / `--accent-h: 205`）；三栏 8 DIP 间距与 22 DIP 纸面圆角、右栏 360–420 DIP 拖拽与 1100×720 窄窗自动收起；自定义窗口控件与 `--native-titlebar` 回退；左栏工作区线程树、实时标题搜索、收件箱过滤与底部胶囊导航；空态居中输入卡平滑落位与 48 DIP 页头；`gpui::list` 虚拟化流式转录、显式阅读锚点与「回到底部」、分段/代码块/整条无损复制；13 DIP 工具卡（5 类图标方块、3 种状态、折叠/展开 `--inset` 输出井与统一 Diff）；内联审批/提问卡（单次结清与不可变审计留痕）；浮动输入坞双层 `is_composing()` 中文 IME 防误发保护；右栏「信息」大数字内存卡与「改动」只读行内 Diff；零进程 60 token/s 回放压测与 `K32GetProcessMemoryInfo` 私有工作集采样。 |
+| **M0 · Windows 高保真工作台** | 12 项 (`M0-01`–`M0-12`) | 12 / 12 | Windows MSVC 单 exe 骨架；青碧默认深/浅双主题令牌（`--tint-h: 235` / `--accent-h: 205`）；三栏 8 DIP 间距与 22 DIP 纸面圆角、右栏 360–420 DIP 拖拽与 1100×720 窄窗自动收起；自定义窗口控件与 `--native-titlebar` 回退；左栏工作区线程树、实时标题搜索、收件箱过滤与底部胶囊导航；空态居中输入卡平滑落位与 48 DIP 页头；`gpui::list` 虚拟化流式转录、显式阅读锚点与「回到底部」、分段/代码块/整条无损复制；13 DIP 工具卡（5 类图标方块、3 种状态、折叠/展开 `--inset` 输出井与统一 Diff）；内联审批/提问卡（单次结清与不可变审计留痕）；浮动输入坞双层 `is_composing()` 中文 IME 防误发保护；右栏「信息」大数字内存卡与「改动」只读行内 Diff；零进程 60 token/s 回放压测与 `K32GetProcessMemoryInfo` 私有工作集采样。 |
 | **M1 · Codex 可用原型** | 10 项 (`M1-01`–`M1-10`) | 10 / 10 | `flume` 有界通道与单调 `EventSeqGuard`；SQLite WAL 持久化（项目/线程/分页转录/>8 KiB 大载荷 `payload_blobs` UTF-8 按需分片/事件日志/草稿）与切线程缓存驱逐；Windows Job Object（`KILL_ON_JOB_CLOSE` + 多 PID 枚举 + 退出归零校验）与整棵进程树私有工作集及峰值遥测；`codex.exe` 自动发现（PATH + Win32 AppModel Registry WindowsApps）与 `codex app-server --stdio` JSON-RPC 2.0 全链路；10 类双向 `ServerRequest` 原子单次回复与中断/断连自动结清；当前回合确认改动投影与未读青碧圆点；原生 Windows 目录选择器、实时动作摘要与共享 5 重门禁空闲回收（含回收途中新消息 FIFO 暂存与 `thread/resume` 冷续耗时统计）；断连 `thread/read` 原生核对防盲目重发；50×2000（10 万条记录）长历史 120 秒静置内存压测。 |
 | **M2 · Pi 冷续验证** | 4 项 (`M2-01`–`M2-04`) | 4 / 4 | `discover_pi_binary` + `--pi-path` CLI；Windows Job Object 托管 `pi --mode rpc` 适配器与原生 JSONL v3 会话头校验；4 类 `extension_ui_request` 统一内联交互桥接；Codex + Pi 共存工作台；冷启严格校验原 `sessionId`、空会话 `model_change`/`thinking_level_change` 配置保留；可配置自动空闲回收三大边界（空会话回收、挂起交互阻断、回收途中发消息暂存冷续）。 |
 | **M3 · agy 接入** | 4 项 (`M3-01`–`M3-04`) | 4 / 4 | `discover_agy_binary` + `--agy-path` CLI；Windows Job Object 托管 `agy acp --stdio` 传输与完整 `session/update` 投影（含运行中并发 steer、模式/配置切换）；Codex + Pi + agy 三 Harness 共存；`session/request_permission` 与 `elicitation/create` 双向交互映射及未知请求 `-32601` 留痕；脱离有限后台任务（`run_command` 后台 `task-*` 与一次性 `schedule`，严格排除 `IsDaemon=true` 与周期 `CronExpression`）、`manage_task(kill)` 与子代理跟踪；只读 `SQLITE_OPEN_READ_ONLY` 原生对话库指纹唤醒观察器与确定性幂等落库；Gate-4 状态未知（`Unknown`）/运行中/观察窗口强制保活门禁、结清后优雅退出 Job PID 归零与 `session/load` 冷续；以及 `run_command` 多行命令折叠页头单行归一化修复。 |
@@ -34,7 +34,7 @@
 
 ---
 
-## 3. Release 实机截图（与 Oryn v0.2.7 基线对照）
+## 3. Release 实机截图（与首版视觉基线对照）
 
 ### 深色工作台（1440×860）
 ![深色工作台](assets/workbench-dark.png)

@@ -4,7 +4,7 @@
 //! Design invariants:
 //! - Workspace-cached `agy` native commands let blank/unstarted sessions show `/` completions
 //!   without spawning `agy.EXE`.
-//! - Conflicting or high-token commands (`/codexhost-delegation`, `/swarm`, `/teamwork`,
+//! - Conflicting or high-token commands (`/swarm`, `/teamwork`,
 //!   `/run-workflow`, `/boost`) are folded by default when browsing, yet remain directly
 //!   searchable and selectable when the user types matching keywords.
 //! - Local `/` prompt templates support ONLY 3 optional frontmatter fields: `harness`, `model`,
@@ -30,7 +30,6 @@ const MAX_SKILL_DESCRIPTION_CHARS: usize = 240;
 
 /// Canonical command names folded into the default-collapsed high-cost/conflicting section.
 pub const DEFAULT_FOLDED_AGY_COMMANDS: &[&str] = &[
-    "codexhost-delegation",
     "swarm",
     "teamwork",
     "run-workflow",
@@ -63,7 +62,7 @@ pub fn validate_slash_template_name(raw: &str) -> Result<String, String> {
 }
 
 /// Returns `true` if `name` belongs to the default-folded conflicting/high-token command group
-/// (`/codexhost-delegation`, `/swarm`, `/teamwork`, `/run-workflow`, `/boost`).
+/// (`/swarm`, `/teamwork`, `/run-workflow`, `/boost`).
 pub fn is_folded_agy_command(name: &str) -> bool {
     let normalized = normalize_slash_command_name(name).to_ascii_lowercase();
     let hyphenated = normalized.replace('_', "-");
@@ -1187,14 +1186,13 @@ mod tests {
         let cmds = vec![
             AgySlashCommand::new("plan", "Enter plan mode", None),
             AgySlashCommand::new("compact", "Compact context", None),
-            AgySlashCommand::new("codexhost-delegation", "Delegate sub-session", None),
             AgySlashCommand::new("swarm", "Launch multi-agent swarm", None),
             AgySlashCommand::new("teamwork", "Start teamwork mode", None),
             AgySlashCommand::new("run-workflow", "Run python workflow", None),
             AgySlashCommand::new("boost", "Deep multi-perspective boost", None),
         ];
 
-        // Browse mode (empty query, folded not expanded): all 5 high-cost commands stay folded.
+        // Browse mode (empty query, folded not expanded): all 4 high-cost commands stay folded.
         let browse = SlashMenuProjection::build(
             "",
             &[],
@@ -1203,7 +1201,7 @@ mod tests {
             false,
         );
         assert_eq!(browse.agy_commands.len(), 2);
-        assert_eq!(browse.folded_commands.len(), 5);
+        assert_eq!(browse.folded_commands.len(), 4);
         assert!(!browse.folded_visible);
         let visible_items = browse.selectable_items();
         let visible_names: Vec<&str> = visible_items

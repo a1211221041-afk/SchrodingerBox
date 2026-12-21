@@ -3993,7 +3993,7 @@ rl.on('line', async (line) => {
               availableCommands: [
                 { name: 'plan', description: 'Enter plan mode', input: { hint: '[goal]' } },
                 { name: 'compact', description: 'Compact session context' },
-                { name: 'codexhost-delegation', description: 'Delegate sub-session via codexhost' },
+                { name: 'review', description: 'Review current diff and tests' },
                 { name: 'swarm', description: 'Launch multi-agent swarm' },
                 { name: 'teamwork', description: 'Start multi-agent teamwork' },
                 { name: 'run-workflow', description: 'Run python workflow orchestration' },

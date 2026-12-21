@@ -10033,10 +10033,10 @@ mod tests {
             )
             .unwrap();
 
-            // Interleave both watch wake prefixes on periodic turns.
+            // Interleave watch wake prefixes on periodic turns (case-insensitive).
             if turn % 4 == 0 {
                 let wake_text = if turn % 8 == 0 {
-                    format!("[codexhost thread watch] 子任务 {turn} 已完成")
+                    format!("[Workbench Thread Watch] 子任务 {turn} 已完成")
                 } else {
                     format!("[workbench thread watch] 子任务 {turn} 已完成")
                 };

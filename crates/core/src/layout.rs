@@ -188,7 +188,7 @@ pub use crate::model::SidebarNavTab as SidebarNavSection;
 /// Window frame chrome strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WindowChromeMode {
-    /// Custom Oryn borderless chrome with Windows `WindowControlArea` hit testing.
+    /// Custom borderless chrome with Windows `WindowControlArea` hit testing.
     #[default]
     Custom,
     /// Native OS system titlebar fallback while preserving the three-sheet interior layout.
@@ -927,7 +927,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wide_viewport_uses_exact_oryn_three_column_dimensions() {
+    fn wide_viewport_uses_exact_three_column_dimensions() {
         let state = LayoutState::new(WindowChromeMode::Custom);
         let m = state.metrics(1440.0, 860.0);
 

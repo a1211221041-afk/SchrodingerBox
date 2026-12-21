@@ -61,6 +61,18 @@ use crate::window::{drag_spacer, render_window_controls};
 const LIST_OVERDRAW_PX: f32 = 360.0;
 const COPIED_FEEDBACK_DURATION: Duration = crate::theme::INLINE_CHECK_DURATION;
 
+/// Embedded full-color brand mark (`sb-icon.svg`) decoded once into GPUI's image cache
+/// so the empty-state welcome hero preserves both the black rounded box and white silhouette.
+fn sb_brand_icon_image() -> Arc<Image> {
+    static ICON: std::sync::LazyLock<Arc<Image>> = std::sync::LazyLock::new(|| {
+        Arc::new(Image::from_bytes(
+            gpui::ImageFormat::Svg,
+            include_bytes!("../../assets/sb-icon.svg").to_vec(),
+        ))
+    });
+    ICON.clone()
+}
+
 /// Sub-row rendered inside an expanded [`TranscriptDisplayRow::TurnProcess`] container (`WO-006`).
 /// Preserves WO-005 consecutive tool-call grouping inside each turn's folded process section.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3150,12 +3162,7 @@ fn render_empty_state(
                                 .relative()
                                 .w(px(44.))
                                 .h(px(44.))
-                                .rounded(theme.r_shell)
-                                .bg(gpui::linear_gradient(
-                                    155.,
-                                    gpui::linear_color_stop(theme.brand.opacity(0.16), 0.),
-                                    gpui::linear_color_stop(theme.raised.opacity(0.72), 1.),
-                                ))
+                                .rounded(px(10.))
                                 .border_1()
                                 .border_color(theme.glass_edge)
                                 .shadow(vec![emblem_glow])
@@ -3189,10 +3196,10 @@ fn render_empty_state(
                                     },
                                 )
                                 .child(
-                                    svg()
-                                        .path(IconName::Sparkles.path())
-                                        .size(px(22.))
-                                        .text_color(theme.brand),
+                                    img(sb_brand_icon_image())
+                                        .size(px(42.))
+                                        .rounded(px(9.))
+                                        .object_fit(ObjectFit::Contain),
                                 ),
                         )
                         .child(
@@ -3231,7 +3238,7 @@ fn render_empty_state(
                                 .child(if is_submitting {
                                     "正在提交，请稍候…"
                                 } else {
-                                    "告诉我你想完成什么。"
+                                    crate::window::APP_SLOGAN
                                 }),
                         ),
                 )

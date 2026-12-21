@@ -1,6 +1,6 @@
 //! Public per-million-token model price catalog and request cost estimator.
 //!
-//! Reads CodexHost's local pricing catalog (`~/.codexhost/pricing/models-dev.json`) strictly
+//! Reads the local pricing catalog (`~/.sb/pricing/models-dev.json`) strictly
 //! read-only when present, falling back to a built-in table of common Google/Anthropic/OpenAI
 //! models so cost estimation remains functional offline and in isolated test environments.
 
@@ -60,7 +60,7 @@ struct ModelListing {
     entry: CatalogEntry,
 }
 
-/// Model price catalog supporting CodexHost's compact `models-dev.json` format plus built-in fallback.
+/// Model price catalog supporting compact `models-dev.json` format plus built-in fallback.
 #[derive(Debug, Clone)]
 pub struct ModelPriceCatalog {
     providers: HashMap<String, HashMap<String, CatalogEntry>>,
@@ -77,8 +77,8 @@ impl Default for ModelPriceCatalog {
 }
 
 impl ModelPriceCatalog {
-    /// Loads `~/.codexhost/pricing/models-dev.json` read-only if available, layered over built-in
-    /// fallback prices; never creates or modifies files under `~/.codexhost`.
+    /// Loads `~/.sb/pricing/models-dev.json` read-only if available, layered over built-in
+    /// fallback prices; never creates or modifies files under `~/.sb`.
     pub fn load_default() -> Self {
         if let Some(path) = default_models_dev_path()
             && let Ok(catalog) = Self::from_models_dev_file(&path)
@@ -88,7 +88,7 @@ impl ModelPriceCatalog {
         Self::builtin()
     }
 
-    /// Parses a CodexHost compact `models-dev.json` file read-only with a strict pre-read size cap.
+    /// Parses a compact `models-dev.json` file read-only with a strict pre-read size cap.
     pub fn from_models_dev_file(path: &Path) -> Result<Self, String> {
         let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
         if meta.len() > MAX_PRICING_FILE_BYTES {
@@ -105,7 +105,7 @@ impl ModelPriceCatalog {
         Self::from_models_dev_json(&raw, "models-dev.json")
     }
 
-    /// Parses a CodexHost compact `models-dev.json` JSON string and merges built-in fallback prices
+    /// Parses a compact `models-dev.json` JSON string and merges built-in fallback prices
     /// for any missing models without overwriting catalog entries.
     pub fn from_models_dev_json(raw: &str, source_label: &str) -> Result<Self, String> {
         let root: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
@@ -380,7 +380,7 @@ impl ModelPriceCatalog {
 
     /// Estimates itemized USD cost (in micro-USD) across `requests`.
     ///
-    /// Matches CodexHost's honest accounting:
+    /// Uses honest accounting rules:
     /// - A request with missing model or unpriced model (or non-zero cache tokens lacking cache
     ///   price) is skipped and its model name recorded in `unpriced_models`.
     /// - If zero requests could be priced, `total_cost_micros` stays `None`.
@@ -505,8 +505,7 @@ fn parse_compact_entry(val: &Value) -> Option<CatalogEntry> {
     })
 }
 
-/// Normalizes an agy/Codex/Pi raw model identifier into `(normalized_model_id, inferred_provider)`,
-/// matching CodexHost `normalizeAntigravityUsageModel`.
+/// Normalizes an agy/Codex/Pi raw model identifier into `(normalized_model_id, inferred_provider)`.
 pub fn normalize_usage_model(raw: &str) -> (String, Option<String>) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -694,7 +693,7 @@ fn default_models_dev_path() -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())?;
     let path = home
-        .join(".codexhost")
+        .join(".sb")
         .join("pricing")
         .join("models-dev.json");
     path.is_file().then_some(path)

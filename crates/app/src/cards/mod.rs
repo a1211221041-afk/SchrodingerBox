@@ -566,7 +566,7 @@ pub fn render_unified_diff_file(
         })
 }
 
-/// Renders compact green `+N` and red `-M` badges matching Oryn's tool card & diff headers.
+/// Renders compact green `+N` and red `-M` badges for tool card & diff headers.
 pub fn render_diff_stat_pair(
     theme: &GpuiTheme,
     additions: usize,
