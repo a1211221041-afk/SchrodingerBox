@@ -32,7 +32,6 @@ use gpui_component::text::{
 };
 use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
-use workbench_core::model::parse_workbench_anchor_url;
 
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
@@ -666,29 +665,12 @@ pub fn transcript_table_markdown_extensions(
             let inner_style = table_inner_text_view_style(&theme);
             let inline_code_style = theme.inline_code_text_view_style();
 
-            let mut table_view = TextView::new(&tv_state)
+            let table_view = TextView::new(&tv_state)
                 .selectable(true)
                 .scrollable(false)
                 .style(inner_style)
-                .inline_code_style(inline_code_style);
-            if allow_anchor_links {
-                table_view = table_view.on_link_click(move |url, _event, _window, cx| {
-                    if let Some((assistant_id, anchor_idx)) =
-                        parse_workbench_anchor_url(url.as_ref())
-                    {
-                        let aid = assistant_id.to_string();
-                        let _ = link_shell.update(cx, |this, cx| {
-                            this.jump_to_message_annotation_anchor(&aid, anchor_idx, cx);
-                        });
-                    } else {
-                        cx.open_url(url.as_ref());
-                    }
-                });
-            } else {
-                table_view = table_view.on_link_click(|url, _event, _window, cx| {
-                    cx.open_url(url.as_ref());
-                });
-            }
+                .inline_code_style(inline_code_style)
+                .on_link_click(super::transcript_link_handler(link_shell, allow_anchor_links));
 
             div()
                 .id(ElementId::Name(SharedString::from(format!("{block_key}-card"))))
@@ -831,6 +813,7 @@ pub fn transcript_table_markdown_extensions(
 /// cell text selection (`Ctrl+C`).
 #[derive(Default)]
 pub struct TableLightbox {
+    shell: Option<WeakEntity<WorkbenchShell>>,
     open: bool,
     markdown: String,
     col_count: usize,
@@ -844,6 +827,13 @@ pub struct TableLightbox {
 }
 
 impl TableLightbox {
+    pub(crate) fn new(shell: WeakEntity<WorkbenchShell>) -> Self {
+        Self {
+            shell: Some(shell),
+            ..Self::default()
+        }
+    }
+
     pub fn is_open(&self) -> bool {
         self.open
     }
@@ -948,6 +938,11 @@ impl Render for TableLightbox {
         let copied = self.copied;
         let inner_style = table_inner_text_view_style(&theme);
         let inline_code_style = theme.inline_code_text_view_style();
+
+        let link_handler = self
+            .shell
+            .clone()
+            .map(|shell| super::transcript_link_handler(shell, false));
 
         let overlay = div()
             .id("table-fullscreen-lightbox")
@@ -1247,11 +1242,9 @@ impl Render for TableLightbox {
                                                         .scrollable(false)
                                                         .style(inner_style)
                                                         .inline_code_style(inline_code_style)
-                                                        .on_link_click(
-                                                            |url, _event, _window, cx| {
-                                                                cx.open_url(url.as_ref());
-                                                            },
-                                                        ),
+                                                        .when_some(link_handler, |view, handler| {
+                                                            view.on_link_click(handler)
+                                                        }),
                                                 ),
                                         )
                                     }),

@@ -250,7 +250,7 @@ fn parse_outcome_tail(tail: &str) -> Option<(WatchNoticeOutcome, Option<i64>, Op
     Some((outcome, result_cursor_seq, reason))
 }
 
-fn parse_notice_uri_target(uri: &str) -> (Option<String>, Option<(String, String)>) {
+pub(crate) fn parse_notice_uri_target(uri: &str) -> (Option<String>, Option<(String, String)>) {
     let trimmed = uri.trim();
     if let Some(rest) = trimmed.strip_prefix("thread://") {
         let rest = rest.trim().trim_matches('/');

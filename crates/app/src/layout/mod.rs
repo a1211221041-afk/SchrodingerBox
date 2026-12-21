@@ -303,6 +303,32 @@ pub(crate) fn install_idle_cursor_blink_policy(cx: &mut gpui::App) {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum TranscriptLink<'a> {
+    Local(String),
+    Remote(String, String),
+    InvalidThread,
+    Anchor(&'a str, usize),
+    External,
+}
+
+fn parse_transcript_link(url: &str, allow_anchor_links: bool) -> TranscriptLink<'_> {
+    let url = url.trim();
+    if url.starts_with("thread://") || url.starts_with("workbench://") {
+        return match crate::thread::watch_notice::parse_notice_uri_target(url) {
+            (Some(id), _) => TranscriptLink::Local(id),
+            (_, Some((host, id))) => TranscriptLink::Remote(host, id),
+            _ => TranscriptLink::InvalidThread,
+        };
+    }
+    if allow_anchor_links
+        && let Some((item_id, index)) = workbench_core::model::parse_workbench_anchor_url(url)
+    {
+        return TranscriptLink::Anchor(item_id, index);
+    }
+    TranscriptLink::External
+}
+
 /// Cross-window global bridge connecting secondary `SettingsWindow` actions to the active
 /// `WorkbenchShell` via deferred updates (`V4-27` / `V4-28`, never synchronous cross-entity lease).
 #[derive(Clone)]
@@ -1395,7 +1421,8 @@ impl WorkbenchShell {
         });
         let right_panel_tab = RightPanelViewTab::from(config.initial_tab);
         let right_files = RightPanelFilesState::new(cx);
-        let table_lightbox = cx.new(|_| TableLightbox::default());
+        let shell = cx.weak_entity();
+        let table_lightbox = cx.new(|_| TableLightbox::new(shell));
 
         let mut subscriptions = vec![
             cx.subscribe(
@@ -2393,6 +2420,48 @@ impl WorkbenchShell {
             self.toast_timer_task = None;
             self.toast_undo_tab_pending = false;
             cx.notify();
+        }
+    }
+
+    pub(crate) fn open_transcript_link(
+        &mut self,
+        url: &str,
+        allow_anchor_links: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::thread::watch_notice::WatchTarget;
+
+        let link = parse_transcript_link(url, allow_anchor_links);
+        if matches!(
+            link,
+            TranscriptLink::Local(_) | TranscriptLink::Remote(..) | TranscriptLink::InvalidThread
+        ) && self.is_table_lightbox_open(cx)
+        {
+            self.close_lightbox_with_focus_restore(window, cx);
+        }
+        match link {
+            TranscriptLink::Local(id) if self.store.threads.iter().any(|t| t.id == id) => {
+                self.select_thread(id, None, window, cx);
+            }
+            TranscriptLink::Remote(host, thread) => self.open_watch_target(
+                &WatchTarget {
+                    host: Some(host),
+                    workspace: None,
+                    thread,
+                    interaction: None,
+                },
+                false,
+                window,
+                cx,
+            ),
+            TranscriptLink::Local(_) | TranscriptLink::InvalidThread => {
+                self.show_toast(crate::theme::ToastTone::Info, "未找到对应会话", cx);
+            }
+            TranscriptLink::Anchor(item_id, index) => {
+                self.jump_to_message_annotation_anchor(item_id, index, cx);
+            }
+            TranscriptLink::External => cx.open_url(url),
         }
     }
 
