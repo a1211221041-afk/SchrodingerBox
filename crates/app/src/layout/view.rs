@@ -2025,11 +2025,16 @@ impl WorkbenchShell {
                             .text_color(theme.text_muted),
                     )
                     .when(plan.show_search_label, |el| {
+                        const MOD_KEY: &str = if cfg!(target_os = "macos") {
+                            "⌘"
+                        } else {
+                            "Ctrl"
+                        };
                         el.text_size(theme.fonts.caption())
                             .line_height(px(18.))
                             .child("搜索或命令")
                             .child(div().flex().items_center().gap(px(3.)).children(
-                                ["Ctrl", "K"].map(|key| {
+                                [MOD_KEY, "K"].map(|key| {
                                     div()
                                         .min_w(px(20.))
                                         .h(px(20.))
