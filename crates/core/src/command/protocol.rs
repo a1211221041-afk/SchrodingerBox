@@ -20,7 +20,10 @@ use crate::harness::pi::{PiClient, PiLaunchConfig};
 use crate::lifecycle::{
     DEFAULT_AGY_IDLE_RECLAIM_TIMEOUT, DEFAULT_PI_IDLE_RECLAIM_TIMEOUT, ProcessReclaimReport,
 };
-use crate::watch::DEFAULT_CHILD_STALL_CHECK_TIMEOUT;
+use crate::watch::{DEFAULT_CHILD_STALL_CHECK_TIMEOUT, DEFAULT_STALL_OBSERVATION_WINDOW};
+pub use crate::watch::{
+    WatchdogAlertEntry, WatchdogConfig, WatchdogEntryPhase, WatchdogJudgeConfig,
+};
 use crate::model::{
     AgyBackgroundStatus, AgyModeOption, AgyPlanSnapshot, AgyQuotaSnapshot, AgySlashCommand,
     ArchivedThreadRecord, BiliActionFeedback, BiliConfig, BiliRuntimeSnapshot, BiliSessionOffload,
@@ -133,11 +136,11 @@ pub struct CoreRuntimeConfig {
     /// Defaults to 5 minutes (`DEFAULT_AGY_IDLE_RECLAIM_TIMEOUT`); set `None` to disable auto reclaim
     /// or a short duration in deterministic tests.
     pub agy_idle_reclaim_timeout: Option<Duration>,
-    /// Optional inactivity threshold after which a running non-listening child session triggers a
-    /// non-preemptive stall-inspection request to its parent session (`WO-028`).
-    /// Defaults to 60 seconds (`DEFAULT_CHILD_STALL_CHECK_TIMEOUT`); set `None` to disable or a
-    /// short duration in deterministic tests.
+    /// None disables the watchdog. Durations preserve sub-second test overrides.
     pub child_stall_check_timeout: Option<Duration>,
+    pub stall_observation_window: Duration,
+    pub watchdog_judge: Option<WatchdogJudgeConfig>,
+    pub auto_wake_parent: bool,
     /// Optional override for agy's native home directory containing `.gemini/antigravity-cli`
     /// (`conversation_summaries.db`, `brain/<sid>/.system_generated/logs/transcript.jsonl`).
     pub agy_native_home: Option<PathBuf>,
@@ -177,6 +180,9 @@ impl Default for CoreRuntimeConfig {
             pi_idle_reclaim_timeout: Some(DEFAULT_PI_IDLE_RECLAIM_TIMEOUT),
             agy_idle_reclaim_timeout: Some(DEFAULT_AGY_IDLE_RECLAIM_TIMEOUT),
             child_stall_check_timeout: Some(DEFAULT_CHILD_STALL_CHECK_TIMEOUT),
+            stall_observation_window: DEFAULT_STALL_OBSERVATION_WINDOW,
+            watchdog_judge: None,
+            auto_wake_parent: true,
             agy_native_home: None,
             agy_wake_poll_interval: DEFAULT_AGY_WAKE_POLL_INTERVAL,
             agy_wake_expect_timeout: DEFAULT_AGY_WAKE_EXPECT_TIMEOUT,
@@ -238,6 +244,19 @@ impl CoreRuntimeConfig {
         self
     }
 
+    pub fn with_stall_observation_window(mut self, window: Duration) -> Self {
+        self.stall_observation_window = window;
+        self
+    }
+
+    pub fn with_watchdog_config(mut self, config: WatchdogConfig) -> Self {
+        self.child_stall_check_timeout = config.timeout_secs.map(Duration::from_secs);
+        self.stall_observation_window = Duration::from_secs(config.observation_secs);
+        self.watchdog_judge = config.judge;
+        self.auto_wake_parent = config.auto_wake_parent;
+        self
+    }
+
     pub fn with_agy_native_home(mut self, home: Option<PathBuf>) -> Self {
         self.agy_native_home = home;
         self
@@ -293,6 +312,8 @@ impl CoreRuntimeConfig {
         self
     }
 }
+
+pub use UiCommand as CoreCommand;
 
 /// Explicitly typed commands dispatched from GPUI to the Rust core runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -410,6 +431,12 @@ pub enum UiCommand {
         references: Vec<ThreadReference>,
         annotations: Vec<DraftAnnotation>,
         images: Vec<crate::model::ImageAttachment>,
+    },
+    SetWatchdogConfig {
+        config: WatchdogConfig,
+    },
+    DismissWatchdogAlert {
+        thread_id: String,
     },
     StopTurn {
         thread_id: String,
@@ -738,6 +765,8 @@ impl UiCommand {
             Self::SubmitPrompt { .. }
             | Self::SubmitAnnotatedPrompt { .. }
             | Self::SubmitMediaPrompt { .. } => "SubmitPrompt",
+            Self::SetWatchdogConfig { .. } => "SetWatchdogConfig",
+            Self::DismissWatchdogAlert { .. } => "DismissWatchdogAlert",
             Self::StopTurn { .. } => "StopTurn",
             Self::ResolveApproval { .. } => "ResolveApproval",
             Self::ResolveQuestion { .. } => "ResolveQuestion",
@@ -809,6 +838,9 @@ impl UiCommand {
 /// Structured events emitted by the Rust core runtime back to GPUI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreEvent {
+    WatchdogStatusUpdated {
+        alerts: Vec<WatchdogAlertEntry>,
+    },
     InitialStateLoaded(InitialStoreSnapshot),
     /// Lightweight summaries hydrated for pinned local threads residing outside page 0 (`WO-018`).
     PinnedThreadsHydrated {
