@@ -3,6 +3,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=RELEASE_TAG");
+    let tag = env::var("RELEASE_TAG").unwrap_or_default();
+    let version = match tag.trim() {
+        "" => env!("CARGO_PKG_VERSION"),
+        version => version,
+    };
+    println!("cargo:rustc-env=SB_APP_VERSION={version}");
+
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let ico_path = manifest_dir.join("assets").join("sb.ico");
     println!("cargo:rerun-if-changed=build.rs");

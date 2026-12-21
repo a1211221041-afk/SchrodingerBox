@@ -42,7 +42,7 @@ SetupIconFile={#RepoRoot}\crates\app\assets\sb.ico
 UninstallDisplayIcon={app}\workbench.exe
 UninstallDisplayName=SchrodingerBox (SB)
 CloseApplications=yes
-RestartApplications=no
+RestartApplications=yes
 DisableProgramGroupPage=yes
 
 [Languages]
@@ -63,3 +63,5 @@ Name: "{autodesktop}\SchrodingerBox"; Filename: "{app}\workbench.exe"; Tasks: de
 
 [Run]
 Filename: "{app}\workbench.exe"; Description: "{cm:LaunchProgram,SchrodingerBox}"; Flags: nowait postinstall skipifsilent
+; The updater exits before files are replaced, so Restart Manager has no running app to relaunch.
+Filename: "{app}\workbench.exe"; Flags: nowait runasoriginaluser skipifnotsilent
