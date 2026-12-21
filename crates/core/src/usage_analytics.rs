@@ -1273,10 +1273,22 @@ mod tests {
     fn calendar_months_include_leap_day_and_cross_year() {
         let start = parse_timestamp_to_ms("2023-12-31T23:00:00Z").unwrap();
         let end = parse_timestamp_to_ms("2024-03-01T00:00:00Z").unwrap();
-        let q = query(start, end, BucketPrecision::Month);
-        let r = query_usage_analytics(&db(), &q, end).unwrap();
-        assert_eq!(r.buckets.len(), 4);
+        let conn = db();
+        let mut q = query(start, end, BucketPrecision::Month);
+        let r = query_usage_analytics(&conn, &q, end).unwrap();
+        // The exclusive end at midnight on March 1 belongs to the next range.
+        assert_eq!(r.buckets.len(), 3);
+        assert_eq!(r.buckets[0].label, "2023-12");
+        assert_eq!(r.buckets[1].label, "2024-01");
+        assert_eq!(r.buckets[2].label, "2024-02");
         assert_eq!(r.buckets[2].end_ms - r.buckets[2].start_ms, 29 * DAY);
+        assert_eq!(r.buckets[2].end_ms, end);
+
+        q.end_ms += 1;
+        let r = query_usage_analytics(&conn, &q, q.end_ms).unwrap();
+        assert_eq!(r.buckets.len(), 4);
+        assert_eq!(r.buckets[3].label, "2024-03");
+        assert_eq!(r.buckets[3].start_ms, end);
     }
 
     struct Logs(PathBuf);
