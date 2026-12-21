@@ -1044,8 +1044,8 @@ impl WorkbenchShell {
         }
         let mods = &event.keystroke.modifiers;
 
-        // Ctrl+C copies active window-level TextView selection ONLY when no text input has focus.
-        if mods.control
+        // Ctrl+C / Cmd+C copies the window selection only when no text input has focus.
+        if (mods.control || mods.platform)
             && !mods.alt
             && !mods.shift
             && event.keystroke.key.eq_ignore_ascii_case("c")
@@ -2012,7 +2012,9 @@ impl WorkbenchShell {
                     .text_color(theme.text_muted)
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.hover))
-                    .tooltip(|window, cx| Tooltip::new("搜索或命令 (Ctrl+K)").build(window, cx))
+                    .tooltip(|window, cx| {
+                        Tooltip::new(crate::shortcut_label("搜索或命令 (Ctrl+K)")).build(window, cx)
+                    })
                     .on_click(
                         cx.listener(|this, _, window, cx| this.toggle_command_palette(window, cx)),
                     )

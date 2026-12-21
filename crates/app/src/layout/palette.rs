@@ -845,7 +845,9 @@ pub fn render_command_palette_modal(
                         spec.icon(),
                         spec.title,
                         &[],
-                        spec.shortcut.unwrap_or(spec.description).to_string(),
+                        spec.shortcut
+                            .map(crate::shortcut_label)
+                            .unwrap_or_else(|| spec.description.to_owned()),
                     )
                 }
                 Row::Workspace(i) => {

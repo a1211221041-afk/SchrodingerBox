@@ -98,6 +98,8 @@ impl FontConfig {
         let installed = cx.text_system().all_font_names();
         let (ui, mono) = if cfg!(target_os = "linux") {
             ("DejaVu Sans", "DejaVu Sans Mono")
+        } else if cfg!(target_os = "macos") {
+            ("PingFang SC", "Menlo")
         } else {
             ("Segoe UI", "Consolas")
         };

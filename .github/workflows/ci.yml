@@ -42,7 +42,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      # 覆盖 rust-toolchain.toml 中固定的 Windows host triple
       RUSTUP_TOOLCHAIN: 1.100.0-x86_64-unknown-linux-gnu
     steps:
       - name: Checkout repository
@@ -118,7 +117,6 @@ jobs:
     runs-on: macos-14
     timeout-minutes: 30
     env:
-      # 覆盖 rust-toolchain.toml 中固定的 Windows host triple
       RUSTUP_TOOLCHAIN: 1.100.0-aarch64-apple-darwin
     steps:
       - name: Checkout repository
@@ -139,5 +137,5 @@ jobs:
         with:
           key: macos-arm64-ci
 
-      - name: Check workspace
-        run: cargo check --workspace --locked
+      - name: Check workspace and tests
+        run: cargo check --workspace --tests --locked

@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, Window};
 use workbench_core::model::{PayloadBlobKind, TranscriptItem};
-use workbench_core::process::sample_current_process_memory;
+use workbench_core::process::{ProcessMemorySample, sample_current_process_memory};
 use workbench_core::replay::{
     M1StressBenchReport, ReplayScenario, STRESS_LARGE_DIFF_MIN_BYTES, StreamReplayGenerator,
 };
@@ -40,8 +40,10 @@ impl WorkbenchShell {
                 .timer(Duration::from_millis(500))
                 .await;
 
-            let cold_start_memory = sample_current_process_memory()
-                .expect("failed to sample cold-start Windows Private Working Set");
+            let Some(cold_start_memory) = sample_memory_or_log("cold start") else {
+                let _ = weak.update(cx, |_, cx| cx.quit());
+                return;
+            };
             let mut peak_memory = cold_start_memory.clone();
 
             let Ok((
@@ -246,8 +248,10 @@ impl WorkbenchShell {
                     .await;
             }
 
-            let settled_memory = sample_current_process_memory()
-                .expect("failed to sample settled Windows Private Working Set");
+            let Some(settled_memory) = sample_memory_or_log("settled") else {
+                let _ = weak.update(cx, |_, cx| cx.quit());
+                return;
+            };
             if settled_memory.private_working_set_bytes > peak_memory.private_working_set_bytes {
                 peak_memory = settled_memory.clone();
             }
@@ -314,8 +318,10 @@ impl WorkbenchShell {
                 .timer(Duration::from_millis(settle_ms))
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                let sample = sample_current_process_memory()
-                    .expect("failed to sample Windows private working set");
+                let Some(sample) = sample_memory_or_log("--sample-memory-out") else {
+                    cx.quit();
+                    return;
+                };
                 this.store
                     .memory_readings
                     .update_app_private_ws_kib(sample.private_working_set_kib());
@@ -496,6 +502,12 @@ impl WorkbenchShell {
     }
 }
 
+fn sample_memory_or_log(stage: &str) -> Option<ProcessMemorySample> {
+    sample_current_process_memory()
+        .inspect_err(|err| eprintln!("Failed to sample process memory ({stage}): {err}"))
+        .ok()
+}
+
 fn indent_json_block(json: &str, spaces: usize) -> String {
     let prefix = " ".repeat(spaces);
     let mut lines = json.lines();
@@ -517,5 +529,7 @@ fn write_json_report(path: &PathBuf, json: &str) {
     {
         let _ = std::fs::create_dir_all(parent);
     }
-    std::fs::write(path, json).expect("failed to write JSON telemetry report");
+    if let Err(err) = std::fs::write(path, json) {
+        eprintln!("Failed to write telemetry report {}: {err}", path.display());
+    }
 }

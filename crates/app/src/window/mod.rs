@@ -160,7 +160,7 @@ impl Default for LaunchConfig {
             theme_explicit: false,
             width: 1440.0,
             height: 860.0,
-            chrome_mode: if cfg!(target_os = "linux") {
+            chrome_mode: if cfg!(any(target_os = "linux", target_os = "macos")) {
                 WindowChromeMode::Native
             } else {
                 WindowChromeMode::Custom
@@ -693,6 +693,15 @@ fn caption_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wo_072_default_chrome_matches_platform() {
+        let mode = LaunchConfig::parse_args(&[], false).chrome_mode;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(mode, WindowChromeMode::Native);
+        #[cfg(windows)]
+        assert_eq!(mode, WindowChromeMode::Custom);
+    }
 
     #[test]
     fn cli_parser_supports_theme_dimensions_and_native_titlebar() {

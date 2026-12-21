@@ -3770,7 +3770,9 @@ pub(crate) fn render_rail(
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.brand_hover))
                 .active(|s| s.bg(theme.brand_press))
-                .tooltip(|window, cx| Tooltip::new("新建会话 · Ctrl+N").build(window, cx))
+                .tooltip(|window, cx| {
+                    Tooltip::new(crate::shortcut_label("新建会话 · Ctrl+N")).build(window, cx)
+                })
                 .on_click(
                     cx.listener(|this, _, window, cx| this.start_new_thread(None, window, cx)),
                 )
@@ -4012,7 +4014,8 @@ pub fn render_sidebar(
                                 .active(|s| s.bg(theme.brand_press))
                                 .tooltip(move |window, cx| {
                                     Tooltip::new(format!(
-                                        "新建会话（当前默认引擎：{default_engine_label}）· Ctrl+N"
+                                        "新建会话（当前默认引擎：{default_engine_label}）· {}",
+                                        crate::shortcut_label("Ctrl+N")
                                     ))
                                     .build(window, cx)
                                 })
@@ -4070,7 +4073,10 @@ pub fn render_sidebar(
                                 .hover(|s| s.bg(theme.brand_hover))
                                 .active(|s| s.bg(theme.brand_press))
                                 .tooltip(|window, cx| {
-                                    Tooltip::new("选择引擎新建 · Ctrl+Shift+N").build(window, cx)
+                                    Tooltip::new(crate::shortcut_label(
+                                        "选择引擎新建 · Ctrl+Shift+N",
+                                    ))
+                                    .build(window, cx)
                                 })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_new_thread_menu(cx);
@@ -4159,8 +4165,10 @@ pub fn render_sidebar(
                                 .hover(|s| s.bg(theme.ghost_hover()))
                                 .active(|s| s.bg(theme.active))
                                 .tooltip(|window, cx| {
-                                    Tooltip::new("筛选当前侧栏会话（全局搜索请用 Ctrl+K）")
-                                        .build(window, cx)
+                                    Tooltip::new(crate::shortcut_label(
+                                        "筛选当前侧栏会话（全局搜索请用 Ctrl+K）",
+                                    ))
+                                    .build(window, cx)
                                 })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.toggle_sidebar_filter(window, cx)

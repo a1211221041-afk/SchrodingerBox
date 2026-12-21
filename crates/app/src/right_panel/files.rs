@@ -820,7 +820,11 @@ pub fn html_thumb_cache_dir() -> PathBuf {
                 .join("thumbs");
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::home_dir() {
+        return home.join("Library/Caches/gpui-harness-workbench/thumbs");
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
             && !xdg.is_empty()
@@ -964,7 +968,37 @@ pub fn detect_headless_browser() -> Option<PathBuf> {
                 }
                 find_in_path(&["msedge.exe", "chrome.exe", "chromium.exe"])
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            {
+                let user_apps = std::env::home_dir().map(|home| home.join("Applications"));
+                for root in std::iter::once(PathBuf::from("/Applications")).chain(user_apps) {
+                    for name in [
+                        "Google Chrome",
+                        "Microsoft Edge",
+                        "Brave Browser",
+                        "Chromium",
+                    ] {
+                        let bin = root.join(format!("{name}.app/Contents/MacOS/{name}"));
+                        if bin.is_file() {
+                            return Some(bin);
+                        }
+                    }
+                }
+                find_in_path(&[
+                    "google-chrome",
+                    "microsoft-edge",
+                    "brave-browser",
+                    "chromium",
+                    "chromium-browser",
+                    "google-chrome-stable",
+                    "microsoft-edge-stable",
+                    "Google Chrome",
+                    "Microsoft Edge",
+                    "Brave Browser",
+                    "Chromium",
+                ])
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
             {
                 let candidates = [
                     "/usr/bin/chromium",
@@ -1134,43 +1168,56 @@ fn load_or_capture_html_snapshot_blocking(
     (captured, false, skeleton)
 }
 
-/// Pure testable command spec builder for "打开所在位置" across Windows & Linux.
-pub fn build_reveal_command_spec(path: &Path, is_windows: bool) -> (String, Vec<String>) {
-    if is_windows {
-        let cleaned = strip_windows_verbatim_prefix(path.to_path_buf());
-        let win_path = cleaned.to_string_lossy().replace('/', "\\");
-        if win_path.contains(',') {
-            // `explorer.exe /select,<path>` splits on literal commas; fall back to opening
-            // the directory directly so paths containing commas never fail or mis-target.
-            let fallback = if cleaned.is_dir() {
-                win_path
+pub enum RevealPlatform {
+    Windows,
+    MacOs,
+    Xdg,
+}
+
+/// Pure command spec for revealing a file in the platform's file manager.
+pub fn build_reveal_command_spec(path: &Path, platform: RevealPlatform) -> (String, Vec<String>) {
+    match platform {
+        RevealPlatform::MacOs => (
+            "open".into(),
+            vec!["-R".into(), path.to_string_lossy().into_owned()],
+        ),
+        RevealPlatform::Windows => {
+            let cleaned = strip_windows_verbatim_prefix(path.to_path_buf());
+            let win_path = cleaned.to_string_lossy().replace('/', "\\");
+            if win_path.contains(',') {
+                // `explorer.exe /select,<path>` splits on literal commas; fall back to opening
+                // the directory directly so paths containing commas never fail or mis-target.
+                let fallback = if cleaned.is_dir() {
+                    win_path
+                } else {
+                    cleaned
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(|p| p.to_string_lossy().replace('/', "\\"))
+                        .unwrap_or(win_path)
+                };
+                ("explorer.exe".to_string(), vec![fallback])
             } else {
-                cleaned
-                    .parent()
+                (
+                    "explorer.exe".to_string(),
+                    vec![format!("/select,{win_path}")],
+                )
+            }
+        }
+        RevealPlatform::Xdg => {
+            let parent = if path.is_dir() {
+                path.to_path_buf()
+            } else {
+                path.parent()
                     .filter(|p| !p.as_os_str().is_empty())
-                    .map(|p| p.to_string_lossy().replace('/', "\\"))
-                    .unwrap_or(win_path)
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| path.to_path_buf())
             };
-            ("explorer.exe".to_string(), vec![fallback])
-        } else {
             (
-                "explorer.exe".to_string(),
-                vec![format!("/select,{win_path}")],
+                "xdg-open".to_string(),
+                vec![parent.to_string_lossy().to_string()],
             )
         }
-    } else {
-        let parent = if path.is_dir() {
-            path.to_path_buf()
-        } else {
-            path.parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| path.to_path_buf())
-        };
-        (
-            "xdg-open".to_string(),
-            vec![parent.to_string_lossy().to_string()],
-        )
     }
 }
 
@@ -1192,7 +1239,11 @@ pub fn open_file_in_os(path: &Path) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        let mut child = std::process::Command::new("xdg-open")
+        #[cfg(target_os = "macos")]
+        let opener = "open";
+        #[cfg(not(target_os = "macos"))]
+        let opener = "xdg-open";
+        let mut child = std::process::Command::new(opener)
             .arg(&resolved)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -1206,8 +1257,7 @@ pub fn open_file_in_os(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Reveals a local file in Windows Explorer (`explorer /select,<path>`) or opens its parent
-/// directory on Linux (`xdg-open <parent_dir>`).
+/// Selects a local file in Explorer or Finder, or opens its parent with xdg-open.
 pub fn reveal_file_in_os(path: &Path) -> Result<(), String> {
     let target = if path.exists() {
         std::fs::canonicalize(path)
@@ -1221,9 +1271,16 @@ pub fn reveal_file_in_os(path: &Path) -> Result<(), String> {
         return Err(format!("路径不存在：{}", path.display()));
     };
 
+    let platform = if cfg!(windows) {
+        RevealPlatform::Windows
+    } else if cfg!(target_os = "macos") {
+        RevealPlatform::MacOs
+    } else {
+        RevealPlatform::Xdg
+    };
+    let (bin, args) = build_reveal_command_spec(&target, platform);
     #[cfg(windows)]
     {
-        let (bin, args) = build_reveal_command_spec(&target, true);
         std::process::Command::new(bin)
             .args(args)
             .spawn()
@@ -1232,7 +1289,6 @@ pub fn reveal_file_in_os(path: &Path) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        let (bin, args) = build_reveal_command_spec(&target, false);
         let mut child = std::process::Command::new(bin)
             .args(args)
             .stdin(std::process::Stdio::null())
@@ -5141,14 +5197,22 @@ mod tests {
     }
 
     #[test]
+    fn wo_072_finder_reveals_the_file_as_one_argument() {
+        let file = "/Users/dev/My Reports/预算,2026.html";
+        let (bin, args) = build_reveal_command_spec(Path::new(file), RevealPlatform::MacOs);
+        assert_eq!(bin, "open");
+        assert_eq!(args, vec!["-R", file]);
+    }
+
+    #[test]
     fn wo051_reveal_command_spec_matches_windows_and_linux_conventions() {
         let (win_bin, win_args) =
-            build_reveal_command_spec(Path::new("C:/Work/reports/preview.html"), true);
+            build_reveal_command_spec(Path::new("C:/Work/reports/preview.html"), RevealPlatform::Windows);
         assert_eq!(win_bin, "explorer.exe");
         assert_eq!(win_args, vec![r"/select,C:\Work\reports\preview.html"]);
 
         let (lin_bin, lin_args) =
-            build_reveal_command_spec(Path::new("/home/dev/reports/preview.html"), false);
+            build_reveal_command_spec(Path::new("/home/dev/reports/preview.html"), RevealPlatform::Xdg);
         assert_eq!(lin_bin, "xdg-open");
         assert_eq!(lin_args, vec!["/home/dev/reports"]);
     }
@@ -6086,7 +6150,7 @@ mod tests {
     #[test]
     fn wo053_reveal_command_spec_falls_back_to_parent_on_windows_comma_path() {
         let (bin, args) =
-            build_reveal_command_spec(Path::new("C:/Work/a,b/report.html"), true);
+            build_reveal_command_spec(Path::new("C:/Work/a,b/report.html"), RevealPlatform::Windows);
         assert_eq!(bin, "explorer.exe");
         assert_eq!(args, vec![r"C:\Work\a,b"]);
     }

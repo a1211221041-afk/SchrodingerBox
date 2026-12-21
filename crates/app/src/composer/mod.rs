@@ -4051,9 +4051,9 @@ fn render_plus_popover(
                 .text_size(px(theme.typo.caption_size))
                 .text_color(theme.text_faint)
                 .child(if is_remote {
-                    "远端会话仅支持文字与会话引用"
+                    "远端会话仅支持文字与会话引用".to_owned()
                 } else {
-                    "提示：支持 Ctrl+V 直接粘贴截图附件"
+                    crate::shortcut_label("提示：支持 Ctrl+V 直接粘贴截图附件")
                 }),
         )
 }
