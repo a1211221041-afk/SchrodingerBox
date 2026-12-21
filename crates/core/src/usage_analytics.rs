@@ -21,6 +21,15 @@ use crate::model::HarnessKind;
 const HOUR: i64 = 3_600_000;
 const DAY: i64 = 24 * HOUR;
 
+// SQLite INTEGER is signed. Clamp out-of-range counters instead of wrapping.
+fn u64_to_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn read_u64(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64> {
+    Ok(row.get::<_, i64>(column)?.max(0) as u64)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageScanProgress {
     pub done: usize,
@@ -513,17 +522,22 @@ impl Checkpoint {
             self.project,
             self.model,
             model,
-            t.input,
-            t.read,
-            t.write,
-            t.output,
-            req.duration,
-            price.total_cost_micros,
+            u64_to_i64(t.input),
+            u64_to_i64(t.read),
+            u64_to_i64(t.write),
+            u64_to_i64(t.output),
+            u64_to_i64(req.duration),
+            price.total_cost_micros.map(u64_to_i64),
             self.price_rev,
-            price.input_cost_micros.unwrap_or(0),
-            price.cache_read_cost_micros.unwrap_or(0) + price.cache_write_cost_micros.unwrap_or(0),
-            price.output_cost_micros.unwrap_or(0),
-            saved
+            u64_to_i64(price.input_cost_micros.unwrap_or(0)),
+            u64_to_i64(
+                price
+                    .cache_read_cost_micros
+                    .unwrap_or(0)
+                    .saturating_add(price.cache_write_cost_micros.unwrap_or(0))
+            ),
+            u64_to_i64(price.output_cost_micros.unwrap_or(0)),
+            u64_to_i64(saved)
         ])
     }
 }
@@ -683,9 +697,9 @@ fn scan_file(
         .query_row([path_str.as_ref()], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
-                r.get::<_, u64>(1)?,
+                read_u64(r, 1)?,
                 r.get::<_, i64>(2)?,
-                r.get::<_, u64>(3)?,
+                read_u64(r, 3)?,
                 r.get::<_, i64>(4)?,
                 r.get::<_, Option<String>>(5)?,
             ))
@@ -778,9 +792,9 @@ fn scan_file(
         "UPDATE usage_sources SET size=?,mtime_ms=?,byte_offset=?,last_seq=?,truncated=?,
         scanned_at_ms=?,checkpoint=? WHERE id=?",
         params![
-            size,
+            u64_to_i64(size),
             mtime,
-            offset,
+            u64_to_i64(offset),
             seq,
             state.skipped_line || capped,
             millis(SystemTime::now()),
@@ -931,18 +945,18 @@ fn breakdown(
 
 fn read_agg(r: &rusqlite::Row<'_>) -> rusqlite::Result<UsageAgg> {
     Ok(UsageAgg {
-        requests: r.get(0)?,
-        input_uncached: r.get(1)?,
-        cache_read: r.get(2)?,
-        cache_write: r.get(3)?,
-        output: r.get(4)?,
-        duration_ms: r.get(5)?,
-        cost_micros: r.get(6)?,
-        unpriced_requests: r.get(7)?,
-        cost_in_micros: r.get(8)?,
-        cost_cache_micros: r.get(9)?,
-        cost_out_micros: r.get(10)?,
-        cache_saved_micros: r.get(11)?,
+        requests: read_u64(r, 0)?,
+        input_uncached: read_u64(r, 1)?,
+        cache_read: read_u64(r, 2)?,
+        cache_write: read_u64(r, 3)?,
+        output: read_u64(r, 4)?,
+        duration_ms: read_u64(r, 5)?,
+        cost_micros: read_u64(r, 6)?,
+        unpriced_requests: read_u64(r, 7)?,
+        cost_in_micros: read_u64(r, 8)?,
+        cost_cache_micros: read_u64(r, 9)?,
+        cost_out_micros: read_u64(r, 10)?,
+        cache_saved_micros: read_u64(r, 11)?,
         session_count: 0,
     })
 }
@@ -985,7 +999,7 @@ fn previous_totals(conn: &Connection, q: &UsageQuery) -> rusqlite::Result<Option
             SELECT DISTINCT machine,harness,native_session FROM usage_events
             WHERE ts_ms>=?1 AND ts_ms<?2 {FILTER_SQL})"
             ))?
-            .query_row(args, |r| r.get(0))?;
+            .query_row(args, |r| read_u64(r, 0))?;
     }
     Ok(Some(total))
 }
