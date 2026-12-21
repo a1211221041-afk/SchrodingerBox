@@ -155,6 +155,12 @@ fn sort_tailnet_ips(list: &mut [IpAddr]) {
 fn query_tailscale_cli_ips() -> Vec<IpAddr> {
     let candidates = [
         "tailscale",
+        #[cfg(target_os = "macos")]
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        #[cfg(target_os = "macos")]
+        "/opt/homebrew/bin/tailscale",
+        #[cfg(target_os = "macos")]
+        "/usr/local/bin/tailscale",
         #[cfg(windows)]
         r"C:\Program Files\Tailscale\tailscale.exe",
     ];
@@ -188,7 +194,46 @@ pub fn discover_local_interface_tailnet_ips() -> Vec<IpAddr> {
     {
         windows_if::discover_tailnet_unicast_ips()
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+        // SAFETY: getifaddrs initializes the list on success. All pointers below
+        // belong to that list and are used only before the matching freeifaddrs.
+        if unsafe { libc::getifaddrs(&mut head) } != 0 || head.is_null() {
+            return Vec::new();
+        }
+        let mut ips = Vec::new();
+        let mut current = head;
+        while let Some(interface) = unsafe { current.as_ref() } {
+            current = interface.ifa_next;
+            let addr = interface.ifa_addr;
+            if addr.is_null() {
+                continue;
+            }
+            // SAFETY: sa_family identifies the concrete sockaddr type. IPv4's
+            // s_addr stores network-order octets in a native integer.
+            let ip = unsafe {
+                match i32::from((*addr).sa_family) {
+                    libc::AF_INET => {
+                        let raw = (*addr.cast::<libc::sockaddr_in>()).sin_addr.s_addr;
+                        IpAddr::V4(Ipv4Addr::from(raw.to_ne_bytes()))
+                    }
+                    libc::AF_INET6 => {
+                        let raw = (*addr.cast::<libc::sockaddr_in6>()).sin6_addr.s6_addr;
+                        IpAddr::V6(Ipv6Addr::from(raw))
+                    }
+                    _ => continue,
+                }
+            };
+            if is_tailnet_ip(ip) {
+                push_unique_ip(&mut ips, ip);
+            }
+        }
+        unsafe { libc::freeifaddrs(head) };
+        sort_tailnet_ips(&mut ips);
+        ips
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         Vec::new()
     }

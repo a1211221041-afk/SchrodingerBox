@@ -27,6 +27,55 @@
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
+/// GUI launches on macOS often inherit only the system directories.
+pub(crate) fn harness_search_path() -> Option<std::ffi::OsString> {
+    let path = std::env::var_os("PATH");
+    #[cfg(target_os = "macos")]
+    let path = macos_search_path(path.as_deref(), std::env::home_dir().as_deref()).or(path);
+    path
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn extra_macos_bin_dirs(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    if let Some(home) = home {
+        dirs.extend(
+            [
+                ".npm-global/bin",
+                "Library/pnpm",
+                ".volta/bin",
+                ".bun/bin",
+                ".local/bin",
+                "bin",
+            ]
+            .map(|dir| home.join(dir)),
+        );
+    }
+    dirs
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_search_path(
+    path: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+) -> Option<std::ffi::OsString> {
+    let mut dirs: Vec<_> = path
+        .filter(|value| !value.is_empty())
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .collect();
+    let standard = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"].map(PathBuf::from);
+    for dir in extra_macos_bin_dirs(home).into_iter().chain(standard) {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    std::env::join_paths(dirs).ok()
+}
+
 /// Origin describing how a `codex.exe` binary was located.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodexBinarySource {
@@ -72,7 +121,7 @@ pub fn discover_codex_binary_detailed(
     let env_override = std::env::var_os("WORKBENCH_CODEX_PATH")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    let path_var = std::env::var_os("PATH");
+    let path_var = harness_search_path();
     let user_profile = std::env::home_dir();
 
     #[cfg(windows)]
@@ -208,7 +257,7 @@ pub fn discover_pi_binary_detailed(override_path: Option<&Path>) -> Option<Disco
     let env_override = std::env::var_os("WORKBENCH_PI_PATH")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    let path_var = std::env::var_os("PATH");
+    let path_var = harness_search_path();
     let appdata = std::env::var_os("APPDATA")
         .filter(|v| cfg!(windows) && !v.is_empty())
         .map(PathBuf::from);
@@ -350,7 +399,7 @@ pub fn discover_agy_binary_detailed(override_path: Option<&Path>) -> Option<Disc
     let env_override = std::env::var_os("WORKBENCH_AGY_PATH")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    let path_var = std::env::var_os("PATH");
+    let path_var = harness_search_path();
     let local_appdata = std::env::var_os("LOCALAPPDATA")
         .filter(|v| cfg!(windows) && !v.is_empty())
         .map(PathBuf::from);
@@ -772,6 +821,35 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+    }
+
+    #[test]
+    fn macos_search_path_preserves_priority_and_appends_missing_bins_once() {
+        let path = std::env::join_paths(["/custom", "/usr/local/bin"]).unwrap();
+        let home = Path::new("/Users/example");
+        let expanded = macos_search_path(Some(&path), Some(home)).unwrap();
+        let dirs: Vec<_> = std::env::split_paths(&expanded).collect();
+        assert_eq!(
+            dirs,
+            [
+                "/custom",
+                "/usr/local/bin",
+                "/opt/homebrew/bin",
+                "/Users/example/.npm-global/bin",
+                "/Users/example/Library/pnpm",
+                "/Users/example/.volta/bin",
+                "/Users/example/.bun/bin",
+                "/Users/example/.local/bin",
+                "/Users/example/bin",
+                "/usr/bin",
+                "/bin",
+                "/usr/sbin",
+                "/sbin",
+            ]
+            .map(PathBuf::from)
+        );
+        let fallback = macos_search_path(None, None).unwrap();
+        assert_eq!(std::env::split_paths(&fallback).count(), 6);
     }
 
     #[test]

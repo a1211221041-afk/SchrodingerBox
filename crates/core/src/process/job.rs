@@ -1,7 +1,7 @@
 //! Windows Job Object / Unix process group managed process tree (`M1-03`).
 //!
 //! On Unix the root starts a fresh group before exec. Linux tracks non-zombie group members
-//! via procfs. Children that deliberately start another session leave the group.
+//! via procfs, other Unix systems via ps. Children starting a new session leave the group.
 //! On Windows every spawned Harness root process and all of its descendants (child tools,
 //! local MCP servers, etc.) are bound to a Win32 Job Object configured with
 //! `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Provides live process-tree PID enumeration via
@@ -113,10 +113,17 @@ impl ProcessJob {
             }
             #[cfg(not(target_os = "linux"))]
             {
-                Ok(super::lifecycle::is_process_alive(pgid as u32)
-                    .then_some(pgid as u32)
-                    .into_iter()
-                    .collect())
+                let output = Command::new("ps")
+                    .args(["-axo", "pid=,pgid=,stat="])
+                    .output()
+                    .map_err(|err| JobError::new(format!("list process groups: {err}")))?;
+                if !output.status.success() {
+                    return Err(JobError::new(format!("ps failed: {}", output.status)));
+                }
+                Ok(parse_ps_group_pids(
+                    &String::from_utf8_lossy(&output.stdout),
+                    pgid,
+                ))
             }
         }
     }
@@ -166,6 +173,20 @@ impl ProcessJob {
             std::thread::sleep(Duration::from_millis(15));
         }
     }
+}
+
+#[cfg(any(test, all(unix, not(target_os = "linux"))))]
+fn parse_ps_group_pids(output: &str, pgid: i32) -> Vec<u32> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            let pid = fields.next()?.parse::<u32>().ok()?;
+            let group = fields.next()?.parse::<i32>().ok()?;
+            let stat = fields.next()?;
+            (pid > 0 && group == pgid && !stat.contains('Z')).then_some(pid)
+        })
+        .collect()
 }
 
 /// Linux stat fields 3 (state) and 5 (process group). The command can contain spaces and ')'.
@@ -305,9 +326,8 @@ impl ManagedProcessTree {
 
 impl Drop for ManagedProcessTree {
     fn drop(&mut self) {
-        if self.has_alive_processes() {
-            let _ = self.job.terminate_and_wait(1, Duration::from_secs(2));
-        }
+        // A failed enumeration or an exited leader must not leave descendants running.
+        let _ = self.job.terminate_and_wait(1, Duration::from_secs(2));
         if let Some(mut child) = self.child.take() {
             let _ = child.try_wait();
         }
@@ -570,9 +590,16 @@ mod tests {
     #[cfg(windows)]
     use crate::process::memory::{ProcessTreeSampler, sample_process_memory};
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn linux_terminates_managed_group_without_signalling_the_host() {
+    fn ps_group_members_include_descendants_and_exclude_zombies_and_other_groups() {
+        let ps = "  40  40 Z+\n 41 40 S+\n 42 40 R\n 43 43 S\n 44 40\n bad 40 S\n";
+        assert_eq!(parse_ps_group_pids(ps, 40), vec![41, 42]);
+        assert!(parse_ps_group_pids(ps, 99).is_empty());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn unix_terminates_managed_group_without_signalling_the_host() {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "sleep 30 & wait"]);
         let mut tree = ManagedProcessTree::spawn(&mut cmd).unwrap();
@@ -584,6 +611,12 @@ mod tests {
         let pids = tree.alive_pids().unwrap();
         assert!(pids.contains(&tree.root_pid()));
         assert!(!pids.contains(&std::process::id()));
+        #[cfg(target_os = "macos")]
+        {
+            let sample = crate::process::sample_process_memory(tree.root_pid()).unwrap();
+            assert_eq!(sample.pid, tree.root_pid());
+            assert!(sample.working_set_bytes > 0);
+        }
         tree.terminate_and_wait(Duration::from_secs(3)).unwrap();
         assert!(
             pids.into_iter()

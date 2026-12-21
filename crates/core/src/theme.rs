@@ -487,7 +487,16 @@ pub const UI_FONT_STACK: &[&str] = &[
     "Noto Sans SC",
 ];
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub const UI_FONT_STACK: &[&str] = &[
+    "PingFang SC",
+    "SF Pro Text",
+    "Helvetica Neue",
+    "Hiragino Sans GB",
+    "Noto Sans SC",
+];
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub const UI_FONT_STACK: &[&str] = &[
     "Segoe UI Variable Text",
     "Segoe UI",
@@ -504,7 +513,16 @@ pub const MONO_FONT_STACK: &[&str] = &[
     "Noto Sans CJK SC",
 ];
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub const MONO_FONT_STACK: &[&str] = &[
+    "SF Mono",
+    "Menlo",
+    "Monaco",
+    "JetBrains Mono",
+    "PingFang SC",
+];
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub const MONO_FONT_STACK: &[&str] = &[
     "Cascadia Mono",
     "Consolas",
@@ -722,7 +740,15 @@ mod tests {
             assert!(UI_FONT_STACK.contains(&"Noto Sans CJK SC"));
             assert!(MONO_FONT_STACK.contains(&"Noto Sans Mono"));
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(UI_FONT_STACK[0], "PingFang SC");
+            assert!(UI_FONT_STACK.contains(&"SF Pro Text"));
+            assert_eq!(MONO_FONT_STACK[0], "SF Mono");
+            assert!(MONO_FONT_STACK.contains(&"Menlo"));
+            assert!(MONO_FONT_STACK.contains(&"PingFang SC"));
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             assert_eq!(UI_FONT_STACK[0], "Segoe UI Variable Text");
             assert!(UI_FONT_STACK.contains(&"Microsoft YaHei UI"));

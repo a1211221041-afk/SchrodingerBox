@@ -130,19 +130,18 @@ pub fn strip_foreign_host_env(cmd: &mut Command) {
 /// Applies explicit per-session environment variables onto `cmd` after stripping inherited
 /// `CODEXHOST_*` keys, also refusing to re-introduce any `CODEXHOST_*` entries from `extra_env`.
 ///
-/// On Linux and Windows desktop sessions where GUI-launched processes do not inherit shell
-/// `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` variables, falls back to GNOME's
-/// `org.gnome.system.proxy` manual proxy settings (Linux) or the Windows `Internet Settings`
-/// registry key (Windows) so Go/Node/Rust harness subprocesses (such as `agy acp`) can reach
-/// upstream APIs.
+/// If no explicit proxy is set, use the desktop settings from GNOME, macOS or Windows.
+/// On macOS, also extend the child PATH for CLI scripts that resolve node via /usr/bin/env.
 pub fn apply_sanitized_harness_env(cmd: &mut Command, extra_env: &[(String, String)]) {
     strip_foreign_host_env(cmd);
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         if !has_explicit_proxy_env(extra_env) {
             let skip_no_proxy = has_explicit_no_proxy_env(extra_env);
             #[cfg(target_os = "linux")]
             let detected = detect_linux_desktop_proxy_env();
+            #[cfg(target_os = "macos")]
+            let detected = detect_macos_desktop_proxy_env();
             #[cfg(windows)]
             let detected = detect_windows_desktop_proxy_env();
             for (key, value) in detected {
@@ -158,9 +157,21 @@ pub fn apply_sanitized_harness_env(cmd: &mut Command, extra_env: &[(String, Stri
             cmd.env(key, value);
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        use crate::process::discovery::{harness_search_path, macos_search_path};
+
+        let path = match cmd.get_envs().find(|(key, _)| *key == "PATH") {
+            Some((_, value)) => macos_search_path(value, std::env::home_dir().as_deref()),
+            None => harness_search_path(),
+        };
+        if let Some(path) = path {
+            cmd.env("PATH", path);
+        }
+    }
 }
 
-#[cfg(any(target_os = "linux", windows, test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 fn has_explicit_proxy_env(extra_env: &[(String, String)]) -> bool {
     const PROXY_KEYS: &[&str] = &[
         "HTTP_PROXY",
@@ -183,7 +194,7 @@ fn has_explicit_proxy_env(extra_env: &[(String, String)]) -> bool {
     })
 }
 
-#[cfg(any(target_os = "linux", windows, test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 fn has_explicit_no_proxy_env(extra_env: &[(String, String)]) -> bool {
     const NO_PROXY_KEYS: &[&str] = &["NO_PROXY", "no_proxy"];
     let in_process_env = NO_PROXY_KEYS.iter().any(|key| {
@@ -417,11 +428,10 @@ fn detect_windows_desktop_proxy_env() -> Vec<(String, String)> {
     result
 }
 
-#[cfg(target_os = "linux")]
-const LINUX_DESKTOP_PROXY_DETECT_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_millis(1500);
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const DESKTOP_PROXY_DETECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn kill_process_group(pgid: libc::pid_t) {
     if pgid > 1 {
         // SAFETY: child was spawned with `process_group(0)` so `-pgid` targets only its group.
@@ -431,7 +441,7 @@ fn kill_process_group(pgid: libc::pid_t) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn run_command_stdout_with_timeout(
     cmd: &mut Command,
     timeout: std::time::Duration,
@@ -495,12 +505,81 @@ fn run_command_stdout_with_timeout(
     }
 }
 
+#[cfg(target_os = "macos")]
+fn detect_macos_desktop_proxy_env() -> Vec<(String, String)> {
+    let mut cmd = Command::new("/usr/sbin/scutil");
+    cmd.arg("--proxy");
+    let Some(stdout) = run_command_stdout_with_timeout(&mut cmd, DESKTOP_PROXY_DETECT_TIMEOUT)
+    else {
+        return Vec::new();
+    };
+    parse_scutil_proxy_output(&String::from_utf8_lossy(&stdout))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_scutil_proxy_output(output: &str) -> Vec<(String, String)> {
+    let mut fields = std::collections::HashMap::new();
+    let mut exceptions = Vec::new();
+    let mut lines = output.lines().map(str::trim);
+    while let Some(line) = lines.next() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if !value.ends_with('{') {
+            fields.insert(key, value);
+            continue;
+        }
+
+        // Only the global settings apply. Ignore nested per-interface dictionaries.
+        let mut depth = 1;
+        for entry in lines.by_ref() {
+            if entry.ends_with('{') {
+                depth += 1;
+            } else if entry == "}" {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            } else if key == "ExceptionsList"
+                && depth == 1
+                && let Some((_, host)) = entry.split_once(':')
+                && !host.trim().is_empty()
+            {
+                exceptions.push(host.trim());
+            }
+        }
+    }
+
+    let mut vars = Vec::new();
+    for (protocol, scheme, key) in [
+        ("HTTP", "http", "HTTP_PROXY"),
+        ("HTTPS", "http", "HTTPS_PROXY"),
+        ("SOCKS", "socks5", "ALL_PROXY"),
+    ] {
+        let get = |suffix: &str| fields.get(format!("{protocol}{suffix}").as_str()).copied();
+        if get("Enable") == Some("1")
+            && let Some(host) = get("Proxy")
+            && let Some(port) = get("Port").and_then(|p| p.parse::<u16>().ok())
+            && let Some(url) = format_proxy_endpoint(scheme, host, port, None)
+        {
+            vars.push((key.to_string(), url.clone()));
+            vars.push((key.to_ascii_lowercase(), url));
+        }
+    }
+    if !vars.is_empty() && !exceptions.is_empty() {
+        let bypass = exceptions.join(",");
+        vars.push(("NO_PROXY".into(), bypass.clone()));
+        vars.push(("no_proxy".into(), bypass));
+    }
+    vars
+}
+
 #[cfg(target_os = "linux")]
 fn detect_linux_desktop_proxy_env() -> Vec<(String, String)> {
     let mut cmd = Command::new("gsettings");
     cmd.args(["list-recursively", "org.gnome.system.proxy"]);
-    let Some(stdout) =
-        run_command_stdout_with_timeout(&mut cmd, LINUX_DESKTOP_PROXY_DETECT_TIMEOUT)
+    let Some(stdout) = run_command_stdout_with_timeout(&mut cmd, DESKTOP_PROXY_DETECT_TIMEOUT)
     else {
         return Vec::new();
     };
@@ -508,7 +587,7 @@ fn detect_linux_desktop_proxy_env() -> Vec<(String, String)> {
     parse_gnome_system_proxy_gsettings(&text)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn percent_encode_userinfo_component(raw: &str) -> String {
     let mut encoded = String::with_capacity(raw.len());
     for byte in raw.bytes() {
@@ -522,7 +601,7 @@ fn percent_encode_userinfo_component(raw: &str) -> String {
     encoded
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn format_proxy_endpoint(
     scheme: &str,
     host: &str,
@@ -1434,6 +1513,79 @@ mod tests {
         assert!(err_unknown.message.contains("gpt-nonexistent"));
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_child_path_keeps_session_override_before_system_bins() {
+        let mut cmd = Command::new("node");
+        apply_sanitized_harness_env(
+            &mut cmd,
+            &[
+                ("PATH".into(), "/session/bin:/bin".into()),
+                ("HTTP_PROXY".into(), "http://localhost:8080".into()),
+            ],
+        );
+        let path = cmd
+            .get_envs()
+            .find(|(key, _)| *key == "PATH")
+            .unwrap()
+            .1
+            .unwrap();
+        let dirs: Vec<_> = std::env::split_paths(path).collect();
+        assert_eq!(dirs[0], PathBuf::from("/session/bin"));
+        assert_eq!(dirs[1], PathBuf::from("/bin"));
+        assert!(dirs.contains(&PathBuf::from("/opt/homebrew/bin")));
+        assert!(dirs.contains(&PathBuf::from("/usr/bin")));
+    }
+
+    #[test]
+    fn scutil_http_https_and_exceptions() {
+        let vars = parse_scutil_proxy_output(
+            "<dictionary> {
+                ExceptionsList : <array> {
+                    0 : *.local
+                    1 : 169.254/16
+                    2 : ::1
+                }
+                HTTPEnable : 1
+                HTTPPort : 8080
+                HTTPProxy : proxy.local
+                HTTPSEnable : 1
+                HTTPSProxy : ::1
+                HTTPSPort : 8443
+                __SCOPED__ : <dictionary> {
+                    en0 : <dictionary> {
+                        HTTPProxy : scoped.local
+                    }
+                }
+            }",
+        );
+        assert!(vars.contains(&("HTTP_PROXY".into(), "http://proxy.local:8080".into())));
+        assert!(vars.contains(&("HTTPS_PROXY".into(), "http://[::1]:8443".into())));
+        assert!(vars.contains(&("NO_PROXY".into(), "*.local,169.254/16,::1".into())));
+    }
+
+    #[test]
+    fn scutil_socks_only() {
+        let vars =
+            parse_scutil_proxy_output("SOCKSEnable : 1\nSOCKSProxy : 127.0.0.1\nSOCKSPort : 1080");
+        assert_eq!(
+            vars,
+            vec![
+                ("ALL_PROXY".into(), "socks5://127.0.0.1:1080".into()),
+                ("all_proxy".into(), "socks5://127.0.0.1:1080".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn scutil_disabled_proxies_ignore_stale_settings_and_exceptions() {
+        let vars = parse_scutil_proxy_output(
+            "HTTPEnable : 0\nHTTPProxy : stale\nHTTPPort : 80\nHTTPSEnable : 0\n\
+             SOCKSEnable : 0\nExceptionsList : <array> {\n0 : localhost\n}",
+        );
+        assert!(vars.is_empty());
+    }
+
     #[test]
     fn wo001_parse_gnome_system_proxy_gsettings_handles_manual_none_ipv6_and_auth() {
         // Real Clash Verge / GNOME 3+ output where `mode` is 'manual' while deprecated
@@ -1709,7 +1861,7 @@ org.gnome.system.proxy.https port 8443
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn wo001_run_command_stdout_with_timeout_kills_hanging_child_and_returns_stdout_when_fast() {
         use std::time::{Duration, Instant};

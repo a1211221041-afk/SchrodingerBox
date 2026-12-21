@@ -372,7 +372,21 @@ pub fn is_process_alive(pid: u32) -> bool {
         };
         // SAFETY: signal zero probes a single positive PID without sending a signal.
         if unsafe { libc::kill(pid, 0) } != 0 {
-            return std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied;
+            let denied =
+                std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied;
+            if !cfg!(target_os = "macos") || !denied {
+                return denied;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(output) = Command::new("ps")
+            .args(["-o", "stat=", "-p"])
+            .arg(pid.to_string())
+            .output()
+            && output.status.success()
+            && output.stdout.contains(&b'Z')
+        {
+            return false;
         }
         #[cfg(target_os = "linux")]
         if let Some((state, _)) = super::job::linux_process_state(pid as u32) {
