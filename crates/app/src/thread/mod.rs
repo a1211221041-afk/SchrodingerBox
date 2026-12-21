@@ -4407,6 +4407,7 @@ fn render_thread_transcript_body(
                         user_lifecycle: UserMessageLifecycle,
                         user_msg_expanded: bool,
                         watch_notice: Option<WatchNoticeRenderState>,
+                        next_row_kind: Option<TranscriptRowKind>,
                         is_first: bool,
                         is_last: bool,
                     },
@@ -4416,6 +4417,7 @@ fn render_thread_transcript_body(
                         records: Vec<ToolCallRecord>,
                         expanded: bool,
                         search_target_item_id: Option<String>,
+                        next_row_kind: Option<TranscriptRowKind>,
                         is_first: bool,
                         is_last: bool,
                     },
@@ -4426,6 +4428,7 @@ fn render_thread_transcript_body(
                         expanded: bool,
                         has_search_hit: bool,
                         children: Vec<ProcessChildSnapshot>,
+                        next_row_kind: Option<TranscriptRowKind>,
                         is_first: bool,
                         is_last: bool,
                     },
@@ -4443,6 +4446,11 @@ fn render_thread_transcript_body(
                     else {
                         return div().into_any_element();
                     };
+                    let next_row_kind = shell_ref
+                        .transcript_display_row_at(active_thread, ix + 1)
+                        .map(|(next_row, _)| {
+                            classify_display_row(&next_row, &active_thread.transcript)
+                        });
                     let is_first = ix == 0;
                     let is_last = ix + 1 == total_rows;
                     // Only inspect the current turn for the tail or a wake row.
@@ -4607,6 +4615,7 @@ fn render_thread_transcript_body(
                                 user_lifecycle,
                                 user_msg_expanded,
                                 watch_notice,
+                                next_row_kind,
                                 is_first,
                                 is_last,
                             }
@@ -4644,6 +4653,7 @@ fn render_thread_transcript_body(
                                 records,
                                 expanded,
                                 search_target_item_id,
+                                next_row_kind,
                                 is_first,
                                 is_last,
                             }
@@ -4766,6 +4776,7 @@ fn render_thread_transcript_body(
                                 expanded,
                                 has_search_hit,
                                 children,
+                                next_row_kind,
                                 is_first,
                                 is_last,
                             }
@@ -4781,6 +4792,7 @@ fn render_thread_transcript_body(
                         expanded,
                         has_search_hit,
                         children,
+                        next_row_kind,
                         is_first,
                         is_last,
                     } => {
@@ -4929,13 +4941,17 @@ fn render_thread_transcript_body(
                             }
                         }
 
-                        let top_pad = if is_first { px(18.) } else { px(0.) };
-                        let bottom_pad = if is_last { px(24.) } else { px(12.) };
+                        let (top_pad, bottom_pad) = transcript_row_vertical_padding(
+                            TranscriptRowKind::Process,
+                            next_row_kind,
+                            is_first,
+                            is_last,
+                        );
                         div()
                             .w_full()
                             .px(px(32.))
-                            .pt(top_pad)
-                            .pb(bottom_pad)
+                            .pt(px(top_pad))
+                            .pb(px(bottom_pad))
                             .flex()
                             .justify_center()
                             .child(
@@ -4960,16 +4976,21 @@ fn render_thread_transcript_body(
                         records,
                         expanded,
                         search_target_item_id,
+                        next_row_kind,
                         is_first,
                         is_last,
                     } => {
-                        let top_pad = if is_first { px(18.) } else { px(0.) };
-                        let bottom_pad = if is_last { px(24.) } else { px(12.) };
+                        let (top_pad, bottom_pad) = transcript_row_vertical_padding(
+                            TranscriptRowKind::Process,
+                            next_row_kind,
+                            is_first,
+                            is_last,
+                        );
                         div()
                             .w_full()
                             .px(px(32.))
-                            .pt(top_pad)
-                            .pb(bottom_pad)
+                            .pt(px(top_pad))
+                            .pb(px(bottom_pad))
                             .flex()
                             .justify_center()
                             .child(
@@ -5005,6 +5026,7 @@ fn render_thread_transcript_body(
                         user_lifecycle,
                         user_msg_expanded,
                         watch_notice,
+                        next_row_kind,
                         is_first,
                         is_last,
                     } => {
@@ -5099,6 +5121,7 @@ fn render_thread_transcript_body(
                             watch_notice,
                             approve_sweep,
                             content_width,
+                            next_row_kind,
                             is_first,
                             is_last,
                             list_shell.clone(),
@@ -5248,13 +5271,48 @@ fn render_thread_transcript_body(
         .child(viewer)
 }
 
-/// Computes `(left_offset, right_offset)` (DIP) for the 8 DIP symmetric main-content resize
-/// handles so their center lines match the centered reading column edges and stay clear of the
-/// Prompt Anchor Rail in the right gutter.
-pub(crate) fn main_content_resizer_offsets(main_width: f32, content_width: f32) -> (f32, f32) {
+/// Main-content width resizer hit-zone width (DIP, `WO-063` / `WO-056`).
+pub(crate) const MAIN_CONTENT_RESIZER_HIT_WIDTH: f32 = 10.0;
+/// Target distance from prose edge to the center of each resizer hit-zone (DIP).
+pub(crate) const MAIN_CONTENT_RESIZER_CENTER_OUTSET: f32 = 28.0;
+/// Target non-interactive safe buffer between prose edge and resizer inner edge (`28 - 5 = 23` DIP).
+pub(crate) const MAIN_CONTENT_RESIZER_SAFE_BUFFER: f32 =
+    MAIN_CONTENT_RESIZER_CENTER_OUTSET - MAIN_CONTENT_RESIZER_HIT_WIDTH * 0.5;
+/// Minimum guaranteed non-interactive safe buffer between prose edge and resizer inner edge (DIP).
+pub(crate) const MAIN_CONTENT_RESIZER_MIN_SAFE_BUFFER: f32 = 20.0;
+/// Target outer-edge offset from prose edge (`23 + 10 = 33` DIP).
+pub(crate) const MAIN_CONTENT_RESIZER_OUTER_OUTSET: f32 =
+    MAIN_CONTENT_RESIZER_SAFE_BUFFER + MAIN_CONTENT_RESIZER_HIT_WIDTH;
+
+/// Computes `(left_offset, right_offset)` (DIP from pane left/right edge) for the `10 DIP`
+/// symmetric main-content resize handles (`WO-063` / `WO-056`).
+///
+/// Each handle's center sits `28 DIP` outside the prose edge (`side_gutter - 33`), reserving a
+/// `23 DIP` (`>= 20 DIP` minimum) non-interactive blank safe buffer next to prose so drag-selecting
+/// from the very first character of any line is never intercepted by the resize hit-zone.
+///
+/// The right handle always stays clear of the `24 DIP` Prompt Anchor Rail (`rail_right + 24`);
+/// when the right gutter is too narrow to fit both the rail and a `10 DIP` handle with a `>= 20 DIP`
+/// safe buffer, the right handle yields (`None`) while the left handle stays active for symmetric resizing.
+pub(crate) fn main_content_resizer_offsets(
+    main_width: f32,
+    content_width: f32,
+) -> (Option<f32>, Option<f32>) {
     let side_gutter = ((main_width - content_width) * 0.5).max(0.0);
-    let inset = (side_gutter - 4.0).max(0.0);
-    (inset, inset)
+    let max_offset_for_safe_buffer =
+        side_gutter - MAIN_CONTENT_RESIZER_MIN_SAFE_BUFFER - MAIN_CONTENT_RESIZER_HIT_WIDTH;
+    if max_offset_for_safe_buffer < 0.0 {
+        return (None, None);
+    }
+
+    let ideal = (side_gutter - MAIN_CONTENT_RESIZER_OUTER_OUTSET).max(0.0);
+    let left = Some(ideal.min(max_offset_for_safe_buffer));
+
+    let rail_left_from_right = prompt_rail::rail_right(main_width, content_width) + 24.0;
+    let right_candidate = ideal.max(rail_left_from_right);
+    let right = (right_candidate <= max_offset_for_safe_buffer).then_some(right_candidate);
+
+    (left, right)
 }
 
 fn render_main_content_resizers(
@@ -5271,20 +5329,24 @@ fn render_main_content_resizers(
         main_content_resizer_offsets(metrics.main_width, metrics.main_content_width);
     let live_width = metrics.main_content_width.round() as i32;
     let is_dragging = resizing_side.is_some();
+    let mirror_pill_on_left =
+        resizing_side == Some(MainContentResizeSide::Right) && right_offset.is_none();
 
     let build_handle = |side: MainContentResizeSide,
                         id: &'static str,
                         group_name: &'static str,
                         offset: f32,
+                        show_active_pill: bool,
                         cx: &mut Context<WorkbenchShell>| {
         let fh = focus_rings.handle(id, cx);
         let is_active = resizing_side == Some(side);
+        let place_pill_outward = offset >= 68.0;
         let handle = div()
             .id(id)
             .absolute()
             .top_0()
             .bottom_0()
-            .w(px(8.))
+            .w(px(MAIN_CONTENT_RESIZER_HIT_WIDTH))
             .when(side == MainContentResizeSide::Left, |el| {
                 el.left(px(offset))
             })
@@ -5324,71 +5386,171 @@ fn render_main_content_resizers(
             .child(
                 div()
                     .absolute()
+                    .left(px(4.5))
                     .top_0()
                     .bottom_0()
                     .w(px(1.))
-                    .when(is_dragging, |el| {
-                        el.bg(theme.brand.opacity(if is_active { 0.62 } else { 0.34 }))
+                    .bg(if is_active {
+                        theme.brand
+                    } else if is_dragging {
+                        theme.brand.opacity(0.45)
+                    } else {
+                        theme.line_strong
                     })
-                    .group_hover(group_name, |s| s.bg(theme.brand.opacity(0.32))),
+                    .opacity(if is_dragging { 1.0 } else { 0.0 })
+                    .group_hover(group_name, |s| s.opacity(1.0)),
             )
             .child(
                 div()
                     .w(px(2.))
-                    .h(px(if is_active { 56. } else { 48. }))
+                    .h(px(if is_active { 48. } else { 36. }))
                     .rounded_full()
-                    .when(is_dragging, |el| {
-                        el.bg(if is_active {
-                            theme.brand
-                        } else {
-                            theme.brand.opacity(0.55)
-                        })
+                    .bg(if is_active {
+                        theme.brand
+                    } else if is_dragging {
+                        theme.brand.opacity(0.55)
+                    } else {
+                        theme.line_strong
                     })
-                    .group_hover(group_name, |s| s.bg(theme.brand.opacity(0.75))),
+                    .opacity(if is_dragging { 1.0 } else { 0.0 })
+                    .group_hover(group_name, |s| s.opacity(1.0)),
             )
-            .when(is_active, |el| {
-                el.child(
-                    div()
-                        .id("main-content-resizer-width-pill")
-                        .absolute()
-                        .when(side == MainContentResizeSide::Left, |p| p.left(px(14.)))
-                        .when(side == MainContentResizeSide::Right, |p| p.right(px(14.)))
-                        .px(px(8.))
-                        .h(px(24.))
-                        .rounded(theme.r_control)
-                        .bg(theme.floating)
-                        .border_1()
-                        .border_color(theme.brand)
-                        .shadow(theme.sh_floating.clone())
-                        .flex()
-                        .items_center()
-                        .font(theme.fonts.mono_font.clone())
-                        .font_features(theme.tabular_nums())
-                        .text_size(theme.fonts.meta())
-                        .text_color(theme.text)
-                        .whitespace_nowrap()
-                        .child(format!("{live_width} DIP")),
-                )
-            });
+            .child(
+                div()
+                    .absolute()
+                    .top(px(16.))
+                    .when(
+                        (side == MainContentResizeSide::Left && place_pill_outward)
+                            || (side == MainContentResizeSide::Right && !place_pill_outward),
+                        |p| p.right(px(12.)),
+                    )
+                    .when(
+                        (side == MainContentResizeSide::Left && !place_pill_outward)
+                            || (side == MainContentResizeSide::Right && place_pill_outward),
+                        |p| p.left(px(12.)),
+                    )
+                    .px(px(6.))
+                    .h(px(20.))
+                    .rounded(theme.r_chip)
+                    .bg(theme.raised)
+                    .border_1()
+                    .border_color(if is_active || show_active_pill {
+                        theme.brand
+                    } else {
+                        theme.line_strong
+                    })
+                    .shadow(theme.sh_floating.clone())
+                    .flex()
+                    .items_center()
+                    .font(theme.fonts.mono_font.clone())
+                    .font_features(theme.tabular_nums())
+                    .text_size(theme.fonts.meta())
+                    .text_color(theme.text)
+                    .whitespace_nowrap()
+                    .opacity(if is_active || show_active_pill {
+                        1.0
+                    } else {
+                        0.0
+                    })
+                    .group_hover(group_name, |s| s.opacity(1.0))
+                    .child(format!("{live_width}px")),
+            );
         crate::theme::with_neutral_focus(handle, &fh, theme).into_any_element()
     };
 
-    vec![
-        build_handle(
+    let mut handles = Vec::with_capacity(2);
+    if let Some(offset) = left_offset {
+        handles.push(build_handle(
             MainContentResizeSide::Left,
             "main-content-resizer-left",
             "main-resizer-left",
-            left_offset,
+            offset,
+            mirror_pill_on_left,
             cx,
-        ),
-        build_handle(
+        ));
+    }
+    if let Some(offset) = right_offset {
+        handles.push(build_handle(
             MainContentResizeSide::Right,
             "main-content-resizer-right",
             "main-resizer-right",
-            right_offset,
+            offset,
+            false,
             cx,
-        ),
-    ]
+        ));
+    }
+    handles
+}
+
+/// High-level visual role of a virtual transcript display row for three-tier vertical rhythm (`WO-063`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TranscriptRowKind {
+    /// Human user prompt bubble (Wish Slip).
+    UserPrompt,
+    /// Subordinated execution / collaboration trajectory row (process summary, tool group/card,
+    /// watch notice, or system notice).
+    Process,
+    /// Inline approval or structured question card.
+    Interaction,
+    /// Hero AI assistant response.
+    AssistantProse,
+}
+
+fn classify_display_row(
+    row: &TranscriptDisplayRow,
+    transcript: &[TranscriptItem],
+) -> TranscriptRowKind {
+    match row {
+        TranscriptDisplayRow::ToolGroup { .. } | TranscriptDisplayRow::TurnProcess { .. } => {
+            TranscriptRowKind::Process
+        }
+        TranscriptDisplayRow::Single { transcript_index } => {
+            match transcript.get(*transcript_index) {
+                Some(TranscriptItem::UserMessage { content, .. }) => {
+                    if parse_watch_wake_notice(content).is_some() {
+                        TranscriptRowKind::Process
+                    } else {
+                        TranscriptRowKind::UserPrompt
+                    }
+                }
+                Some(TranscriptItem::AssistantMessage { .. }) => TranscriptRowKind::AssistantProse,
+                Some(TranscriptItem::Interaction { .. }) => TranscriptRowKind::Interaction,
+                Some(TranscriptItem::ToolCall(_))
+                | Some(TranscriptItem::SystemNotice { .. })
+                | None => TranscriptRowKind::Process,
+            }
+        }
+    }
+}
+
+/// Computes `(top_padding_dip, bottom_padding_dip)` for a virtualized transcript row, establishing
+/// three clear vertical rhythm tiers (`WO-063` / `WO-056`):
+/// 1. Tight (`3 DIP`) between adjacent process / sub-session rows within the same turn
+/// 2. Transitional (`14 DIP`) from process rows into the final AI prose response
+/// 3. Generous (`28–32 DIP`) between adjacent turns to prevent multi-turn visual sticking
+pub(crate) fn transcript_row_vertical_padding(
+    current: TranscriptRowKind,
+    next: Option<TranscriptRowKind>,
+    is_first: bool,
+    is_last: bool,
+) -> (f32, f32) {
+    let top = if is_first { 18.0 } else { 0.0 };
+    let bottom = if is_last {
+        24.0
+    } else {
+        match (current, next) {
+            (TranscriptRowKind::Process, Some(TranscriptRowKind::Process)) => 3.0,
+            (TranscriptRowKind::Process, Some(TranscriptRowKind::AssistantProse)) => 14.0,
+            (TranscriptRowKind::Process, Some(TranscriptRowKind::Interaction)) => 10.0,
+            (TranscriptRowKind::Process, Some(TranscriptRowKind::UserPrompt)) => 28.0,
+            (TranscriptRowKind::AssistantProse, Some(_)) => 32.0,
+            (TranscriptRowKind::UserPrompt, Some(_)) => 18.0,
+            (TranscriptRowKind::Interaction, Some(TranscriptRowKind::UserPrompt)) => 28.0,
+            (TranscriptRowKind::Interaction, Some(_)) => 12.0,
+            (_, None) => 24.0,
+        }
+    };
+    (top, bottom)
 }
 
 // Keep the centered prose track aligned with the effective main content width. Card borders,
@@ -5429,6 +5591,7 @@ fn render_virtual_transcript_row(
     watch_notice: Option<WatchNoticeRenderState>,
     approve_sweep: Option<f32>,
     content_width: f32,
+    next_row_kind: Option<TranscriptRowKind>,
     is_first: bool,
     is_last: bool,
     shell: WeakEntity<WorkbenchShell>,
@@ -5440,28 +5603,23 @@ fn render_virtual_transcript_row(
         TranscriptItem::UserMessage { .. } => 0.,
         _ => 0.,
     };
-    let is_wish_slip =
-        matches!(item, TranscriptItem::UserMessage { .. }) && watch_notice.is_none();
-    let top_pad = if is_first {
-        px(16.)
-    } else if is_wish_slip {
-        px(24.)
-    } else {
-        px(0.)
+    let current_kind = match item {
+        TranscriptItem::UserMessage { .. } if watch_notice.is_some() => TranscriptRowKind::Process,
+        TranscriptItem::UserMessage { .. } => TranscriptRowKind::UserPrompt,
+        TranscriptItem::AssistantMessage { .. } => TranscriptRowKind::AssistantProse,
+        TranscriptItem::Interaction { .. } => TranscriptRowKind::Interaction,
+        TranscriptItem::ToolCall(_) | TranscriptItem::SystemNotice { .. } => {
+            TranscriptRowKind::Process
+        }
     };
-    let bottom_pad = if is_last {
-        px(24.)
-    } else if is_wish_slip {
-        px(10.)
-    } else {
-        px(12.)
-    };
+    let (top_pad, bottom_pad) =
+        transcript_row_vertical_padding(current_kind, next_row_kind, is_first, is_last);
 
     div()
         .w_full()
         .px(px(32.))
-        .pt(top_pad)
-        .pb(bottom_pad)
+        .pt(px(top_pad))
+        .pb(px(bottom_pad))
         .flex()
         .justify_center()
         .child(reading_lane(
@@ -5798,16 +5956,16 @@ fn render_assistant_harness_icon(theme: &GpuiTheme, harness: HarnessKind) -> imp
     let accent = assistant_harness_accent(theme, harness);
     let icon = harness_icon(harness);
     div()
-        .size(px(22.))
+        .size(px(20.))
         .flex_shrink_0()
-        .rounded(px(6.))
-        .bg(accent.opacity(0.14))
+        .rounded(px(5.))
+        .bg(theme.raised)
         .border_1()
-        .border_color(accent.opacity(0.28))
+        .border_color(theme.line)
         .flex()
         .items_center()
         .justify_center()
-        .child(svg().path(icon.path()).size(px(14.)).text_color(accent))
+        .child(svg().path(icon.path()).size(px(12.)).text_color(accent))
 }
 
 fn render_wish_slip_edge_highlight(theme: &GpuiTheme) -> impl IntoElement {
@@ -7038,11 +7196,12 @@ fn render_assistant_message(
         })
         .flex()
         .flex_col()
-        .gap(px(10.))
-        // Left-aligned AI agent header: Harness icon + Model name + Timestamp + status tags
+        .gap(px(8.))
+        // Left-aligned AI agent header: Harness icon + Model name + subtle Timestamp + status tags
         .child(
             div()
                 .w_full()
+                .h(px(24.))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -7069,7 +7228,7 @@ fn render_assistant_message(
                                 .font(theme.fonts.mono_font.clone())
                                 .font_features(theme.tabular_nums())
                                 .text_size(theme.fonts.meta())
-                                .text_color(theme.text_faint)
+                                .text_color(theme.text_ghost)
                                 .flex_shrink_0()
                                 .child(timestamp.to_string()),
                         )
