@@ -258,6 +258,7 @@ pub fn render_page(
                         ),
                 ),
         )
+        .child(humorous_process_copy_card(theme, cx))
         .child(
             render_section_card(theme, "动效与低干扰策略")
                 .child(
@@ -336,6 +337,71 @@ pub fn render_page(
                     ),
                     true,
                 )),
+        )
+}
+
+fn humorous_process_copy_card(
+    theme: &GpuiTheme,
+    cx: &mut Context<SettingsWindow>,
+) -> impl IntoElement {
+    // The shared section and pill helpers use smaller caption and title sizes.
+    let choice = |enabled: bool, label: &'static str| {
+        let selected = theme.humorous_process_copy == enabled;
+        div()
+            .id(("settings-humorous-process-copy", usize::from(enabled)))
+            .h(theme.space_control_h)
+            .px(px(10.))
+            .rounded(theme.r_control)
+            .cursor_pointer()
+            .bg(if selected { theme.active } else { theme.inset })
+            .border_1()
+            .border_color(if selected { theme.brand } else { theme.line })
+            .hover(|s| s.bg(theme.hover))
+            .active(|s| s.bg(theme.active))
+            .flex()
+            .items_center()
+            .text_color(if selected {
+                theme.text
+            } else {
+                theme.text_muted
+            })
+            .on_click(cx.listener(move |_, _, window, cx| {
+                crate::theme::set_humorous_process_copy(enabled, cx);
+                window.refresh();
+                cx.notify();
+            }))
+            .child(label)
+    };
+
+    div()
+        .w_full()
+        .rounded(theme.r_shell)
+        .bg(theme.raised)
+        .border_1()
+        .border_color(theme.line)
+        .p(theme.space_card_pad)
+        .flex()
+        .flex_col()
+        .gap(theme.space_row_gap)
+        .text_size(px(theme.typo.ui_size))
+        .text_color(theme.text)
+        .child(
+            div()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child("趣味执行文案"),
+        )
+        .child(
+            div()
+                .text_color(theme.text_muted)
+                .child("工具与思考过程收起时展示 100 条随机趣味文案，关闭后恢复标准统计文案"),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(6.))
+                .child(choice(true, "开启"))
+                .child(choice(false, "关闭")),
         )
 }
 

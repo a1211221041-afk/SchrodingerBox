@@ -554,6 +554,7 @@ pub struct UiPreferences {
     pub code_size: CodeFontSize,
     pub density: UiDensity,
     pub motion: MotionPreference,
+    pub humorous_process_copy: bool,
     pub default_harness: HarnessKind,
     pub codex_path: Option<String>,
     pub pi_path: Option<String>,
@@ -593,6 +594,7 @@ impl Default for UiPreferences {
             code_size: CodeFontSize::Standard,
             density: UiDensity::Standard,
             motion: MotionPreference::System,
+            humorous_process_copy: true,
             default_harness: HarnessKind::Codex,
             codex_path: None,
             pi_path: None,
@@ -1181,6 +1183,7 @@ impl UiPreferences {
                 "code_size={}\n",
                 "density={}\n",
                 "reduce_motion={}\n",
+                "humorous_process_copy={}\n",
                 "default_harness={}\n",
                 "codex_path={}\n",
                 "pi_path={}\n",
@@ -1213,6 +1216,7 @@ impl UiPreferences {
             self.code_size.key(),
             self.density.key(),
             self.motion.key(),
+            self.humorous_process_copy,
             self.default_harness.code(),
             sanitize_single_line(self.codex_path.as_deref().unwrap_or("")),
             sanitize_single_line(self.pi_path.as_deref().unwrap_or("")),
@@ -1341,6 +1345,11 @@ impl UiPreferences {
                 "reduce_motion" => {
                     if let Some(v) = MotionPreference::from_key(val) {
                         prefs.motion = v;
+                    }
+                }
+                "humorous_process_copy" => {
+                    if let Some(enabled) = parse_conf_bool(val) {
+                        prefs.humorous_process_copy = enabled;
                     }
                 }
                 "default_harness" => {
@@ -1556,6 +1565,7 @@ fn sanitize_new_session_mode(harness: HarnessKind, raw: &str) -> Option<String> 
 #[derive(Debug, Clone)]
 pub struct GpuiTheme {
     tokens: Arc<ThemeTokens>,
+    pub humorous_process_copy: bool,
     // Most actions (including approvals) are neutral. Only the composer opts into indigo.
     pub ink: Hsla,
     pub ink_fg: Hsla,
@@ -1835,6 +1845,7 @@ impl GpuiTheme {
         };
         Self {
             tokens: Arc::new(tokens),
+            humorous_process_copy: prefs.humorous_process_copy,
             ink: Hsla::from(rgb(p.ink)),
             ink_fg: Hsla::from(rgb(p.ink_fg)),
         }
@@ -2524,6 +2535,10 @@ pub fn set_code_font_size(size: CodeFontSize, cx: &mut App) {
 
 pub fn set_ui_density(density: UiDensity, cx: &mut App) {
     update_ui_preferences(cx, |prefs, _| prefs.density = density);
+}
+
+pub fn set_humorous_process_copy(enabled: bool, cx: &mut App) {
+    update_ui_preferences(cx, |prefs, _| prefs.humorous_process_copy = enabled);
 }
 
 pub fn set_motion_preference(motion: MotionPreference, cx: &mut App) {
@@ -3748,6 +3763,23 @@ mod tests {
     }
 
     #[test]
+    fn wo_074_humorous_process_copy_defaults_on_and_roundtrips() {
+        let mut prefs = UiPreferences::default();
+        assert!(prefs.humorous_process_copy);
+        assert!(
+            prefs
+                .to_conf_string()
+                .contains("humorous_process_copy=true\n")
+        );
+        assert!(UiPreferences::from_conf_str("density=compact\n").humorous_process_copy);
+
+        prefs.humorous_process_copy = false;
+        let conf = prefs.to_conf_string();
+        assert!(conf.contains("humorous_process_copy=false\n"));
+        assert!(!UiPreferences::from_conf_str(&conf).humorous_process_copy);
+    }
+
+    #[test]
     fn v4_27_ui_preferences_persist_roundtrip_and_scale_gpui_theme() {
         let unique = format!(
             "sb-ui-pref-{}-{}",
@@ -3768,6 +3800,7 @@ mod tests {
             code_size: CodeFontSize::Large,
             density: UiDensity::Compact,
             motion: MotionPreference::Reduce,
+            humorous_process_copy: false,
             default_harness: HarnessKind::Agy,
             codex_path: Some(r"D:\Tools\codex.exe".to_string()),
             pi_path: Some(r"D:\Tools\pi.cmd".to_string()),
@@ -3842,6 +3875,7 @@ mod tests {
         assert_eq!(themed.space_card_pad, px(11.0));
         assert_eq!(themed.space_control_h, px(28.0));
         assert!(themed.reduce_motion);
+        assert!(!themed.humorous_process_copy);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
@@ -3871,6 +3905,9 @@ mod tests {
             init_theme_preference(ThemeMode::Dark, Some(theme_path_clone), cx);
             apply_theme_mode(ThemeMode::Dark, cx);
 
+            assert!(cx.global::<GpuiTheme>().humorous_process_copy);
+            set_humorous_process_copy(false, cx);
+            assert!(!cx.global::<GpuiTheme>().humorous_process_copy);
             set_prose_font_size(ProseFontSize::Large, cx);
             set_code_font_size(CodeFontSize::ExtraLarge, cx);
             set_ui_density(UiDensity::Comfortable, cx);
@@ -3906,6 +3943,7 @@ mod tests {
         assert_eq!(reloaded.code_size, CodeFontSize::ExtraLarge);
         assert_eq!(reloaded.density, UiDensity::Comfortable);
         assert_eq!(reloaded.motion, MotionPreference::Allow);
+        assert!(!reloaded.humorous_process_copy);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

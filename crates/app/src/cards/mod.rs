@@ -1561,8 +1561,8 @@ fn compact_rail_summary_row(
                         .flex_1()
                         .min_w(px(0.))
                         .truncate()
-                        .text_size(px(theme.typo.caption_size))
-                        .line_height(px(theme.typo.caption_line_height))
+                        .text_size(px(theme.typo.ui_size))
+                        .line_height(px(theme.typo.ui_line_height))
                         .font_weight(FontWeight::NORMAL)
                         .text_color(if severity == CardRailSeverity::Error {
                             theme.text_muted
@@ -1629,6 +1629,149 @@ fn compact_rail_summary_row(
                 ),
         )
         .into_any_element()
+}
+
+const HUMOR_RUNNING: &[&str] = &[
+    "硅基大脑超频中，请勿拍打机箱",
+    "薛定谔的猫正在盒子里狂敲键盘",
+    "正在翻箱倒柜找线索，马上回来",
+    "算力燃烧中，你的电表正在加速",
+    "正在和编译器展开深度谈判",
+    "CPU 风扇已起飞，请系好安全带",
+    "正在假装很努力地跑命令",
+    "显卡正在散发淡淡的烤面包香",
+    "正在偷偷翻你的代码仓库",
+    "波函数坍缩中，请勿偷看盒内",
+    "正在试图理解前人留下的祖传代码",
+    "硅基打工人正在无偿加班",
+    "正在给 bug 安排体面的葬礼",
+    "正在与玄学建立加密连接",
+    "正在把电费转化为可执行代码",
+    "终端正在微微冒烟，问题不大",
+    "正在努力不把你的电脑点着",
+    "正在用 100% 的诚意假装思考",
+    "正在给每一行代码做心理辅导",
+    "正在翻查第 108 份日志寻找真相",
+    "正在向宇宙广播下一个 Token",
+    "盒子正在剧烈晃动，猫在干活",
+    "正在精密计算如何甩锅给网络波动",
+    "正在燃烧本月的 Token 额度",
+    "正在试图把屎山雕成维纳斯",
+    "正在疯狂翻阅文档，马上装懂",
+    "正在给二向箔充能，稍安勿躁",
+    "正在后台疯狂敲木鱼祈求编译通过",
+    "正在扫描全宇宙寻找那少掉的一个分号",
+    "正在把量子涨落折叠成补丁",
+];
+
+const HUMOR_SUCCEEDED: &[&str] = &[
+    "盒盖掀开，猫活着，活也干完了",
+    "已执行二向箔打击，全数拿下",
+    "圆满落幕，你可以假装是自己写的了",
+    "活干完了，电脑没炸，可喜可贺",
+    "任务全部拿下，你的电费没白花",
+    "干净利落，连个报错影子都没留",
+    "收工大吉，硅基大脑请求加电",
+    "刚写完，编译器居然罕见地闭嘴了",
+    "代码难得乖巧，一枪命中",
+    "波澜不惊，全员安全打卡下班",
+    "一顿操作猛如虎，居然全过了",
+    "波函数坍缩成功，全员安全着陆",
+    "悄悄干完了一堆活，假装毫不费力",
+    "硅基打工人准点交差",
+    "已优雅收工，机箱温度情绪稳定",
+    "今日份玄学执行一次通过",
+    "摸鱼失败，被迫把活全干完了",
+    "已经帮你翻完底裤并整理好了",
+    "全绿通过，建议立刻提交防变卦",
+    "精准命中靶心，深藏功与名",
+    "已把一切安排得明明白白",
+    "零失误通关，今日黄历宜发版",
+    "刚刚发生了一些很厉害的事，但我不说",
+    "盒子里开出了 SSR 级执行结果",
+    "已经替你把脏活累活全干完了",
+    "全程高能，结果极其舒适",
+    "顺风顺水，连风扇都很温柔",
+    "一气呵成，差点以为自己是天才",
+    "全部搞定，申请休假五秒钟",
+    "刚刚在后台悄悄创造了奇迹",
+    "已安全降落，未伤及任何无辜文件",
+    "逻辑严密，连单元测试都挑不出刺",
+    "猫从盒子里叼回了完美答卷",
+    "本次因果律对齐成功，全线飘绿",
+    "一切尽在掌握，虽然刚才我也捏了把汗",
+];
+
+const HUMOR_PARTIAL: &[&str] = &[
+    "磕磕绊绊干完了，顺手踩了几个坑",
+    "薛定谔的猫既成功了又失败了",
+    "大部分活干完了，少数刺头还在抗议",
+    "勉强交差，有几条命令闹脾气了",
+    "主体完工，局部冒烟（问题不大）",
+    "成功了一大半，剩下的正在抢救",
+    "整体还行，但有几个小插曲",
+    "赢了战役，顺便擦破了点皮",
+    "活基本干完了，顺带收获几个报错",
+    "盒子里一半是猫，一半是坑",
+    "大部队凯旋，掉队了几条命令",
+    "看似风平浪静，实则局部报错",
+    "总体能跑，局部带点倔强",
+    "踩雷数次后终于勉强过关",
+    "喜忧参半，建议点开看看谁在搞事",
+    "差点全过，就差那么亿点点",
+    "有成功也有翻车，主打一个真实",
+    "干活很努力，但有几步没绷住",
+    "带着几处轻伤完成了任务",
+    "波函数坍缩了一半，另一半还在叛逆",
+];
+
+const HUMOR_FAILED: &[&str] = &[
+    "全军覆没，已原地躺平",
+    "盒子打开了，猫当场罢工",
+    "出师未捷身先死，建议先喝口水",
+    "全部翻车，硅基大脑请求重启",
+    "无一幸免，已就地自闭",
+    "盒子里开出了纯度 100% 的报错",
+    "这一轮精准避开了所有正确答案",
+    "全员阵亡，建议假装刚才没发生过",
+    "彻底红温，一条都没给面子",
+    "编译器表示不想和你说话",
+    "尝试了，努力了，全挂了",
+    "硅基打工人当场提交离职申请",
+    "惨烈翻车，现场已拉起警戒线",
+    "命运的齿轮卡死了，全线飘红",
+    "盒盖焊死，这局不算重来",
+];
+
+fn format_collapsed_process_sentence(
+    key: &str,
+    status: SummaryStatus,
+    standard_sentence: String,
+    breakdown: &str,
+    humorous: bool,
+) -> String {
+    if !humorous {
+        return standard_sentence;
+    }
+
+    let pool = match status.outcome {
+        ToolGroupAggregateStatus::Running => HUMOR_RUNNING,
+        // A live group with failures shows a warning but is still running.
+        ToolGroupAggregateStatus::PartialError if status.should_pulse => HUMOR_RUNNING,
+        ToolGroupAggregateStatus::PartialError => HUMOR_PARTIAL,
+        ToolGroupAggregateStatus::AllSucceeded => HUMOR_SUCCEEDED,
+        ToolGroupAggregateStatus::AllFailed => HUMOR_FAILED,
+    };
+    // FNV-1a 64 keeps the same choice across redraws, restarts and platforms.
+    let hash = key.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    });
+    let quip = pool[(hash % pool.len() as u64) as usize];
+    if breakdown.is_empty() {
+        quip.to_string()
+    } else {
+        format!("{quip} · {breakdown}")
+    }
 }
 
 fn group_sentence(records: &[ToolCallRecord]) -> String {
@@ -1704,7 +1847,13 @@ pub fn render_tool_call_group_card(
             group_icon,
             status,
             quiet_group,
-            group_sentence(records),
+            format_collapsed_process_sentence(
+                group_key,
+                status,
+                group_sentence(records),
+                &summary.category_breakdown,
+                theme.humorous_process_copy,
+            ),
             summary.diff_stats,
             summary.total_duration_label,
             failure.as_ref(),
@@ -2079,7 +2228,13 @@ pub fn render_turn_process_card(
             IconName::Sparkles,
             status,
             false,
-            summary_text,
+            format_collapsed_process_sentence(
+                turn_key,
+                status,
+                summary_text,
+                &summary.breakdown,
+                theme.humorous_process_copy,
+            ),
             summary.diff_stats,
             summary.total_duration_label.clone(),
             summary.failure.as_ref(),
@@ -3671,6 +3826,57 @@ fn render_resolution_audit_strip(
 mod tests {
     use super::*;
     use workbench_core::model::UnifiedDiffFile;
+
+    #[test]
+    fn wo_074_humor_pools_have_100_unique_nonempty_lines() {
+        let pools = [HUMOR_RUNNING, HUMOR_SUCCEEDED, HUMOR_PARTIAL, HUMOR_FAILED];
+        assert_eq!(pools.map(|pool| pool.len()), [30, 35, 20, 15]);
+        let mut seen = std::collections::HashSet::new();
+        for line in pools.into_iter().flatten() {
+            assert!(!line.trim().is_empty());
+            assert!(seen.insert(line), "duplicate quip: {line}");
+        }
+        assert_eq!(seen.len(), 100);
+    }
+
+    #[test]
+    fn wo_074_disabled_copy_preserves_standard_sentence() {
+        let status = SummaryStatus::new(ToolGroupAggregateStatus::AllSucceeded, 0, 0);
+        let standard = "读取 1 个文件 · 运行 2 条命令";
+        assert_eq!(
+            format_collapsed_process_sentence("group-074", status, standard.into(), "3 步", false),
+            standard
+        );
+    }
+
+    #[test]
+    fn wo_074_collapsed_copy_is_stable_by_key_and_status_with_optional_breakdown() {
+        use ToolGroupAggregateStatus::*;
+
+        // FNV-1a 64("turn-074") = 0x89c29cb579b05824.
+        for (status, expected) in [
+            (SummaryStatus::new(Running, 1, 0), HUMOR_RUNNING[24]),
+            (SummaryStatus::new(Running, 0, 0), HUMOR_RUNNING[24]),
+            (SummaryStatus::new(Running, 1, 1), HUMOR_RUNNING[24]),
+            (SummaryStatus::new(AllSucceeded, 0, 0), HUMOR_SUCCEEDED[14]),
+            (SummaryStatus::new(PartialError, 0, 1), HUMOR_PARTIAL[4]),
+            (SummaryStatus::new(AllFailed, 0, 2), HUMOR_FAILED[9]),
+        ] {
+            let sentence = |stats| {
+                format_collapsed_process_sentence("turn-074", status, String::new(), stats, true)
+            };
+            assert_eq!(sentence(""), expected);
+            let first = sentence("2 次读文件");
+            assert_eq!(first, format!("{expected} · 2 次读文件"));
+            assert_eq!(sentence("2 次读文件"), first);
+        }
+
+        let status = SummaryStatus::new(AllSucceeded, 0, 0);
+        assert_eq!(
+            format_collapsed_process_sentence("group-074", status, String::new(), "", true),
+            HUMOR_SUCCEEDED[16]
+        );
+    }
 
     #[test]
     fn wo037_header_keeps_failure_without_copying_output() {
