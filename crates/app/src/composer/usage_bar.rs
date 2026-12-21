@@ -200,31 +200,165 @@ pub fn compute_usage_popover_bounds(
     (w, h)
 }
 
-/// Formats an ISO-8601 UTC timestamp like `2026-12-20T04:41:26Z` into compact readable text
-/// (`12-20 04:41 UTC`), falling back to raw text or `"未知"` when absent.
-/// Uses ASCII + `.get(...)` slicing exclusively so non-ASCII strings never panic (R-007 P1-4).
+/// Show the reset in the system zone at the target instant, with the remaining UTC duration.
 pub fn format_reset_time_display(raw_iso: Option<&str>) -> String {
+    format_reset_time_at(raw_iso, workbench_core::store::unix_epoch_ms() / 1000, None)
+}
+
+fn parse_reset_utc_secs(raw: &str) -> Option<i64> {
+    // The shared session parser also accepts zone-less timestamps and normalizes invalid dates.
+    // Require an explicit ISO zone and a valid calendar date for quota deadlines.
+    if !raw.is_ascii() {
+        return None;
+    }
+    let (head, mut zone) = raw.split_at_checked(19)?;
+    if head.as_bytes()[10] != b'T'
+        || head.bytes().filter(u8::is_ascii_digit).count() != 14
+        || &head[17..] == "60"
+    {
+        return None;
+    }
+    if let Some(fraction) = zone.strip_prefix('.') {
+        let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
+        zone = &fraction[digits..];
+    }
+    if zone != "Z" {
+        let offset = zone.strip_prefix(['+', '-'])?;
+        if offset.len() != 5
+            || offset.as_bytes()[2] != b':'
+            || offset.bytes().filter(u8::is_ascii_digit).count() != 4
+            || &offset[..2] > "23"
+            || &offset[3..] > "59"
+        {
+            return None;
+        }
+    }
+    let ms = workbench_core::harness::local_sessions::parse_timestamp_to_ms(raw)?;
+    let max_day = match &head[5..7] {
+        "02" => {
+            let year = head[..4].parse::<u32>().ok()?;
+            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            if leap { 29 } else { 28 }
+        }
+        "04" | "06" | "09" | "11" => 30,
+        _ => 31,
+    };
+    (head[8..10].parse::<u32>().ok()? <= max_day).then_some(ms.div_euclid(1000))
+}
+
+fn format_reset_countdown(remaining_secs: i64) -> String {
+    if remaining_secs < 60 {
+        return "即将重置".to_string();
+    }
+    if remaining_secs >= 86_400 {
+        let days = remaining_secs / 86_400;
+        let hours = remaining_secs % 86_400 / 3600;
+        return if hours == 0 {
+            format!("{days}d")
+        } else {
+            format!("{days}d{hours}h")
+        };
+    }
+    let hours = remaining_secs / 3600;
+    let mins = remaining_secs % 3600 / 60;
+    if hours == 0 {
+        format!("{mins}m")
+    } else if mins == 0 {
+        format!("{hours}h")
+    } else {
+        format!("{hours}h{mins}m")
+    }
+}
+
+/// A fixed offset uses UTC calendar fields after shifting only the displayed instant.
+fn format_reset_time_at(
+    raw_iso: Option<&str>,
+    now_utc_secs: i64,
+    fixed_offset_secs: Option<i32>,
+) -> String {
     let Some(raw) = raw_iso.map(str::trim).filter(|s| !s.is_empty()) else {
         return "未知".to_string();
     };
-    if let Some((date_part, time_part)) = raw.split_once('T') {
-        let short_date = if date_part.is_ascii() {
-            date_part.get(5..10).unwrap_or(date_part)
-        } else {
-            date_part
-        };
-        let clean_time = time_part.trim_end_matches('Z');
-        let short_time = if clean_time.is_ascii() {
-            clean_time.get(..5).unwrap_or(clean_time)
-        } else {
-            clean_time
-        };
-        if time_part.ends_with('Z') {
-            return format!("{short_date} {short_time} UTC");
-        }
-        return format!("{short_date} {short_time}");
+    let Some(reset_secs) = parse_reset_utc_secs(raw) else {
+        return raw.to_string();
+    };
+    let display_secs = reset_secs + i64::from(fixed_offset_secs.unwrap_or_default());
+    let Some((month, day, hour, minute)) =
+        reset_calendar_parts(display_secs, fixed_offset_secs.is_none())
+    else {
+        return raw.to_string();
+    };
+    let countdown = format_reset_countdown(reset_secs.saturating_sub(now_utc_secs));
+    format!("{month:02}-{day:02} {hour:02}:{minute:02} · {countdown}")
+}
+
+#[cfg(windows)]
+fn reset_calendar_parts(secs: i64, local: bool) -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn FileTimeToSystemTime(file: *const FILETIME, utc: *mut SYSTEMTIME) -> i32;
+        fn SystemTimeToTzSpecificLocalTime(
+            zone: *const std::ffi::c_void,
+            utc: *const SYSTEMTIME,
+            local: *mut SYSTEMTIME,
+        ) -> i32;
     }
-    raw.to_string()
+
+    // FILETIME counts 100 ns intervals since 1601-01-01.
+    let ticks = u64::try_from(secs + 11_644_473_600)
+        .ok()?
+        .checked_mul(10_000_000)?;
+    let file = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc_st = SYSTEMTIME::default();
+    let mut local_st = SYSTEMTIME::default();
+    // SAFETY: Both calls receive distinct, live input/output structs. Null selects the system zone.
+    unsafe {
+        if FileTimeToSystemTime(&file, &mut utc_st) == 0 {
+            return None;
+        }
+        if local && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc_st, &mut local_st) == 0 {
+            return None;
+        }
+    }
+    let st = if local { local_st } else { utc_st };
+    Some((
+        st.wMonth.into(),
+        st.wDay.into(),
+        st.wHour.into(),
+        st.wMinute.into(),
+    ))
+}
+
+#[cfg(unix)]
+fn reset_calendar_parts(secs: i64, local: bool) -> Option<(i32, i32, i32, i32)> {
+    let time: libc::time_t = secs.try_into().ok()?;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: Both functions initialize our private buffer on success. Check before reading it.
+    let tm = unsafe {
+        let result = if local {
+            libc::localtime_r(&time, tm.as_mut_ptr())
+        } else {
+            libc::gmtime_r(&time, tm.as_mut_ptr())
+        };
+        if result.is_null() {
+            return None;
+        }
+        tm.assume_init()
+    };
+    Some((tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min))
+}
+
+#[cfg(not(any(windows, unix)))]
+fn reset_calendar_parts(_secs: i64, _local: bool) -> Option<(i32, i32, i32, i32)> {
+    None
 }
 
 fn quota_tone(used_percent: u8) -> UsageMetricTone {
@@ -1349,6 +1483,76 @@ mod tests {
     }
 
     #[test]
+    fn reset_countdown_truncates_at_unit_boundaries() {
+        for (secs, expected) in [
+            (6 * 86_400 + 5 * 3600 + 3599, "6d5h"),
+            (2 * 86_400, "2d"),
+            (86_400, "1d"),
+            (86_399, "23h59m"),
+            (4 * 3600 + 12 * 60 + 59, "4h12m"),
+            (3 * 3600, "3h"),
+            (3600, "1h"),
+            (3599, "59m"),
+            (25 * 60, "25m"),
+            (60, "1m"),
+            (59, "即将重置"),
+            (0, "即将重置"),
+            (-10, "即将重置"),
+        ] {
+            assert_eq!(format_reset_countdown(secs), expected, "{secs}s");
+        }
+    }
+
+    #[test]
+    fn reset_time_normalizes_fractional_seconds_and_source_offsets() {
+        for raw in [
+            "2026-12-26T02:44:20Z",
+            "2026-12-26T02:44:20.999Z",
+            "2026-12-26T10:44:20+08:00",
+            "2026-12-25T21:44:20-05:00",
+        ] {
+            assert_eq!(parse_reset_utc_secs(raw), Some(1_798_253_060), "{raw}");
+            assert_eq!(
+                format_reset_time_at(Some(raw), 1_797_716_660, Some(8 * 3600)),
+                "12-26 10:44 · 6d5h"
+            );
+        }
+    }
+
+    #[test]
+    fn reset_time_crosses_year_and_month_without_shifting_countdown() {
+        assert_eq!(
+            format_reset_time_at(
+                Some("2026-12-31T20:30:00Z"),
+                1_798_749_000 - 60,
+                Some(8 * 3600)
+            ),
+            "01-01 04:30 · 1m"
+        );
+        assert_eq!(
+            format_reset_time_at(Some("2026-03-01T02:15:00Z"), 1_772_331_300, Some(-5 * 3600)),
+            "02-28 21:15 · 即将重置"
+        );
+    }
+
+    #[test]
+    fn reset_time_preserves_invalid_input_and_handles_missing_values() {
+        assert_eq!(format_reset_time_display(None), "未知");
+        assert_eq!(format_reset_time_display(Some("")), "未知");
+        assert_eq!(format_reset_time_display(Some("  ")), "未知");
+        for raw in [
+            "2026年12月20日T上午04时",
+            "2026-12-20T04:41:26时",
+            "2026-12-20T04:41:26",
+            "2026-12-20T04:41:26.Z",
+            "2026-12-20T04:41:26+24:00",
+            "2026-02-29T04:41:26Z",
+        ] {
+            assert_eq!(format_reset_time_display(Some(raw)), raw);
+        }
+    }
+
+    #[test]
     fn populated_agy_state_formats_all_five_indicators_accurately() {
         let state = ComposerUsageMetricsState {
             harness: HarnessKind::Agy,
@@ -1436,15 +1640,14 @@ mod tests {
         assert_eq!(summary.context_items[1].text, "首字 1.1s · 84.5 tok/s · 12s");
         assert_eq!(summary.context_items[2].text, "缓存 80%");
         assert_eq!(summary.context_items[3].text, "费用 $0.095");
+        let reset = Some("2026-12-20T04:41:26Z");
+        // The transcript uses the same system zone. A different reference year forces a full date.
+        let local = workbench_core::store::format_transcript_timestamp_label(1_797_741_686_000, 0);
+        let expected = format!("{} · ", local.strip_prefix("2026-").unwrap());
+        assert!(format_reset_time_display(reset).starts_with(expected.as_str()));
         assert_eq!(
-            format_reset_time_display(Some("2026-12-20T04:41:26Z")),
-            "12-20 04:41 UTC"
-        );
-        assert_eq!(format_reset_time_display(None), "未知");
-        // P1-4: Non-ASCII reset_time must never panic on UTF-8 boundaries.
-        assert_eq!(
-            format_reset_time_display(Some("2026年12月20日T上午04时")),
-            "2026年12月20日 上午04时"
+            format_reset_time_at(reset, 1_797_741_686 - 25 * 60, None),
+            format!("{expected}25m")
         );
         // P1-7 / WO-010: Narrow / short viewport popover bounds must strictly honor viewport limits
         // for both independent popovers.
