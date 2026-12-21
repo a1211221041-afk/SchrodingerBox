@@ -2019,7 +2019,16 @@ impl WorkbenchShell {
                 self.last_core_error = Some(format!("{operation}: {message}"));
                 true
             }
-            CoreEvent::WatchdogStatusUpdated { .. } => false,
+            CoreEvent::WatchdogStatusUpdated { alerts } => {
+                // A countdown tick is still the same phase. Expire ignores on recovery or escalation.
+                self.ignored_watchdog_alerts.retain(|(id, phase)| {
+                    alerts.iter().any(|alert| {
+                        &alert.thread_id == id && std::mem::discriminant(&alert.phase) == *phase
+                    })
+                });
+                self.watchdog_alerts = alerts;
+                true
+            }
             CoreEvent::ShutdownComplete => false,
         }
     }

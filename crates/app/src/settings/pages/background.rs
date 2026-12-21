@@ -3,6 +3,8 @@ use gpui::{
     Window, div, prelude::FluentBuilder as _, px, svg,
 };
 use gpui_kit_assets::IconName;
+use workbench_core::command::{UiCommand, WatchdogConfig, WatchdogJudgeConfig};
+use workbench_core::model::HarnessKind;
 use workbench_core::theme::SignalPriority;
 
 use crate::settings::SettingsWindow;
@@ -106,6 +108,7 @@ pub fn render_page(
                     false,
                 )),
         ))
+        .child(watchdog_card(theme, cx))
         .child(
             render_section_card(theme, "进程退出控制")
                 .child(
@@ -172,6 +175,125 @@ pub fn render_page(
                         ),
                 ),
         )
+}
+
+fn watchdog_card(theme: &GpuiTheme, cx: &Context<SettingsWindow>) -> gpui::Div {
+    let current = crate::theme::current_ui_preferences(cx).watchdog_config();
+    let choice = |id: &'static str, label: &'static str, config: WatchdogConfig| {
+        let selected = config == current;
+        div()
+            .id(id)
+            .h(theme.space_control_h)
+            .px(px(10.))
+            .rounded(theme.r_control)
+            .cursor_pointer()
+            .bg(if selected { theme.active } else { theme.inset })
+            .border_1()
+            .border_color(if selected { theme.brand } else { theme.line })
+            .hover(|s| s.bg(theme.hover))
+            .active(|s| s.bg(theme.active))
+            .flex()
+            .items_center()
+            .text_color(if selected {
+                theme.text
+            } else {
+                theme.text_muted
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if crate::theme::set_watchdog_prefs(&config, cx) {
+                    if !crate::dispatch_settings_command(
+                        UiCommand::SetWatchdogConfig {
+                            config: config.clone(),
+                        },
+                        cx,
+                    ) {
+                        this.show_toast(
+                            crate::theme::ToastTone::Warning,
+                            "看门狗配置未能发送到 Core，当前巡检策略未更新。",
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                }
+            }))
+            .child(label)
+    };
+    let row = || div().flex().flex_wrap().items_center().gap(px(6.));
+    let mut timeouts = row();
+    for (id, label, timeout_secs) in [
+        ("watchdog-off", "关闭", None),
+        ("watchdog-60", "1 分钟", Some(60)),
+        ("watchdog-180", "3 分钟", Some(180)),
+        ("watchdog-300", "5 分钟", Some(300)),
+        ("watchdog-600", "10 分钟", Some(600)),
+        ("watchdog-900", "15 分钟", Some(900)),
+    ] {
+        let mut config = current.clone();
+        config.timeout_secs = timeout_secs;
+        timeouts = timeouts.child(choice(id, label, config));
+    }
+    let mut judges = row();
+    for (id, label, preset) in [
+        ("watchdog-program", "仅程序 30s 观察（推荐）", None),
+        (
+            "watchdog-codex",
+            "GPT-5.4 mini",
+            Some((HarnessKind::Codex, "gpt-5.4-mini")),
+        ),
+        (
+            "watchdog-agy",
+            "Gemini 3.7 Flash",
+            Some((HarnessKind::Agy, "gemini-3.7-flash")),
+        ),
+    ] {
+        let mut config = current.clone();
+        config.judge = preset.map(|(harness, model)| WatchdogJudgeConfig {
+            harness,
+            model_id: Some(model.to_owned()),
+        });
+        judges = judges.child(choice(id, label, config));
+    }
+    let mut wake = row().child("主会话卡死自动唤醒");
+    for (id, label, enabled) in [
+        ("watchdog-wake-on", "开启", true),
+        ("watchdog-wake-off", "关闭", false),
+    ] {
+        let mut config = current.clone();
+        config.auto_wake_parent = enabled;
+        wake = wake.child(choice(id, label, config));
+    }
+
+    // Keep the card title, labels and choices at the full UI text size.
+    div()
+        .w_full()
+        .rounded(theme.r_shell)
+        .bg(theme.raised)
+        .border_1()
+        .border_color(theme.line)
+        .p(theme.space_card_pad)
+        .flex()
+        .flex_col()
+        .gap(theme.space_row_gap)
+        .text_size(px(theme.typo.ui_size))
+        .text_color(theme.text)
+        .child(
+            div()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child("会话卡死巡检（看门狗 2.0）"),
+        )
+        .child("巡检超时阈值")
+        .child(timeouts)
+        .child(div().text_color(theme.text_muted).child(
+            "触发后会先持续观察 30 秒，有新活动自动取消，防止误杀。确认卡死后会自动终止子会话。",
+        ))
+        .child("二次确认模型（可选）")
+        .child(judges)
+        .child(
+            div()
+                .text_color(theme.text_muted)
+                .child("模型复核在后台独立执行，不写入主对话流。请确保对应的 Codex 或 agy 可用。"),
+        )
+        .child(wake)
 }
 
 #[allow(clippy::too_many_arguments)]

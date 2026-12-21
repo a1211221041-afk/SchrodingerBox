@@ -36,8 +36,8 @@ use workbench_core::model::{
     FilePathAttachment, ForkMode, HarnessKind, ScrollAnchorState, ScrollCommand, StreamApplyResult,
     StreamDeltaBatcher, ThreadForkInfo, ThreadPromptAnchor, ThreadReference, ThreadRunState,
     ThreadSummary, ThreadWorktreeInfo, ToolCallRecord, TranscriptItem, WorkbenchStore,
-    format_fork_origin_summary, is_watch_wake_user_message,
-    resolve_assistant_annotation_context, split_trailing_file_paths,
+    format_fork_origin_summary, is_child_stall_check_user_message, is_system_watch_wake_message,
+    is_watch_wake_user_message, resolve_assistant_annotation_context, split_trailing_file_paths,
 };
 use workbench_core::peer::PairedPeerRecord;
 use workbench_core::theme::{SignalPriority, ThemeMode};
@@ -5033,7 +5033,9 @@ fn render_thread_transcript_body(
                         // Lazily obtain / sync `Entity<TextViewState>` and bounded thumbnails for User messages.
                         let (text_view_state, referenced_anchor_indices, user_image_thumbs) =
                             match item.as_ref() {
-                                TranscriptItem::UserMessage { .. } if watch_notice.is_some() => {
+                                TranscriptItem::UserMessage { content, .. }
+                                    if watch_notice.is_some() || is_child_stall_check_user_message(content) =>
+                                {
                                     (None, Vec::new(), Vec::new())
                                 }
                                 TranscriptItem::UserMessage {
@@ -5507,7 +5509,9 @@ fn classify_display_row(
         TranscriptDisplayRow::Single { transcript_index } => {
             match transcript.get(*transcript_index) {
                 Some(TranscriptItem::UserMessage { content, .. }) => {
-                    if parse_watch_wake_notice(content).is_some() {
+                    if is_child_stall_check_user_message(content)
+                        || parse_watch_wake_notice(content).is_some()
+                    {
                         TranscriptRowKind::Process
                     } else {
                         TranscriptRowKind::UserPrompt
@@ -5596,15 +5600,22 @@ fn render_virtual_transcript_row(
     is_last: bool,
     shell: WeakEntity<WorkbenchShell>,
 ) -> AnyElement {
+    let system_row = watch_notice.is_some()
+        || matches!(
+            item,
+            TranscriptItem::UserMessage { content, .. }
+                | TranscriptItem::SystemNotice { content, .. }
+                if is_child_stall_check_user_message(content)
+        );
     let leading = match item {
         TranscriptItem::ToolCall(_) => 32.,
         TranscriptItem::Interaction { .. } => 32.,
-        TranscriptItem::UserMessage { .. } if watch_notice.is_some() => 32.,
+        _ if system_row => 32.,
         TranscriptItem::UserMessage { .. } => 0.,
         _ => 0.,
     };
     let current_kind = match item {
-        TranscriptItem::UserMessage { .. } if watch_notice.is_some() => TranscriptRowKind::Process,
+        TranscriptItem::UserMessage { .. } if system_row => TranscriptRowKind::Process,
         TranscriptItem::UserMessage { .. } => TranscriptRowKind::UserPrompt,
         TranscriptItem::AssistantMessage { .. } => TranscriptRowKind::AssistantProse,
         TranscriptItem::Interaction { .. } => TranscriptRowKind::Interaction,
@@ -5683,6 +5694,12 @@ fn render_transcript_item(
     shell: WeakEntity<WorkbenchShell>,
 ) -> AnyElement {
     match item {
+        TranscriptItem::UserMessage { id, content, .. }
+        | TranscriptItem::SystemNotice { id, content, .. }
+            if is_child_stall_check_user_message(content) =>
+        {
+            watch_notice::render_child_stall_check(theme, id, content, shell).into_any_element()
+        }
         TranscriptItem::UserMessage {
             id,
             content,
@@ -5867,7 +5884,7 @@ fn resolve_last_active_user_message_id(
     }
     transcript.iter().rev().find_map(|item| match item {
         TranscriptItem::UserMessage { id, content, .. }
-            if !is_watch_wake_user_message(content) =>
+            if !is_system_watch_wake_message(content) =>
         {
             Some(id.as_str())
         }
@@ -5929,7 +5946,7 @@ pub(crate) fn can_show_user_message_edit_button(
         && !is_archived
         && is_idle
         && !WorkbenchStore::is_optimistic_thread_id(thread_id)
-        && !is_watch_wake_user_message(content)
+        && !is_system_watch_wake_message(content)
 }
 
 /// Computes the v7.2 harness signature accent color for the left-aligned AI byline & reference chips.
