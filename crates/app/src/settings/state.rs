@@ -1731,6 +1731,7 @@ mod tests {
                 harness: HarnessKind::Agy,
                 context_window_tokens: Some(1_000_000),
                 supports_image: Some(true),
+                supported_thinking_levels: Vec::new(),
             },
             ModelOption {
                 id: "claude-sonnet-4".into(),
@@ -1738,6 +1739,7 @@ mod tests {
                 harness: HarnessKind::Agy,
                 context_window_tokens: Some(200_000),
                 supports_image: Some(true),
+                supported_thinking_levels: Vec::new(),
             },
         ];
         let core_ev = CoreEvent::ModelsLoaded {

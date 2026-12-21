@@ -3229,13 +3229,39 @@ impl WorkbenchStore {
         }
     }
 
-    /// Lists thinking levels available for `harness` (falls back to all 5 standard levels).
-    pub fn available_thinking_levels_for(&self, harness: HarnessKind) -> Vec<ThinkingLevel> {
+    /// Lists thinking levels available for a specific `model_id` under `harness`.
+    ///
+    /// Prefers the model's explicit `supported_thinking_levels` (e.g. Codex `model/list`
+    /// `supportedReasoningEfforts`) when populated; otherwise falls back to the harness-level
+    /// `harness_thinking_levels` catalog or `ThinkingLevel::ALL`.
+    pub fn available_thinking_levels_for_model(
+        &self,
+        harness: HarnessKind,
+        model_id: Option<&str>,
+    ) -> Vec<ThinkingLevel> {
+        if let Some(model) = model_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .and_then(|id| find_model_option_for_harness(&self.available_models, harness, id))
+            && !model.supported_thinking_levels.is_empty()
+        {
+            return model.supported_thinking_levels.clone();
+        }
         self.harness_thinking_levels
             .get(&harness)
             .filter(|levels| !levels.is_empty())
             .cloned()
             .unwrap_or_else(|| ThinkingLevel::ALL.to_vec())
+    }
+
+    /// Lists thinking levels available for `harness` (preferring the active selected model's
+    /// advertised capabilities when `harness` is active, then harness-level capabilities, then
+    /// `ThinkingLevel::ALL`).
+    pub fn available_thinking_levels_for(&self, harness: HarnessKind) -> Vec<ThinkingLevel> {
+        let model_id = (self.active_harness() == harness)
+            .then_some(self.selected_model_id.as_str())
+            .filter(|id| !id.trim().is_empty());
+        self.available_thinking_levels_for_model(harness, model_id)
     }
 
     /// Lists composer thinking levels scoped to [`Self::active_harness`].
@@ -3285,7 +3311,8 @@ impl WorkbenchStore {
         if let Some(level) = preferred_thinking {
             self.thinking_level = level;
         }
-        let allowed_levels = self.available_thinking_levels_for(harness);
+        let allowed_levels =
+            self.available_thinking_levels_for_model(harness, Some(&self.selected_model_id));
         if !allowed_levels.contains(&self.thinking_level) {
             self.thinking_level = if allowed_levels.contains(&ThinkingLevel::High) {
                 ThinkingLevel::High
@@ -3320,9 +3347,22 @@ impl WorkbenchStore {
         if let Some((model_harness, canonical_id)) = matched {
             self.selected_model_id = canonical_id.clone();
             if let Some(thread) = self.active_thread_mut() {
-                thread.model_id = Some(canonical_id);
+                thread.model_id = Some(canonical_id.clone());
             } else {
                 self.selected_new_thread_harness = model_harness;
+            }
+            let allowed_levels =
+                self.available_thinking_levels_for_model(model_harness, Some(&canonical_id));
+            if !allowed_levels.is_empty() && !allowed_levels.contains(&self.thinking_level) {
+                let clamped = if allowed_levels.contains(&ThinkingLevel::High) {
+                    ThinkingLevel::High
+                } else {
+                    allowed_levels[0]
+                };
+                self.thinking_level = clamped;
+                if let Some(thread) = self.active_thread_mut() {
+                    thread.thinking_level = Some(clamped);
+                }
             }
             true
         } else {
@@ -3340,9 +3380,23 @@ impl WorkbenchStore {
             .position(|m| m.id == self.selected_model_id)
             .map_or(0, |idx| (idx + 1) % self.available_models.len());
         let next_id = self.available_models[next_idx].id.clone();
+        let next_harness = self.available_models[next_idx].harness;
         self.selected_model_id = next_id.clone();
         if let Some(thread) = self.active_thread_mut() {
-            thread.model_id = Some(next_id);
+            thread.model_id = Some(next_id.clone());
+        }
+        let allowed_levels =
+            self.available_thinking_levels_for_model(next_harness, Some(&next_id));
+        if !allowed_levels.is_empty() && !allowed_levels.contains(&self.thinking_level) {
+            let clamped = if allowed_levels.contains(&ThinkingLevel::High) {
+                ThinkingLevel::High
+            } else {
+                allowed_levels[0]
+            };
+            self.thinking_level = clamped;
+            if let Some(thread) = self.active_thread_mut() {
+                thread.thinking_level = Some(clamped);
+            }
         }
         self.available_models.get(next_idx)
     }
@@ -3355,8 +3409,15 @@ impl WorkbenchStore {
     }
 
     pub fn cycle_thinking_level(&mut self) -> ThinkingLevel {
-        self.thinking_level = self.thinking_level.next();
-        let next = self.thinking_level;
+        let allowed = self.active_thinking_levels();
+        let next = if allowed.is_empty() {
+            self.thinking_level.next()
+        } else if let Some(idx) = allowed.iter().position(|&l| l == self.thinking_level) {
+            allowed[(idx + 1) % allowed.len()]
+        } else {
+            allowed[0]
+        };
+        self.thinking_level = next;
         if let Some(thread) = self.active_thread_mut() {
             thread.thinking_level = Some(next);
         }
@@ -6417,13 +6478,16 @@ impl WorkbenchStore {
         if levels.is_empty() {
             return;
         }
-        self.harness_thinking_levels.insert(harness, levels.clone());
-        if self.active_harness() == harness && !levels.contains(&self.thinking_level) {
-            self.thinking_level = if levels.contains(&ThinkingLevel::High) {
-                ThinkingLevel::High
-            } else {
-                levels[0]
-            };
+        self.harness_thinking_levels.insert(harness, levels);
+        if self.active_harness() == harness {
+            let allowed = self.available_thinking_levels_for(harness);
+            if !allowed.is_empty() && !allowed.contains(&self.thinking_level) {
+                self.thinking_level = if allowed.contains(&ThinkingLevel::High) {
+                    ThinkingLevel::High
+                } else {
+                    allowed[0]
+                };
+            }
         }
     }
 
@@ -6471,6 +6535,16 @@ impl WorkbenchStore {
             }
         }
         self.available_models = merged;
+        if active_harness == harness {
+            let allowed = self.available_thinking_levels_for(harness);
+            if !allowed.is_empty() && !allowed.contains(&self.thinking_level) {
+                self.thinking_level = if allowed.contains(&ThinkingLevel::High) {
+                    ThinkingLevel::High
+                } else {
+                    allowed[0]
+                };
+            }
+        }
     }
 
     /// Applies a full Windows Job Object process-tree memory sample from `CoreRuntime`.
@@ -9865,6 +9939,7 @@ mod tests {
             harness,
             context_window_tokens: Some(200_000),
             supports_image: Some(true),
+            supported_thinking_levels: Vec::new(),
         };
 
         let pi_bare_catalog = vec![
@@ -10120,5 +10195,63 @@ mod tests {
             assert_eq!(normalize_local_workspace_path("/work/repo/"), "/work/repo");
             assert_eq!(normalize_local_workspace_path("/"), "/");
         }
+    }
+
+    #[test]
+    fn wo_058_store_dynamic_per_model_thinking_levels_and_clamp_on_model_switch() {
+        let mut store = WorkbenchStore::empty_for_persistence();
+        store.set_new_thread_harness(HarnessKind::Codex);
+
+        let astra_levels = vec![
+            ThinkingLevel::Low,
+            ThinkingLevel::Medium,
+            ThinkingLevel::High,
+            ThinkingLevel::XHigh,
+            ThinkingLevel::Max,
+            ThinkingLevel::Ultra,
+        ];
+        let legacy_levels = vec![
+            ThinkingLevel::Low,
+            ThinkingLevel::Medium,
+            ThinkingLevel::High,
+        ];
+        store.apply_models_loaded(
+            HarnessKind::Codex,
+            vec![
+                ModelOption {
+                    id: "gpt-6.3-astra".into(),
+                    label: "GPT-6.3 Astra".into(),
+                    harness: HarnessKind::Codex,
+                    context_window_tokens: Some(400_000),
+                    supports_image: Some(true),
+                    supported_thinking_levels: astra_levels.clone(),
+                },
+                ModelOption {
+                    id: "gpt-5.2-codex".into(),
+                    label: "GPT-5.2 Codex".into(),
+                    harness: HarnessKind::Codex,
+                    context_window_tokens: Some(200_000),
+                    supports_image: Some(true),
+                    supported_thinking_levels: legacy_levels.clone(),
+                },
+            ],
+        );
+
+        assert!(store.select_model("gpt-6.3-astra"));
+        assert_eq!(store.active_thinking_levels(), astra_levels);
+        store.set_thinking_level(ThinkingLevel::Ultra);
+        assert_eq!(store.thinking_level, ThinkingLevel::Ultra);
+        // Cycling wraps within Astra's 6 dynamic levels (Ultra -> Low, skipping Off).
+        assert_eq!(store.cycle_thinking_level(), ThinkingLevel::Low);
+        store.set_thinking_level(ThinkingLevel::Ultra);
+
+        // Switching to a 3-level Codex model narrows options and clamps Ultra -> High safely.
+        assert!(store.select_model("gpt-5.2-codex"));
+        assert_eq!(store.active_thinking_levels(), legacy_levels);
+        assert_eq!(store.thinking_level, ThinkingLevel::High);
+
+        // Switching back to Astra restores all 6 dynamic thinking levels.
+        assert!(store.select_model("gpt-6.3-astra"));
+        assert_eq!(store.active_thinking_levels(), astra_levels);
     }
 }

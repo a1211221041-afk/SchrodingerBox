@@ -873,7 +873,9 @@ fn parse_codex_effort(raw: &str) -> Option<ThinkingLevel> {
         "low" => Some(ThinkingLevel::Low),
         "medium" | "mid" => Some(ThinkingLevel::Medium),
         "high" => Some(ThinkingLevel::High),
-        "xhigh" | "max" => Some(ThinkingLevel::Max),
+        "xhigh" | "extra_high" | "extra-high" => Some(ThinkingLevel::XHigh),
+        "max" => Some(ThinkingLevel::Max),
+        "ultra" => Some(ThinkingLevel::Ultra),
         _ => None,
     }
 }
@@ -2361,7 +2363,7 @@ not-json-line
         );
         assert_eq!(codex.message_count, 2);
         assert_eq!(codex.model_id.as_deref(), Some("gpt-6.2-sol"));
-        assert_eq!(codex.thinking_level, Some(ThinkingLevel::Max));
+        assert_eq!(codex.thinking_level, Some(ThinkingLevel::XHigh));
 
         let codex_items =
             load_local_session_transcript(&codex.to_import_item(), Some(&roots)).unwrap();

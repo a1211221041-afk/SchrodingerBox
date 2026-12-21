@@ -568,7 +568,7 @@ pub fn has_implicit_zero_cache_write(model: Option<&str>, provider: Option<&str>
 }
 
 fn strip_effort_suffix(s: &str) -> &str {
-    for suffix in ["-minimal", "-low", "-medium", "-high", "-xhigh", "-max"] {
+    for suffix in ["-minimal", "-low", "-medium", "-high", "-xhigh", "-max", "-ultra"] {
         if let Some(rest) = s.strip_suffix(suffix)
             && !rest.is_empty()
         {

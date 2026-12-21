@@ -931,7 +931,7 @@ pub fn parse_delegate_model_and_thinking(
             }
             let parsed = ThinkingLevel::from_code(trimmed).ok_or_else(|| {
                 format!(
-                    "unsupported thinking_level '{trimmed}' (expected off, low, medium, high, or max)"
+                    "unsupported thinking_level '{trimmed}' (expected off, low, medium, high, xhigh, max, or ultra)"
                 )
             })?;
             Some(parsed)

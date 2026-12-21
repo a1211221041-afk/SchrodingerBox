@@ -934,7 +934,26 @@ impl CoreWorker {
                                 .filter(|m| !m.hidden)
                                 .map(|m| m.to_model_option())
                                 .collect();
+                            let mut union_levels: Vec<ThinkingLevel> = Vec::new();
+                            for model in &models {
+                                for &lvl in &model.supported_thinking_levels {
+                                    if !union_levels.contains(&lvl) {
+                                        union_levels.push(lvl);
+                                    }
+                                }
+                            }
+                            let ordered_levels: Vec<ThinkingLevel> = ThinkingLevel::ALL
+                                .iter()
+                                .copied()
+                                .filter(|lvl| union_levels.contains(lvl))
+                                .collect();
                             self.emit(CoreEvent::ModelsLoaded { harness, models });
+                            if !ordered_levels.is_empty() {
+                                self.emit(CoreEvent::ThinkingLevelsLoaded {
+                                    harness,
+                                    levels: ordered_levels,
+                                });
+                            }
                         }
                         Err(err) => self.emit(CoreEvent::Error {
                             operation: op.to_string(),

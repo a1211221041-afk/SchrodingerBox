@@ -990,17 +990,14 @@ fn render_slash_template_manager_card(
                                         .flex_wrap()
                                         .gap(px(5.))
                                         .children(
-                                            [
-                                                (None, "不指定"),
-                                                (Some(ThinkingLevel::Off), "关闭"),
-                                                (Some(ThinkingLevel::Low), "低"),
-                                                (Some(ThinkingLevel::Medium), "中"),
-                                                (Some(ThinkingLevel::High), "高"),
-                                                (Some(ThinkingLevel::Max), "极高"),
-                                            ]
-                                            .into_iter()
-                                            .enumerate()
-                                            .map(|(i, (val, label))| {
+                                            std::iter::once((None, "不指定"))
+                                                .chain(
+                                                    ThinkingLevel::ALL
+                                                        .iter()
+                                                        .map(|&lvl| (Some(lvl), lvl.label())),
+                                                )
+                                                .enumerate()
+                                                .map(|(i, (val, label))| {
                                                 render_choice_pill(
                                                     ("settings-tpl-thinking", i),
                                                     label,

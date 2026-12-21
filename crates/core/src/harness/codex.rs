@@ -143,6 +143,9 @@ impl CodexModelInfo {
             harness: HarnessKind::Codex,
             context_window_tokens: None,
             supports_image: self.supports_image,
+            supported_thinking_levels: crate::harness::codex_supported_thinking_levels(
+                &self.supported_reasoning_efforts,
+            ),
         }
     }
 }
@@ -220,7 +223,7 @@ pub fn default_workbench_dynamic_tools() -> Vec<CodexDynamicToolSpec> {
                     },
                     "thinking_level": {
                         "type": "string",
-                        "enum": ["off", "low", "medium", "high", "max"],
+                        "enum": ["off", "low", "medium", "high", "xhigh", "max", "ultra"],
                         "description": "Optional reasoning/thinking level for the delegated child session."
                     },
                     "workspace_id": {
