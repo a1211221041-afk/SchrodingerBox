@@ -6560,6 +6560,57 @@ fn wo_009_main_content_resize_shell_metrics_and_rail_clearance() {
 }
 
 #[test]
+fn wo_064_transcript_links_route_local_and_remote_threads() {
+    for url in [
+        "thread://thr-xxx",
+        "thread://local/thr-xxx",
+        "workbench://local/threads/thr-xxx",
+    ] {
+        assert_eq!(
+            parse_transcript_link(url, false),
+            TranscriptLink::Local("thr-xxx".into()),
+            "{url}"
+        );
+    }
+    for url in [
+        "thread://wb-host/rthr-1",
+        "workbench://wb-host/threads/rthr-1",
+    ] {
+        assert_eq!(
+            parse_transcript_link(url, true),
+            TranscriptLink::Remote("wb-host".into(), "rthr-1".into()),
+            "{url}"
+        );
+    }
+}
+
+#[test]
+fn wo_064_transcript_links_preserve_external_urls_and_assistant_anchors() {
+    for url in [
+        "file:///C:/demo.md",
+        "https://example.org",
+        "http://localhost",
+    ] {
+        assert_eq!(parse_transcript_link(url, true), TranscriptLink::External);
+    }
+    let anchor = "workbench-anchor://answer/2";
+    assert_eq!(
+        parse_transcript_link(anchor, true),
+        TranscriptLink::Anchor("answer", 2)
+    );
+    assert_eq!(
+        parse_transcript_link(anchor, false),
+        TranscriptLink::External
+    );
+    for url in ["thread://", "workbench://local/threads/"] {
+        assert_eq!(
+            parse_transcript_link(url, false),
+            TranscriptLink::InvalidThread
+        );
+    }
+}
+
+#[test]
 fn wo_013_table_lightbox_defaults_closed_and_guards_modal_keys() {
     use crate::thread::table::TableLightbox;
 

@@ -36,7 +36,7 @@ use workbench_core::model::{
     FilePathAttachment, ForkMode, HarnessKind, ScrollAnchorState, ScrollCommand, StreamApplyResult,
     StreamDeltaBatcher, ThreadForkInfo, ThreadPromptAnchor, ThreadReference, ThreadRunState,
     ThreadSummary, ThreadWorktreeInfo, ToolCallRecord, TranscriptItem, WorkbenchStore,
-    format_fork_origin_summary, is_watch_wake_user_message, parse_workbench_anchor_url,
+    format_fork_origin_summary, is_watch_wake_user_message,
     resolve_assistant_annotation_context, split_trailing_file_paths,
 };
 use workbench_core::peer::PairedPeerRecord;
@@ -6290,7 +6290,8 @@ fn render_user_message(
                         .selectable(true)
                         .scrollable(false)
                         .style(theme.markdown_text_view_style())
-                        .inline_code_style(theme.inline_code_text_view_style());
+                        .inline_code_style(theme.inline_code_text_view_style())
+                        .on_link_click(transcript_link_handler(shell.clone(), false));
                     if table::text_may_contain_table(body) {
                         tv = tv.markdown_extensions(table::transcript_table_markdown_extensions(
                             item_id.to_string(),
@@ -7156,6 +7157,18 @@ fn render_evidence_chips(
         }))
 }
 
+fn transcript_link_handler(
+    shell: WeakEntity<WorkbenchShell>,
+    allow_anchor_links: bool,
+) -> impl Fn(&SharedString, &gpui::ClickEvent, &mut Window, &mut gpui::App) + Send + Sync + 'static
+{
+    move |url, _event, window, cx| {
+        let _ = shell.update(cx, |this, cx| {
+            this.open_transcript_link(url.as_ref(), allow_anchor_links, window, cx);
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_assistant_message(
     theme: &GpuiTheme,
@@ -7358,18 +7371,7 @@ fn render_assistant_message(
                                 }),
                         )
                 })
-                .on_link_click(move |url, _event, _window, cx| {
-                    if let Some((assistant_id, anchor_idx)) =
-                        parse_workbench_anchor_url(url.as_ref())
-                    {
-                        let aid = assistant_id.to_string();
-                        let _ = link_shell.update(cx, |this, cx| {
-                            this.jump_to_message_annotation_anchor(&aid, anchor_idx, cx);
-                        });
-                    } else {
-                        cx.open_url(url.as_ref());
-                    }
-                });
+                .on_link_click(transcript_link_handler(link_shell, true));
             if table::text_may_contain_table(raw_content) {
                 tv = tv.markdown_extensions(table::transcript_table_markdown_extensions(
                     item_id.to_string(),
@@ -7536,18 +7538,7 @@ fn render_process_assistant_note(
                 .scrollable(false)
                 .style(theme.markdown_text_view_style())
                 .inline_code_style(theme.inline_code_text_view_style())
-                .on_link_click(move |url, _event, _window, cx| {
-                    if let Some((assistant_id, anchor_idx)) =
-                        parse_workbench_anchor_url(url.as_ref())
-                    {
-                        let aid = assistant_id.to_string();
-                        let _ = link_shell.update(cx, |this, cx| {
-                            this.jump_to_message_annotation_anchor(&aid, anchor_idx, cx);
-                        });
-                    } else {
-                        cx.open_url(url.as_ref());
-                    }
-                });
+                .on_link_click(transcript_link_handler(link_shell, true));
             if table::text_may_contain_table(raw_content) {
                 tv = tv.markdown_extensions(table::transcript_table_markdown_extensions(
                     item_id.to_string(),
