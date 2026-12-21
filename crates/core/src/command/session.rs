@@ -859,6 +859,57 @@ impl CoreWorker {
             caller_principal.to_string(),
         );
 
+        // Remote calls have already been dispatched. Never resolve a remaining remote
+        // reference (notably thread_status) against a same-named local thread.
+        let has_arg = |key: &str| {
+            arguments
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        };
+        let needs_target = match command {
+            SessionControlCommand::ThreadSend
+            | SessionControlCommand::ThreadStatus
+            | SessionControlCommand::ThreadWatches => true,
+            SessionControlCommand::ThreadCancel => {
+                !has_arg("delegation_id") && !has_arg("request_id")
+            }
+            _ => false,
+        };
+        let local_target = if needs_target
+            && ["thread_id", "target_thread_id", "uri"]
+                .into_iter()
+                .any(has_arg)
+        {
+            let target = match resolve_thread_target_with_optional_host(arguments) {
+                Ok(target) => target,
+                Err(message) => {
+                    return SessionToolReply::err(
+                        400,
+                        serde_json::json!({
+                            "ok": false, "status_code": 400, "error": "invalid_arguments",
+                            "message": message, "caller_thread_id": caller_thread_id,
+                        }),
+                    );
+                }
+            };
+            if let Some(host) = target.host_id
+                && host != self.host_identity.host_id()
+            {
+                return SessionToolReply::err(
+                    501,
+                    serde_json::json!({
+                        "ok": false, "status_code": 501, "error": "remote_host_offline",
+                        "message": format!("remote host '{host}' is unavailable locally"),
+                        "host_id": host, "thread_id": target.thread_id, "caller_thread_id": caller_thread_id,
+                    }),
+                );
+            }
+            Some(target.thread_id)
+        } else {
+            None
+        };
+
         let reply = match command {
             SessionControlCommand::DelegateStart => {
                 let resp = execute_dynamic_tool_call(
@@ -886,6 +937,14 @@ impl CoreWorker {
                 session_reply_from_dynamic_tool_response(resp)
             }
             SessionControlCommand::ThreadWatches => {
+                let mut normalized;
+                let arguments = if let Some(id) = local_target {
+                    normalized = arguments.clone();
+                    normalized["target_thread_id"] = id.into();
+                    &normalized
+                } else {
+                    arguments
+                };
                 let resp = execute_dynamic_tool_call(
                     &mut self.db,
                     &caller,
@@ -896,12 +955,7 @@ impl CoreWorker {
                 session_reply_from_dynamic_tool_response(resp)
             }
             SessionControlCommand::ThreadStatus => {
-                if let Some(target_tid) = arguments
-                    .get("thread_id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
+                if let Some(target_tid) = local_target.as_deref() {
                     let Some(meta) = self.db.get_thread_metadata(target_tid, now).ok().flatten()
                     else {
                         return SessionToolReply::err(
@@ -976,11 +1030,7 @@ impl CoreWorker {
                 }
             }
             SessionControlCommand::ThreadSend => {
-                let target_tid = arguments
-                    .get("thread_id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
+                let target_tid = local_target.as_deref();
                 let message = arguments
                     .get("message")
                     .or_else(|| arguments.get("prompt"))
@@ -1083,11 +1133,7 @@ impl CoreWorker {
                     .and_then(serde_json::Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let thread_id = arguments
-                    .get("thread_id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
+                let thread_id = local_target.as_deref();
 
                 if delegation_id.is_none() && request_id.is_none() && thread_id.is_none() {
                     return SessionToolReply::err(

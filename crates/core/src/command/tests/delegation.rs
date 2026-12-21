@@ -5,6 +5,84 @@ use crate::harness::agy_background::{
 };
 
 #[test]
+fn session_status_send_and_cancel_resolve_local_thread_uris() {
+    let handle = CoreRuntime::spawn_in_memory(CoreRuntimeConfig {
+        enable_control_pipe: false,
+        ..CoreRuntimeConfig::default()
+    });
+    let mut guard = EventSeqGuard::new();
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: r"D:\wo-085".into(),
+        })
+        .unwrap();
+    let workspace_id = loop {
+        if let CoreEvent::WorkspaceOpened { project, .. } = wait_event(&handle, &mut guard).event {
+            break project.id;
+        }
+    };
+    handle
+        .try_send(UiCommand::CreateThread {
+            workspace_id,
+            title: "URI target".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            native_session_id: None,
+        })
+        .unwrap();
+    let id = loop {
+        if let CoreEvent::ThreadCreated { thread, .. } = wait_event(&handle, &mut guard).event {
+            break thread.id;
+        }
+    };
+    let call = |command, uri: &str| {
+        let response = handle
+            .control()
+            .call(
+                ControlRequest::ExecuteSessionTool {
+                    caller_thread_id: id.clone(),
+                    harness: HarnessKind::Codex,
+                    caller_principal: format!("codex:{id}"),
+                    command,
+                    arguments: serde_json::json!({"thread_id":uri, "message":"hello"}),
+                },
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        let ControlResponse::SessionToolResult(reply) = response else {
+            panic!("expected session tool result");
+        };
+        reply
+    };
+    for uri in [
+        format!("thread://{id}"),
+        format!("workbench://local/threads/{id}"),
+    ] {
+        let status = call(SessionControlCommand::ThreadStatus, &uri);
+        assert!(status.ok, "{:?}", status.body);
+        assert_eq!(status.body["thread"]["id"], id);
+        let sent = call(SessionControlCommand::ThreadSend, &uri);
+        assert!(sent.ok, "{:?}", sent.body);
+        assert_eq!(sent.body["thread_id"], id);
+        assert!(sent.body["latest_seq"].is_i64());
+        let cancelled = call(SessionControlCommand::ThreadCancel, &uri);
+        assert!(cancelled.ok, "{:?}", cancelled.body);
+        assert_eq!(cancelled.body["thread_id"], id);
+    }
+    assert_eq!(
+        call(SessionControlCommand::ThreadSend, "thread://").status_code,
+        400
+    );
+    let remote = call(
+        SessionControlCommand::ThreadStatus,
+        &format!("thread://remote/{id}"),
+    );
+    assert_eq!(remote.status_code, 501);
+    handle.shutdown();
+}
+
+#[test]
 fn m4_01_explicit_event_subscriptions_isolate_consumers_and_resync_after_lag() {
     let handle = CoreRuntime::spawn_in_memory(CoreRuntimeConfig::default());
     let fast_sub = handle.subscribe_events(64);
