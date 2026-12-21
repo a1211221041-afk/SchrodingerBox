@@ -10,8 +10,16 @@ pub use usage_bar::{
     COMPOSER_USAGE_BAR_HEIGHT, ComposerUsageMetricsState, ContextOffloadView, UsagePopoverKind,
 };
 
-/// Fixed vertical chrome height (DIP) of the composer toolbar + padding + session-bottom usage bar.
-pub const COMPOSER_FIXED_CHROME_HEIGHT: f32 = 64.0 + COMPOSER_USAGE_BAR_HEIGHT;
+// Borderless Textarea still applies Size::default().input_py() on both edges.
+const TEXTAREA_VERTICAL_PADDING: f32 = 16.0;
+const COMPOSER_TOOLBAR_GAP: f32 = 4.0;
+
+/// Card borders and padding, toolbar, editor insets, gap and session-bottom usage bar (DIP).
+pub const COMPOSER_FIXED_CHROME_HEIGHT: f32 = 2.0 * (1.0 + 3.0)
+    + 40.0
+    + TEXTAREA_VERTICAL_PADDING
+    + COMPOSER_TOOLBAR_GAP
+    + COMPOSER_USAGE_BAR_HEIGHT;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -395,6 +403,11 @@ impl ComposerGeometry {
     }
 }
 
+// Match gpui-base's auto-grow minimum before adding the editor's own padding.
+fn textarea_frame_height(text_height: f32, scale: f32) -> f32 {
+    (text_height * scale).ceil() / scale + TEXTAREA_VERTICAL_PADDING
+}
+
 impl Default for ComposerGeometry {
     fn default() -> Self {
         compute_composer_geometry(804.0, 24.0, COMPOSER_FIXED_CHROME_HEIGHT, 0.0, false)
@@ -444,7 +457,8 @@ pub fn compute_composer_geometry(
     actual_tray_h: f32,
     is_empty: bool,
 ) -> ComposerGeometry {
-    let line_h = ui_line_h.max(24.0);
+    // GPUI rounds each line before Textarea multiplies by the visible row count.
+    let line_h = ui_line_h.max(24.0).round();
     let reserve_prose = if is_empty { 0.0 } else { 144.0 };
     let tray_budget = (available_h - reserve_prose - fixed_chrome_h - 2.0 * line_h)
         .clamp(0.0, 112.0);
@@ -2016,12 +2030,16 @@ pub fn render_composer_card(
                                         is_empty_placement,
                                     )
                                 });
+                            let scale = window.scale_factor();
                             div()
                                 .w_full()
+                                .flex_shrink_0()
                                 .text_size(px(theme.typo.ui_size))
                                 .line_height(px(geom.line_h))
-                                .min_h(px(geom.min_height()))
-                                .max_h(px(geom.max_height()))
+                                .min_h(px(textarea_frame_height(geom.min_height(), scale)))
+                                .max_h(px(textarea_frame_height(geom.max_height(), scale)))
+                                .overflow_hidden()
+                                .mb(px(COMPOSER_TOOLBAR_GAP))
                                 .child(
                                     Textarea::new(props.textarea)
                                         .appearance(false)
@@ -4773,6 +4791,36 @@ fn render_agy_mode_popover(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composer_reserves_editor_padding_and_toolbar_gap_before_adding_a_row() {
+        let padding = 2.0 * f32::from(gpui_component::Size::default().input_py());
+        let fixed = 2.0 * (1.0 + 3.0) + 40.0 + 4.0 + padding + COMPOSER_USAGE_BAR_HEIGHT;
+        assert_eq!(COMPOSER_FIXED_CHROME_HEIGHT, fixed);
+
+        let six_rows = 144.0 + fixed + 6.0 * 24.0;
+        let geometry = |h| compute_composer_geometry(h, 24.0, fixed, 0.0, false);
+        let full = geometry(six_rows);
+        assert_eq!(full.max_rows, 6);
+        assert_eq!(
+            textarea_frame_height(full.min_height(), 1.0),
+            48.0 + padding
+        );
+        assert_eq!(
+            textarea_frame_height(full.max_height(), 1.0),
+            144.0 + padding
+        );
+        assert_eq!(geometry(six_rows - 1.0).max_rows, 5);
+    }
+
+    #[test]
+    fn composer_matches_gpui_row_and_device_pixel_rounding() {
+        let fixed = COMPOSER_FIXED_CHROME_HEIGHT;
+        let geom = compute_composer_geometry(fixed + 78.0, 25.5, fixed, 0.0, true);
+        assert_eq!(geom.max_rows, 3);
+        assert_eq!(geom.max_height(), 78.0);
+        assert_eq!(textarea_frame_height(geom.max_height(), 1.25), 78.4 + 16.0);
+    }
 
     #[test]
     fn measured_toolbar_keeps_anchors_and_reduces_low_priority_controls_first() {
