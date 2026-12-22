@@ -1239,7 +1239,7 @@ struct SummaryStatus {
 }
 
 impl SummaryStatus {
-    #[cfg(test)]
+    #[allow(dead_code)]
     fn new(aggregate: ToolGroupAggregateStatus, running_count: usize, failed_count: usize) -> Self {
         let waiting_user = aggregate == ToolGroupAggregateStatus::Running && running_count == 0;
         Self::with_live(aggregate, running_count, failed_count, waiting_user, false)
@@ -1396,7 +1396,7 @@ pub struct ToolCallGroupSummary {
 }
 
 impl ToolCallGroupSummary {
-    #[cfg(test)]
+    #[allow(dead_code)]
     fn display_status(&self) -> SummaryStatus {
         self.display_status_for_live(false)
     }
@@ -2340,7 +2340,7 @@ pub struct TurnProcessSummary {
 }
 
 impl TurnProcessSummary {
-    #[cfg(test)]
+    #[allow(dead_code)]
     fn display_status(&self) -> SummaryStatus {
         self.display_status_for_live(false)
     }
