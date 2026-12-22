@@ -1415,7 +1415,9 @@ pub struct WorkbenchShell {
     expanded_agy_plan_threads: BTreeSet<String>,
     watchdog_alerts: Vec<WatchdogAlertEntry>,
     ignored_watchdog_alerts: HashSet<(String, std::mem::Discriminant<WatchdogEntryPhase>)>,
-    watchdog_alert_index: usize,
+    watchdog_expanded_alert_ids: HashSet<String>,
+    watchdog_recovered_notice: Option<crate::thread::watchdog::WatchdogRecoveredNotice>,
+    watchdog_recovered_clear_task: Option<Task<()>>,
     expanded_watch_notice_raw_ids: HashSet<String>,
     collapsed_watch_notice_ids: HashSet<String>,
     expanded_user_messages: HashSet<String>,
@@ -2451,7 +2453,9 @@ impl WorkbenchShell {
             expanded_agy_plan_threads: BTreeSet::new(),
             watchdog_alerts: Vec::new(),
             ignored_watchdog_alerts: HashSet::new(),
-            watchdog_alert_index: 0,
+            watchdog_expanded_alert_ids: HashSet::new(),
+            watchdog_recovered_notice: None,
+            watchdog_recovered_clear_task: None,
             expanded_watch_notice_raw_ids: HashSet::new(),
             collapsed_watch_notice_ids: HashSet::new(),
             expanded_user_messages: HashSet::new(),
@@ -2542,6 +2546,102 @@ impl WorkbenchShell {
 
     pub fn store(&self) -> &WorkbenchStore {
         &self.store
+    }
+
+    pub(crate) fn visible_watchdog_alerts(&self) -> Vec<WatchdogAlertEntry> {
+        self.watchdog_alerts
+            .iter()
+            .filter(|alert| {
+                !self.ignored_watchdog_alerts.contains(&(
+                    alert.thread_id.clone(),
+                    std::mem::discriminant(&alert.phase),
+                ))
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn watchdog_expanded_alert_ids(&self) -> &HashSet<String> {
+        &self.watchdog_expanded_alert_ids
+    }
+
+    pub(crate) fn active_watchdog_recovered_notice(
+        &self,
+    ) -> Option<crate::thread::watchdog::WatchdogRecoveredNotice> {
+        self.watchdog_recovered_notice
+            .as_ref()
+            .filter(|notice| !notice.is_expired(Instant::now()))
+            .cloned()
+    }
+
+    pub(crate) fn toggle_watchdog_alert_expanded(
+        &mut self,
+        thread_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.watchdog_expanded_alert_ids.remove(&thread_id) {
+            self.watchdog_expanded_alert_ids.insert(thread_id);
+        }
+        self.transcript.remeasure_last_display_row();
+        cx.notify();
+    }
+
+    pub(crate) fn stop_watchdog_alert_thread(
+        &mut self,
+        thread_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_core_command(UiCommand::StopTurn { thread_id });
+        cx.notify();
+    }
+
+    pub(crate) fn ignore_watchdog_alert(
+        &mut self,
+        thread_id: String,
+        phase: WatchdogEntryPhase,
+        cx: &mut Context<Self>,
+    ) {
+        let terminated = matches!(phase, WatchdogEntryPhase::Terminated);
+        self.ignored_watchdog_alerts
+            .insert((thread_id.clone(), std::mem::discriminant(&phase)));
+        self.watchdog_expanded_alert_ids.remove(&thread_id);
+        // Core retains terminated entries until explicitly dismissed.
+        if terminated {
+            self.dispatch_core_command(UiCommand::DismissWatchdogAlert { thread_id });
+        }
+        self.transcript.remeasure_last_display_row();
+        cx.notify();
+    }
+
+    pub(crate) fn clear_watchdog_recovered_notice(&mut self) {
+        self.watchdog_recovered_notice = None;
+        self.watchdog_recovered_clear_task = None;
+    }
+
+    pub(crate) fn set_watchdog_recovered_notice(
+        &mut self,
+        notice: crate::thread::watchdog::WatchdogRecoveredNotice,
+        cx: &mut Context<Self>,
+    ) {
+        let target_recovered_at = notice.recovered_at;
+        self.watchdog_recovered_notice = Some(notice);
+        self.watchdog_recovered_clear_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(crate::thread::watchdog::WATCHDOG_RECOVERED_NOTICE_TTL)
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this
+                    .watchdog_recovered_notice
+                    .as_ref()
+                    .is_some_and(|n| n.recovered_at == target_recovered_at)
+                {
+                    this.watchdog_recovered_notice = None;
+                    this.watchdog_recovered_clear_task = None;
+                    this.transcript.remeasure_last_display_row();
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     /// Returns `true` when `(thread_id, item_id)` is the currently flashing Prompt Anchor Rail
