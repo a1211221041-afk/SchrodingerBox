@@ -3720,6 +3720,10 @@ impl Render for WorkbenchShell {
         if let Some(display_thread) = self.store.active_display_thread() {
             self.transcript.sync_with_thread(display_thread);
         }
+        if self.inspector_page == InspectorPage::Explain {
+            let btw_key = self.active_btw_queue_key();
+            self.ensure_btw_session_state(&btw_key, window, cx);
+        }
         let (show_load_earlier, archived_pages_remaining) = self
             .store
             .active_thread()
@@ -3805,6 +3809,7 @@ impl Render for WorkbenchShell {
             .map(|p| self.annotation_popover_preview_index(p))
             .unwrap_or(1);
         let active_btw_queue = self.active_btw_queue_items().to_vec();
+        let active_btw_session = self.active_btw_session();
         let thread_context_menu = self.thread_context_menu.as_ref();
         let workspace_context_menu = self.workspace_context_menu.as_ref();
         let rename_thread_modal = self
@@ -3969,6 +3974,7 @@ impl Render for WorkbenchShell {
                     bili_endpoint_input: &self.bili_endpoint_input,
                     copied_key: copied_feedback_key.as_deref(),
                     btw_queue: &active_btw_queue,
+                    btw_session: active_btw_session,
                     focus_rings,
                     shell: weak_shell.clone(),
                 },

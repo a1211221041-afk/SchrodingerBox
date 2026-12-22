@@ -2475,20 +2475,31 @@ pub fn render_composer_card(
                                         },
                                     ))
                                 })
-                                // WO-120A: Pure excerpt quote reference chips ("添加到会话", no note).
-                                // Clicking jumps back to the source message; clicking `×` removes it.
+                                // WO-120A / WO-120B: Pure excerpt quote reference chips ("添加到会话" & `/btw` conclusion cite).
+                                // Clicking jumps back to the source message (or opens `/btw` for side conclusions); clicking `×` removes it.
                                 .when(has_quote_refs, |tray| {
                                     tray.children(quote_refs.iter().enumerate().map(|(idx, ann)| {
                                         let jump_id = ann.id.clone();
                                         let remove_id = ann.id.clone();
                                         let preview = ann.compact_quote(26);
                                         let full_tip = ann.compact_quote(140);
-                                        let source_tag = workbench_core::model::parse_file_preview_annotation_target(
-                                            &ann.target_item_id,
-                                        )
-                                        .and_then(|p| p.rsplit(['/', '\\']).next())
-                                        .map(str::to_string)
-                                        .unwrap_or_else(|| "引用".to_string());
+                                        let is_btw_conclusion =
+                                            ann.target_item_id == crate::right_panel::BTW_CONCLUSION_TARGET_ID;
+                                        let source_tag = if is_btw_conclusion {
+                                            "旁白结论".to_string()
+                                        } else {
+                                            workbench_core::model::parse_file_preview_annotation_target(
+                                                &ann.target_item_id,
+                                            )
+                                            .and_then(|p| p.rsplit(['/', '\\']).next())
+                                            .map(str::to_string)
+                                            .unwrap_or_else(|| "引用".to_string())
+                                        };
+                                        let tip_text = if is_btw_conclusion {
+                                            format!("旁白 /btw 结论摘录 · 「{full_tip}」")
+                                        } else {
+                                            format!("点击跳回原文 · 「{full_tip}」")
+                                        };
 
                                         div()
                                             .id(SharedString::from(format!(
@@ -2499,9 +2510,17 @@ pub fn render_composer_card(
                                             .pr(px(3.))
                                             .max_w(px(268.))
                                             .rounded(px(7.))
-                                            .bg(theme.raised)
+                                            .bg(if is_btw_conclusion {
+                                                theme.aside_soft()
+                                            } else {
+                                                theme.raised
+                                            })
                                             .border_1()
-                                            .border_color(theme.line_strong)
+                                            .border_color(if is_btw_conclusion {
+                                                theme.aside_border()
+                                            } else {
+                                                theme.line_strong
+                                            })
                                             .overflow_hidden()
                                             .flex()
                                             .flex_row()
@@ -2518,10 +2537,8 @@ pub fn render_composer_card(
                                                     .cursor_pointer()
                                                     .hover(|s| s.text_color(theme.text))
                                                     .tooltip(move |window, cx| {
-                                                        Tooltip::new(format!(
-                                                            "点击跳回原文 · 「{full_tip}」"
-                                                        ))
-                                                        .build(window, cx)
+                                                        Tooltip::new(tip_text.clone())
+                                                            .build(window, cx)
                                                     })
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         cx.stop_propagation();
@@ -2535,10 +2552,18 @@ pub fn render_composer_card(
                                                     .gap(px(5.))
                                                     .child(
                                                         svg()
-                                                            .path(IconName::ArrowUpRight.path())
+                                                            .path(if is_btw_conclusion {
+                                                                IconName::Sparkles.path()
+                                                            } else {
+                                                                IconName::ArrowUpRight.path()
+                                                            })
                                                             .size(px(12.))
                                                             .flex_shrink_0()
-                                                            .text_color(theme.text_muted),
+                                                            .text_color(if is_btw_conclusion {
+                                                                theme.aside_accent()
+                                                            } else {
+                                                                theme.text_muted
+                                                            }),
                                                     )
                                                     .child(
                                                         div()
@@ -2553,7 +2578,11 @@ pub fn render_composer_card(
                                                         div()
                                                             .font(theme.fonts.mono_font.clone())
                                                             .text_size(theme.fonts.meta())
-                                                            .text_color(theme.text_faint)
+                                                            .text_color(if is_btw_conclusion {
+                                                                theme.aside_accent()
+                                                            } else {
+                                                                theme.text_faint
+                                                            })
                                                             .flex_shrink_0()
                                                             .child(source_tag),
                                                     ),

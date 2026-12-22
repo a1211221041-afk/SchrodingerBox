@@ -586,9 +586,16 @@ impl WorkbenchShell {
                 quote: selection.quote,
                 source_label,
                 extra_ranges: selection.extra_ranges,
+                question: String::new(),
             });
             queue.len()
         };
+
+        let btw_key = self.active_btw_queue_key();
+        self.ensure_btw_session_state(&btw_key, window, cx);
+        if let Some(sess) = self.btw_sessions.get_mut(&btw_key) {
+            sess.mode = crate::right_panel::BtwPanelMode::Queue;
+        }
 
         TextSelection::clear(window, cx);
         self.open_inspector(
@@ -603,6 +610,437 @@ impl WorkbenchShell {
             format!("已加入侧栏解释队列（共 {total} 条）· 尚未发送")
         };
         self.show_toast(crate::theme::ToastTone::Info, toast_msg, cx);
+        cx.notify();
+    }
+
+    /// Lazily creates per-thread `/btw` session state + input entities with Enter bindings (`WO-120B`).
+    pub(super) fn ensure_btw_session_state(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.btw_sessions.contains_key(key) {
+            return;
+        }
+        let queue_question_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("对以上片段统一提问（可选）…")
+                .clean_on_escape()
+        });
+        let follow_up_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("在旁白里继续追问…")
+                .clean_on_escape()
+        });
+        let item_question_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("针对该片段补充追问，回车确认…")
+                .clean_on_escape()
+        });
+
+        let sub_queue = cx.subscribe_in(
+            &queue_question_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
+                    this.submit_btw_explain(window, cx);
+                }
+                _ => {}
+            },
+        );
+        let sub_follow = cx.subscribe_in(
+            &follow_up_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
+                    this.submit_btw_follow_up(window, cx);
+                }
+                _ => {}
+            },
+        );
+        let sub_item = cx.subscribe_in(
+            &item_question_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
+                    this.commit_btw_item_question(window, cx);
+                }
+                _ => {}
+            },
+        );
+
+        let state = crate::right_panel::BtwSessionState::with_inputs(
+            follow_up_input,
+            queue_question_input,
+            item_question_input,
+            vec![sub_queue, sub_follow, sub_item],
+        );
+        self.btw_sessions.insert(key.to_string(), state);
+    }
+
+    pub(super) fn active_btw_session(&self) -> Option<&crate::right_panel::BtwSessionState> {
+        let key = self.active_btw_queue_key();
+        self.btw_sessions.get(&key)
+    }
+
+    pub fn open_btw_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.active_btw_queue_key();
+        self.ensure_btw_session_state(&key, window, cx);
+        self.open_inspector(
+            crate::right_panel::InspectorPage::Explain,
+            true,
+            Some(window),
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn set_btw_panel_mode(
+        &mut self,
+        mode: crate::right_panel::BtwPanelMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = self.active_btw_queue_key();
+        self.ensure_btw_session_state(&key, window, cx);
+        if let Some(sess) = self.btw_sessions.get_mut(&key) {
+            sess.mode = mode;
+        }
+        cx.notify();
+    }
+
+    pub fn select_btw_harness(
+        &mut self,
+        harness: HarnessKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = self.active_btw_queue_key();
+        self.ensure_btw_session_state(&key, window, cx);
+        if let Some(sess) = self.btw_sessions.get_mut(&key) {
+            sess.selected_harness = Some(harness);
+        }
+        cx.notify();
+    }
+
+    pub fn begin_edit_btw_item_question(
+        &mut self,
+        item_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = self.active_btw_queue_key();
+        self.ensure_btw_session_state(&key, window, cx);
+        let existing_q = self
+            .btw_queues
+            .get(&key)
+            .and_then(|list| list.iter().find(|it| it.id == item_id))
+            .map(|it| it.question.clone())
+            .unwrap_or_default();
+        if let Some(sess) = self.btw_sessions.get_mut(&key) {
+            sess.editing_item_id = Some(item_id);
+            let input = sess.item_question_input.clone();
+            input.update(cx, |inp, cx| {
+                inp.set_value(existing_q, window, cx);
+                inp.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn commit_btw_item_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.active_btw_queue_key();
+        let (editing_id, text) = match self.btw_sessions.get_mut(&key) {
+            Some(sess) => {
+                let Some(id) = sess.editing_item_id.take() else {
+                    return;
+                };
+                let value = sess.item_question_input.read(cx).value().trim().to_string();
+                sess.item_question_input
+                    .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
+                (id, value)
+            }
+            None => return,
+        };
+        if let Some(list) = self.btw_queues.get_mut(&key)
+            && let Some(item) = list.iter_mut().find(|it| it.id == editing_id)
+        {
+            item.question = text;
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_btw_collected_excerpts(&mut self, cx: &mut Context<Self>) {
+        let key = self.active_btw_queue_key();
+        if let Some(sess) = self.btw_sessions.get_mut(&key) {
+            sess.excerpts_collapsed = !sess.excerpts_collapsed;
+            cx.notify();
+        }
+    }
+
+    fn alloc_btw_request_id(&mut self) -> String {
+        let seq = self.next_btw_request_seq;
+        self.next_btw_request_seq = self.next_btw_request_seq.saturating_add(1);
+        format!("btw-req-{seq}")
+    }
+
+    fn active_btw_thread_id(&self) -> String {
+        self.store
+            .active_display_thread()
+            .map(|t| t.id.clone())
+            .unwrap_or_else(|| self.active_btw_queue_key())
+    }
+
+    fn active_btw_model_for(&self, harness: HarnessKind) -> Option<String> {
+        let thread = self.store.active_display_thread()?;
+        if thread.harness == harness {
+            thread
+                .model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        }
+    }
+
+    pub fn submit_btw_explain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.active_btw_queue_key();
+        self.ensure_btw_session_state(&key, window, cx);
+        // Commit any open inline per-item question edit first.
+        if self
+            .btw_sessions
+            .get(&key)
+            .is_some_and(|s| s.editing_item_id.is_some())
+        {
+            self.commit_btw_item_question(window, cx);
+        }
+
+        let collected = self.btw_queues.get(&key).cloned().unwrap_or_default();
+        let user_question = self
+            .btw_sessions
+            .get(&key)
+            .map(|s| s.queue_question_input.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        if collected.is_empty() && user_question.is_empty() {
+            return;
+        }
+
+        // Cancel any previously running side explain on this thread before starting a new one.
+        if let Some(prev_req) = self
+            .btw_sessions
+            .get_mut(&key)
+            .and_then(|s| s.in_flight_request_id.take())
+        {
+            self.dispatch_core_command(UiCommand::CancelBtwSideExplain {
+                request_id: prev_req,
+            });
+        }
+
+        let (snapshot_count, context_snapshot) =
+            crate::right_panel::build_main_thread_context_snapshot(
+                self.store.active_display_thread(),
+            );
+        let fallback_harness = self.store.active_harness();
+        let request_id = self.alloc_btw_request_id();
+        let thread_id = self.active_btw_thread_id();
+        let workspace_path = self.active_session_local_path();
+
+        let (harness, prompt) = {
+            let Some(sess) = self.btw_sessions.get_mut(&key) else {
+                return;
+            };
+            let harness = sess.effective_harness(fallback_harness);
+            let prompt = sess.start_explain_session(
+                request_id.clone(),
+                collected,
+                &user_question,
+                snapshot_count,
+                context_snapshot,
+                harness,
+            );
+            sess.queue_question_input
+                .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
+            (harness, prompt)
+        };
+        let model_id = self.active_btw_model_for(harness);
+
+        self.dispatch_core_command(UiCommand::AskBtwSideExplain {
+            request_id,
+            thread_id,
+            workspace_path,
+            harness,
+            model_id,
+            prompt,
+        });
+        self.show_toast(
+            crate::theme::ToastTone::Info,
+            "已基于冻结快照开启独立旁白会话 · 主会话不受影响",
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn submit_btw_follow_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.active_btw_queue_key();
+        self.ensure_btw_session_state(&key, window, cx);
+        let (is_streaming, question) = match self.btw_sessions.get(&key) {
+            Some(sess) => (
+                sess.is_streaming(),
+                sess.follow_up_input.read(cx).value().trim().to_string(),
+            ),
+            None => return,
+        };
+        if is_streaming || question.is_empty() {
+            return;
+        }
+
+        let request_id = self.alloc_btw_request_id();
+        let thread_id = self.active_btw_thread_id();
+        let workspace_path = self.active_session_local_path();
+        let fallback_harness = self.store.active_harness();
+
+        let (harness, prompt) = {
+            let Some(sess) = self.btw_sessions.get_mut(&key) else {
+                return;
+            };
+            let harness = sess.effective_harness(fallback_harness);
+            let prompt = sess.append_follow_up(request_id.clone(), &question);
+            sess.follow_up_input
+                .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
+            (harness, prompt)
+        };
+        let model_id = self.active_btw_model_for(harness);
+
+        self.dispatch_core_command(UiCommand::AskBtwSideExplain {
+            request_id,
+            thread_id,
+            workspace_path,
+            harness,
+            model_id,
+            prompt,
+        });
+        cx.notify();
+    }
+
+    pub fn retry_btw_explain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.active_btw_queue_key();
+        self.ensure_btw_session_state(&key, window, cx);
+        if self
+            .btw_sessions
+            .get(&key)
+            .is_some_and(crate::right_panel::BtwSessionState::is_streaming)
+        {
+            return;
+        }
+
+        let request_id = self.alloc_btw_request_id();
+        let thread_id = self.active_btw_thread_id();
+        let workspace_path = self.active_session_local_path();
+        let fallback_harness = self.store.active_harness();
+
+        let (harness, prompt) = {
+            let Some(sess) = self.btw_sessions.get_mut(&key) else {
+                return;
+            };
+            let harness = sess.effective_harness(fallback_harness);
+            let Some(prompt) = sess.prepare_retry(request_id.clone()) else {
+                return;
+            };
+            (harness, prompt)
+        };
+        let model_id = self.active_btw_model_for(harness);
+
+        self.dispatch_core_command(UiCommand::AskBtwSideExplain {
+            request_id,
+            thread_id,
+            workspace_path,
+            harness,
+            model_id,
+            prompt,
+        });
+        cx.notify();
+    }
+
+    pub fn stop_btw_explain(&mut self, cx: &mut Context<Self>) {
+        let key = self.active_btw_queue_key();
+        let Some(req_id) = self
+            .btw_sessions
+            .get(&key)
+            .and_then(|s| s.in_flight_request_id.clone())
+        else {
+            return;
+        };
+        self.dispatch_core_command(UiCommand::CancelBtwSideExplain {
+            request_id: req_id.clone(),
+        });
+        if let Some(sess) = self.btw_sessions.get_mut(&key) {
+            sess.apply_finished(&req_id, false, Some("已停止旁白解释".to_string()));
+        }
+        cx.notify();
+    }
+
+    pub fn cite_btw_conclusion_to_main_composer(&mut self, cx: &mut Context<Self>) {
+        let key = self.active_btw_queue_key();
+        let ann_id = format!("btw-cite-{}", self.next_annotation_seq);
+        let Some(quote_ann) = self
+            .btw_sessions
+            .get(&key)
+            .and_then(|s| s.build_conclusion_quote_annotation(ann_id))
+        else {
+            self.show_toast(
+                crate::theme::ToastTone::Info,
+                "暂无可引用的旁白结论",
+                cx,
+            );
+            return;
+        };
+        self.next_annotation_seq = self.next_annotation_seq.saturating_add(1);
+        let active_key = self.store.active_composer_draft_key();
+        let payload = self
+            .store
+            .upsert_draft_annotation(active_key.as_deref(), quote_ann);
+        if self.core_handle.is_some() {
+            self.schedule_draft_save(payload, cx);
+        }
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            "已将旁白结论作为引用加入主输入框 · 发送前不会写入主会话",
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn close_and_clear_btw_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.active_btw_queue_key();
+        let cancelled_request_id = if let Some(sess) = self.btw_sessions.get_mut(&key) {
+            let in_flight = sess.reset_and_clear();
+            sess.queue_question_input
+                .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
+            sess.follow_up_input
+                .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
+            sess.item_question_input
+                .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
+            in_flight
+        } else {
+            None
+        };
+        if let Some(in_flight) = cancelled_request_id {
+            self.dispatch_core_command(UiCommand::CancelBtwSideExplain {
+                request_id: in_flight,
+            });
+        }
+        self.btw_queues.remove(&key);
+        self.show_toast(
+            crate::theme::ToastTone::Info,
+            "已关闭旁白会话并清空收集队列",
+            cx,
+        );
         cx.notify();
     }
 
@@ -903,6 +1341,15 @@ impl WorkbenchShell {
     /// For `file-preview:<path>` annotations (`V3-17`), switches to the right-panel "文件" tab
     /// and reveals the range inside the previewed Markdown/code document.
     pub fn jump_to_annotation_target(&mut self, ann: &DraftAnnotation, cx: &mut Context<Self>) {
+        if ann.target_item_id == crate::right_panel::BTW_CONCLUSION_TARGET_ID {
+            self.open_inspector(crate::right_panel::InspectorPage::Explain, true, None, cx);
+            self.show_toast(
+                crate::theme::ToastTone::Info,
+                "该引用来自侧栏 /btw 旁白解释结论",
+                cx,
+            );
+            return;
+        }
         if let Some(file_path) = parse_file_preview_annotation_target(&ann.target_item_id) {
             self.transcript.focused_annotation_id = Some(ann.id.clone());
             self.open_file_preview_for_annotation_jump(

@@ -775,6 +775,20 @@ pub enum UiCommand {
     TestBiliEndpoint {
         endpoint: String,
     },
+    /// Runs an isolated, read-only `/btw` sidebar explanation request (`WO-120B`).
+    /// Never writes SQLite `threads` / `transcript_items` and never touches active main sessions.
+    AskBtwSideExplain {
+        request_id: String,
+        thread_id: String,
+        workspace_path: Option<String>,
+        harness: HarnessKind,
+        model_id: Option<String>,
+        prompt: String,
+    },
+    /// Cancels an in-flight `/btw` sidebar explanation request by terminating its isolated process (`WO-120B`).
+    CancelBtwSideExplain {
+        request_id: String,
+    },
     Shutdown,
 }
 
@@ -873,6 +887,8 @@ impl UiCommand {
             Self::RefreshBiliSessionOffload { .. } => "RefreshBiliSessionOffload",
             Self::InstallBiliPiPlugin => "InstallBiliPiPlugin",
             Self::TestBiliEndpoint { .. } => "TestBiliEndpoint",
+            Self::AskBtwSideExplain { .. } => "AskBtwSideExplain",
+            Self::CancelBtwSideExplain { .. } => "CancelBtwSideExplain",
             Self::Shutdown => "Shutdown",
         }
     }
@@ -1284,6 +1300,19 @@ pub enum CoreEvent {
     /// Live Codex account rate-limit snapshot updated (`account/rateLimits/updated`) or cleared
     /// (`account/updated`) (`WO-088`, `C-05`).
     CodexRateLimitsUpdated(Option<CodexRateLimitsSnapshot>),
+    /// Streaming text chunk for an isolated `/btw` sidebar explanation request (`WO-120B`).
+    BtwExplainDelta {
+        request_id: String,
+        thread_id: String,
+        delta: String,
+    },
+    /// Terminal completion signal for an isolated `/btw` sidebar explanation request (`WO-120B`).
+    BtwExplainFinished {
+        request_id: String,
+        thread_id: String,
+        ok: bool,
+        error: Option<String>,
+    },
     Error {
         operation: String,
         message: String,
