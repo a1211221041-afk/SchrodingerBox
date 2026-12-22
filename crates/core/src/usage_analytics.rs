@@ -1907,6 +1907,7 @@ mod tests {
                                 r#"{{"timestamp":1000,"payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":100,"cached_input_tokens":20,"output_tokens":10}}}}}}}}"#,
                                 "\n"
                             ),
+                            i = i,
                         ),
                     );
                     if i == 0 {

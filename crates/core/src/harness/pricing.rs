@@ -970,7 +970,7 @@ fn fetch_models_dev_api_json() -> Result<String, String> {
         return Err("models-dev catalog exceeds maximum allowed size".to_string());
     }
     let mut stderr_buf = Vec::new();
-    if let Some(mut stderr) = child.stderr.take() {
+    if let Some(stderr) = child.stderr.take() {
         let _ = stderr.take(8192).read_to_end(&mut stderr_buf);
     }
     let status = child
