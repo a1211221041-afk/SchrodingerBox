@@ -6,8 +6,9 @@ use workbench_core::command::UiCommand;
 use workbench_core::model::{
     DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftPayload, HarnessKind,
     REMOTE_FORK_UNSUPPORTED_MESSAGE, SearchJumpTarget, SidebarNavTab, ThreadReference,
-    TranscriptSearchHit, WorkbenchStore,
+    ThreadSummary, TranscriptSearchHit, WorkbenchStore,
 };
+use workbench_core::store::WorkbenchDb;
 
 use crate::composer::slash::ConfirmedSlashCommand;
 use crate::sidebar::{
@@ -2068,6 +2069,102 @@ impl WorkbenchShell {
         cx.notify();
     }
 
+    /// Toggles per-workspace full-list expansion (`WO-112`).
+    ///
+    /// Expanding marks the workspace expanded and loads all remaining active threads for that
+    /// workspace from SQLite in one background query; collapsing smoothly returns to the
+    /// default 5-root preview.
+    pub fn toggle_workspace_threads_expanded(
+        &mut self,
+        workspace_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.expanded_workspace_threads.remove(&workspace_id) {
+            self.loading_workspace_threads.remove(&workspace_id);
+            self.workspace_threads_load_tasks.remove(&workspace_id);
+            cx.notify();
+            return;
+        }
+        self.expanded_workspace_threads.insert(workspace_id.clone());
+        self.load_all_workspace_threads_from_db(workspace_id, cx);
+        cx.notify();
+    }
+
+    pub(super) fn refresh_workspace_thread_counts(&mut self, cx: &mut Context<Self>) {
+        let Some(db_path) = self.db_path.clone() else {
+            return;
+        };
+        self.workspace_counts_refresh_task = Some(cx.spawn(async move |weak, cx| {
+            let counts = cx
+                .background_executor()
+                .spawn(async move {
+                    let db = WorkbenchDb::open_readonly(&db_path).ok()?;
+                    db.count_active_threads_by_workspace().ok()
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.workspace_counts_refresh_task = None;
+                if let Some(counts) = counts {
+                    this.workspace_thread_counts = counts;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    pub(super) fn load_all_workspace_threads_from_db(
+        &mut self,
+        workspace_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(db_path) = self.db_path.clone() else {
+            return;
+        };
+        if !self.loading_workspace_threads.insert(workspace_id.clone()) {
+            return;
+        }
+        let ws_id_bg = workspace_id.clone();
+        let ws_id_done = workspace_id.clone();
+        let task = cx.spawn(async move |weak, cx| {
+            let fetched = cx
+                .background_executor()
+                .spawn(async move {
+                    let db = WorkbenchDb::open_readonly(&db_path).ok()?;
+                    let now_ms = workbench_core::store::unix_epoch_ms();
+                    let threads = db.load_workspace_active_threads(&ws_id_bg, now_ms).ok()?;
+                    let counts = db.count_active_threads_by_workspace().ok();
+                    Some((threads, counts))
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.loading_workspace_threads.remove(&ws_id_done);
+                this.workspace_threads_load_tasks.remove(&ws_id_done);
+                if let Some((threads, counts)) = fetched {
+                    if let Some(counts) = counts {
+                        this.workspace_thread_counts = counts;
+                    }
+                    merge_loaded_workspace_threads(&mut this.store, threads);
+                }
+                cx.notify();
+            });
+        });
+        self.workspace_threads_load_tasks.insert(workspace_id, task);
+    }
+
+    pub(super) fn rehydrate_expanded_workspaces_if_needed(&mut self, cx: &mut Context<Self>) {
+        if self.db_path.is_none()
+            || !self.store.filter.search_query.trim().is_empty()
+            || self.store.filter.inbox_only
+            || self.expanded_workspace_threads.is_empty()
+        {
+            return;
+        }
+        let expanded: Vec<String> = self.expanded_workspace_threads.iter().cloned().collect();
+        for ws_id in expanded {
+            self.load_all_workspace_threads_from_db(ws_id, cx);
+        }
+    }
+
     pub fn toggle_inline_workspace_path_input(
         &mut self,
         window: &mut Window,
@@ -2393,6 +2490,7 @@ impl WorkbenchShell {
         }
     }
 
+    #[allow(dead_code)]
     pub fn load_more_search_results(&mut self, cx: &mut Context<Self>) {
         if self.core_handle.is_some() && self.store.search_has_more {
             let next_page = self.store.search_page.saturating_add(1);
@@ -3872,5 +3970,52 @@ pub(crate) fn resolve_library_asset_jump_plan(
         }
     } else {
         LibraryAssetJumpPlan::Unavailable("对应会话已不存在")
+    }
+}
+
+/// Merges historical active threads loaded on demand for one expanded workspace into `store`
+/// without clobbering resident in-memory thread snapshots or active transcripts (`WO-112`).
+pub(super) fn merge_loaded_workspace_threads(
+    store: &mut WorkbenchStore,
+    threads: Vec<ThreadSummary>,
+) {
+    if threads.is_empty() {
+        return;
+    }
+    let unfiltered = store.filter.search_query.trim().is_empty() && !store.filter.inbox_only;
+    let mut existing_ids: BTreeSet<String> = store.threads.iter().map(|t| t.id.clone()).collect();
+    let mut added_ids: Vec<String> = Vec::new();
+    for summary in threads {
+        if store.is_thread_archived(&summary.id) {
+            continue;
+        }
+        let tid = summary.id.clone();
+        if existing_ids.insert(tid.clone()) {
+            store.threads.push(summary);
+            added_ids.push(tid);
+        }
+    }
+    if added_ids.is_empty() {
+        return;
+    }
+    store.threads.sort_by(|a, b| {
+        b.updated_at_ms
+            .cmp(&a.updated_at_ms)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    if unfiltered && let Some(ref mut result_ids) = store.sqlite_search_result_ids {
+        let mut present: BTreeSet<String> = result_ids.iter().cloned().collect();
+        for tid in added_ids {
+            if present.insert(tid.clone()) {
+                result_ids.push(tid);
+            }
+        }
+        let order: BTreeMap<&str, usize> = store
+            .threads
+            .iter()
+            .enumerate()
+            .map(|(ix, t)| (t.id.as_str(), ix))
+            .collect();
+        result_ids.sort_by_key(|id| order.get(id.as_str()).copied().unwrap_or(usize::MAX));
     }
 }

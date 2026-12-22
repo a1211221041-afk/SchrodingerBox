@@ -2,7 +2,7 @@
 
 pub mod peer_panel;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -23,6 +23,7 @@ use workbench_core::model::{
     TurnMetrics, WorkbenchStore, WorkspaceProject,
 };
 use workbench_core::peer::RemoteThreadSummary;
+use workbench_core::store::WorkspaceThreadCounts;
 use workbench_core::theme::{SignalPriority, ThemeMode};
 
 pub use peer_panel::{
@@ -691,6 +692,140 @@ pub fn strip_sidebar_markdown_bold_with_highlights(
         .collect();
 
     (out, mapped)
+}
+
+/// Default number of root session families shown per local workspace before folding (`WO-112`).
+pub const WORKSPACE_DEFAULT_VISIBLE_ROOTS: usize = 5;
+
+/// Projection slice describing which root families in one local workspace are visible
+/// and whether an inline "加载更多 / 收起" footer row should be rendered (`WO-112`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceVisibleRootsSlice {
+    /// Indices into the workspace's `families` slice to render, preserving original sort order.
+    pub visible_indices: Vec<usize>,
+    /// True total non-pinned root sessions in this workspace (in-memory + unloaded SQLite rows).
+    pub workspace_total_roots: usize,
+    /// Number of root sessions currently hidden (`workspace_total_roots.saturating_sub(visible_roots)`).
+    pub hidden_count: usize,
+    /// True when the workspace is manually expanded and can collapse back to
+    /// [`WORKSPACE_DEFAULT_VISIBLE_ROOTS`].
+    pub can_collapse: bool,
+}
+
+/// Computes how many active non-pinned root sessions for a local workspace still reside only in
+/// SQLite (`db_root_total - loaded_roots_in_ws`), saturating cleanly at `0` (`WO-112`).
+pub fn compute_unloaded_workspace_roots(
+    loaded_normal_roots: usize,
+    pinned_root_count: usize,
+    db_root_total: Option<usize>,
+) -> usize {
+    let Some(db_total) = db_root_total else {
+        return 0;
+    };
+    let loaded_total = loaded_normal_roots.saturating_add(pinned_root_count);
+    db_total.saturating_sub(loaded_total)
+}
+
+/// Selects visible root family indices for a local workspace under the per-workspace pagination
+/// policy (`WO-112`):
+///
+/// - When `bypass_truncation` is `true` (active search query or「仅筛选活跃会话」), all loaded
+///   matches are shown with zero truncation and no fold/collapse row.
+/// - When `expanded_all` is `false`, shows the first [`WORKSPACE_DEFAULT_VISIBLE_ROOTS`] (5)
+///   root families plus any protected root ranked later (currently selected, running, or pending
+///   approval) and reports `hidden_count = workspace_total_roots.saturating_sub(visible_roots)`.
+/// - When `expanded_all` is `true`, shows all loaded root families and sets `can_collapse = true`
+///   whenever `workspace_total_roots > WORKSPACE_DEFAULT_VISIBLE_ROOTS` and all roots are loaded.
+pub fn select_visible_workspace_roots(
+    protected_roots: &[bool],
+    unloaded_sqlite_roots: usize,
+    expanded_all: bool,
+    bypass_truncation: bool,
+) -> WorkspaceVisibleRootsSlice {
+    if bypass_truncation {
+        return WorkspaceVisibleRootsSlice {
+            visible_indices: (0..protected_roots.len()).collect(),
+            workspace_total_roots: protected_roots.len(),
+            hidden_count: 0,
+            can_collapse: false,
+        };
+    }
+
+    let workspace_total_roots = protected_roots.len().saturating_add(unloaded_sqlite_roots);
+    if expanded_all {
+        let visible_indices: Vec<usize> = (0..protected_roots.len()).collect();
+        let hidden_count = workspace_total_roots.saturating_sub(visible_indices.len());
+        return WorkspaceVisibleRootsSlice {
+            visible_indices,
+            workspace_total_roots,
+            hidden_count,
+            can_collapse: hidden_count == 0
+                && workspace_total_roots > WORKSPACE_DEFAULT_VISIBLE_ROOTS,
+        };
+    }
+
+    let mut visible_indices = Vec::with_capacity(
+        protected_roots
+            .len()
+            .min(WORKSPACE_DEFAULT_VISIBLE_ROOTS + 2),
+    );
+    for (idx, &is_protected) in protected_roots.iter().enumerate() {
+        if idx < WORKSPACE_DEFAULT_VISIBLE_ROOTS || is_protected {
+            visible_indices.push(idx);
+        }
+    }
+    let hidden_count = workspace_total_roots.saturating_sub(visible_indices.len());
+    WorkspaceVisibleRootsSlice {
+        visible_indices,
+        workspace_total_roots,
+        hidden_count,
+        can_collapse: false,
+    }
+}
+
+/// Returns `true` when a local workspace root family must stay visible even if ranked past
+/// [`WORKSPACE_DEFAULT_VISIBLE_ROOTS`]: currently selected (root or any descendant) or carrying
+/// a running / pending-approval signal (`WO-112`).
+pub fn is_local_family_protected(
+    entry: &SidebarLocalFamilyEntry<'_>,
+    store: &WorkbenchStore,
+) -> bool {
+    let root_id = entry.family.root.thread.id.as_str();
+    let is_selected = store.active_remote_thread.is_none()
+        && store.active_thread_id.as_deref().is_some_and(|active_id| {
+            if active_id == root_id
+                || entry
+                    .family
+                    .descendants
+                    .iter()
+                    .any(|d| d.thread.id == active_id)
+            {
+                return true;
+            }
+            let mut cursor = store.threads.iter().find(|t| t.id == active_id);
+            let mut hops = 0usize;
+            while let Some(node) = cursor {
+                if node.id == root_id {
+                    return true;
+                }
+                hops += 1;
+                if hops > 32 {
+                    break;
+                }
+                cursor = node
+                    .parent_thread_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|pid| !pid.is_empty() && *pid != node.id.as_str())
+                    .and_then(|pid| store.threads.iter().find(|t| t.id == pid));
+            }
+            false
+        });
+    let is_running_or_pending = matches!(
+        entry.activity,
+        Some(ActiveSessionBadge::PendingApproval | ActiveSessionBadge::Running)
+    ) || is_local_thread_active_for_filter(entry.family.root.thread, store);
+    is_selected || is_running_or_pending
 }
 
 /// Projection result for smart-folding long L3 child session lists (`WO-056` / `WO-062`).
@@ -2824,6 +2959,8 @@ pub struct SidebarLocalWorkspaceSection<'a> {
     pub total_thread_count: usize,
     /// Number of filtered threads from this workspace currently surfaced in「置顶」.
     pub pinned_thread_count: usize,
+    /// Number of root families from this workspace currently surfaced in「置顶」(`WO-112`).
+    pub pinned_root_count: usize,
     /// Pref keys of unread threads belonging to this workspace (`WO-029`).
     pub unread_thread_keys: Vec<String>,
 }
@@ -3268,14 +3405,16 @@ pub fn build_sidebar_projection_with_unread<'a>(
                 .collect();
             let pinned_thread_count = pinned_subset.len();
 
-            for entry in build_local_workspace_family_entries(
+            let pinned_families = build_local_workspace_family_entries(
                 store,
                 group.workspace,
                 &pinned_subset,
                 collapsed_parents,
                 detached_threads,
                 unread_threads,
-            ) {
+            );
+            let pinned_root_count = pinned_families.len();
+            for entry in pinned_families {
                 pinned_entries.push(SidebarPinnedEntry::Local(entry));
             }
 
@@ -3292,6 +3431,7 @@ pub fn build_sidebar_projection_with_unread<'a>(
                 families,
                 total_thread_count,
                 pinned_thread_count,
+                pinned_root_count,
                 unread_thread_keys,
             }));
         }
@@ -3649,6 +3789,9 @@ pub struct SidebarRenderProps<'a> {
     pub search_input: &'a Entity<InputState>,
     pub inline_workspace_path_open: bool,
     pub collapsed_workspaces: &'a BTreeSet<String>,
+    pub expanded_workspace_threads: &'a HashSet<String>,
+    pub loading_workspace_threads: &'a HashSet<String>,
+    pub workspace_thread_counts: &'a BTreeMap<String, WorkspaceThreadCounts>,
     pub stashed_empty_draft_workspaces: &'a BTreeSet<String>,
     pub collapsed_parent_threads: &'a BTreeSet<String>,
     pub pinned_threads: &'a BTreeSet<String>,
@@ -5207,6 +5350,9 @@ fn render_threads_body(
     let store = props.store;
     let sidebar_width = props.width;
     let collapsed_workspaces = props.collapsed_workspaces;
+    let expanded_workspace_threads = props.expanded_workspace_threads;
+    let loading_workspace_threads = props.loading_workspace_threads;
+    let workspace_thread_counts = props.workspace_thread_counts;
     let stashed_empty_draft_workspaces = props.stashed_empty_draft_workspaces;
     let collapsed_parents = props.collapsed_parent_threads;
     let pinned_threads = props.pinned_threads;
@@ -5258,11 +5404,6 @@ fn render_threads_body(
     let show_empty_notice =
         !has_pinned && !has_workspaces && !selected_remote_suppresses_empty_notice;
 
-    let show_local_load_more = store.search_has_more
-        && matches!(
-            effective_filter,
-            SidebarHostFilter::Local | SidebarHostFilter::All
-        );
     let remote_load_more_hosts: Vec<(String, String, Option<String>, bool)> = store
         .paired_peers
         .iter()
@@ -5680,6 +5821,9 @@ fn render_threads_body(
                                     ws_idx,
                                     sidebar_width,
                                     collapsed_workspaces,
+                                    expanded_workspace_threads,
+                                    loading_workspace_threads,
+                                    workspace_thread_counts,
                                     stashed_empty_draft_workspaces,
                                     pinned_threads,
                                     detached_threads,
@@ -5705,42 +5849,6 @@ fn render_threads_body(
                             }
                         }
                     })),
-            )
-        })
-        .when(show_local_load_more, |inner| {
-            let total = store.search_total_matches;
-            let loaded = store
-                .sqlite_search_result_ids
-                .as_ref()
-                .map_or(store.threads.len(), Vec::len)
-                .min(total);
-            inner.child(
-                div()
-                    .id("btn-load-more-threads")
-                    .mt(px(4.))
-                    .h(px(30.))
-                    .px(px(10.))
-                    .rounded(theme.r_control)
-                    .bg(theme.inset)
-                    .border_1()
-                    .border_color(theme.line)
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(|s| s.bg(theme.hover))
-                    .active(|s| s.bg(theme.active))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.load_more_search_results(cx);
-                    }))
-                    .child(
-                        div()
-                            .font_features(theme.tabular_nums())
-                            .text_size(px(theme.typo.caption_size))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.text_muted)
-                            .child(format!("加载更多会话（{loaded}/{total}）")),
-                    ),
             )
         })
         .children(remote_load_more_hosts.into_iter().enumerate().map(
@@ -5795,6 +5903,9 @@ fn render_local_workspace_section(
     ws_idx: usize,
     sidebar_width: f32,
     collapsed_workspaces: &BTreeSet<String>,
+    expanded_workspace_threads: &HashSet<String>,
+    loading_workspace_threads: &HashSet<String>,
+    workspace_thread_counts: &BTreeMap<String, WorkspaceThreadCounts>,
     stashed_empty_draft_workspaces: &BTreeSet<String>,
     pinned_threads: &BTreeSet<String>,
     detached_threads: &BTreeSet<String>,
@@ -5814,6 +5925,37 @@ fn render_local_workspace_section(
     let ws_path_tooltip = format!("{}\n{}", ws.name, ws.path);
     let is_ws_collapsed = collapsed_workspaces.contains(&ws.id);
     let has_stashed_draft = stashed_empty_draft_workspaces.contains(&ws.id);
+    let bypass_truncation = !store.filter.search_query.trim().is_empty() || store.filter.inbox_only;
+    let db_counts = (!bypass_truncation)
+        .then(|| workspace_thread_counts.get(&ws.id).copied())
+        .flatten();
+    let display_total_threads = db_counts.map_or(section.total_thread_count, |counts| {
+        section.total_thread_count.max(counts.total_threads)
+    });
+    let is_ws_expanded = expanded_workspace_threads.contains(&ws.id);
+    let is_ws_loading = loading_workspace_threads.contains(&ws.id);
+    let protected_roots: Vec<bool> = section
+        .families
+        .iter()
+        .map(|entry| is_local_family_protected(entry, store))
+        .collect();
+    let unloaded_sqlite_roots = if bypass_truncation {
+        0
+    } else {
+        compute_unloaded_workspace_roots(
+            section.families.len(),
+            section.pinned_root_count,
+            db_counts.map(|counts| counts.root_threads),
+        )
+    };
+    let roots_slice = select_visible_workspace_roots(
+        &protected_roots,
+        unloaded_sqlite_roots,
+        is_ws_expanded,
+        bypass_truncation,
+    );
+    let show_toggle_row =
+        !bypass_truncation && (roots_slice.hidden_count > 0 || roots_slice.can_collapse || is_ws_loading);
     let unread_keys = section.unread_thread_keys;
     let unread_count = unread_keys.len();
     let group_name = SharedString::from(format!("ws-hdr-{}", ws.id));
@@ -5932,7 +6074,7 @@ fn render_local_workspace_section(
                         .font_features(theme.tabular_nums())
                         .text_size(theme.fonts.meta())
                         .text_color(theme.text_ghost)
-                        .child(section.total_thread_count.to_string()),
+                        .child(display_total_threads.to_string()),
                 )
                 .child(
                     div()
@@ -6112,13 +6254,20 @@ fn render_local_workspace_section(
                 ),
         )
         .when(!is_ws_collapsed, |ws_col| {
-            if !section.families.is_empty() {
+            if !roots_slice.visible_indices.is_empty() || show_toggle_row {
+                let mut family_slots: Vec<Option<SidebarLocalFamilyEntry<'_>>> =
+                    section.families.into_iter().map(Some).collect();
+                let visible_families: Vec<SidebarLocalFamilyEntry<'_>> = roots_slice
+                    .visible_indices
+                    .into_iter()
+                    .filter_map(|idx| family_slots.get_mut(idx).and_then(Option::take))
+                    .collect();
                 ws_col.child(
                     div()
                         .pt(px(2.))
                         .flex()
                         .flex_col()
-                        .children(section.families.into_iter().map(|entry| {
+                        .children(visible_families.into_iter().map(|entry| {
                             render_local_thread_family(
                                 theme,
                                 store,
@@ -6131,7 +6280,18 @@ fn render_local_workspace_section(
                                 false,
                                 cx,
                             )
-                        })),
+                        }))
+                        .when(show_toggle_row, |col| {
+                            col.child(render_workspace_roots_toggle_row(
+                                theme,
+                                ws.id.clone(),
+                                roots_slice.hidden_count,
+                                roots_slice.workspace_total_roots,
+                                is_ws_expanded,
+                                is_ws_loading,
+                                cx,
+                            ))
+                        }),
                 )
             } else if section.pinned_thread_count > 0 {
                 ws_col.child(
@@ -7488,6 +7648,76 @@ fn render_expanded_family_chip(theme: &GpuiTheme, count: usize, offline: bool) -
                 .text_color(theme.text_ghost),
         )
         .child(count.to_string())
+        .into_any_element()
+}
+
+fn render_workspace_roots_toggle_row(
+    theme: &GpuiTheme,
+    workspace_id: String,
+    hidden_count: usize,
+    workspace_total_roots: usize,
+    is_expanded: bool,
+    is_loading: bool,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let expanding = !is_expanded || hidden_count > 0;
+    let icon = if expanding {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronUp
+    };
+    let label = if is_loading {
+        "正在加载全部会话…".to_string()
+    } else if expanding {
+        format!("加载更多（还有 {hidden_count} 条）")
+    } else {
+        format!("收起（仅显示 {WORKSPACE_DEFAULT_VISIBLE_ROOTS} 条）")
+    };
+    let trailing_total = (!is_loading && expanding && workspace_total_roots > 0)
+        .then(|| format!("共 {workspace_total_roots} 条"));
+    let ws_id_click = workspace_id.clone();
+
+    div()
+        .id(SharedString::from(format!(
+            "btn-ws-toggle-roots-{workspace_id}"
+        )))
+        .w_full()
+        .h(px(26.))
+        .pl(px(8.))
+        .pr(px(6.))
+        .mt(px(2.))
+        .rounded(px(6.))
+        .cursor_pointer()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .text_size(theme.fonts.caption())
+        .text_color(theme.text_faint)
+        .hover(|s| s.bg(theme.hover).text_color(theme.text_muted))
+        .active(|s| s.bg(theme.active))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.toggle_workspace_threads_expanded(ws_id_click.clone(), cx);
+        }))
+        .child(
+            svg()
+                .path(icon.path())
+                .size(px(12.))
+                .flex_shrink_0()
+                .text_color(theme.text_ghost),
+        )
+        .child(div().flex_1().min_w(px(0.)).truncate().child(label))
+        .when_some(trailing_total, |row, total_label| {
+            row.child(
+                div()
+                    .flex_shrink_0()
+                    .font(theme.fonts.mono_font.clone())
+                    .font_features(theme.tabular_nums())
+                    .text_size(theme.fonts.meta())
+                    .text_color(theme.text_ghost)
+                    .child(total_label),
+            )
+        })
         .into_any_element()
 }
 
@@ -14673,5 +14903,202 @@ mod tests {
         assert!(filter_block.contains("\"仅筛选活跃会话\""));
         assert!(filter_block.contains("\"当前仅显示活跃会话（点击恢复全部）\""));
         assert!(!prod_src.contains("仅筛选待审批 / 待回答会话"));
+    }
+
+    #[test]
+    fn wo_112_per_workspace_pagination_truncates_protects_expands_and_bypasses_filters() {
+        use workbench_core::model::{PendingInteractionKind, PendingInteractionRef};
+
+        assert_eq!(WORKSPACE_DEFAULT_VISIBLE_ROOTS, 5);
+
+        let build_store_with_roots = |count: usize| -> WorkbenchStore {
+            let mut store = WorkbenchStore::empty_state();
+            store.workspaces = vec![WorkspaceProject::from_local_path(
+                "ws-1",
+                r"C:\Work\ws-alpha",
+            )];
+            store.active_workspace_id = "ws-1".into();
+            store.active_thread_id = None;
+            store.threads = (0..count)
+                .map(|i| {
+                    let mut t = make_thread(&format!("root-{i}"), None, None);
+                    t.workspace_id = "ws-1".into();
+                    t.title = format!("Root session {i}");
+                    t.state = ThreadRunState::Completed;
+                    t.updated_at_ms = 10_000 - (i as i64) * 100;
+                    t
+                })
+                .collect();
+            store
+        };
+
+        // 1. 12 total roots (7 in memory + 5 still unloaded in SQLite): default truncates to 5
+        //    and computes `hidden_count = 7`.
+        let store_7 = build_store_with_roots(7);
+        let empty = BTreeSet::new();
+        let proj_7 = build_sidebar_projection(
+            &store_7,
+            &empty,
+            &SidebarHostFilter::Local,
+            &empty,
+            &empty,
+            &empty,
+        );
+        let SidebarWorkspaceSection::Local(ws_7) = &proj_7.workspaces[0] else {
+            panic!("expected local workspace section");
+        };
+        assert_eq!(ws_7.families.len(), 7);
+        let protected_7: Vec<bool> = ws_7
+            .families
+            .iter()
+            .map(|f| is_local_family_protected(f, &store_7))
+            .collect();
+        let unloaded = compute_unloaded_workspace_roots(ws_7.families.len(), ws_7.pinned_root_count, Some(12));
+        assert_eq!(unloaded, 5);
+        let folded = select_visible_workspace_roots(&protected_7, unloaded, false, false);
+        assert_eq!(folded.visible_indices, vec![0, 1, 2, 3, 4]);
+        assert_eq!(folded.workspace_total_roots, 12);
+        assert_eq!(folded.hidden_count, 7);
+        assert!(!folded.can_collapse);
+
+        // Pinned roots in the same workspace are deducted from db total without double-counting.
+        assert_eq!(compute_unloaded_workspace_roots(6, 2, Some(12)), 4);
+
+        // 2. Selected / running / pending root at rank #8 (index 7) stays protected & visible.
+        // 2a. Selected root at index 7.
+        let mut store_sel = build_store_with_roots(12);
+        store_sel.active_thread_id = Some("root-7".into());
+        let proj_sel = build_sidebar_projection(
+            &store_sel,
+            &empty,
+            &SidebarHostFilter::Local,
+            &empty,
+            &empty,
+            &empty,
+        );
+        let SidebarWorkspaceSection::Local(ws_sel) = &proj_sel.workspaces[0] else {
+            panic!("expected local workspace section");
+        };
+        let prot_sel: Vec<bool> = ws_sel
+            .families
+            .iter()
+            .map(|f| is_local_family_protected(f, &store_sel))
+            .collect();
+        let slice_sel = select_visible_workspace_roots(&prot_sel, 0, false, false);
+        assert_eq!(slice_sel.visible_indices, vec![0, 1, 2, 3, 4, 7]);
+        assert_eq!(slice_sel.workspace_total_roots, 12);
+        assert_eq!(slice_sel.hidden_count, 6);
+        assert!(!slice_sel.can_collapse);
+
+        // 2b. Running root at index 7.
+        let mut store_run = build_store_with_roots(12);
+        store_run.threads[7].state = ThreadRunState::Running {
+            action_summary: "运行中".into(),
+        };
+        let proj_run = build_sidebar_projection(
+            &store_run,
+            &empty,
+            &SidebarHostFilter::Local,
+            &empty,
+            &empty,
+            &empty,
+        );
+        let SidebarWorkspaceSection::Local(ws_run) = &proj_run.workspaces[0] else {
+            panic!("expected local workspace section");
+        };
+        let prot_run: Vec<bool> = ws_run
+            .families
+            .iter()
+            .map(|f| is_local_family_protected(f, &store_run))
+            .collect();
+        let slice_run = select_visible_workspace_roots(&prot_run, 0, false, false);
+        assert_eq!(slice_run.visible_indices, vec![0, 1, 2, 3, 4, 7]);
+        assert_eq!(slice_run.hidden_count, 6);
+
+        // 2c. Pending-approval root at index 7.
+        let mut store_pend = build_store_with_roots(12);
+        store_pend.threads[7]
+            .pending_interactions
+            .push(PendingInteractionRef {
+                id: "pend-7".into(),
+                kind: PendingInteractionKind::Approval,
+                summary: "等待审批".into(),
+            });
+        let proj_pend = build_sidebar_projection(
+            &store_pend,
+            &empty,
+            &SidebarHostFilter::Local,
+            &empty,
+            &empty,
+            &empty,
+        );
+        let SidebarWorkspaceSection::Local(ws_pend) = &proj_pend.workspaces[0] else {
+            panic!("expected local workspace section");
+        };
+        let prot_pend: Vec<bool> = ws_pend
+            .families
+            .iter()
+            .map(|f| is_local_family_protected(f, &store_pend))
+            .collect();
+        let slice_pend = select_visible_workspace_roots(&prot_pend, 0, false, false);
+        assert_eq!(slice_pend.visible_indices, vec![0, 1, 2, 3, 4, 7]);
+        assert_eq!(slice_pend.hidden_count, 6);
+
+        // 3. Expanded workspace shows all 12 roots and exposes the collapse row (`can_collapse`).
+        let all_calm = vec![false; 12];
+        let expanded = select_visible_workspace_roots(&all_calm, 0, true, false);
+        assert_eq!(expanded.visible_indices, (0..12).collect::<Vec<_>>());
+        assert_eq!(expanded.workspace_total_roots, 12);
+        assert_eq!(expanded.hidden_count, 0);
+        assert!(expanded.can_collapse);
+
+        // 4. Search query or active-only filter bypasses truncation completely.
+        let filtered = select_visible_workspace_roots(&all_calm, 5, false, true);
+        assert_eq!(filtered.visible_indices, (0..12).collect::<Vec<_>>());
+        assert_eq!(filtered.workspace_total_roots, 12);
+        assert_eq!(filtered.hidden_count, 0);
+        assert!(!filtered.can_collapse);
+    }
+
+    #[test]
+    fn wo_112_removes_global_load_more_button_and_enforces_lightweight_inline_toggle_guards() {
+        let src = include_str!("mod.rs").replace("\r\n", "\n");
+        let (prod_src, _) = src
+            .split_once("\nmod tests {")
+            .expect("sidebar/mod.rs must contain top-level `mod tests {`");
+
+        // 1. Bottom global local load-more black-box button is completely removed.
+        assert!(!prod_src.contains("加载更多会话（"));
+        assert!(!prod_src.contains("btn-load-more-threads"));
+        assert!(!prod_src.contains("show_local_load_more"));
+
+        // 2. Per-workspace inline toggle row matches lightweight caption styling & SVG text_color.
+        let fn_start = prod_src
+            .find("fn render_workspace_roots_toggle_row(")
+            .expect("render_workspace_roots_toggle_row must exist");
+        let fn_end = prod_src[fn_start..]
+            .find("\nfn render_children_fold_row(")
+            .map(|off| fn_start + off)
+            .expect("render_children_fold_row follows render_workspace_roots_toggle_row");
+        let toggle_src = &prod_src[fn_start..fn_end];
+
+        assert!(toggle_src.contains(".h(px(26.))"));
+        assert!(toggle_src.contains(".pl(px(8.))"));
+        assert!(toggle_src.contains(".rounded(px(6.))"));
+        assert!(toggle_src.contains(".text_size(theme.fonts.caption())"));
+        assert!(toggle_src.contains(".text_color(theme.text_faint)"));
+        assert!(toggle_src.contains(".text_color(theme.text_muted)"));
+        assert!(toggle_src.contains("IconName::ChevronDown"));
+        assert!(toggle_src.contains("IconName::ChevronUp"));
+        assert!(toggle_src.contains(".size(px(12.))"));
+        assert!(toggle_src.contains(".text_color(theme.text_ghost)"));
+        assert!(toggle_src.contains("加载更多（还有 "));
+        assert!(toggle_src.contains("收起（仅显示 "));
+        assert!(!toggle_src.contains(".bg(theme.inset)"));
+        assert!(!toggle_src.contains(".border_1()"));
+
+        // 3. WorkbenchShell tracks per-workspace expanded state.
+        let layout_src = include_str!("../layout/mod.rs");
+        assert!(layout_src.contains("expanded_workspace_threads: HashSet<String>"));
     }
 }

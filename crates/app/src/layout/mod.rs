@@ -49,10 +49,11 @@ use crate::theme::motion::{
     BottomEdgeSweepState, ColdStartIgnitionClaimed, ColdStartIgnitionState, TurnStartSweepState,
 };
 use workbench_core::command::{
-    CoreHandle, DEFAULT_EVENT_CHANNEL_CAPACITY, EventSeqGuard, UiCommand, WatchdogAlertEntry,
-    WatchdogEntryPhase,
+    CoreEvent, CoreHandle, DEFAULT_EVENT_CHANNEL_CAPACITY, EventSeqGuard, SequencedEvent,
+    UiCommand, WatchdogAlertEntry, WatchdogEntryPhase,
 };
 use workbench_core::control::SubscriberFrame;
+use workbench_core::store::WorkspaceThreadCounts;
 use workbench_core::layout::{LayoutState, MainContentResizeSide};
 use workbench_core::lifecycle::{ProcessReclaimReport, ReclaimPhase};
 #[cfg(test)]
@@ -1341,6 +1342,14 @@ pub struct WorkbenchShell {
     last_composer_max_rows: usize,
     collapsed_parent_threads: BTreeSet<String>,
     collapsed_workspaces: BTreeSet<String>,
+    /// Local workspace IDs expanded to display all root sessions (`WO-112`).
+    expanded_workspace_threads: HashSet<String>,
+    /// Local workspace IDs currently loading their full thread list from SQLite (`WO-112`).
+    loading_workspace_threads: HashSet<String>,
+    /// Authoritative per-workspace active total & root counts queried from SQLite (`WO-112`).
+    workspace_thread_counts: BTreeMap<String, WorkspaceThreadCounts>,
+    workspace_counts_refresh_task: Option<Task<()>>,
+    workspace_threads_load_tasks: BTreeMap<String, Task<()>>,
     peer_host_groups: PeerHostGroupState,
     sidebar_host_filter: SidebarHostFilter,
     remote_sync: RemoteHostSyncTracker,
@@ -2173,8 +2182,16 @@ impl WorkbenchShell {
                     }
 
                     let alive = weak.update_in(cx, |this, window, cx| {
+                        let (refresh_ws_counts, rehydrate_expanded_ws) =
+                            classify_sidebar_workspace_count_events(&batch);
                         if !batch.is_empty() {
                             this.apply_sequenced_event_batch(batch, window, cx);
+                        }
+                        if refresh_ws_counts {
+                            this.refresh_workspace_thread_counts(cx);
+                        }
+                        if rehydrate_expanded_ws {
+                            this.rehydrate_expanded_workspaces_if_needed(cx);
                         }
                         if needs_resync {
                             this.sync_pinned_threads_to_store(cx);
@@ -2355,6 +2372,11 @@ impl WorkbenchShell {
             last_composer_max_rows: 0,
             collapsed_parent_threads: BTreeSet::new(),
             collapsed_workspaces: BTreeSet::new(),
+            expanded_workspace_threads: HashSet::new(),
+            loading_workspace_threads: HashSet::new(),
+            workspace_thread_counts: BTreeMap::new(),
+            workspace_counts_refresh_task: None,
+            workspace_threads_load_tasks: BTreeMap::new(),
             peer_host_groups: PeerHostGroupState::new(),
             sidebar_host_filter: SidebarHostFilter::Local,
             remote_sync: RemoteHostSyncTracker::new(initial_window_active),
@@ -3830,6 +3852,36 @@ impl WorkbenchShell {
         }
         None
     }
+}
+
+fn classify_sidebar_workspace_count_events(batch: &[SequencedEvent]) -> (bool, bool) {
+    let mut refresh_counts = false;
+    let mut rehydrate_expanded = false;
+    for item in batch {
+        match &item.event {
+            CoreEvent::InitialStateLoaded(_)
+            | CoreEvent::WorkspaceOpened { .. }
+            | CoreEvent::ThreadCreated { .. }
+            | CoreEvent::ThreadForked { .. }
+            | CoreEvent::ThreadArchived { .. }
+            | CoreEvent::ThreadUnarchived { .. }
+            | CoreEvent::LocalSessionsImported(_)
+            | CoreEvent::PinnedThreadsHydrated { .. } => {
+                refresh_counts = true;
+            }
+            CoreEvent::SearchResults(page)
+                if page.page_size != palette::PALETTE_SEARCH_PAGE_SIZE
+                    && page.page == 0
+                    && page.query.trim().is_empty()
+                    && !page.inbox_only =>
+            {
+                refresh_counts = true;
+                rehydrate_expanded = true;
+            }
+            _ => {}
+        }
+    }
+    (refresh_counts, rehydrate_expanded)
 }
 
 fn query_quota_windows_backcalc(
