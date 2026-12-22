@@ -264,6 +264,9 @@ impl WorkbenchShell {
             }
             CoreEvent::ThreadTailPageLoaded { thread, tail_page } => {
                 let target_tid = thread.id.clone();
+                let effective_phase = self
+                    .store
+                    .effective_delegation_phase(&target_tid, thread.delegation_phase);
                 let prev_delegation_failed = self
                     .store
                     .threads
@@ -273,8 +276,8 @@ impl WorkbenchShell {
                         t.delegation_phase
                             == Some(workbench_core::delegation::DelegationPhase::Failed)
                     });
-                let now_delegation_failed = thread.delegation_phase
-                    == Some(workbench_core::delegation::DelegationPhase::Failed);
+                let now_delegation_failed =
+                    effective_phase == Some(workbench_core::delegation::DelegationPhase::Failed);
                 if self
                     .editing_user_message
                     .as_ref()
@@ -296,7 +299,7 @@ impl WorkbenchShell {
                 {
                     existing.native_session_id = thread.native_session_id;
                     existing.state = thread.state;
-                    existing.delegation_phase = thread.delegation_phase;
+                    existing.delegation_phase = effective_phase;
                     existing.updated_at_ms = thread.updated_at_ms;
                     existing.updated_label = thread.updated_label;
                     existing.pending_interactions = thread.pending_interactions;
