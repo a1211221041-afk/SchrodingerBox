@@ -951,9 +951,81 @@ pub enum InteractionResolution {
     },
 }
 
+/// Sentinel prefix encoded inside [`InteractionResolution::Approved::note`] for session-scoped
+/// approvals (`acceptForSession` / MCP `_meta.persist = "session"`), preserving full enum and
+/// serialization compatibility across all adapters and persisted SQLite rows (`WO-088`, `C-03`).
+pub const SESSION_APPROVAL_NOTE_MARKER: &str = "__workbench_approve_for_session__";
+
 impl InteractionResolution {
-    pub const fn badge(&self) -> &'static str {
+    /// Encodes an optional user note with [`SESSION_APPROVAL_NOTE_MARKER`] so approval flows can
+    /// persist and transmit session-scoped approvals without changing enum layout (`WO-088`, `C-03`).
+    pub fn encode_session_approval_note(note: Option<String>) -> String {
+        match note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(trimmed) => {
+                if trimmed == SESSION_APPROVAL_NOTE_MARKER
+                    || trimmed.starts_with(&format!("{SESSION_APPROVAL_NOTE_MARKER}:"))
+                {
+                    trimmed.to_string()
+                } else {
+                    format!("{SESSION_APPROVAL_NOTE_MARKER}:{trimmed}")
+                }
+            }
+            None => SESSION_APPROVAL_NOTE_MARKER.to_string(),
+        }
+    }
+
+    /// Constructs a session-scoped approval resolution (`acceptForSession`, `WO-088`, `C-03`).
+    pub fn approved_for_session(note: Option<String>) -> Self {
+        Self::Approved {
+            note: Some(Self::encode_session_approval_note(note)),
+        }
+    }
+
+    /// Returns `true` when this resolution is a session-scoped approval (`WO-088`, `C-03`).
+    pub fn is_approved_for_session(&self) -> bool {
         match self {
+            Self::Approved { note: Some(raw) } => {
+                let trimmed = raw.trim();
+                trimmed == SESSION_APPROVAL_NOTE_MARKER
+                    || trimmed
+                        .strip_prefix(SESSION_APPROVAL_NOTE_MARKER)
+                        .is_some_and(|rest| rest.starts_with(':'))
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns the human-readable user note on an approval/rejection, stripping any internal
+    /// session-approval marker (`WO-088`, `C-03`).
+    pub fn display_note(&self) -> Option<&str> {
+        match self {
+            Self::Approved { note: Some(raw) } => {
+                let trimmed = raw.trim();
+                if trimmed == SESSION_APPROVAL_NOTE_MARKER {
+                    None
+                } else if let Some(rest) = trimmed
+                    .strip_prefix(SESSION_APPROVAL_NOTE_MARKER)
+                    .and_then(|s| s.strip_prefix(':'))
+                {
+                    let cleaned = rest.trim();
+                    (!cleaned.is_empty()).then_some(cleaned)
+                } else if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                }
+            }
+            Self::Rejected { note: Some(raw) } => {
+                let trimmed = raw.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn badge(&self) -> &'static str {
+        match self {
+            Self::Approved { .. } if self.is_approved_for_session() => "本会话已批准",
             Self::Approved { .. } => "已批准",
             Self::Rejected { .. } => "已拒绝",
             Self::Submitted { .. } | Self::SubmittedMulti { .. } => "已提交",
@@ -972,10 +1044,17 @@ impl InteractionResolution {
     /// Produces a concise human-readable audit record written on the card itself.
     pub fn summary_text(&self, payload: &InteractionPayload) -> String {
         match self {
-            Self::Approved { note: Some(note) } if !note.trim().is_empty() => {
-                format!("已批准：{}", note.trim())
+            Self::Approved { .. } => {
+                let prefix = if self.is_approved_for_session() {
+                    "本会话已批准"
+                } else {
+                    "已批准"
+                };
+                match self.display_note() {
+                    Some(note) => format!("{prefix}：{note}"),
+                    None => prefix.to_string(),
+                }
             }
-            Self::Approved { .. } => "已批准".to_string(),
             Self::Rejected { note: Some(note) } if !note.trim().is_empty() => {
                 format!("已拒绝：{}", note.trim())
             }

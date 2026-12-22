@@ -638,9 +638,9 @@ impl CoreWorker {
                         if let Some(used) = context_used_tokens {
                             turn.turn_metrics.context_used_tokens = Some(used);
                         }
-                        if let Some(win) = context_window_tokens {
-                            turn.turn_metrics.context_window_tokens = Some(win);
-                        }
+                        // C-06: always overwrite window so a missing `modelContextWindow` clears
+                        // any stale window from a previous model rather than miscalculating %.
+                        turn.turn_metrics.context_window_tokens = context_window_tokens;
                         let ttft = turn.first_output_at.map(|t| {
                             t.saturating_duration_since(turn.started_at).as_millis() as u64
                         });
@@ -664,9 +664,7 @@ impl CoreWorker {
                         if let Some(used) = context_used_tokens {
                             existing.context_used_tokens = Some(used);
                         }
-                        if let Some(win) = context_window_tokens {
-                            existing.context_window_tokens = Some(win);
-                        }
+                        existing.context_window_tokens = context_window_tokens;
                         (existing, None, None, None)
                     };
                 let _ = self.db.update_thread_turn_metrics(&local_tid, &metrics, now);
@@ -966,9 +964,7 @@ impl CoreWorker {
                     if metrics.context_used_tokens.is_some() {
                         snap.context_used_tokens = metrics.context_used_tokens;
                     }
-                    if metrics.context_window_tokens.is_some() {
-                        snap.context_window_tokens = metrics.context_window_tokens;
-                    }
+                    snap.context_window_tokens = metrics.context_window_tokens;
                     snap.recompute_context_permille();
                     if snap.data_source.is_none() {
                         snap.data_source = Some("Codex".to_string());
@@ -1152,7 +1148,24 @@ impl CoreWorker {
                     }
                 }
                 if !has_pending_interactions {
-                    self.drain_pending_watches_for_parent(&local_tid, now);
+                    if let Some(deferred) = self.shared.pop_deferred_codex_prompt(&local_tid) {
+                        let fresh_thread = self
+                            .db
+                            .get_thread_metadata(&local_tid, now)
+                            .ok()
+                            .flatten()
+                            .unwrap_or(deferred.thread);
+                        self.dispatch_codex_prompt(
+                            &fresh_thread,
+                            &deferred.content,
+                            deferred.images,
+                            deferred.model_id,
+                            deferred.thinking_level,
+                            deferred.submitted_at,
+                        );
+                    } else {
+                        self.drain_pending_watches_for_parent(&local_tid, now);
+                    }
                 }
                 self.sample_and_emit_memory();
             }
@@ -1160,31 +1173,75 @@ impl CoreWorker {
                 thread_id: native_tid,
                 message,
                 will_retry,
+                codex_error_info,
                 ..
             } => {
+                let is_usage_limit = is_codex_usage_limit_exceeded(codex_error_info.as_deref());
+                let display_message = if is_usage_limit {
+                    let reset_hint = self
+                        .shared
+                        .current_codex_rate_limits()
+                        .and_then(|snap| {
+                            snap.primary
+                                .as_ref()
+                                .and_then(|w| w.resets_at)
+                                .or_else(|| snap.secondary.as_ref().and_then(|w| w.resets_at))
+                        })
+                        .map(|ts| format!("（预计重置时间戳：{ts}）"))
+                        .unwrap_or_default();
+                    format!("Codex 额度已达上限：{message}{reset_hint}")
+                } else {
+                    message.clone()
+                };
                 if let Some(local_tid) = self.resolve_local_thread_id(&native_tid) {
                     let _ = self.db.append_journal_event(
                         Some(&local_tid),
                         "codex.error",
-                        &serde_json::json!({ "message": message, "will_retry": will_retry })
-                            .to_string(),
+                        &serde_json::json!({
+                            "message": message,
+                            "will_retry": will_retry,
+                            "codex_error_info": codex_error_info,
+                            "usage_limit_exceeded": is_usage_limit,
+                        })
+                        .to_string(),
                         now,
                     );
                     if !will_retry {
+                        let notice_text = if is_usage_limit {
+                            display_message.clone()
+                        } else {
+                            format!("Codex 错误：{message}")
+                        };
                         self.persist_and_emit_notice(
                             &local_tid,
-                            "codex-error",
-                            format!("Codex 错误：{message}"),
+                            if is_usage_limit {
+                                "codex-usage-limit"
+                            } else {
+                                "codex-error"
+                            },
+                            notice_text,
                             now,
                         );
                     }
                 }
                 if !will_retry {
                     self.emit(CoreEvent::Error {
-                        operation: "CodexTurn".into(),
-                        message,
+                        operation: if is_usage_limit {
+                            "CodexUsageLimit".into()
+                        } else {
+                            "CodexTurn".into()
+                        },
+                        message: display_message,
                     });
                 }
+            }
+            CodexEvent::RateLimitsUpdated(update) => {
+                let snapshot = self.shared.apply_codex_rate_limits_update(&update);
+                self.emit(CoreEvent::CodexRateLimitsUpdated(Some(snapshot)));
+            }
+            CodexEvent::AccountUpdated => {
+                self.shared.clear_codex_rate_limits();
+                self.emit(CoreEvent::CodexRateLimitsUpdated(None));
             }
             CodexEvent::Warning {
                 thread_id: native_tid,

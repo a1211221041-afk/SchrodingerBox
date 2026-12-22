@@ -199,8 +199,11 @@ impl CoreWorker {
                             let _ = self.db.append_journal_event(
                                 Some(&thread.id),
                                 "codex.thread.started",
-                                &serde_json::json!({ "native_session_id": prepared.native_tid })
-                                    .to_string(),
+                                &serde_json::json!({
+                                    "native_session_id": prepared.native_tid,
+                                    "reported_permission_mode": prepared.reported_permission_mode,
+                                })
+                                .to_string(),
                                 now,
                             );
                             self.emit(CoreEvent::NativeSessionUpdated {
@@ -219,6 +222,7 @@ impl CoreWorker {
                                 &serde_json::json!({
                                     "native_session_id": resumed_id,
                                     "resume_latency_ms": latency_ms,
+                                    "reported_permission_mode": prepared.reported_permission_mode,
                                 })
                                 .to_string(),
                                 now,
@@ -419,6 +423,91 @@ impl CoreWorker {
                     }
                 }
             }
+            WorkerAsyncResult::CodexTurnSteered {
+                thread,
+                native_tid,
+                expected_turn_id,
+                content,
+                images,
+                effective_model,
+                effective_thinking,
+                submitted_at,
+                result,
+            } => match result {
+                Ok(steered) => {
+                    self.record_child_turn_activity(&thread.id);
+                    let _ = self.db.append_journal_event(
+                        Some(&thread.id),
+                        "codex.turn.steered",
+                        &serde_json::json!({
+                            "native_session_id": native_tid,
+                            "expected_turn_id": expected_turn_id,
+                            "turn_id": steered.turn_id,
+                        })
+                        .to_string(),
+                        now,
+                    );
+                    self.update_running_action_summary(
+                        &thread.id,
+                        "Codex 正在处理插话指令…".to_string(),
+                        now,
+                    );
+                }
+                Err(err) if is_codex_steer_fallback_error(&err) => {
+                    let _ = self.db.append_journal_event(
+                        Some(&thread.id),
+                        "codex.turn.steer_fallback",
+                        &serde_json::json!({
+                            "native_session_id": native_tid,
+                            "expected_turn_id": expected_turn_id,
+                            "reason": err.message,
+                        })
+                        .to_string(),
+                        now,
+                    );
+                    if self.active_turns.contains_key(&thread.id) {
+                        self.shared.enqueue_deferred_codex_prompt(
+                            thread.id.clone(),
+                            QueuedCodexPrompt {
+                                thread,
+                                content,
+                                images,
+                                model_id: effective_model,
+                                thinking_level: effective_thinking,
+                                submitted_at,
+                            },
+                        );
+                    } else {
+                        let fresh_thread = self
+                            .db
+                            .get_thread_metadata(&thread.id, now)
+                            .ok()
+                            .flatten()
+                            .unwrap_or(thread);
+                        self.dispatch_codex_prompt(
+                            &fresh_thread,
+                            &content,
+                            images,
+                            effective_model,
+                            effective_thinking,
+                            submitted_at,
+                        );
+                    }
+                }
+                Err(err) => {
+                    self.handle_codex_dispatch_error(
+                        &thread,
+                        &content,
+                        &images,
+                        effective_model,
+                        effective_thinking,
+                        Some(native_tid),
+                        true,
+                        err,
+                        now,
+                    );
+                }
+            },
             WorkerAsyncResult::RemoteHostThreadsLoaded {
                 host_id,
                 shared_workspace_id,

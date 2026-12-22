@@ -27,8 +27,8 @@ pub use crate::watch::{
 use crate::model::{
     AgyBackgroundStatus, AgyModeOption, AgyPlanSnapshot, AgyQuotaSnapshot, AgySlashCommand,
     ArchivedThreadRecord, BiliActionFeedback, BiliConfig, BiliRuntimeSnapshot, BiliSessionOffload,
-    DraftAnnotation, DraftPayload, HarnessDefaultConfig, HarnessKind, InitialStoreSnapshot,
-    InteractionResolution, LocalSessionImportItem, LocalSessionImportOutcome,
+    CodexRateLimitsSnapshot, DraftAnnotation, DraftPayload, HarnessDefaultConfig, HarnessKind,
+    InitialStoreSnapshot, InteractionResolution, LocalSessionImportItem, LocalSessionImportOutcome,
     LocalSessionScanRoots, LocalSessionScanSummary, ModelOption, PayloadBlobKind, PayloadBlobMeta,
     PayloadSlice, PayloadSliceRange, PeerTransportKind, PendingInteractionRef,
     PinnedMessageCandidate, QuestionPromptAnswer, SequencedTranscriptItem, SessionUsageSnapshot,
@@ -447,6 +447,13 @@ pub enum UiCommand {
         approved: bool,
         note: Option<String>,
     },
+    /// Approves an interactive request for the remainder of the session (`acceptForSession` /
+    /// MCP `_meta: { persist: "session" }`, `WO-088`, `C-03`).
+    ResolveApprovalForSession {
+        thread_id: String,
+        interaction_id: String,
+        note: Option<String>,
+    },
     ResolveQuestion {
         thread_id: String,
         interaction_id: String,
@@ -509,6 +516,17 @@ pub enum UiCommand {
     SetAgySessionMode {
         thread_id: String,
         mode_id: String,
+    },
+    /// Sets the local Codex thread permission mode (`codex-ask` / `codex-auto` / `codex-full-access`);
+    /// persists to SQLite and takes effect on the next `turn/start` without sending RPC (`WO-088`, `C-01`).
+    SetThreadPermissionMode {
+        thread_id: String,
+        mode_id: String,
+    },
+    /// Stages the preferred permission mode for a brand-new Codex thread draft; consumed when
+    /// the subsequent `SubmitPrompt*` creates the Codex thread (`WO-088`, `C-01`).
+    StageNewCodexThreadPermission {
+        mode_id: Option<String>,
     },
     /// Edits a previous user message in a local idle `agy` thread by cloning & truncating its
     /// native SQLite history (or starting a fresh session for Turn 1), truncating Workbench SQLite
@@ -769,6 +787,7 @@ impl UiCommand {
             Self::DismissWatchdogAlert { .. } => "DismissWatchdogAlert",
             Self::StopTurn { .. } => "StopTurn",
             Self::ResolveApproval { .. } => "ResolveApproval",
+            Self::ResolveApprovalForSession { .. } => "ResolveApprovalForSession",
             Self::ResolveQuestion { .. } => "ResolveQuestion",
             Self::ResolveMultiQuestion { .. } => "ResolveMultiQuestion",
             Self::CancelQuestion { .. } => "CancelQuestion",
@@ -783,6 +802,8 @@ impl UiCommand {
             Self::ConfirmDisconnectRetry { .. } => "ConfirmDisconnectRetry",
             Self::DismissDisconnectRetry { .. } => "DismissDisconnectRetry",
             Self::SetAgySessionMode { .. } => "SetAgySessionMode",
+            Self::SetThreadPermissionMode { .. } => "SetThreadPermissionMode",
+            Self::StageNewCodexThreadPermission { .. } => "StageNewCodexThreadPermission",
             Self::EditAndRerunAgyMessage { .. } => "EditAndRerunAgyMessage",
             Self::LoadWorkspaceAgyCommands { .. } => "LoadWorkspaceAgyCommands",
             Self::UpsertSlashTemplate { .. } => "UpsertSlashTemplate",
@@ -1223,6 +1244,9 @@ pub enum CoreEvent {
     CodexConfigWarning {
         message: String,
     },
+    /// Live Codex account rate-limit snapshot updated (`account/rateLimits/updated`) or cleared
+    /// (`account/updated`) (`WO-088`, `C-05`).
+    CodexRateLimitsUpdated(Option<CodexRateLimitsSnapshot>),
     Error {
         operation: String,
         message: String,

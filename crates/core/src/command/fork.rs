@@ -188,27 +188,20 @@ impl CoreWorker {
                 };
             }
         };
-        let skip_permissions = source
-            .permission_mode
-            .as_deref()
-            .is_some_and(crate::model::AgyModeOption::is_skip_permissions_delegation_mode);
-        let (approval_policy, sandbox) = if skip_permissions {
-            (
-                Some("never".to_string()),
-                Some("danger-full-access".to_string()),
-            )
-        } else {
-            (
-                Some("on-request".to_string()),
-                Some("workspace-write".to_string()),
-            )
-        };
+        let mode = self
+            .db
+            .get_thread_permission_mode(&source.id)
+            .ok()
+            .flatten()
+            .or_else(|| source.permission_mode.clone());
+        let policy = crate::model::codex_permission_policy(mode.as_deref());
         let req = ThreadForkRequest {
             thread_id: source_native_sid,
             cwd: cwd.map(str::to_string),
             model: source.model_id.clone(),
-            approval_policy,
-            sandbox,
+            approval_policy: policy.approval_policy_owned(),
+            approvals_reviewer: policy.approvals_reviewer_owned(),
+            sandbox: policy.sandbox_start_owned(),
             dynamic_tools: default_workbench_dynamic_tools(),
         };
         match client.thread_fork(&req) {

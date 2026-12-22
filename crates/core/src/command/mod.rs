@@ -65,10 +65,13 @@ use crate::harness::bili::{BiliLaunchInjector, BiliManager};
 use crate::harness::pricing::{ModelPriceCatalog, PricedUsageRequest};
 use crate::harness::codex::{
     CodexClient, CodexDynamicToolCallRequest, CodexDynamicToolCallResponse,
-    CodexDynamicToolOutputItem, CodexEvent, CodexLaunchConfig, CodexModelInfo, CodexRpcHandle,
-    CodexServerRequest, CodexThreadItem, CodexThreadStatus, CodexTurnStatus, ThreadForkRequest,
-    ThreadResumeRequest, ThreadStartRequest, TurnStartRequest, TurnStartResult,
-    default_workbench_dynamic_tools, is_codex_fork_unsupported_error,
+    CodexDynamicToolOutputItem, CodexEvent, CodexLaunchConfig, CodexModelInfo,
+    CodexRateLimitsUpdate, CodexResumeErrorKind, CodexRpcHandle, CodexServerRequest,
+    CodexThreadItem, CodexThreadStatus, CodexTurnStatus, ThreadForkRequest, ThreadResumeRequest,
+    ThreadStartRequest, TurnStartRequest, TurnStartResult, TurnSteerResult,
+    build_codex_turn_input_items, classify_codex_resume_error, default_workbench_dynamic_tools,
+    format_codex_resume_error_message, is_codex_already_unarchived_error,
+    is_codex_fork_unsupported_error, is_codex_steer_fallback_error, is_codex_usage_limit_exceeded,
 };
 use crate::harness::pi::{
     PiClient, PiCompactionOutcome, PiEvent, PiExtensionUiRequest, PiImageContent, PiLaunchConfig,
@@ -89,15 +92,16 @@ use crate::lifecycle::{
 };
 use crate::model::{
     AgyBackgroundStatus, BiliActionFeedback, BiliConfig, BiliEnvFingerprint, BiliPiPluginStatus,
-    BiliServiceStatus, BiliSessionOffload, DEFAULT_FORK_EXCERPT_MAX_BYTES,
-    DEFAULT_FORK_EXCERPT_MAX_MESSAGES, DEFAULT_MANUAL_EXCERPT_MAX_BYTES,
-    DEFAULT_TRANSCRIPT_PAGE_SIZE, DiscoveredBiliBinary, DraftPayload, ForkMode, HarnessKind,
-    ImageAttachment, MAX_INITIAL_USER_BACKFILL_ITEMS, MAX_MANUAL_EXCERPT_BYTES,
-    MIN_INITIAL_TRANSCRIPT_ITEMS, ModelOption, PeerTransportKind, REMOTE_FORK_UNSUPPORTED_MESSAGE,
-    SequencedTranscriptItem, SubmitOrigin, ThinkingLevel, ThreadForkInfo, ThreadReference,
-    ThreadReferenceExcerpt, ThreadRunState, ThreadSummary, ToolCallRecord, ToolPayload, ToolStatus,
-    TranscriptItem, TurnMetrics, UnifiedDiffFile, build_fork_excerpt_context_prefix,
-    merge_confirmed_diff_files, validate_image_attachments_batch,
+    BiliServiceStatus, BiliSessionOffload, CodexRateLimitsSnapshot,
+    DEFAULT_FORK_EXCERPT_MAX_BYTES, DEFAULT_FORK_EXCERPT_MAX_MESSAGES,
+    DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DEFAULT_TRANSCRIPT_PAGE_SIZE, DiscoveredBiliBinary,
+    DraftPayload, ForkMode, HarnessKind, ImageAttachment, MAX_INITIAL_USER_BACKFILL_ITEMS,
+    MAX_MANUAL_EXCERPT_BYTES, MIN_INITIAL_TRANSCRIPT_ITEMS, ModelOption, PeerTransportKind,
+    REMOTE_FORK_UNSUPPORTED_MESSAGE, SequencedTranscriptItem, SubmitOrigin, ThinkingLevel,
+    ThreadForkInfo, ThreadReference, ThreadReferenceExcerpt, ThreadRunState, ThreadSummary,
+    ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem, TurnMetrics, UnifiedDiffFile,
+    build_fork_excerpt_context_prefix, merge_confirmed_diff_files,
+    validate_image_attachments_batch,
 };
 use crate::theme::ToolCategory;
 use crate::peer::{
@@ -227,6 +231,9 @@ struct SharedChannelState {
     coalesced_draft_count: AtomicU64,
     dropped_events_backpressure: AtomicU64,
     shutdown_requested: AtomicBool,
+    staged_codex_thread_permission: Mutex<Option<String>>,
+    codex_rate_limits: Mutex<Option<CodexRateLimitsSnapshot>>,
+    codex_deferred_prompts: Mutex<HashMap<String, VecDeque<QueuedCodexPrompt>>>,
 }
 
 impl SharedChannelState {
@@ -255,6 +262,76 @@ impl SharedChannelState {
             .lock()
             .map(|mut guard| std::mem::take(&mut *guard))
             .unwrap_or_default()
+    }
+
+    fn stage_codex_thread_permission(&self, mode: Option<String>) {
+        if let Ok(mut guard) = self.staged_codex_thread_permission.lock() {
+            *guard = mode;
+        }
+    }
+
+    fn take_staged_codex_thread_permission(&self) -> Option<String> {
+        self.staged_codex_thread_permission
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+    }
+
+    fn apply_codex_rate_limits_update(
+        &self,
+        update: &CodexRateLimitsUpdate,
+    ) -> CodexRateLimitsSnapshot {
+        if let Ok(mut guard) = self.codex_rate_limits.lock() {
+            let snap = guard.get_or_insert_with(CodexRateLimitsSnapshot::default);
+            update.apply_to(snap);
+            return snap.clone();
+        }
+        let mut snap = CodexRateLimitsSnapshot::default();
+        update.apply_to(&mut snap);
+        snap
+    }
+
+    fn clear_codex_rate_limits(&self) {
+        if let Ok(mut guard) = self.codex_rate_limits.lock() {
+            *guard = None;
+        }
+    }
+
+    fn current_codex_rate_limits(&self) -> Option<CodexRateLimitsSnapshot> {
+        self.codex_rate_limits
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    fn enqueue_deferred_codex_prompt(&self, thread_id: String, prompt: QueuedCodexPrompt) {
+        if let Ok(mut guard) = self.codex_deferred_prompts.lock() {
+            guard.entry(thread_id).or_default().push_back(prompt);
+        }
+    }
+
+    fn pop_deferred_codex_prompt(&self, thread_id: &str) -> Option<QueuedCodexPrompt> {
+        self.codex_deferred_prompts.lock().ok().and_then(|mut guard| {
+            let next = guard.get_mut(thread_id).and_then(VecDeque::pop_front);
+            if guard.get(thread_id).is_some_and(VecDeque::is_empty) {
+                guard.remove(thread_id);
+            }
+            next
+        })
+    }
+
+    fn remove_deferred_codex_prompts(&self, thread_id: &str) -> usize {
+        self.codex_deferred_prompts
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(thread_id))
+            .map_or(0, |q| q.len())
+    }
+
+    fn clear_deferred_codex_prompts(&self) {
+        if let Ok(mut guard) = self.codex_deferred_prompts.lock() {
+            guard.clear();
+        }
     }
 }
 
@@ -1183,6 +1260,7 @@ struct CodexPreparedThread {
     native_tid: String,
     cold_resume_info: Option<(String, u64)>,
     newly_started: bool,
+    reported_permission_mode: Option<String>,
 }
 
 enum WorkerAsyncResult {
@@ -1206,6 +1284,18 @@ enum WorkerAsyncResult {
         effective_thinking: Option<ThinkingLevel>,
         launch: PendingTurnLaunch,
         result: Result<TurnStartResult, HarnessError>,
+    },
+    /// Completed in-progress `turn/steer` attempt (`WO-088`, `C-02`).
+    CodexTurnSteered {
+        thread: ThreadSummary,
+        native_tid: String,
+        expected_turn_id: String,
+        content: String,
+        images: Vec<ImageAttachment>,
+        effective_model: Option<String>,
+        effective_thinking: Option<ThinkingLevel>,
+        submitted_at: Instant,
+        result: Result<TurnSteerResult, HarnessError>,
     },
     /// Completed on-demand `list_threads` (+ head `list_shared_workspaces`) RPC for an expanded remote host (`M6-05`, `WO-018`).
     RemoteHostThreadsLoaded {
