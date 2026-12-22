@@ -2127,6 +2127,11 @@ pub struct WorkbenchStore {
     /// Local thread IDs currently open in persisted top session tabs (`WO-026` / `R-031`), kept
     /// resident in `threads` across page-0 search refreshes without polluting sidebar search rows.
     pub session_tab_thread_ids: BTreeSet<String>,
+    /// Local delegated child thread IDs reawakened in this live session after their original
+    /// delegation reached a settled phase (`Succeeded` / `Failed` / `Cancelled` / `UnknownDispatch`),
+    /// preventing SQLite refreshes from re-applying the immutable settled `delegation_phase` and
+    /// masking the follow-up turn's running state (`WO-094`).
+    pub reawakened_delegation_thread_ids: BTreeSet<String>,
     /// Remote `(host_id, thread_id)` keys pinned in sidebar preferences so already-loaded pinned
     /// remote threads are preserved across unfiltered head refreshes (`WO-018`).
     pub pinned_remote_thread_keys: BTreeSet<(String, String)>,
@@ -2250,6 +2255,7 @@ impl WorkbenchStore {
             pinned_sidebar_thread_ids: BTreeSet::new(),
             hydrated_pinned_thread_ids: BTreeSet::new(),
             session_tab_thread_ids: BTreeSet::new(),
+            reawakened_delegation_thread_ids: BTreeSet::new(),
             pinned_remote_thread_keys: BTreeSet::new(),
             pinned_remote_thread_cache: BTreeMap::new(),
             search_results_by_thread: BTreeMap::new(),
@@ -2333,6 +2339,7 @@ impl WorkbenchStore {
             pinned_sidebar_thread_ids: BTreeSet::new(),
             hydrated_pinned_thread_ids: BTreeSet::new(),
             session_tab_thread_ids: BTreeSet::new(),
+            reawakened_delegation_thread_ids: BTreeSet::new(),
             pinned_remote_thread_keys: BTreeSet::new(),
             pinned_remote_thread_cache: BTreeMap::new(),
             search_results_by_thread: BTreeMap::new(),
@@ -3025,6 +3032,7 @@ impl WorkbenchStore {
             pinned_sidebar_thread_ids: BTreeSet::new(),
             hydrated_pinned_thread_ids: BTreeSet::new(),
             session_tab_thread_ids: BTreeSet::new(),
+            reawakened_delegation_thread_ids: BTreeSet::new(),
             pinned_remote_thread_keys: BTreeSet::new(),
             pinned_remote_thread_cache: BTreeMap::new(),
             search_results_by_thread: BTreeMap::new(),
@@ -4105,6 +4113,7 @@ impl WorkbenchStore {
         self.agy_workspace_commands = snapshot.agy_workspace_commands;
         self.slash_templates = snapshot.slash_templates;
         self.harness_defaults = snapshot.harness_defaults;
+        self.reawakened_delegation_thread_ids.clear();
         self.apply_search_page(snapshot.threads_page, false);
     }
 
@@ -5235,6 +5244,45 @@ impl WorkbenchStore {
         self.collect_with_resident_descendants(&self.session_tab_thread_ids)
     }
 
+    /// Returns `true` when a delegation phase is settled/interrupted and would normally block
+    /// stale cold-start `Running` snapshots from showing as active (`WO-065`, `WO-094`).
+    pub fn is_settled_delegation_phase(phase: DelegationPhase) -> bool {
+        phase.is_terminal() || phase == DelegationPhase::UnknownDispatch
+    }
+
+    /// Resolves the in-memory `delegation_phase` for `thread_id`, masking immutable settled phases
+    /// once a delegated child thread has been reawakened for a follow-up turn in this live session
+    /// (`WO-094`).
+    pub fn effective_delegation_phase(
+        &self,
+        thread_id: &str,
+        phase: Option<DelegationPhase>,
+    ) -> Option<DelegationPhase> {
+        match phase {
+            Some(p)
+                if Self::is_settled_delegation_phase(p)
+                    && self.reawakened_delegation_thread_ids.contains(thread_id) =>
+            {
+                None
+            }
+            other => other,
+        }
+    }
+
+    fn normalize_refreshed_delegation_phase(
+        &mut self,
+        thread_id: &str,
+        phase: Option<DelegationPhase>,
+    ) -> Option<DelegationPhase> {
+        match phase {
+            Some(p) if !Self::is_settled_delegation_phase(p) => {
+                self.reawakened_delegation_thread_ids.remove(thread_id);
+                Some(p)
+            }
+            other => self.effective_delegation_phase(thread_id, other),
+        }
+    }
+
     /// Merges lightweight summaries hydrated by `UiCommand::HydratePinnedThreads` for pinned local
     /// threads (and their active descendants) that fell outside page 0 of SQLite pagination (`WO-018`).
     pub fn apply_hydrated_pinned_threads(&mut self, threads: Vec<ThreadSummary>) {
@@ -5242,11 +5290,13 @@ impl WorkbenchStore {
             return;
         }
         let mut newly_hydrated_ids: Vec<String> = Vec::new();
-        for summary in threads {
+        for mut summary in threads {
             if self.is_thread_archived(&summary.id) {
                 continue;
             }
             let id = summary.id.clone();
+            summary.delegation_phase =
+                self.normalize_refreshed_delegation_phase(&id, summary.delegation_phase);
             self.hydrate_agy_mode_from_summary(&summary);
             self.hydrated_pinned_thread_ids.insert(id.clone());
             newly_hydrated_ids.push(id.clone());
@@ -5324,8 +5374,10 @@ impl WorkbenchStore {
             Vec::with_capacity(page.threads.len())
         };
 
-        for summary in page.threads {
+        for mut summary in page.threads {
             let id = summary.id.clone();
+            summary.delegation_phase =
+                self.normalize_refreshed_delegation_phase(&id, summary.delegation_phase);
             self.hydrate_agy_mode_from_summary(&summary);
             if !next_ids.contains(&id) {
                 next_ids.push(id.clone());
@@ -5511,6 +5563,8 @@ impl WorkbenchStore {
         draft: Option<DraftPayload>,
     ) -> CacheEvictionStats {
         let thread_id = thread_meta.id.clone();
+        thread_meta.delegation_phase =
+            self.normalize_refreshed_delegation_phase(&thread_id, thread_meta.delegation_phase);
         let eviction = self.evict_inactive_thread_caches(Some(&thread_id));
 
         self.active_thread_item_seqs.clear();
@@ -5928,6 +5982,23 @@ impl WorkbenchStore {
         }
         self.disconnect_banners.remove(&thread_id);
         self.hydrate_agy_mode_from_summary(&thread_meta);
+        if !created_new_thread {
+            let existing_settled = self
+                .threads
+                .iter()
+                .find(|t| t.id == thread_id)
+                .and_then(|t| t.delegation_phase)
+                .is_some_and(Self::is_settled_delegation_phase);
+            let incoming_settled = thread_meta
+                .delegation_phase
+                .is_some_and(Self::is_settled_delegation_phase);
+            if existing_settled || incoming_settled {
+                self.reawakened_delegation_thread_ids
+                    .insert(thread_id.clone());
+            }
+            thread_meta.delegation_phase = self
+                .normalize_refreshed_delegation_phase(&thread_id, thread_meta.delegation_phase);
+        }
 
         if !origin.is_user() {
             // Non-User background submission (Delegation / WatchWake):
@@ -6440,6 +6511,7 @@ impl WorkbenchStore {
         for id in archived_ids {
             self.hydrated_pinned_thread_ids.remove(id);
             self.session_tab_thread_ids.remove(id);
+            self.reawakened_delegation_thread_ids.remove(id);
             self.search_results_by_thread.remove(id);
             self.disconnect_banners.remove(id);
             self.agy_background_statuses.remove(id);
@@ -7059,6 +7131,15 @@ impl WorkbenchStore {
         turn_metrics: TurnMetrics,
     ) {
         if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            if state.is_running()
+                && thread
+                    .delegation_phase
+                    .is_some_and(Self::is_settled_delegation_phase)
+            {
+                self.reawakened_delegation_thread_ids
+                    .insert(thread_id.to_string());
+                thread.delegation_phase = None;
+            }
             thread.state = state;
             thread.turn_metrics = turn_metrics;
             thread.updated_label = "刚刚".into();
@@ -10537,6 +10618,129 @@ mod tests {
         assert_eq!(
             auto.turn_sandbox_policy,
             Some(serde_json::json!({ "type": "workspaceWrite" }))
+        );
+    }
+
+    #[test]
+    fn wo_094_reawakened_settled_delegation_clears_stale_phase_and_survives_refreshes() {
+        let mut store = WorkbenchStore::with_demo_data();
+        let parent_id = store.threads[0].id.clone();
+        let mut child = store.threads[0].clone();
+        child.id = "thr-wo094-child".into();
+        child.parent_thread_id = Some(parent_id);
+        child.delegation_request_id = Some("dlg-wo094".into());
+        child.delegation_phase = Some(DelegationPhase::Succeeded);
+        child.state = ThreadRunState::Completed;
+        child.updated_at_ms = 1_700_000_001_000;
+        store.threads.push(child.clone());
+
+        // 1. Reawaken via user follow-up prompt submission carrying immutable SQLite `Succeeded`.
+        let mut submitted_meta = child.clone();
+        submitted_meta.state = ThreadRunState::Running {
+            action_summary: "跟进处理中".into(),
+        };
+        submitted_meta.updated_at_ms = 1_700_000_099_000;
+        let user_item = SequencedTranscriptItem {
+            item_seq: 42,
+            item: TranscriptItem::user("u-wo094-1", "继续跟进这个子任务", "刚刚"),
+        };
+        let origin = SubmitOrigin::user(Some(&child.id), 0);
+        store.apply_prompt_submitted(submitted_meta.clone(), user_item, false, &origin);
+
+        let resident = store
+            .threads
+            .iter()
+            .find(|t| t.id == "thr-wo094-child")
+            .expect("child present");
+        assert!(resident.state.is_running());
+        assert_eq!(resident.delegation_phase, None);
+        assert!(store.reawakened_delegation_thread_ids.contains("thr-wo094-child"));
+
+        // 2. Subsequent search-page, pinned-thread hydration, and tail-page refreshes with stale
+        //    SQLite `delegation_phase = Some(Succeeded)` must NOT re-mask the live running turn.
+        store.apply_search_page(
+            ThreadSearchPage {
+                query: String::new(),
+                inbox_only: false,
+                page: 0,
+                page_size: 50,
+                total_matches: 1,
+                has_more: false,
+                threads: vec![submitted_meta.clone()],
+                results: Vec::new(),
+            },
+            false,
+        );
+        assert_eq!(
+            store
+                .threads
+                .iter()
+                .find(|t| t.id == "thr-wo094-child")
+                .unwrap()
+                .delegation_phase,
+            None
+        );
+
+        store.apply_hydrated_pinned_threads(vec![submitted_meta.clone()]);
+        assert_eq!(
+            store
+                .threads
+                .iter()
+                .find(|t| t.id == "thr-wo094-child")
+                .unwrap()
+                .delegation_phase,
+            None
+        );
+
+        store.apply_thread_tail_page(
+            submitted_meta.clone(),
+            TranscriptPage {
+                thread_id: child.id.clone(),
+                items: Vec::new(),
+                earliest_seq: None,
+                latest_seq: None,
+                total_items: 1,
+                has_more: false,
+                payload_blobs: Vec::new(),
+            },
+            None,
+        );
+        assert_eq!(
+            store
+                .threads
+                .iter()
+                .find(|t| t.id == "thr-wo094-child")
+                .unwrap()
+                .delegation_phase,
+            None
+        );
+
+        // 3. Direct ThreadStateUpdated(Running) also reawakens a settled child thread.
+        let mut child2 = child.clone();
+        child2.id = "thr-wo094-child-2".into();
+        child2.delegation_phase = Some(DelegationPhase::Failed);
+        child2.state = ThreadRunState::Idle;
+        store.threads.push(child2);
+        store.apply_thread_state_updated(
+            "thr-wo094-child-2",
+            ThreadRunState::Running {
+                action_summary: "重试执行".into(),
+            },
+            TurnMetrics::empty(),
+        );
+        let resident2 = store
+            .threads
+            .iter()
+            .find(|t| t.id == "thr-wo094-child-2")
+            .expect("child2 present");
+        assert!(resident2.state.is_running());
+        assert_eq!(resident2.delegation_phase, None);
+        assert_eq!(
+            store.effective_delegation_phase(
+                "thr-wo094-child-2",
+                Some(DelegationPhase::Failed)
+            ),
+            None
         );
     }
 }

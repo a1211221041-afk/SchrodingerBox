@@ -1316,6 +1316,13 @@ pub fn build_sidebar_thread_tree_with_unread<'a>(
             roots.push(thread);
         }
     }
+    for children in children_by_parent.values_mut() {
+        children.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
 
     let mut out = Vec::with_capacity(threads.len());
     let mut visited: BTreeSet<&str> = BTreeSet::new();
@@ -2205,8 +2212,6 @@ fn classify_remote_descendant_progress(remote: &RemoteThreadSummary) -> Descenda
 pub struct SidebarRemoteTreeNode<'a> {
     pub remote: &'a RemoteThreadSummary,
     pub depth: usize,
-    /// 1-based ordinal among direct siblings beneath the same parent (`0` for roots).
-    pub sibling_ordinal: usize,
     pub child_count: usize,
     pub descendant_count: usize,
     pub completed_descendant_count: usize,
@@ -2376,7 +2381,6 @@ pub fn build_sidebar_remote_thread_tree_with_unread<'a>(
         thread: &'a RemoteThreadSummary,
         host_id: &str,
         depth: usize,
-        sibling_ordinal: usize,
         is_last_sibling: bool,
         ancestor_continuations: &mut Vec<bool>,
         children_by_parent: &BTreeMap<&str, Vec<&'a RemoteThreadSummary>>,
@@ -2422,7 +2426,6 @@ pub fn build_sidebar_remote_thread_tree_with_unread<'a>(
         out.push(SidebarRemoteTreeNode {
             remote: thread,
             depth,
-            sibling_ordinal,
             child_count,
             descendant_count,
             completed_descendant_count,
@@ -2450,7 +2453,6 @@ pub fn build_sidebar_remote_thread_tree_with_unread<'a>(
                 child,
                 host_id,
                 depth + 1,
-                idx + 1,
                 idx + 1 == len,
                 ancestor_continuations,
                 children_by_parent,
@@ -2472,7 +2474,6 @@ pub fn build_sidebar_remote_thread_tree_with_unread<'a>(
             root,
             host_id,
             0,
-            0,
             idx + 1 == root_len,
             &mut ancestor_continuations,
             &children_by_parent,
@@ -2489,7 +2490,6 @@ pub fn build_sidebar_remote_thread_tree_with_unread<'a>(
                 push_subtree(
                     thread,
                     host_id,
-                    0,
                     0,
                     true,
                     &mut ancestor_continuations,
@@ -3605,11 +3605,12 @@ pub(crate) fn render_rail(
                 host_display,
                 remote.state.label()
             );
-            let cell: AnyElement = if index == 0 {
-                render_harness_icon(theme, harness_icon, 16.0).into_any_element()
-            } else {
-                format!("#{index}").into_any_element()
-            };
+            let cell: AnyElement = render_harness_icon(
+                theme,
+                harness_icon,
+                if index == 0 { 16.0 } else { 14.0 },
+            )
+            .into_any_element();
             let key = format!("rail-remote-thread-{index}");
             let handle = focus.handle(&key, cx);
             family = family.child(crate::theme::with_neutral_focus(
@@ -3667,14 +3668,21 @@ pub(crate) fn render_rail(
             ));
         }
     } else if let Some(parent) = parent {
-        for (index, thread) in std::iter::once(parent)
-            .chain(store.threads.iter().filter(|t| {
+        let mut rail_children: Vec<&ThreadSummary> = store
+            .threads
+            .iter()
+            .filter(|t| {
                 t.id != parent.id
                     && !detached_threads.contains(&local_thread_pref_key(&t.id))
                     && t.parent_thread_id.as_deref() == Some(parent.id.as_str())
-            }))
-            .enumerate()
-        {
+            })
+            .collect();
+        rail_children.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        for (index, thread) in std::iter::once(parent).chain(rail_children).enumerate() {
             let id = thread.id.clone();
             let selected = active.is_some_and(|t| t.id == id);
             let harness_icon = SidebarHarnessIcon::from_harness_and_model(
@@ -3687,11 +3695,12 @@ pub(crate) fn render_rail(
                 harness_icon.label(),
                 local_sidebar_state(thread).label()
             );
-            let cell: AnyElement = if index == 0 {
-                render_harness_icon(theme, harness_icon, 16.0).into_any_element()
-            } else {
-                format!("#{index}").into_any_element()
-            };
+            let cell: AnyElement = render_harness_icon(
+                theme,
+                harness_icon,
+                if index == 0 { 16.0 } else { 14.0 },
+            )
+            .into_any_element();
             let key = format!("rail-thread-{index}");
             let handle = focus.handle(&key, cx);
             family = family.child(crate::theme::with_neutral_focus(
@@ -7604,18 +7613,6 @@ fn render_remote_peer_micro_badge(
         )
 }
 
-fn compute_local_sibling_ordinals<'a>(descendants: &[SidebarTreeNode<'a>]) -> BTreeMap<&'a str, usize> {
-    let mut per_parent_counter: BTreeMap<&'a str, usize> = BTreeMap::new();
-    let mut ordinals: BTreeMap<&'a str, usize> = BTreeMap::new();
-    for node in descendants {
-        let parent_key = node.thread.parent_thread_id.as_deref().unwrap_or("");
-        let counter = per_parent_counter.entry(parent_key).or_insert(0);
-        *counter += 1;
-        ordinals.insert(node.thread.id.as_str(), *counter);
-    }
-    ordinals
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_local_thread_family(
     theme: &GpuiTheme,
@@ -7629,7 +7626,6 @@ fn render_local_thread_family(
     in_pinned_section: bool,
     cx: &mut Context<WorkbenchShell>,
 ) -> AnyElement {
-    let sibling_ordinals = compute_local_sibling_ordinals(&entry.family.descendants);
     let parent_expand_key = local_thread_pref_key(&entry.family.root.thread.id);
     let expanded_all = is_parent_children_expanded(&parent_expand_key, cx);
     let desc_meta: Vec<(usize, bool)> = entry
@@ -7686,15 +7682,10 @@ fn render_local_thread_family(
                     .flex_col()
                     .children(visible_slice.visible_indices.into_iter().map(|idx| {
                         let node = &entry.family.descendants[idx];
-                        let ordinal = sibling_ordinals
-                            .get(node.thread.id.as_str())
-                            .copied()
-                            .unwrap_or(1);
                         render_local_child_row(
                             theme,
                             store,
                             node,
-                            ordinal,
                             pinned_threads,
                             detached_threads,
                             unread_threads,
@@ -8139,7 +8130,6 @@ fn render_local_child_row(
     theme: &GpuiTheme,
     store: &WorkbenchStore,
     node: &SidebarTreeNode<'_>,
-    sibling_ordinal: usize,
     pinned_threads: &BTreeSet<String>,
     detached_threads: &BTreeSet<String>,
     unread_threads: &BTreeMap<String, TurnOutcome>,
@@ -8203,7 +8193,7 @@ fn render_local_child_row(
         strip_sidebar_markdown_bold_with_highlights(&thread.title, highlights);
 
     let mut tooltip = format!(
-        "#{sibling_ordinal} {} · {}\n{status_line}",
+        "{} · {}\n{status_line}",
         cleaned_title,
         harness_icon.label(),
     );
@@ -8363,16 +8353,6 @@ fn render_local_child_row(
         )
         .child(
             div()
-                .min_w(px(24.))
-                .flex_shrink_0()
-                .font(theme.fonts.mono_font.clone())
-                .font_features(theme.tabular_nums())
-                .text_size(theme.fonts.meta())
-                .text_color(theme.text_ghost)
-                .child(format!("#{sibling_ordinal}")),
-        )
-        .child(
-            div()
                 .flex_1()
                 .min_w(px(0.))
                 .truncate()
@@ -8503,10 +8483,9 @@ fn render_remote_child_row(
     };
     let status_line =
         format_remote_sidebar_status_tooltip(remote, own_last_outcome, own_unread);
-    let ordinal = node.sibling_ordinal.max(1);
     let cleaned_title = strip_sidebar_markdown_bold(&remote.title);
     let mut tooltip = format!(
-        "#{ordinal} {} · {}\n{status_line}\n远端主机：{} ({})",
+        "{} · {}\n{status_line}\n远端主机：{} ({})",
         cleaned_title,
         harness_icon.label(),
         host_display_name,
@@ -8686,16 +8665,6 @@ fn render_remote_child_row(
                 .when(!is_offline && !is_selected, |el| {
                     el.group_hover(row_group.clone(), |s| s.text_color(engine_color))
                 }),
-        )
-        .child(
-            div()
-                .min_w(px(24.))
-                .flex_shrink_0()
-                .font(theme.fonts.mono_font.clone())
-                .font_features(theme.tabular_nums())
-                .text_size(theme.fonts.meta())
-                .text_color(theme.text_ghost)
-                .child(format!("#{ordinal}")),
         )
         .child(
             div()
@@ -11808,14 +11777,13 @@ mod tests {
         assert_eq!(families[0].root.completed_descendant_count, 2);
         assert!(!families[0].root.collapsed);
 
-        let desc_summary: Vec<(&str, usize, usize, bool, Vec<bool>)> = families[0]
+        let desc_summary: Vec<(&str, usize, bool, Vec<bool>)> = families[0]
             .descendants
             .iter()
             .map(|n| {
                 (
                     n.remote.thread_id.as_str(),
                     n.depth,
-                    n.sibling_ordinal,
                     n.is_last_sibling,
                     n.ancestor_continuations.clone(),
                 )
@@ -11824,10 +11792,10 @@ mod tests {
         assert_eq!(
             desc_summary,
             vec![
-                ("r-child-1", 1, 1, false, vec![]),
-                ("r-grandchild", 2, 1, true, vec![true]),
-                ("r-great-grandchild", 3, 1, true, vec![true, false]),
-                ("r-child-2", 1, 2, true, vec![]),
+                ("r-child-1", 1, false, vec![]),
+                ("r-grandchild", 2, true, vec![true]),
+                ("r-great-grandchild", 3, true, vec![true, false]),
+                ("r-child-2", 1, true, vec![]),
             ]
         );
         assert_eq!(families[1].root.remote.thread_id, "r-other");
@@ -13650,5 +13618,186 @@ mod tests {
             }
             cursor = start;
         }
+    }
+
+    #[test]
+    fn wo_094_reawakened_succeeded_child_shows_running_and_recovers_after_turn_ends() {
+        use workbench_core::model::{
+            SequencedTranscriptItem, SubmitOrigin, ThreadSearchPage, TranscriptItem,
+        };
+
+        let mut store = WorkbenchStore::empty_state();
+        let workspace = WorkspaceProject::from_local_path("ws-1", r"D:\wo-094");
+        store.workspaces = vec![workspace.clone()];
+        store.active_workspace_id = workspace.id.clone();
+
+        let mut parent = make_thread("parent-094", None, None);
+        parent.updated_at_ms = 1_000;
+        let mut child = make_thread(
+            "child-094",
+            Some("parent-094"),
+            Some(DelegationPhase::Succeeded),
+        );
+        child.state = ThreadRunState::Completed;
+        child.updated_at_ms = 2_000;
+        store.threads = vec![parent, child.clone()];
+
+        // Before reawakening: settled child is Completed (not Running).
+        assert!(!local_thread_is_running(&store.threads[1], &store));
+        assert_eq!(
+            classify_descendant_progress(&store.threads[1]),
+            DescendantProgressBucket::Completed
+        );
+
+        // User sends a follow-up prompt to the settled child; Core returns Running + immutable
+        // SQLite `delegation_phase = Some(DelegationPhase::Succeeded)`.
+        let mut reawakened_meta = child.clone();
+        reawakened_meta.state = ThreadRunState::Running {
+            action_summary: "重新唤醒执行中".into(),
+        };
+        reawakened_meta.updated_at_ms = 9_000;
+        let user_item = SequencedTranscriptItem {
+            item_seq: 11,
+            item: TranscriptItem::user("u-094", "继续补充一下", "刚刚"),
+        };
+        let origin = SubmitOrigin::user(Some("child-094"), 0);
+        store.apply_prompt_submitted(reawakened_meta.clone(), user_item, false, &origin);
+
+        // Even after SQLite refreshes re-emit the immutable `Succeeded` phase, live turn stays Running.
+        store.apply_search_page(
+            ThreadSearchPage {
+                query: String::new(),
+                inbox_only: false,
+                page: 0,
+                page_size: 50,
+                total_matches: 2,
+                has_more: false,
+                threads: vec![store.threads[0].clone(), reawakened_meta.clone()],
+                results: Vec::new(),
+            },
+            false,
+        );
+        store.apply_hydrated_pinned_threads(vec![reawakened_meta]);
+
+        let p_ref = store.threads.iter().find(|t| t.id == "parent-094").unwrap();
+        let c_ref = store.threads.iter().find(|t| t.id == "child-094").unwrap();
+        let unread = BTreeMap::new();
+        assert!(local_thread_is_running(c_ref, &store));
+        assert!(local_sidebar_state(c_ref).is_running());
+        assert_eq!(local_tree_status(c_ref), Some(TreeStatus::Running));
+        assert_eq!(
+            classify_descendant_progress(c_ref),
+            DescendantProgressBucket::Running
+        );
+        assert_eq!(
+            classify_local_thread_activity(c_ref, &store, &unread),
+            Some(ActiveSessionBadge::Running)
+        );
+        let families = build_local_workspace_family_entries(
+            &store,
+            &workspace,
+            &[p_ref, c_ref],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &unread,
+        );
+        assert_eq!(families[0].activity, Some(ActiveSessionBadge::Running));
+        assert_eq!(families[0].family.root.running_descendant_count, 1);
+
+        // Once the follow-up turn finishes (`Completed`), running state clears cleanly.
+        store.apply_thread_state_updated(
+            "child-094",
+            ThreadRunState::Completed,
+            TurnMetrics::empty(),
+        );
+        let c_done = store.threads.iter().find(|t| t.id == "child-094").unwrap();
+        assert!(!local_thread_is_running(c_done, &store));
+        assert_eq!(local_sidebar_state(c_done), &ThreadRunState::Completed);
+        assert_eq!(local_tree_status(c_done), Some(TreeStatus::Done));
+        assert_eq!(
+            classify_descendant_progress(c_done),
+            DescendantProgressBucket::Completed
+        );
+
+        // Stopping / transitioning to Idle also clears running cleanly.
+        store.apply_thread_state_updated("child-094", ThreadRunState::Idle, TurnMetrics::empty());
+        let c_idle = store.threads.iter().find(|t| t.id == "child-094").unwrap();
+        assert!(!local_thread_is_running(c_idle, &store));
+        assert_eq!(local_sidebar_state(c_idle), &ThreadRunState::Idle);
+        assert_eq!(
+            classify_descendant_progress(c_idle),
+            DescendantProgressBucket::Idle
+        );
+    }
+
+    #[test]
+    fn wo_094_local_children_sort_by_recent_activity_desc_and_reawakened_child_bubbles_to_top() {
+        use workbench_core::model::{SequencedTranscriptItem, SubmitOrigin, TranscriptItem};
+
+        let mut store = WorkbenchStore::empty_state();
+        let workspace = WorkspaceProject::from_local_path("ws-1", r"D:\wo-094-sort");
+        store.workspaces = vec![workspace.clone()];
+        store.active_workspace_id = workspace.id.clone();
+
+        let mut parent = make_thread("p-sort", None, None);
+        parent.updated_at_ms = 1_000;
+        let mut c_old = make_thread("c-old", Some("p-sort"), Some(DelegationPhase::Succeeded));
+        c_old.updated_at_ms = 2_000;
+        let mut c_tie_b = make_thread("c-tie-b", Some("p-sort"), Some(DelegationPhase::Succeeded));
+        c_tie_b.updated_at_ms = 5_000;
+        let mut c_tie_a = make_thread("c-tie-a", Some("p-sort"), Some(DelegationPhase::Succeeded));
+        c_tie_a.updated_at_ms = 5_000;
+        let mut c_mid = make_thread("c-mid", Some("p-sort"), Some(DelegationPhase::Succeeded));
+        c_mid.updated_at_ms = 3_000;
+
+        // Deliberately pass children in ascending/scrambled order.
+        store.threads = vec![parent, c_old.clone(), c_tie_b, c_mid, c_tie_a];
+        let refs: Vec<&ThreadSummary> = store.threads.iter().collect();
+        let tree = build_sidebar_thread_tree(&refs, &BTreeSet::new());
+        let child_ids: Vec<&str> = tree
+            .iter()
+            .filter(|n| n.depth == 1)
+            .map(|n| n.thread.id.as_str())
+            .collect();
+        // `updated_at_ms` DESC, tie-broken by `id` ASC.
+        assert_eq!(child_ids, vec!["c-tie-a", "c-tie-b", "c-mid", "c-old"]);
+
+        // Reawaken `c-old` with a newer `updated_at_ms`: it immediately bubbles to top.
+        let mut woken = c_old;
+        woken.state = ThreadRunState::Running {
+            action_summary: "重新唤醒".into(),
+        };
+        woken.updated_at_ms = 9_000;
+        store.apply_prompt_submitted(
+            woken,
+            SequencedTranscriptItem {
+                item_seq: 1,
+                item: TranscriptItem::user("u-sort-1", "唤醒旧子会话", "刚刚"),
+            },
+            false,
+            &SubmitOrigin::user(Some("c-old"), 0),
+        );
+        let refs_after: Vec<&ThreadSummary> = store.threads.iter().collect();
+        let tree_after = build_sidebar_thread_tree(&refs_after, &BTreeSet::new());
+        let child_ids_after: Vec<&str> = tree_after
+            .iter()
+            .filter(|n| n.depth == 1)
+            .map(|n| n.thread.id.as_str())
+            .collect();
+        assert_eq!(
+            child_ids_after,
+            vec!["c-old", "c-tie-a", "c-tie-b", "c-mid"]
+        );
+    }
+
+    #[test]
+    fn wo_094_child_rows_and_rail_remove_hash_ordinal_prefix() {
+        let src = include_str!("mod.rs");
+        let (prod_src, _) = src
+            .split_once("\nmod tests {")
+            .expect("sidebar/mod.rs must contain top-level `mod tests {`");
+        assert!(!prod_src.contains("compute_local_sibling_ordinals"));
+        assert!(!prod_src.contains("sibling_ordinal"));
+        assert!(!prod_src.contains("format!(\"#{"));
     }
 }
