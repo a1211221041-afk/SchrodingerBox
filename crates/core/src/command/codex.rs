@@ -223,6 +223,30 @@ impl CoreWorker {
             }
         }
 
+        // M4-01 guard: enforce at most 1 pending turn launch per local thread before the active
+        // turn's `turn_id` is confirmed, preventing cross-turn interleaving under concurrent
+        // dispatch or rapid retries (must run before the pre-turn-id steer fallback).
+        let has_confirmed_active_turn = self
+            .active_turns
+            .get(&thread.id)
+            .is_some_and(|active| !active.turn_id.trim().is_empty());
+        if !has_confirmed_active_turn && self.pending_turn_launches.has_pending(&thread.id) {
+            let watch_failure_action = self.revert_in_flight_watch_wake_to_pending(
+                &thread.id,
+                "父会话已有正在启动的 Codex 回合",
+                now,
+            );
+            if watch_failure_action == WatchWakeFailureAction::NotAWatchWake {
+                self.persist_and_emit_notice(
+                    &thread.id,
+                    "codex-launch-guard",
+                    "当前会话已有正在启动的 Codex 回合，已拒绝并发重复启动以防串轮。".to_string(),
+                    now,
+                );
+            }
+            return;
+        }
+
         // P1-1 (`C-02`): if this Codex thread already has an active, non-interrupting turn,
         // steer it in place via `turn/steer` (or queue cleanly while compacting / pre-turn-id).
         if let Some((native_tid, expected_turn_id)) = self
