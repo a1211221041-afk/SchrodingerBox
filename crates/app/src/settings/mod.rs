@@ -39,12 +39,14 @@ pub use state::{
 };
 
 use crate::theme::{
-    CodeFontSize, GpuiTheme, MotionPreference, NewSessionModelPolicy, ProseFontSize,
-    SessionNavMode, UiDensity, current_ui_preferences, set_code_font_size,
-    set_default_harness_preference, set_default_thinking_level_preference,
-    set_harness_binary_override, set_manual_default_model_preference, set_motion_preference,
-    set_new_session_model_policy, set_prose_font_size, set_session_nav_mode_preference,
-    set_ui_density,
+    CODE_FONT_SIZE_MAX_PX, CODE_FONT_SIZE_MIN_PX, CodeFontSize, DefaultApprovalMode, GpuiTheme,
+    MotionPreference, NewSessionModelPolicy, PROSE_FONT_SIZE_MAX_PX, PROSE_FONT_SIZE_MIN_PX,
+    ProseFontSize, SessionNavMode, UiDensity, current_ui_preferences, format_font_size_px,
+    parse_font_size_input, set_code_font_size, set_code_font_size_px,
+    set_default_approval_mode_preference, set_default_harness_preference,
+    set_default_thinking_level_preference, set_harness_binary_override,
+    set_manual_default_model_preference, set_motion_preference, set_new_session_model_policy,
+    set_prose_font_size, set_prose_font_size_px, set_session_nav_mode_preference, set_ui_density,
 };
 
 const SETTINGS_NAV_WIDTH: f32 = 212.0;
@@ -249,6 +251,10 @@ pub struct SettingsWindow {
     active_section: SettingsSection,
     snapshot: SettingsSnapshot,
     workspace_path_input: Entity<InputState>,
+    prose_font_input: Entity<InputState>,
+    code_font_input: Entity<InputState>,
+    prose_font_error: Option<String>,
+    code_font_error: Option<String>,
     pairing_code_input: Entity<InputState>,
     relay_url_input: Entity<InputState>,
     relay_url_guard: DraftFieldGuard<String>,
@@ -275,6 +281,8 @@ pub struct SettingsWindow {
     pairing_countdown_task: Option<Task<()>>,
     pending_unpair_confirmation: Option<(String, String)>,
     pending_delete_template_confirmation: Option<String>,
+    pending_remove_workspace_confirmation: Option<(String, String)>,
+    pending_purge_archived_confirmation: Option<usize>,
     copied_key: Option<String>,
     copied_reset_task: Option<Task<()>>,
     inline_check: crate::theme::InlineCheckState,
@@ -334,6 +342,18 @@ impl SettingsWindow {
             InputState::new(window, cx)
                 .placeholder(r"输入本地路径，如 D:\Projects\demo")
                 .clean_on_escape()
+        });
+        let initial_prose_str = format_font_size_px(prefs.effective_prose_size_px());
+        let prose_font_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).placeholder("15–24");
+            state.set_value(initial_prose_str, window, cx);
+            state
+        });
+        let initial_code_str = format_font_size_px(prefs.effective_code_size_px());
+        let code_font_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).placeholder("13–22");
+            state.set_value(initial_code_str, window, cx);
+            state
         });
         let pairing_code_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -432,6 +452,40 @@ impl SettingsWindow {
                     InputEvent::Change => cx.notify(),
                     InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
                         this.submit_workspace_path(window, cx);
+                    }
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &prose_font_input,
+                window,
+                |this, state, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        let raw = state.read(cx).value().to_string();
+                        this.on_prose_font_input_changed(&raw, window, cx);
+                    }
+                    InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
+                        this.commit_or_revert_prose_font_input(window, cx);
+                    }
+                    InputEvent::Blur => {
+                        this.commit_or_revert_prose_font_input(window, cx);
+                    }
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &code_font_input,
+                window,
+                |this, state, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        let raw = state.read(cx).value().to_string();
+                        this.on_code_font_input_changed(&raw, window, cx);
+                    }
+                    InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
+                        this.commit_or_revert_code_font_input(window, cx);
+                    }
+                    InputEvent::Blur => {
+                        this.commit_or_revert_code_font_input(window, cx);
                     }
                     _ => {}
                 },
@@ -536,6 +590,10 @@ impl SettingsWindow {
             active_section: initial_section,
             snapshot,
             workspace_path_input,
+            prose_font_input,
+            code_font_input,
+            prose_font_error: None,
+            code_font_error: None,
             pairing_code_input,
             relay_url_input,
             relay_url_guard: DraftFieldGuard::new(initial_relay),
@@ -562,6 +620,8 @@ impl SettingsWindow {
             pairing_countdown_task: None,
             pending_unpair_confirmation: None,
             pending_delete_template_confirmation: None,
+            pending_remove_workspace_confirmation: None,
+            pending_purge_archived_confirmation: None,
             copied_key: None,
             copied_reset_task: None,
             inline_check: crate::theme::InlineCheckState::default(),
@@ -580,7 +640,9 @@ impl SettingsWindow {
             _subscriptions: subscriptions,
         };
         if initial_section == SettingsSection::Usage {
-            me.usage.refresh(cx);
+            let agy = me.snapshot.agy_quota.clone();
+            let codex = me.snapshot.codex_rate_limits.clone();
+            me.usage.refresh(agy, codex, cx);
         } else if initial_section == SettingsSection::Peers {
             me.refresh_peers_section_data(cx);
         } else if initial_section == SettingsSection::Archived {
@@ -658,6 +720,22 @@ impl SettingsWindow {
         &self.workspace_path_input
     }
 
+    pub fn prose_font_input(&self) -> &Entity<InputState> {
+        &self.prose_font_input
+    }
+
+    pub fn code_font_input(&self) -> &Entity<InputState> {
+        &self.code_font_input
+    }
+
+    pub fn prose_font_error(&self) -> Option<&str> {
+        self.prose_font_error.as_deref()
+    }
+
+    pub fn code_font_error(&self) -> Option<&str> {
+        self.code_font_error.as_deref()
+    }
+
     pub fn pairing_code_input(&self) -> &Entity<InputState> {
         &self.pairing_code_input
     }
@@ -670,6 +748,7 @@ impl SettingsWindow {
         &self.relay_url_guard
     }
 
+    #[allow(dead_code)]
     pub fn effective_selected_workspace(&self) -> Option<&WorkspaceProject> {
         if let Some(ref sel) = self.selected_workspace_id
             && let Some(found) = self.snapshot.workspaces.iter().find(|w| w.id == *sel)
@@ -736,7 +815,9 @@ impl SettingsWindow {
         }
         self.active_section = section;
         if section == SettingsSection::Usage {
-            self.usage.refresh(cx);
+            let agy = self.snapshot.agy_quota.clone();
+            let codex = self.snapshot.codex_rate_limits.clone();
+            self.usage.refresh(agy, codex, cx);
         }
         if section == SettingsSection::Engines {
             self.engine_probes = collect_engine_probes(cx);
@@ -746,6 +827,12 @@ impl SettingsWindow {
         }
         if section != SettingsSection::Engines {
             self.pending_delete_template_confirmation = None;
+        }
+        if section != SettingsSection::Workspaces {
+            self.pending_remove_workspace_confirmation = None;
+        }
+        if section != SettingsSection::Archived {
+            self.pending_purge_archived_confirmation = None;
         }
         crate::remember_last_settings_section(section, cx);
         window.set_window_title(&section.window_title());
@@ -779,7 +866,18 @@ impl SettingsWindow {
             _ => false,
         };
         let is_snapshot_replace = matches!(event, SettingsEvent::SnapshotReplaced(_));
+        let is_quota_update = matches!(
+            event,
+            SettingsEvent::AgyQuotaUpdated(_)
+                | SettingsEvent::CodexRateLimitsUpdated(_)
+                | SettingsEvent::SnapshotReplaced(_)
+        );
         let outcome = self.snapshot.apply_event(event);
+        if is_quota_update && self.active_section == SettingsSection::Usage {
+            let agy = self.snapshot.agy_quota.clone();
+            let codex = self.snapshot.codex_rate_limits.clone();
+            self.usage.requery_with_quota(agy, codex, cx);
+        }
         if should_stamp_memory_time {
             self.last_memory_sampled_at = Some(format_local_hms_now());
         }
@@ -882,6 +980,98 @@ impl SettingsWindow {
 
     pub fn refresh_archived_threads(&mut self, cx: &mut Context<Self>) {
         let _ = crate::dispatch_settings_command(UiCommand::ListArchivedThreads, cx);
+    }
+
+    pub fn request_purge_all_archived(&mut self, cx: &mut Context<Self>) {
+        let count = self.snapshot.archived_threads.len();
+        if count > 0 {
+            self.pending_purge_archived_confirmation = Some(count);
+            cx.notify();
+        }
+    }
+
+    pub fn cancel_purge_archived_confirmation(&mut self, cx: &mut Context<Self>) {
+        if self.pending_purge_archived_confirmation.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn confirm_purge_all_archived(&mut self, cx: &mut Context<Self>) {
+        let count = self.pending_purge_archived_confirmation.take().unwrap_or(0);
+        if !crate::dispatch_settings_command(UiCommand::PurgeAllArchivedThreads, cx) {
+            self.snapshot.archived_threads.clear();
+        }
+        self.feedback = None;
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            format!("已请求彻底删除全部 {count} 条已归档会话"),
+            cx,
+        );
+    }
+
+    pub fn request_remove_workspace(
+        &mut self,
+        project_id: String,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        if workbench_core::model::is_uncategorized_workspace_id(&project_id) {
+            self.show_toast(
+                crate::theme::ToastTone::Warning,
+                "内置「未分类」工作区不可移除",
+                cx,
+            );
+            return;
+        }
+        self.pending_remove_workspace_confirmation = Some((project_id, name));
+        cx.notify();
+    }
+
+    pub fn cancel_remove_workspace_confirmation(&mut self, cx: &mut Context<Self>) {
+        if self.pending_remove_workspace_confirmation.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn confirm_remove_workspace(
+        &mut self,
+        project_id: String,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_remove_workspace_confirmation = None;
+        if workbench_core::model::is_uncategorized_workspace_id(&project_id) {
+            return;
+        }
+        if !crate::dispatch_settings_command(
+            UiCommand::RemoveWorkspaceMigrateToUncategorized {
+                project_id: project_id.clone(),
+            },
+            cx,
+        ) {
+            self.snapshot.workspaces.retain(|w| w.id != project_id);
+        }
+        if self.selected_workspace_id.as_deref() == Some(project_id.as_str()) {
+            self.selected_workspace_id = self.snapshot.workspaces.first().map(|w| w.id.clone());
+        }
+        self.feedback = None;
+        self.show_toast(
+            crate::theme::ToastTone::Success,
+            format!("已移除工作区「{name}」，历史会话已迁移至「未分类」"),
+            cx,
+        );
+    }
+
+    pub fn refresh_agy_quota_from_settings(&mut self, cx: &mut Context<Self>) {
+        if crate::dispatch_settings_command(UiCommand::RefreshAgyQuota { force: true }, cx) {
+            self.show_toast(crate::theme::ToastTone::Info, "正在刷新 agy 账号额度…", cx);
+        } else {
+            self.show_toast(
+                crate::theme::ToastTone::Warning,
+                "回放模式未连接 CoreRuntime，无法实时拉取 agy 额度",
+                cx,
+            );
+        }
     }
 
     pub fn unarchive_thread(
@@ -1023,6 +1213,7 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    #[allow(dead_code)]
     pub fn select_workspace_item(&mut self, workspace_id: String, cx: &mut Context<Self>) {
         if self.selected_workspace_id.as_deref() != Some(workspace_id.as_str()) {
             self.selected_workspace_id = Some(workspace_id);
@@ -1372,6 +1563,10 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) {
         set_prose_font_size(size, cx);
+        self.prose_font_error = None;
+        let text = format_font_size_px(size.px_size());
+        self.prose_font_input
+            .update(cx, |inp, cx| inp.set_value(text, window, cx));
         window.refresh();
         cx.notify();
     }
@@ -1383,8 +1578,152 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) {
         set_code_font_size(size, cx);
+        self.code_font_error = None;
+        let text = format_font_size_px(size.px_size());
+        self.code_font_input
+            .update(cx, |inp, cx| inp.set_value(text, window, cx));
         window.refresh();
         cx.notify();
+    }
+
+    pub fn step_prose_font_size(
+        &mut self,
+        delta: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cur = current_ui_preferences(cx).effective_prose_size_px();
+        let next = (cur + delta).clamp(PROSE_FONT_SIZE_MIN_PX, PROSE_FONT_SIZE_MAX_PX);
+        set_prose_font_size_px(next, cx);
+        self.prose_font_error = None;
+        let text = format_font_size_px(next);
+        self.prose_font_input
+            .update(cx, |inp, cx| inp.set_value(text, window, cx));
+        window.refresh();
+        cx.notify();
+    }
+
+    pub fn step_code_font_size(
+        &mut self,
+        delta: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cur = current_ui_preferences(cx).effective_code_size_px();
+        let next = (cur + delta).clamp(CODE_FONT_SIZE_MIN_PX, CODE_FONT_SIZE_MAX_PX);
+        set_code_font_size_px(next, cx);
+        self.code_font_error = None;
+        let text = format_font_size_px(next);
+        self.code_font_input
+            .update(cx, |inp, cx| inp.set_value(text, window, cx));
+        window.refresh();
+        cx.notify();
+    }
+
+    fn on_prose_font_input_changed(
+        &mut self,
+        raw: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match parse_font_size_input(raw, PROSE_FONT_SIZE_MIN_PX, PROSE_FONT_SIZE_MAX_PX) {
+            Ok(px_val) => {
+                self.prose_font_error = None;
+                let cur = current_ui_preferences(cx).effective_prose_size_px();
+                if (cur - px_val).abs() >= 0.05 {
+                    set_prose_font_size_px(px_val, cx);
+                    window.refresh();
+                }
+            }
+            Err(err) => {
+                self.prose_font_error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_code_font_input_changed(
+        &mut self,
+        raw: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match parse_font_size_input(raw, CODE_FONT_SIZE_MIN_PX, CODE_FONT_SIZE_MAX_PX) {
+            Ok(px_val) => {
+                self.code_font_error = None;
+                let cur = current_ui_preferences(cx).effective_code_size_px();
+                if (cur - px_val).abs() >= 0.05 {
+                    set_code_font_size_px(px_val, cx);
+                    window.refresh();
+                }
+            }
+            Err(err) => {
+                self.code_font_error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn commit_or_revert_prose_font_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.prose_font_input.read(cx).value().to_string();
+        let target = match parse_font_size_input(&raw, PROSE_FONT_SIZE_MIN_PX, PROSE_FONT_SIZE_MAX_PX) {
+            Ok(px_val) => {
+                set_prose_font_size_px(px_val, cx);
+                px_val
+            }
+            Err(_) => current_ui_preferences(cx).effective_prose_size_px(),
+        };
+        self.prose_font_error = None;
+        let normalized = format_font_size_px(target);
+        if self.prose_font_input.read(cx).value().as_str() != normalized {
+            self.prose_font_input
+                .update(cx, |inp, cx| inp.set_value(normalized, window, cx));
+        }
+        window.refresh();
+        cx.notify();
+    }
+
+    fn commit_or_revert_code_font_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.code_font_input.read(cx).value().to_string();
+        let target = match parse_font_size_input(&raw, CODE_FONT_SIZE_MIN_PX, CODE_FONT_SIZE_MAX_PX) {
+            Ok(px_val) => {
+                set_code_font_size_px(px_val, cx);
+                px_val
+            }
+            Err(_) => current_ui_preferences(cx).effective_code_size_px(),
+        };
+        self.code_font_error = None;
+        let normalized = format_font_size_px(target);
+        if self.code_font_input.read(cx).value().as_str() != normalized {
+            self.code_font_input
+                .update(cx, |inp, cx| inp.set_value(normalized, window, cx));
+        }
+        window.refresh();
+        cx.notify();
+    }
+
+    pub fn select_default_approval_mode(
+        &mut self,
+        mode: DefaultApprovalMode,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = set_default_approval_mode_preference(mode, cx);
+        cx.defer(|cx| {
+            crate::layout::apply_main_shell_new_session_mode_prefs(cx);
+        });
+        self.feedback = None;
+        let (tone, msg) = if mode.is_dangerous() {
+            (
+                crate::theme::ToastTone::Warning,
+                "已启用「完全自动（危险）」：新建会话将跳过所有权限与沙箱确认".to_string(),
+            )
+        } else {
+            (
+                crate::theme::ToastTone::Success,
+                format!("默认审批模式已切换为「{}」（下次新建会话生效）", mode.label()),
+            )
+        };
+        self.show_toast(tone, msg, cx);
     }
 
     pub fn select_ui_density(
@@ -1999,6 +2338,8 @@ impl SettingsWindow {
 
     fn is_any_input_composing(&self, cx: &gpui::App) -> bool {
         self.workspace_path_input.read(cx).is_composing()
+            || self.prose_font_input.read(cx).is_composing()
+            || self.code_font_input.read(cx).is_composing()
             || self.pairing_code_input.read(cx).is_composing()
             || self.relay_url_input.read(cx).is_composing()
             || self.codex_path_input.read(cx).is_composing()
@@ -2118,7 +2459,9 @@ impl SettingsWindow {
         let action = decide_settings_esc_action(
             self.is_any_input_composing(cx),
             self.pending_unpair_confirmation.is_some()
-                || self.pending_delete_template_confirmation.is_some(),
+                || self.pending_delete_template_confirmation.is_some()
+                || self.pending_remove_workspace_confirmation.is_some()
+                || self.pending_purge_archived_confirmation.is_some(),
             self.has_unsaved_edits(cx),
             self.toast.is_visible(),
         );
@@ -2127,6 +2470,8 @@ impl SettingsWindow {
             SettingsEscAction::CancelDangerousConfirm => {
                 self.pending_unpair_confirmation = None;
                 self.pending_delete_template_confirmation = None;
+                self.pending_remove_workspace_confirmation = None;
+                self.pending_purge_archived_confirmation = None;
                 cx.notify();
                 true
             }
@@ -2328,8 +2673,9 @@ impl Render for SettingsWindow {
                         .px(px(8.))
                         .flex()
                         .items_center()
-                        .text_size(px(theme.typo.caption_size))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .font(theme.fonts.mono_font.clone())
+                        .text_size(theme.fonts.micro_label())
+                        .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme.text_faint)
                         .child(group.label()),
                 );
@@ -2338,6 +2684,18 @@ impl Render for SettingsWindow {
                 let selected = section == active_section;
                 let fh_nav = self.focus_rings.handle(section.nav_element_id(), cx);
                 let press_bg = theme.press_bg();
+                let count_badge: Option<String> = match section {
+                    SettingsSection::Workspaces if !self.snapshot.workspaces.is_empty() => {
+                        Some(self.snapshot.workspaces.len().to_string())
+                    }
+                    SettingsSection::Archived if !self.snapshot.archived_threads.is_empty() => {
+                        Some(self.snapshot.archived_threads.len().to_string())
+                    }
+                    SettingsSection::Peers if !self.snapshot.paired_peers.is_empty() => {
+                        Some(self.snapshot.paired_peers.len().to_string())
+                    }
+                    _ => None,
+                };
                 group_box = group_box.child(
                     crate::theme::with_neutral_focus(
                         div()
@@ -2361,7 +2719,7 @@ impl Render for SettingsWindow {
                                     .path(section.icon().path())
                                     .size(px(14.))
                                     .text_color(if selected {
-                                        theme.text
+                                        theme.brand
                                     } else {
                                         theme.text_muted
                                     }),
@@ -2388,6 +2746,17 @@ impl Render for SettingsWindow {
                                     })
                                     .child(section.label()),
                             )
+                            .when_some(count_badge, |row, count| {
+                                row.child(
+                                    div()
+                                        .font(theme.fonts.mono_font.clone())
+                                        .font_features(theme.tabular_nums())
+                                        .text_size(theme.fonts.micro_label())
+                                        .text_color(theme.text_faint)
+                                        .flex_shrink_0()
+                                        .child(count),
+                                )
+                            })
                             .when(
                                 (section == SettingsSection::Peers
                                     && self.relay_url_guard.is_dirty())
@@ -2416,6 +2785,8 @@ impl Render for SettingsWindow {
         let feedback = self.feedback.clone();
         let pending_unpair = self.pending_unpair_confirmation.clone();
         let pending_delete_tpl = self.pending_delete_template_confirmation.clone();
+        let pending_remove_ws = self.pending_remove_workspace_confirmation.clone();
+        let pending_purge_archived = self.pending_purge_archived_confirmation;
         let active_toast = self.toast.current().cloned();
         let on_capture_escape = cx.listener(Self::on_capture_escape);
         let on_key_down = cx.listener(Self::on_key_down);
@@ -2855,6 +3226,268 @@ impl Render for SettingsWindow {
                                         ),
                                 ),
                         )
+                    })
+                    .when_some(pending_remove_ws, |body, (ws_id, ws_name)| {
+                        let err_sig = theme.signal(SignalPriority::Error);
+                        let confirm_id = ws_id.clone();
+                        let confirm_name = ws_name.clone();
+                        body.child(
+                            div()
+                                .id("settings-remove-workspace-confirm-backdrop")
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .bg(theme.bg.opacity(0.68))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .p(px(24.))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.cancel_remove_workspace_confirmation(cx);
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .id("settings-remove-workspace-confirm-dialog")
+                                        .w(px(420.))
+                                        .max_w_full()
+                                        .p(px(16.))
+                                        .rounded(theme.r_dock)
+                                        .bg(theme.floating)
+                                        .border_1()
+                                        .border_color(err_sig.border)
+                                        .shadow(theme.sh_dock.clone())
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(12.))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(8.))
+                                                .child(
+                                                    svg()
+                                                        .path(IconName::ShieldAlert.path())
+                                                        .size(px(16.))
+                                                        .text_color(err_sig.ink),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(theme.typo.ui_size))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(theme.text)
+                                                        .child("确认移除工作区"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(theme.typo.ui_sm_size))
+                                                .text_color(theme.text_muted)
+                                                .child(format!(
+                                                    "确定移除工作区「{ws_name}」吗？其内部的所有历史会话将自动移动到「未分类」，不会删除聊天记录。"
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_end()
+                                                .gap(px(8.))
+                                                .child(
+                                                    div()
+                                                        .id("btn-cancel-remove-ws-confirm")
+                                                        .min_w(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
+                                                        .h(px(30.))
+                                                        .px(px(12.))
+                                                        .rounded(theme.r_control)
+                                                        .bg(theme.panel)
+                                                        .border_1()
+                                                        .border_color(theme.line_strong)
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(theme.hover))
+                                                        .active(|s| s.bg(theme.active))
+                                                        .flex()
+                                                        .items_center()
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.cancel_remove_workspace_confirmation(cx);
+                                                        }))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(theme.typo.caption_size))
+                                                                .text_color(theme.text)
+                                                                .child("取消"),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("btn-confirm-remove-ws")
+                                                        .min_w(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
+                                                        .h(px(30.))
+                                                        .px(px(12.))
+                                                        .rounded(theme.r_control)
+                                                        .bg(err_sig.bg)
+                                                        .border_1()
+                                                        .border_color(err_sig.border)
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.opacity(0.88))
+                                                        .active(|s| s.bg(theme.press_danger_bg()))
+                                                        .flex()
+                                                        .items_center()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.confirm_remove_workspace(
+                                                                    confirm_id.clone(),
+                                                                    confirm_name.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(theme.typo.caption_size))
+                                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                .text_color(err_sig.ink)
+                                                                .child("确认移除"),
+                                                        ),
+                                                ),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when_some(pending_purge_archived, |body, count| {
+                        let err_sig = theme.signal(SignalPriority::Error);
+                        body.child(
+                            div()
+                                .id("settings-purge-archived-confirm-backdrop")
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .bg(theme.bg.opacity(0.68))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .p(px(24.))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.cancel_purge_archived_confirmation(cx);
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .id("settings-purge-archived-confirm-dialog")
+                                        .w(px(420.))
+                                        .max_w_full()
+                                        .p(px(16.))
+                                        .rounded(theme.r_dock)
+                                        .bg(theme.floating)
+                                        .border_1()
+                                        .border_color(err_sig.border)
+                                        .shadow(theme.sh_dock.clone())
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(12.))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(8.))
+                                                .child(
+                                                    svg()
+                                                        .path(IconName::ShieldAlert.path())
+                                                        .size(px(16.))
+                                                        .text_color(err_sig.ink),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(theme.typo.ui_size))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(theme.text)
+                                                        .child("确认一键彻底删除？"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(theme.typo.ui_sm_size))
+                                                .text_color(theme.text_muted)
+                                                .child(format!(
+                                                    "确定彻底删除全部 {count} 条已归档会话？此操作不可恢复"
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_end()
+                                                .gap(px(8.))
+                                                .child(
+                                                    div()
+                                                        .id("btn-cancel-purge-archived-confirm")
+                                                        .min_w(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
+                                                        .h(px(30.))
+                                                        .px(px(12.))
+                                                        .rounded(theme.r_control)
+                                                        .bg(theme.panel)
+                                                        .border_1()
+                                                        .border_color(theme.line_strong)
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(theme.hover))
+                                                        .active(|s| s.bg(theme.active))
+                                                        .flex()
+                                                        .items_center()
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.cancel_purge_archived_confirmation(cx);
+                                                        }))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(theme.typo.caption_size))
+                                                                .text_color(theme.text)
+                                                                .child("取消"),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("btn-confirm-purge-archived")
+                                                        .min_w(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
+                                                        .h(px(30.))
+                                                        .px(px(12.))
+                                                        .rounded(theme.r_control)
+                                                        .bg(err_sig.bg)
+                                                        .border_1()
+                                                        .border_color(err_sig.border)
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.opacity(0.88))
+                                                        .active(|s| s.bg(theme.press_danger_bg()))
+                                                        .flex()
+                                                        .items_center()
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.confirm_purge_all_archived(cx);
+                                                        }))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(theme.typo.caption_size))
+                                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                .text_color(err_sig.ink)
+                                                                .child("确认彻底删除"),
+                                                        ),
+                                                ),
+                                        ),
+                                ),
+                        )
                     }),
             )
             .when_some(active_toast, |root, toast_item| {
@@ -3130,5 +3763,283 @@ mod tests {
             decide_settings_esc_action(false, false, false, false),
             SettingsEscAction::CloseWindow
         );
+    }
+
+    #[test]
+    fn wo_118_font_size_input_validation_and_custom_preferences() {
+        use crate::theme::{UiPreferences, format_font_size_px};
+
+        // Valid prose inputs (15..=24) including optional px suffix and 0.5px snapping.
+        assert_eq!(
+            parse_font_size_input("15", PROSE_FONT_SIZE_MIN_PX, PROSE_FONT_SIZE_MAX_PX),
+            Ok(15.0)
+        );
+        assert_eq!(
+            parse_font_size_input("18.5px", PROSE_FONT_SIZE_MIN_PX, PROSE_FONT_SIZE_MAX_PX),
+            Ok(18.5)
+        );
+        assert_eq!(
+            parse_font_size_input("24", PROSE_FONT_SIZE_MIN_PX, PROSE_FONT_SIZE_MAX_PX),
+            Ok(24.0)
+        );
+        // Out-of-range & invalid prose inputs rejected without panic.
+        for bad in ["", "   ", "14", "14.5", "24.5", "25", "abc", "NaN", "inf", "-16"] {
+            assert!(
+                parse_font_size_input(bad, PROSE_FONT_SIZE_MIN_PX, PROSE_FONT_SIZE_MAX_PX).is_err(),
+                "expected prose input `{bad}` to be rejected"
+            );
+        }
+
+        // Valid code inputs (13..=22) & invalid rejection.
+        assert_eq!(
+            parse_font_size_input("13", CODE_FONT_SIZE_MIN_PX, CODE_FONT_SIZE_MAX_PX),
+            Ok(13.0)
+        );
+        assert_eq!(
+            parse_font_size_input("16.5 PX", CODE_FONT_SIZE_MIN_PX, CODE_FONT_SIZE_MAX_PX),
+            Ok(16.5)
+        );
+        assert_eq!(
+            parse_font_size_input("22", CODE_FONT_SIZE_MIN_PX, CODE_FONT_SIZE_MAX_PX),
+            Ok(22.0)
+        );
+        for bad in ["", "11", "12", "22.5", "30", "xyz", "NaN"] {
+            assert!(
+                parse_font_size_input(bad, CODE_FONT_SIZE_MIN_PX, CODE_FONT_SIZE_MAX_PX).is_err(),
+                "expected code input `{bad}` to be rejected"
+            );
+        }
+
+        // UiPreferences custom numeric font size round-trip & typography scaling.
+        let mut prefs = UiPreferences::default();
+        assert!(prefs.set_prose_size_px(20.5));
+        assert!(prefs.set_code_size_px(16.0));
+        assert_eq!(format_font_size_px(prefs.effective_prose_size_px()), "20.5");
+        assert_eq!(format_font_size_px(prefs.effective_code_size_px()), "16");
+
+        let serialized = prefs.to_conf_string();
+        assert!(serialized.contains("prose_size_px=20.5\n"));
+        assert!(serialized.contains("code_size_px=16\n"));
+        let reparsed = UiPreferences::from_conf_str(&serialized);
+        assert_eq!(reparsed.effective_prose_size_px(), 20.5);
+        assert_eq!(reparsed.effective_code_size_px(), 16.0);
+
+        let scale = reparsed.density.typography_scale_with_custom(
+            reparsed.prose_size,
+            reparsed.code_size,
+            reparsed.prose_size_px_x10,
+            reparsed.code_size_px_x10,
+        );
+        assert_eq!(scale.prose_size, 20.5);
+        assert_eq!(scale.code_size, 16.0);
+    }
+
+    #[test]
+    fn wo_118_approval_mode_includes_full_auto_dangerous_and_maps_to_engines() {
+        use crate::theme::UiPreferences;
+        use workbench_core::model::{
+            AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS, CODEX_MODE_FULL_ACCESS,
+        };
+
+        assert!(
+            DefaultApprovalMode::ALL
+                .iter()
+                .any(|m| *m == DefaultApprovalMode::FullAutoDangerous
+                    && m.label() == "完全自动（危险）"
+                    && m.is_dangerous()),
+            "DefaultApprovalMode::ALL must include 完全自动（危险）"
+        );
+        assert_eq!(
+            DefaultApprovalMode::FullAutoDangerous.agy_mode_id(),
+            AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS
+        );
+        assert_eq!(
+            DefaultApprovalMode::FullAutoDangerous.codex_mode_id(),
+            CODEX_MODE_FULL_ACCESS
+        );
+
+        let mut prefs = UiPreferences::default();
+        assert!(prefs.set_default_approval_mode(DefaultApprovalMode::FullAutoDangerous));
+        assert_eq!(
+            prefs.desired_new_session_mode(HarnessKind::Agy),
+            Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+        );
+        assert_eq!(
+            prefs.desired_new_session_mode(HarnessKind::Codex),
+            Some(CODEX_MODE_FULL_ACCESS)
+        );
+
+        let conf = prefs.to_conf_string();
+        assert!(conf.contains("default_approval_mode=dangerously_skip_permissions\n"));
+        let reloaded = UiPreferences::from_conf_str(&conf);
+        assert_eq!(
+            reloaded.default_approval_mode,
+            DefaultApprovalMode::FullAutoDangerous
+        );
+        assert_eq!(
+            reloaded.desired_new_session_mode(HarnessKind::Agy),
+            Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+        );
+        assert_eq!(
+            reloaded.desired_new_session_mode(HarnessKind::Codex),
+            Some(CODEX_MODE_FULL_ACCESS)
+        );
+    }
+
+    #[test]
+    fn wo_118_worktree_policy_options_only_three_tiers_without_ask() {
+        let opts = pages::workspaces::WORKSPACE_WORKTREE_POLICY_OPTIONS;
+        assert_eq!(opts.len(), 3);
+        assert_eq!(
+            opts,
+            [
+                (WorktreePolicy::Allow, "允许"),
+                (WorktreePolicy::Prefer, "优先"),
+                (WorktreePolicy::Forbid, "禁用"),
+            ]
+        );
+        for &(_, label) in &opts {
+            assert!(!label.contains("询问"), "Worktree options must not include 询问");
+            assert!(
+                !label.eq_ignore_ascii_case("ask"),
+                "Worktree options must not include ask"
+            );
+        }
+    }
+
+    #[test]
+    fn wo_118_usage_quota_backcalc_five_hour_and_weekly_windows() {
+        use crate::composer::usage_bar::{
+            QuotaWindowUsageSample, agy_quota_backcalc_key, codex_quota_backcalc_key,
+        };
+        use pages::usage::{classify_codex_window_period, compute_usage_quota_backcalc_summary};
+        use workbench_core::model::{
+            AgyQuotaSnapshot, CodexRateLimitWindow, CodexRateLimitsSnapshot, QuotaBucket,
+            QuotaPeriodKind,
+        };
+        use workbench_core::usage_analytics::backcalculate_quota_window;
+
+        // 1. Core pure backcalc formula matches WO-101 expectations.
+        let core_est = backcalculate_quota_window(25.0, 75.0, 5.0, 1_000_000).unwrap();
+        assert!((core_est.estimated_total_usd - 20.0).abs() < 1e-6);
+        assert!((core_est.estimated_remaining_usd - 15.0).abs() < 1e-6);
+        assert!(backcalculate_quota_window(0.5, 99.5, 5.0, 1000).is_none());
+        assert!(backcalculate_quota_window(20.0, 80.0, 0.005, 1000).is_none());
+
+        // 2. Codex window classification (5h vs 7d).
+        assert_eq!(
+            classify_codex_window_period(Some(300), false),
+            QuotaPeriodKind::FiveHour
+        );
+        assert_eq!(
+            classify_codex_window_period(Some(10_080), true),
+            QuotaPeriodKind::Weekly
+        );
+
+        // 3. Codex 5h + weekly backcalc projection.
+        let codex_snap = CodexRateLimitsSnapshot {
+            limit_id: Some("codex".into()),
+            plan_type: Some("pro".into()),
+            rate_limit_reached_type: None,
+            primary: Some(CodexRateLimitWindow {
+                used_percent: Some(20),
+                resets_at: Some(1_800_000_000),
+                window_duration_mins: Some(300),
+            }),
+            secondary: Some(CodexRateLimitWindow {
+                used_percent: Some(40),
+                resets_at: Some(1_800_500_000),
+                window_duration_mins: Some(10_080),
+            }),
+        };
+        let agy_5h = QuotaBucket {
+            id: "gemini-5h".into(),
+            group_name: Some("Gemini Models".into()),
+            group_order: 0,
+            window: "5h".into(),
+            period: QuotaPeriodKind::FiveHour,
+            remaining_permille: 1000,
+            used_percent: 0,
+            remaining_percent: 100,
+            reset_time: None,
+            description: None,
+        };
+        let agy_weekly = QuotaBucket {
+            id: "gemini-weekly".into(),
+            group_name: Some("Gemini Models".into()),
+            group_order: 0,
+            window: "weekly".into(),
+            period: QuotaPeriodKind::Weekly,
+            remaining_permille: 900,
+            used_percent: 10,
+            remaining_percent: 90,
+            reset_time: None,
+            description: None,
+        };
+        let agy_snap = AgyQuotaSnapshot {
+            buckets: vec![agy_5h.clone(), agy_weekly.clone()],
+            fetched_at_ms: 1_798_000_000_000,
+            description: None,
+            source: "agy --print=/usage".into(),
+        };
+
+        let mut samples = BTreeMap::new();
+        samples.insert(
+            codex_quota_backcalc_key("primary"),
+            QuotaWindowUsageSample {
+                cost_micros: 4_000_000, // $4.00 at 20% -> $20 total, $16 rem
+                tokens: 2_000_000,
+            },
+        );
+        samples.insert(
+            codex_quota_backcalc_key("secondary"),
+            QuotaWindowUsageSample {
+                cost_micros: 40_000_000, // $40.00 at 40% -> $100 total, $60 rem
+                tokens: 18_000_000,
+            },
+        );
+        samples.insert(
+            agy_quota_backcalc_key(&agy_weekly),
+            QuotaWindowUsageSample {
+                cost_micros: 6_000_000, // $6.00 at 10% -> $60 total, $54 rem
+                tokens: 3_000_000,
+            },
+        );
+
+        let summary =
+            compute_usage_quota_backcalc_summary(Some(&agy_snap), Some(&codex_snap), &samples);
+        assert!(summary.has_any_account_snapshot);
+        assert_eq!(summary.five_hour_rows.len(), 2);
+        assert_eq!(summary.weekly_rows.len(), 2);
+
+        let codex_5h = &summary.five_hour_rows[0];
+        let codex_5h_est = codex_5h.estimate.as_ref().expect("codex 5h estimate");
+        assert!((codex_5h_est.estimated_total_usd - 20.0).abs() < 1e-6);
+        assert!((codex_5h_est.estimated_remaining_usd - 16.0).abs() < 1e-6);
+
+        // agy 5h has used_percent == 0 -> honestly None (UI shows "反推待采样").
+        assert!(summary.five_hour_rows[1].estimate.is_none());
+
+        let codex_wk = &summary.weekly_rows[0];
+        let codex_wk_est = codex_wk.estimate.as_ref().expect("codex weekly estimate");
+        assert!((codex_wk_est.estimated_total_usd - 100.0).abs() < 1e-6);
+        assert!((codex_wk_est.estimated_remaining_usd - 60.0).abs() < 1e-6);
+
+        let agy_wk = &summary.weekly_rows[1];
+        let agy_wk_est = agy_wk.estimate.as_ref().expect("agy weekly estimate");
+        assert!((agy_wk_est.estimated_total_usd - 60.0).abs() < 1e-6);
+        assert!((agy_wk_est.estimated_remaining_usd - 54.0).abs() < 1e-6);
+
+        // 4. Account with only 5h window and no weekly window cleanly yields empty weekly_rows.
+        let five_hour_only = CodexRateLimitsSnapshot {
+            primary: codex_snap.primary.clone(),
+            secondary: None,
+            ..Default::default()
+        };
+        let only_5h_summary =
+            compute_usage_quota_backcalc_summary(None, Some(&five_hour_only), &samples);
+        assert!(only_5h_summary.has_any_account_snapshot);
+        assert_eq!(only_5h_summary.five_hour_rows.len(), 1);
+        assert!(only_5h_summary.weekly_rows.is_empty());
     }
 }

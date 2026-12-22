@@ -53,14 +53,16 @@ impl WorkbenchShell {
         }
 
         let post_sync = match &event {
-            CoreEvent::InitialStateLoaded(_) => SettingsPostSync::RefreshSnapshot,
+            CoreEvent::InitialStateLoaded(_)
+            | CoreEvent::WorkspaceRemoved { .. } => SettingsPostSync::RefreshSnapshot,
             CoreEvent::WorkspaceOpened { .. }
             | CoreEvent::ProjectWorktreePolicyUpdated { .. }
             | CoreEvent::LocalSessionsImported(_) => SettingsPostSync::RefreshWorkspaces,
             CoreEvent::MemoryTelemetryUpdated(_) => SettingsPostSync::RefreshMemory,
             CoreEvent::ThreadArchived { .. }
             | CoreEvent::ThreadUnarchived { .. }
-            | CoreEvent::ArchivedThreadsLoaded(_) => SettingsPostSync::RefreshArchived,
+            | CoreEvent::ArchivedThreadsLoaded(_)
+            | CoreEvent::ArchivedThreadsPurged { .. } => SettingsPostSync::RefreshArchived,
             CoreEvent::ThreadTitleUpdated { thread_id, .. }
                 if self.store.is_thread_archived(thread_id)
                     || self
@@ -240,6 +242,31 @@ impl WorkbenchShell {
                 if !self.is_one_shot_automation {
                     self.ensure_slash_sources_loaded(cx);
                 }
+                true
+            }
+            CoreEvent::WorkspaceRemoved {
+                project_id,
+                migrated_threads,
+                projects,
+                shared_workspaces,
+            } => {
+                self.store
+                    .apply_workspace_removed(&project_id, projects, shared_workspaces);
+                crate::theme::set_hidden_workspace_preference(project_id, false, cx);
+                if migrated_threads > 0 {
+                    self.unhide_workspace_in_sidebar(
+                        workbench_core::model::UNCATEGORIZED_WORKSPACE_ID,
+                        cx,
+                    );
+                }
+                self.mention_pinned_loaded_key = None;
+                self.sync_right_files_workspace_state(cx);
+                let msg = if migrated_threads > 0 {
+                    format!("已移除工作区，{migrated_threads} 条历史会话已安全迁移至「未分类」")
+                } else {
+                    "已移除工作区".to_string()
+                };
+                self.show_toast(crate::theme::ToastTone::Success, msg, cx);
                 true
             }
             CoreEvent::ThreadCreated { thread, tail_page } => {
@@ -1882,6 +1909,20 @@ impl WorkbenchShell {
             }
             CoreEvent::ArchivedThreadsLoaded(archived_threads) => {
                 self.store.apply_archived_threads_loaded(archived_threads);
+                true
+            }
+            CoreEvent::ArchivedThreadsPurged {
+                deleted_count,
+                archived_threads,
+            } => {
+                self.store.apply_archived_threads_loaded(archived_threads);
+                if deleted_count > 0 {
+                    self.show_toast(
+                        crate::theme::ToastTone::Success,
+                        format!("已彻底删除 {deleted_count} 条已归档会话"),
+                        cx,
+                    );
+                }
                 true
             }
             CoreEvent::LocalSessionsScanned(summary) => {

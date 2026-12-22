@@ -820,71 +820,72 @@ impl WorkbenchDb {
         dir: &Path,
         now_ms: i64,
     ) -> Result<WorkspaceProject, StoreError> {
-        std::fs::create_dir_all(dir)?;
-        let normalized = crate::model::normalize_local_workspace_path(&dir.to_string_lossy());
-        if normalized.is_empty() {
+        ensure_uncategorized_project_in_conn(&self.conn, dir, now_ms)
+    }
+
+    /// Atomically migrates ALL threads (both active and archived) under `project_id` to the
+    /// built-in「未分类」workspace (`ws-uncategorized`), then deletes the `projects` row in the
+    /// same SQLite transaction so `ON DELETE CASCADE` never destroys chat history (`WO-118`).
+    ///
+    /// Strictly refuses to remove `UNCATEGORIZED_WORKSPACE_ID`.
+    pub fn remove_workspace_migrate_to_uncategorized(
+        &mut self,
+        project_id: &str,
+        now_ms: i64,
+    ) -> Result<(usize, Vec<WorkspaceProject>), StoreError> {
+        let dir = default_uncategorized_workspace_dir();
+        self.remove_workspace_migrate_to_uncategorized_at(project_id, &dir, now_ms)
+    }
+
+    /// Same as [`Self::remove_workspace_migrate_to_uncategorized`] with an explicit directory for
+    /// the built-in「未分类」workspace (useful for isolated tests) (`WO-118`).
+    pub fn remove_workspace_migrate_to_uncategorized_at(
+        &mut self,
+        project_id: &str,
+        uncategorized_dir: &Path,
+        now_ms: i64,
+    ) -> Result<(usize, Vec<WorkspaceProject>), StoreError> {
+        let trimmed = project_id.trim();
+        if trimmed.is_empty() {
             return Err(StoreError::InvalidInput(
-                "uncategorized workspace path must not be empty".into(),
+                "workspace project_id must not be empty".into(),
+            ));
+        }
+        if is_uncategorized_workspace_id(trimmed) {
+            return Err(StoreError::InvalidInput(
+                "不能移除内置「未分类」工作区".into(),
             ));
         }
 
-        let existing: Option<(String, String, String)> = self
+        let exists: Option<String> = self
             .conn
             .query_row(
-                "SELECT path, short_badge, worktree_policy
-                 FROM projects
-                 WHERE id = ?1",
-                params![UNCATEGORIZED_WORKSPACE_ID],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                "SELECT id FROM projects WHERE id = ?1",
+                params![trimmed],
+                |row| row.get(0),
             )
             .optional()?;
-
-        if let Some((existing_path, short_badge, policy_code)) = existing {
-            let final_path = if existing_path.trim().is_empty() {
-                normalized
-            } else {
-                existing_path
-            };
-            let _ = std::fs::create_dir_all(&final_path);
-            self.conn.execute(
-                "UPDATE projects
-                 SET name = ?1, path = ?2, last_active_at_ms = ?3
-                 WHERE id = ?4",
-                params![
-                    UNCATEGORIZED_WORKSPACE_NAME,
-                    final_path,
-                    now_ms,
-                    UNCATEGORIZED_WORKSPACE_ID,
-                ],
-            )?;
-            return Ok(WorkspaceProject {
-                id: UNCATEGORIZED_WORKSPACE_ID.to_string(),
-                name: UNCATEGORIZED_WORKSPACE_NAME.to_string(),
-                path: final_path,
-                short_badge,
-                last_active_label: "刚刚".to_string(),
-                worktree_policy: WorktreePolicy::from_code(&policy_code).unwrap_or_default(),
-                is_unity_project: false,
-            });
+        if exists.is_none() {
+            return Err(StoreError::NotFound(format!(
+                "workspace '{trimmed}' not found"
+            )));
         }
 
-        let project = WorkspaceProject::uncategorized_at(&normalized);
-        self.conn.execute(
-            "INSERT INTO projects (id, name, path, short_badge, last_active_at_ms, worktree_policy)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                last_active_at_ms = excluded.last_active_at_ms",
-            params![
-                project.id,
-                project.name,
-                project.path,
-                project.short_badge,
-                now_ms,
-                project.worktree_policy.code(),
-            ],
+        let tx = self.conn.transaction()?;
+        let _ = ensure_uncategorized_project_in_conn(&tx, uncategorized_dir, now_ms)?;
+        let migrated_threads = tx.execute(
+            "UPDATE threads SET project_id = ?1 WHERE project_id = ?2",
+            params![UNCATEGORIZED_WORKSPACE_ID, trimmed],
         )?;
-        Ok(project)
+        let _ = tx.execute(
+            "UPDATE delegation_requests SET workspace_id = ?1 WHERE workspace_id = ?2",
+            params![UNCATEGORIZED_WORKSPACE_ID, trimmed],
+        )?;
+        tx.execute("DELETE FROM projects WHERE id = ?1", params![trimmed])?;
+        tx.commit()?;
+
+        let projects = self.list_projects(now_ms)?;
+        Ok((migrated_threads, projects))
     }
 
     /// Touches `last_active_at_ms` for an existing project so recently used projects stay on top.
@@ -2037,6 +2038,23 @@ impl WorkbenchDb {
             }
         }
         Ok(restored)
+    }
+
+    /// Permanently deletes all archived threads (`archived_at_ms IS NOT NULL`) inside a single
+    /// SQLite transaction, cascading to `transcript_items`, `transcript_fts`, `payload_blobs`,
+    /// `event_journal`, `message_attachments`, and cleaning their `drafts` (`WO-118`).
+    ///
+    /// Active threads (`archived_at_ms IS NULL`) are strictly untouched.
+    pub fn purge_all_archived_threads(&mut self) -> Result<usize, StoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM drafts
+             WHERE draft_key IN (SELECT id FROM threads WHERE archived_at_ms IS NOT NULL)",
+            [],
+        )?;
+        let deleted = tx.execute("DELETE FROM threads WHERE archived_at_ms IS NOT NULL", [])?;
+        tx.commit()?;
+        Ok(deleted)
     }
 
     /// Lists all archived local threads ordered with root archived sessions (newest `archived_at_ms`
@@ -6801,6 +6819,77 @@ fn is_same_or_ancestor_components(ancestor: &[String], target: &[String]) -> boo
         && target[..ancestor.len()] == ancestor[..]
 }
 
+fn ensure_uncategorized_project_in_conn(
+    conn: &Connection,
+    dir: &Path,
+    now_ms: i64,
+) -> Result<WorkspaceProject, StoreError> {
+    std::fs::create_dir_all(dir)?;
+    let normalized = crate::model::normalize_local_workspace_path(&dir.to_string_lossy());
+    if normalized.is_empty() {
+        return Err(StoreError::InvalidInput(
+            "uncategorized workspace path must not be empty".into(),
+        ));
+    }
+
+    let existing: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT path, short_badge, worktree_policy
+             FROM projects
+             WHERE id = ?1",
+            params![UNCATEGORIZED_WORKSPACE_ID],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+
+    if let Some((existing_path, short_badge, policy_code)) = existing {
+        let final_path = if existing_path.trim().is_empty() {
+            normalized
+        } else {
+            existing_path
+        };
+        let _ = std::fs::create_dir_all(&final_path);
+        conn.execute(
+            "UPDATE projects
+             SET name = ?1, path = ?2, last_active_at_ms = ?3
+             WHERE id = ?4",
+            params![
+                UNCATEGORIZED_WORKSPACE_NAME,
+                final_path,
+                now_ms,
+                UNCATEGORIZED_WORKSPACE_ID,
+            ],
+        )?;
+        return Ok(WorkspaceProject {
+            id: UNCATEGORIZED_WORKSPACE_ID.to_string(),
+            name: UNCATEGORIZED_WORKSPACE_NAME.to_string(),
+            path: final_path,
+            short_badge,
+            last_active_label: "刚刚".to_string(),
+            worktree_policy: WorktreePolicy::from_code(&policy_code).unwrap_or_default(),
+            is_unity_project: false,
+        });
+    }
+
+    let project = WorkspaceProject::uncategorized_at(&normalized);
+    conn.execute(
+        "INSERT INTO projects (id, name, path, short_badge, last_active_at_ms, worktree_policy)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            last_active_at_ms = excluded.last_active_at_ms",
+        params![
+            project.id,
+            project.name,
+            project.path,
+            project.short_badge,
+            now_ms,
+            project.worktree_policy.code(),
+        ],
+    )?;
+    Ok(project)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10928,5 +11017,270 @@ mod tests {
         assert_eq!(ws_counts.root_threads, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wo_118_remove_workspace_migrates_threads_to_uncategorized_without_deleting_history() {
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let uncat_dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-wo118-uncat-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&uncat_dir);
+
+        let t0 = 1_798_000_000_000_i64;
+        let ws = db
+            .open_or_create_project(r"C:\Projects\wo118-removable-repo", t0)
+            .expect("create removable workspace");
+        let keep_ws = db
+            .open_or_create_project(r"C:\Projects\wo118-keep-repo", t0 + 10)
+            .expect("create kept workspace");
+
+        let active_thr = db
+            .create_thread(
+                &ws.id,
+                "活跃会话-必须安全迁移",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                t0 + 100,
+            )
+            .unwrap();
+        let archived_thr = db
+            .create_thread(
+                &ws.id,
+                "已归档会话-也必须安全迁移",
+                HarnessKind::Agy,
+                None,
+                None,
+                None,
+                t0 + 200,
+            )
+            .unwrap();
+        let keep_thr = db
+            .create_thread(
+                &keep_ws.id,
+                "其他工作区会话",
+                HarnessKind::Pi,
+                None,
+                None,
+                None,
+                t0 + 300,
+            )
+            .unwrap();
+
+        db.append_transcript_item(
+            &active_thr.id,
+            &TranscriptItem::user("u-act-1", "保留这条重要提问", "刚刚"),
+            t0 + 110,
+        )
+        .unwrap();
+        db.append_transcript_item(
+            &active_thr.id,
+            &TranscriptItem::assistant("a-act-1", "保留这条重要回复", "刚刚", false),
+            t0 + 120,
+        )
+        .unwrap();
+        db.put_payload_blob(
+            "blob-act-1",
+            &active_thr.id,
+            PayloadBlobKind::CommandOutput,
+            "full stdout log preserved across migration",
+            t0 + 125,
+        )
+        .unwrap();
+        db.append_transcript_item(
+            &archived_thr.id,
+            &TranscriptItem::user("u-arc-1", "归档会话正文也完整保留", "刚刚"),
+            t0 + 210,
+        )
+        .unwrap();
+        db.archive_thread_cascade(&archived_thr.id, t0 + 250)
+            .unwrap();
+
+        // Removing the workspace must migrate both active and archived threads to `ws-uncategorized`
+        // and remove the project row without triggering CASCADE deletion of any thread or transcript.
+        let (migrated, projects_after) = db
+            .remove_workspace_migrate_to_uncategorized_at(&ws.id, &uncat_dir, t0 + 500)
+            .expect("remove workspace and migrate threads");
+        assert_eq!(migrated, 2);
+        assert!(
+            projects_after.iter().all(|p| p.id != ws.id),
+            "removed workspace must no longer appear in projects"
+        );
+        assert!(
+            projects_after
+                .iter()
+                .any(|p| p.id == UNCATEGORIZED_WORKSPACE_ID && p.name == UNCATEGORIZED_WORKSPACE_NAME),
+            "ws-uncategorized must exist after migration"
+        );
+        assert!(projects_after.iter().any(|p| p.id == keep_ws.id));
+
+        let active_after = db
+            .get_thread_metadata(&active_thr.id, t0 + 600)
+            .unwrap()
+            .expect("active thread must survive workspace removal");
+        assert_eq!(active_after.workspace_id, UNCATEGORIZED_WORKSPACE_ID);
+        assert_eq!(active_after.title, "活跃会话-必须安全迁移");
+
+        let tail = db.load_transcript_tail(&active_thr.id, 10).unwrap();
+        assert_eq!(tail.items.len(), 2);
+        let blob_count: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM payload_blobs WHERE thread_id = ?1",
+                params![active_thr.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(blob_count, 1, "payload_blobs must remain intact after migration");
+
+        let archived_after = db
+            .get_thread_metadata(&archived_thr.id, t0 + 600)
+            .unwrap()
+            .expect("archived thread must survive workspace removal");
+        assert_eq!(archived_after.workspace_id, UNCATEGORIZED_WORKSPACE_ID);
+        let archived_tail = db.load_transcript_tail(&archived_thr.id, 10).unwrap();
+        assert_eq!(archived_tail.items.len(), 1);
+        let archived_list = db.list_archived_threads(t0 + 600).unwrap();
+        assert_eq!(archived_list.len(), 1);
+        assert_eq!(archived_list[0].workspace_name, UNCATEGORIZED_WORKSPACE_NAME);
+
+        // Unrelated workspace's thread must be untouched.
+        let keep_after = db
+            .get_thread_metadata(&keep_thr.id, t0 + 600)
+            .unwrap()
+            .unwrap();
+        assert_eq!(keep_after.workspace_id, keep_ws.id);
+
+        // Removing `ws-uncategorized` itself MUST be rejected with InvalidInput!
+        let err = db
+            .remove_workspace_migrate_to_uncategorized_at(
+                UNCATEGORIZED_WORKSPACE_ID,
+                &uncat_dir,
+                t0 + 700,
+            )
+            .expect_err("must reject deleting built-in uncategorized workspace");
+        assert!(
+            matches!(err, StoreError::InvalidInput(_)),
+            "expected InvalidInput error, got {err:?}"
+        );
+        assert!(
+            db.get_project(UNCATEGORIZED_WORKSPACE_ID, t0 + 700)
+                .unwrap()
+                .is_some(),
+            "ws-uncategorized must remain present after rejected removal"
+        );
+
+        let _ = std::fs::remove_dir_all(&uncat_dir);
+    }
+
+    #[test]
+    fn wo_118_purge_all_archived_threads_only_deletes_archived() {
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let t0 = 1_798_100_000_000_i64;
+        let ws = db
+            .open_or_create_project(r"C:\Projects\wo118-purge-repo", t0)
+            .unwrap();
+
+        let active1 = db
+            .create_thread(&ws.id, "活跃会话 A", HarnessKind::Codex, None, None, None, t0 + 10)
+            .unwrap();
+        let active2 = db
+            .create_thread(&ws.id, "活跃会话 B", HarnessKind::Agy, None, None, None, t0 + 20)
+            .unwrap();
+        let arch1 = db
+            .create_thread(&ws.id, "归档会话 1", HarnessKind::Codex, None, None, None, t0 + 30)
+            .unwrap();
+        let arch2 = db
+            .create_thread(&ws.id, "归档会话 2", HarnessKind::Pi, None, None, None, t0 + 40)
+            .unwrap();
+
+        db.append_transcript_item(
+            &active1.id,
+            &TranscriptItem::user("u-keep", "活跃消息完好无损", "刚刚"),
+            t0 + 50,
+        )
+        .unwrap();
+        db.put_payload_blob(
+            "blob-keep",
+            &active1.id,
+            PayloadBlobKind::CommandOutput,
+            "keep active blob",
+            t0 + 55,
+        )
+        .unwrap();
+        db.append_transcript_item(
+            &arch1.id,
+            &TranscriptItem::user("u-del-1", "将被彻底删除", "刚刚"),
+            t0 + 60,
+        )
+        .unwrap();
+        db.put_payload_blob(
+            "blob-del-1",
+            &arch1.id,
+            PayloadBlobKind::CommandOutput,
+            "purged archived blob",
+            t0 + 65,
+        )
+        .unwrap();
+        db.append_transcript_item(
+            &arch2.id,
+            &TranscriptItem::user("u-del-2", "也将被彻底删除", "刚刚"),
+            t0 + 70,
+        )
+        .unwrap();
+
+        db.archive_thread_cascade(&arch1.id, t0 + 100).unwrap();
+        db.archive_thread_cascade(&arch2.id, t0 + 110).unwrap();
+        assert_eq!(db.list_archived_threads(t0 + 120).unwrap().len(), 2);
+
+        let deleted = db
+            .purge_all_archived_threads()
+            .expect("purge all archived threads");
+        assert_eq!(deleted, 2);
+        assert!(db.list_archived_threads(t0 + 130).unwrap().is_empty());
+
+        // Archived threads, their transcript items, and their blobs must be completely gone.
+        assert!(db.get_thread_metadata(&arch1.id, t0 + 130).unwrap().is_none());
+        assert!(db.get_thread_metadata(&arch2.id, t0 + 130).unwrap().is_none());
+        let arch_items: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM transcript_items WHERE thread_id IN (?1, ?2)",
+                params![arch1.id, arch2.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(arch_items, 0);
+        let arch_blobs: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM payload_blobs WHERE thread_id IN (?1, ?2)",
+                params![arch1.id, arch2.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(arch_blobs, 0);
+
+        // Active threads and all their transcripts & blobs must be completely untouched.
+        assert!(db.get_thread_metadata(&active1.id, t0 + 130).unwrap().is_some());
+        assert!(db.get_thread_metadata(&active2.id, t0 + 130).unwrap().is_some());
+        let active_tail = db.load_transcript_tail(&active1.id, 10).unwrap();
+        assert_eq!(active_tail.items.len(), 1);
+        let active_blobs: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM payload_blobs WHERE thread_id = ?1",
+                params![active1.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(active_blobs, 1);
+
+        // Second purge when nothing is archived must succeed with 0 deleted.
+        assert_eq!(db.purge_all_archived_threads().unwrap(), 0);
     }
 }

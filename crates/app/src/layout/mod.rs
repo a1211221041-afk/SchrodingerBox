@@ -629,6 +629,18 @@ pub(crate) fn apply_main_shell_new_session_thinking_pref(
     });
 }
 
+pub(crate) fn apply_main_shell_new_session_mode_prefs(cx: &mut gpui::App) {
+    let Some(shell) = cx
+        .try_global::<MainShellBridge>()
+        .and_then(|b| b.shell.upgrade())
+    else {
+        return;
+    };
+    shell.update(cx, |this, cx| {
+        this.sync_new_session_default_mode_prefs(cx);
+    });
+}
+
 pub(crate) fn sync_main_shell_slash_templates(
     templates: Vec<SlashPromptTemplate>,
     cx: &mut gpui::App,
@@ -2843,10 +2855,12 @@ impl WorkbenchShell {
     }
 
     pub fn build_settings_snapshot(&self, cx: &gpui::App) -> crate::settings::SettingsSnapshot {
-        crate::settings::SettingsSnapshot::from_store(
+        let mut snap = crate::settings::SettingsSnapshot::from_store(
             &self.store,
             crate::theme::current_theme_mode(cx),
-        )
+        );
+        snap.codex_rate_limits = self.codex_rate_limits.clone();
+        snap
     }
 
     pub fn sync_theme_mode_from_global(
@@ -3308,6 +3322,23 @@ impl WorkbenchShell {
         self.model_sync
             .clear_user_picked_thinking_for_harness(active_harness);
         if self.apply_new_session_default_thinking_policy(active_harness, cx) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn sync_new_session_default_mode_prefs(&mut self, cx: &mut Context<Self>) {
+        if !self.is_new_session_draft() {
+            return;
+        }
+        let active_harness = self.store.selected_new_thread_harness;
+        let prefs = crate::theme::current_ui_preferences(cx);
+        if apply_new_session_default_mode_to_store(&mut self.store, active_harness, &prefs) {
+            if active_harness == HarnessKind::Codex {
+                let staged = self.store.codex_new_thread_permission_pref.clone();
+                self.dispatch_core_command(UiCommand::StageNewCodexThreadPermission {
+                    mode_id: staged,
+                });
+            }
             cx.notify();
         }
     }
@@ -3867,6 +3898,7 @@ fn classify_sidebar_workspace_count_events(batch: &[SequencedEvent]) -> (bool, b
         match &item.event {
             CoreEvent::InitialStateLoaded(_)
             | CoreEvent::WorkspaceOpened { .. }
+            | CoreEvent::WorkspaceRemoved { .. }
             | CoreEvent::ThreadCreated { .. }
             | CoreEvent::ThreadForked { .. }
             | CoreEvent::ThreadArchived { .. }

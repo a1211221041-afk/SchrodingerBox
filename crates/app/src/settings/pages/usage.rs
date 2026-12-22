@@ -1,5 +1,6 @@
 //! Local usage reports. The settings window owns all tasks and cancels them on exit.
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -7,10 +8,13 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AppContext as _, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, Render, ScrollHandle, Stateful, StatefulInteractiveElement, Styled, Task,
-    Window, div, prelude::FluentBuilder as _, px, relative,
+    ParentElement, Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, Task, Window, div, prelude::FluentBuilder as _, px, relative,
 };
 use workbench_core::harness::pricing::ModelPriceCatalog;
+use workbench_core::model::{
+    AgyQuotaSnapshot, CodexRateLimitsSnapshot, HarnessKind, QuotaPeriodKind,
+};
 use workbench_core::store::unix_epoch_ms;
 use workbench_core::theme::ToolCategory;
 use workbench_core::usage_analytics::{
@@ -20,6 +24,11 @@ use workbench_core::usage_analytics::{
     scan_local_usage_sources,
 };
 
+use crate::composer::usage_bar::{
+    QuotaBackcalcEstimate, QuotaBackcalcWindowSpec, QuotaWindowUsageSample, agy_quota_backcalc_key,
+    build_agy_quota_backcalc_specs, build_codex_quota_backcalc_specs, codex_quota_backcalc_key,
+    estimate_quota_backcalc,
+};
 use crate::settings::SettingsWindow;
 use crate::theme::GpuiTheme;
 
@@ -301,10 +310,219 @@ fn export(report: &Report, tab: Tab, sort: Sort) -> Result<String, String> {
     Ok(format!("已导出至 {}", path.display()))
 }
 
+/// Classifies a Codex rate-limit window into `FiveHour` or `Weekly` based on its duration (`WO-118`).
+pub(crate) fn classify_codex_window_period(
+    window_duration_mins: Option<u64>,
+    is_secondary: bool,
+) -> QuotaPeriodKind {
+    match window_duration_mins {
+        Some(mins) if mins <= 360 => QuotaPeriodKind::FiveHour,
+        Some(mins) if mins >= 1440 => QuotaPeriodKind::Weekly,
+        Some(_) => QuotaPeriodKind::Unknown,
+        None => {
+            if is_secondary {
+                QuotaPeriodKind::Weekly
+            } else {
+                QuotaPeriodKind::FiveHour
+            }
+        }
+    }
+}
+
+/// One back-calculated 5h or weekly account quota row shown on the Settings Usage page (`WO-118`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct UsageQuotaBackcalcRow {
+    pub account_label: String,
+    pub window_period: QuotaPeriodKind,
+    pub window_label: String,
+    pub used_percent: u8,
+    pub remaining_percent: u8,
+    pub spent_usd: f64,
+    pub tokens: u64,
+    pub estimate: Option<QuotaBackcalcEstimate>,
+}
+
+/// Aggregated 5h & weekly quota back-calculation summary for the Settings Usage page (`WO-118`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct UsageQuotaBackcalcSummary {
+    pub five_hour_rows: Vec<UsageQuotaBackcalcRow>,
+    pub weekly_rows: Vec<UsageQuotaBackcalcRow>,
+    pub has_any_account_snapshot: bool,
+}
+
+/// Projects `AgyQuotaSnapshot` + `CodexRateLimitsSnapshot` + locally queried window spend samples
+/// into 5h and weekly back-calculation rows reusing the exact WO-101 formula (`WO-118`).
+pub(crate) fn compute_usage_quota_backcalc_summary(
+    agy_quota: Option<&AgyQuotaSnapshot>,
+    codex_rate_limits: Option<&CodexRateLimitsSnapshot>,
+    samples: &BTreeMap<String, QuotaWindowUsageSample>,
+) -> UsageQuotaBackcalcSummary {
+    let mut summary = UsageQuotaBackcalcSummary::default();
+
+    if let Some(snap) = codex_rate_limits.filter(|s| !s.is_empty()) {
+        summary.has_any_account_snapshot = true;
+        let account_label = snap
+            .plan_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|plan| format!("Codex · {plan}"))
+            .unwrap_or_else(|| "Codex".to_string());
+        for (role, win_opt, is_secondary) in [
+            ("primary", snap.primary.as_ref(), false),
+            ("secondary", snap.secondary.as_ref(), true),
+        ] {
+            let Some(win) = win_opt else {
+                continue;
+            };
+            let Some(used_raw) = win.used_percent else {
+                continue;
+            };
+            let used_percent = used_raw.min(100);
+            let remaining_percent = 100u8.saturating_sub(used_percent);
+            let period = classify_codex_window_period(win.window_duration_mins, is_secondary);
+            let window_label = match period {
+                QuotaPeriodKind::FiveHour => "5h 窗口".to_string(),
+                QuotaPeriodKind::Weekly => "周窗口 (7d)".to_string(),
+                QuotaPeriodKind::Unknown => win
+                    .window_duration_mins
+                    .map(|m| format!("{m}m 窗口"))
+                    .unwrap_or_else(|| "配额窗口".to_string()),
+            };
+            let sample = samples
+                .get(&codex_quota_backcalc_key(role))
+                .copied()
+                .unwrap_or_default();
+            let estimate = estimate_quota_backcalc(
+                f64::from(used_percent),
+                f64::from(remaining_percent),
+                sample.cost_usd(),
+                sample.tokens,
+            );
+            let row = UsageQuotaBackcalcRow {
+                account_label: account_label.clone(),
+                window_period: period,
+                window_label,
+                used_percent,
+                remaining_percent,
+                spent_usd: sample.cost_usd(),
+                tokens: sample.tokens,
+                estimate,
+            };
+            if period == QuotaPeriodKind::Weekly
+                || (period == QuotaPeriodKind::Unknown && is_secondary)
+            {
+                summary.weekly_rows.push(row);
+            } else {
+                summary.five_hour_rows.push(row);
+            }
+        }
+    }
+
+    if let Some(snap) = agy_quota.filter(|s| !s.buckets.is_empty()) {
+        summary.has_any_account_snapshot = true;
+        for bucket in &snap.buckets {
+            let group = bucket
+                .localized_group_name()
+                .unwrap_or_else(|| "默认分组".to_string());
+            let sample = samples
+                .get(&agy_quota_backcalc_key(bucket))
+                .copied()
+                .unwrap_or_default();
+            let estimate = estimate_quota_backcalc(
+                f64::from(bucket.used_percent),
+                f64::from(bucket.remaining_percent),
+                sample.cost_usd(),
+                sample.tokens,
+            );
+            let row = UsageQuotaBackcalcRow {
+                account_label: format!("agy · {group}"),
+                window_period: bucket.period,
+                window_label: bucket.window_display_label(),
+                used_percent: bucket.used_percent,
+                remaining_percent: bucket.remaining_percent,
+                spent_usd: sample.cost_usd(),
+                tokens: sample.tokens,
+                estimate,
+            };
+            if bucket.period == QuotaPeriodKind::Weekly {
+                summary.weekly_rows.push(row);
+            } else {
+                summary.five_hour_rows.push(row);
+            }
+        }
+    }
+
+    summary
+}
+
+fn query_quota_samples_in_conn(
+    conn: &Connection,
+    agy_quota: Option<&AgyQuotaSnapshot>,
+    codex_rate_limits: Option<&CodexRateLimitsSnapshot>,
+    now_ms: i64,
+) -> BTreeMap<String, QuotaWindowUsageSample> {
+    let mut specs: Vec<QuotaBackcalcWindowSpec> = Vec::new();
+    if let Some(snap) = agy_quota {
+        specs.extend(build_agy_quota_backcalc_specs(snap, now_ms));
+    }
+    if let Some(snap) = codex_rate_limits {
+        specs.extend(build_codex_quota_backcalc_specs(snap, now_ms));
+    }
+    let mut out = BTreeMap::new();
+    if specs.is_empty() {
+        return out;
+    }
+    let mut report_cache: BTreeMap<(HarnessKind, i64, i64), UsageQueryResult> = BTreeMap::new();
+    for spec in &specs {
+        let range_key = (spec.harness, spec.start_ms, spec.end_ms);
+        if !report_cache.contains_key(&range_key) {
+            let query = UsageQuery {
+                start_ms: spec.start_ms,
+                end_ms: spec.end_ms,
+                tz_offset_secs: 0,
+                precision: Day,
+                filter: UsageFilter {
+                    machine: None,
+                    harness: Some(spec.harness.code().to_string()),
+                    model: None,
+                    project: None,
+                },
+            };
+            let Ok(fetched) = query_usage_analytics(conn, &query, now_ms) else {
+                continue;
+            };
+            report_cache.insert(range_key, fetched);
+        }
+        let Some(report) = report_cache.get(&range_key) else {
+            continue;
+        };
+        let mut cost_micros: u64 = 0;
+        let mut tokens: u64 = 0;
+        for row in &report.by_model {
+            if spec.model_family.matches_model(&row.key) {
+                cost_micros = cost_micros.saturating_add(row.agg.cost_micros);
+                tokens = tokens.saturating_add(row.agg.total_tokens());
+            }
+        }
+        out.insert(
+            spec.cache_key.clone(),
+            QuotaWindowUsageSample {
+                cost_micros,
+                tokens,
+            },
+        );
+    }
+    out
+}
+
 #[derive(Default)]
 pub(crate) struct UsageState {
     selection: Selection,
     report: Option<Arc<Report>>,
+    quota_samples: BTreeMap<String, QuotaWindowUsageSample>,
+    last_agy_quota: Option<AgyQuotaSnapshot>,
+    last_codex_rate_limits: Option<CodexRateLimitsSnapshot>,
     tab: Tab,
     sort: Sort,
     expanded: bool,
@@ -335,7 +553,14 @@ impl UsageState {
         self.progress = None;
     }
 
-    pub(crate) fn refresh(&mut self, cx: &mut Context<SettingsWindow>) {
+    pub(crate) fn refresh(
+        &mut self,
+        agy_quota: Option<AgyQuotaSnapshot>,
+        codex_rate_limits: Option<CodexRateLimitsSnapshot>,
+        cx: &mut Context<SettingsWindow>,
+    ) {
+        self.last_agy_quota = agy_quota;
+        self.last_codex_rate_limits = codex_rate_limits;
         if self.scan.is_some() {
             return;
         }
@@ -386,6 +611,17 @@ impl UsageState {
         cx.notify();
     }
 
+    pub(crate) fn requery_with_quota(
+        &mut self,
+        agy_quota: Option<AgyQuotaSnapshot>,
+        codex_rate_limits: Option<CodexRateLimitsSnapshot>,
+        cx: &mut Context<SettingsWindow>,
+    ) {
+        self.last_agy_quota = agy_quota;
+        self.last_codex_rate_limits = codex_rate_limits;
+        self.requery(cx);
+    }
+
     fn change(&mut self, cx: &mut Context<SettingsWindow>) {
         self.expanded = false;
         self.notice = None;
@@ -394,18 +630,31 @@ impl UsageState {
 
     fn requery(&mut self, cx: &mut Context<SettingsWindow>) {
         let selection = self.selection.clone();
+        let agy_quota = self.last_agy_quota.clone();
+        let codex_rate_limits = self.last_codex_rate_limits.clone();
         self.query_error = None;
         // Replacing the foreground task drops its receiver, so stale results cannot win.
         self.query = Some(cx.spawn(async move |weak, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { load_report(open_ledger()?, selection, unix_epoch_ms()) })
+                .spawn(async move {
+                    let conn = open_ledger()?;
+                    let now = unix_epoch_ms();
+                    let quota_samples = query_quota_samples_in_conn(
+                        &conn,
+                        agy_quota.as_ref(),
+                        codex_rate_limits.as_ref(),
+                        now,
+                    );
+                    let report = load_report(conn, selection, now)?;
+                    Ok::<_, String>((report, quota_samples))
+                })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 let state = &mut this.usage;
                 state.query = None;
                 match result {
-                    Ok(report) => {
+                    Ok((report, quota_samples)) => {
                         if state.selection.manual == Some(Hour) && !hour_allowed(report.span) {
                             state.selection.manual = None;
                             state.notice = Some("跨度超过 31 天，已恢复自动精度".into());
@@ -419,6 +668,7 @@ impl UsageState {
                                 .scroll_to_item(report.data.buckets.len() - 1);
                         }
                         state.report = Some(Arc::new(report));
+                        state.quota_samples = quota_samples;
                     }
                     Err(e) => {
                         state.report = None;
@@ -502,11 +752,11 @@ fn card(theme: &GpuiTheme) -> Div {
         .flex_col()
         .gap(px(10.))
         .flex_shrink_0()
-        .rounded(theme.r_shell)
-        .bg(theme.raised)
+        .rounded(theme.r_control)
+        .bg(theme.panel)
         .border_1()
         .border_color(theme.line)
-        .p(px(16.))
+        .p(px(14.))
 }
 
 fn title(theme: &GpuiTheme, text: impl Into<gpui::SharedString>) -> Div {
@@ -680,7 +930,9 @@ fn controls(theme: &GpuiTheme, state: &UsageState, cx: &mut Context<SettingsWind
         .child(
             button(theme, "usage-refresh", "刷新", false).on_click(cx.listener(
                 |this, _, _, cx| {
-                    this.usage.refresh(cx);
+                    let agy = this.snapshot.agy_quota.clone();
+                    let codex = this.snapshot.codex_rate_limits.clone();
+                    this.usage.refresh(agy, codex, cx);
                 },
             )),
         );
@@ -1431,6 +1683,201 @@ fn detail_card(
         })
 }
 
+fn quota_backcalc_card(
+    theme: &GpuiTheme,
+    view: &SettingsWindow,
+    narrow: bool,
+    cx: &mut Context<SettingsWindow>,
+) -> Div {
+    let snap = view.snapshot();
+    let summary = compute_usage_quota_backcalc_summary(
+        snap.agy_quota.as_ref(),
+        snap.codex_rate_limits.as_ref(),
+        &view.usage.quota_samples,
+    );
+
+    let header = row()
+        .flex_wrap()
+        .justify_between()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(title(theme, "账号额度反推（5h 窗口 & 周窗口）"))
+                .child(
+                    div()
+                        .text_color(theme.text_faint)
+                        .child("基于 WO-101 反推口径：按窗口内本地估算费用与已用百分比反推剩余美元与总美元估值（仅供参考）"),
+                ),
+        )
+        .child(
+            button(theme, "usage-refresh-agy-quota", "刷新 agy 额度", false).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.refresh_agy_quota_from_settings(cx);
+                },
+            )),
+        );
+
+    let mut panel = card(theme).child(header);
+    if !summary.has_any_account_snapshot {
+        return panel.child(
+            div()
+                .py(px(6.))
+                .text_color(theme.text_faint)
+                .child("尚未获取到账号 5h / 周额度快照（反推待采样）。发起 Codex 会话或点击右侧「刷新 agy 额度」后将自动展示反推估值。"),
+        );
+    }
+
+    let render_bucket_group = |group_title: &'static str,
+                               empty_note: &'static str,
+                               rows: &[UsageQuotaBackcalcRow],
+                               id_prefix: &'static str| {
+        let mut col = div()
+            .min_w(px(0.))
+            .when(!narrow, |c| c.flex_1())
+            .when(narrow, |c| c.w_full())
+            .rounded(theme.r_control)
+            .bg(theme.inset)
+            .border_1()
+            .border_color(theme.line)
+            .p(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .font(theme.fonts.mono_font.clone())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text)
+                    .pb(px(6.))
+                    .border_b_1()
+                    .border_color(theme.line)
+                    .child(group_title),
+            );
+        if rows.is_empty() {
+            col = col.child(
+                div()
+                    .py(px(6.))
+                    .text_color(theme.text_faint)
+                    .child(empty_note),
+            );
+            return col;
+        }
+        let len = rows.len();
+        for (idx, item) in rows.iter().enumerate() {
+            let meter_color = if item.used_percent >= 85 {
+                theme.bad
+            } else if item.used_percent >= 65 {
+                theme.caution
+            } else {
+                theme.brand
+            };
+            let backcalc_el = match &item.estimate {
+                Some(est) => hint(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-{idx}")))
+                        .font(theme.fonts.mono_font.clone())
+                        .font_features(theme.tabular_nums())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.brand)
+                        .child(est.short_label.clone()),
+                    est.tooltip_text.clone(),
+                ),
+                None => hint(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-{idx}")))
+                        .text_color(theme.text_faint)
+                        .child("反推待采样"),
+                    "当前窗口已用不足 1% 或本地费用低于 $0.01，数据不足暂不反推".to_string(),
+                ),
+            };
+            col = col.child(
+                div()
+                    .pb(if idx + 1 == len { px(0.) } else { px(8.) })
+                    .when(idx + 1 < len, |r| r.border_b_1().border_color(theme.line))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .child(format!("{} · {}", item.account_label, item.window_label)),
+                            )
+                            .child(
+                                div()
+                                    .font(theme.fonts.mono_font.clone())
+                                    .font_features(theme.tabular_nums())
+                                    .text_color(theme.text_muted)
+                                    .child(format!(
+                                        "已用 {}% · 剩余 {}%",
+                                        item.used_percent, item.remaining_percent
+                                    )),
+                            ),
+                    )
+                    .child(meter(theme, f32::from(item.used_percent) / 100.0, meter_color))
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font(theme.fonts.mono_font.clone())
+                                    .font_features(theme.tabular_nums())
+                                    .text_color(theme.text_faint)
+                                    .child(if item.spent_usd >= 0.01 {
+                                        format!("本窗口本地已耗 ${:.2}", item.spent_usd)
+                                    } else {
+                                        "本窗口本地采样 <$0.01".to_string()
+                                    }),
+                            )
+                            .child(backcalc_el),
+                    ),
+            );
+        }
+        col
+    };
+
+    let mut columns = div()
+        .flex()
+        .gap(px(12.))
+        .when(narrow, |d| d.flex_col());
+
+    if !summary.five_hour_rows.is_empty() {
+        columns = columns.child(render_bucket_group(
+            "5h 额度窗口反推",
+            "无 5h 额度窗口",
+            &summary.five_hour_rows,
+            "usage-backcalc-5h",
+        ));
+    }
+
+    if !summary.weekly_rows.is_empty() {
+        columns = columns.child(render_bucket_group(
+            "周额度窗口反推（7d / weekly）",
+            "无周窗口",
+            &summary.weekly_rows,
+            "usage-backcalc-weekly",
+        ));
+    } else {
+        columns = columns.child(render_bucket_group(
+            "周额度窗口反推（7d / weekly）",
+            "当前账号无周窗口（7d）",
+            &summary.weekly_rows,
+            "usage-backcalc-weekly",
+        ));
+    }
+
+    panel = panel.child(columns);
+    panel
+}
+
 pub(crate) fn pinned(window: &Window) -> bool {
     let size = window.viewport_size();
     f32::from(size.width) >= 1050. && f32::from(size.height) >= 650.
@@ -1458,10 +1905,15 @@ pub(super) fn render_page(
     if let Some(report) = &state.report {
         content = content
             .child(kpis(theme, report, width < 920.))
+            .child(quota_backcalc_card(theme, view, width < 920., cx))
             .child(chart(theme, state, report, width, cx))
             .child(detail_card(theme, state, report, cx));
     } else if state.query.is_some() {
-        content = content.child(card(theme).child("正在汇总本地用量…"));
+        content = content
+            .child(quota_backcalc_card(theme, view, width < 920., cx))
+            .child(card(theme).child("正在汇总本地用量…"));
+    } else {
+        content = content.child(quota_backcalc_card(theme, view, width < 920., cx));
     }
     div()
         .flex()

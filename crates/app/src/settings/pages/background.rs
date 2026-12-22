@@ -10,7 +10,10 @@ use workbench_core::theme::SignalPriority;
 use crate::settings::SettingsWindow;
 use crate::theme::GpuiTheme;
 
-use super::{render_kv_row, render_section_card};
+use super::{
+    render_choice_pill, render_inspector_row, render_inspector_section, render_kv_row,
+    render_section_card, render_segmented_tray,
+};
 
 pub fn render_page(
     theme: &GpuiTheme,
@@ -181,25 +184,8 @@ fn watchdog_card(theme: &GpuiTheme, cx: &Context<SettingsWindow>) -> gpui::Div {
     let current = crate::theme::current_ui_preferences(cx).watchdog_config();
     let choice = |id: &'static str, label: &'static str, config: WatchdogConfig| {
         let selected = config == current;
-        div()
-            .id(id)
-            .h(theme.space_control_h)
-            .px(px(10.))
-            .rounded(theme.r_control)
-            .cursor_pointer()
-            .bg(if selected { theme.active } else { theme.inset })
-            .border_1()
-            .border_color(if selected { theme.brand } else { theme.line })
-            .hover(|s| s.bg(theme.hover))
-            .active(|s| s.bg(theme.active))
-            .flex()
-            .items_center()
-            .text_color(if selected {
-                theme.text
-            } else {
-                theme.text_muted
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
+        render_choice_pill(id, label, selected, theme).on_click(cx.listener(
+            move |this, _, _, cx| {
                 if crate::theme::set_watchdog_prefs(&config, cx) {
                     if !crate::dispatch_settings_command(
                         UiCommand::SetWatchdogConfig {
@@ -215,11 +201,10 @@ fn watchdog_card(theme: &GpuiTheme, cx: &Context<SettingsWindow>) -> gpui::Div {
                     }
                     cx.notify();
                 }
-            }))
-            .child(label)
+            },
+        ))
     };
-    let row = || div().flex().flex_wrap().items_center().gap(px(6.));
-    let mut timeouts = row();
+    let mut timeouts = render_segmented_tray(theme);
     for (id, label, timeout_secs) in [
         ("watchdog-off", "关闭", None),
         ("watchdog-60", "1 分钟", Some(60)),
@@ -232,7 +217,7 @@ fn watchdog_card(theme: &GpuiTheme, cx: &Context<SettingsWindow>) -> gpui::Div {
         config.timeout_secs = timeout_secs;
         timeouts = timeouts.child(choice(id, label, config));
     }
-    let mut judges = row();
+    let mut judges = render_segmented_tray(theme);
     for (id, label, preset) in [
         ("watchdog-program", "仅程序 30s 观察（推荐）", None),
         (
@@ -253,7 +238,7 @@ fn watchdog_card(theme: &GpuiTheme, cx: &Context<SettingsWindow>) -> gpui::Div {
         });
         judges = judges.child(choice(id, label, config));
     }
-    let mut wake = row().child("主会话卡死自动唤醒");
+    let mut wake = render_segmented_tray(theme);
     for (id, label, enabled) in [
         ("watchdog-wake-on", "开启", true),
         ("watchdog-wake-off", "关闭", false),
@@ -263,37 +248,32 @@ fn watchdog_card(theme: &GpuiTheme, cx: &Context<SettingsWindow>) -> gpui::Div {
         wake = wake.child(choice(id, label, config));
     }
 
-    // Keep the card title, labels and choices at the full UI text size.
-    div()
-        .w_full()
-        .rounded(theme.r_shell)
-        .bg(theme.raised)
-        .border_1()
-        .border_color(theme.line)
-        .p(theme.space_card_pad)
-        .flex()
-        .flex_col()
-        .gap(theme.space_row_gap)
-        .text_size(px(theme.typo.ui_size))
-        .text_color(theme.text)
-        .child(
-            div()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child("会话卡死巡检（看门狗 2.0）"),
-        )
-        .child("巡检超时阈值")
-        .child(timeouts)
-        .child(div().text_color(theme.text_muted).child(
-            "触发后会先持续观察 30 秒，有新活动自动取消，防止误杀。确认卡死后会自动终止子会话。",
-        ))
-        .child("二次确认模型（可选）")
-        .child(judges)
-        .child(
-            div()
-                .text_color(theme.text_muted)
-                .child("模型复核在后台独立执行，不写入主对话流。请确保对应的 Codex 或 agy 可用。"),
-        )
-        .child(wake)
+    render_inspector_section(
+        theme,
+        "会话卡死巡检（看门狗 2.0）",
+        Some("触发后先观察 30 秒，有新活动自动取消，确认卡死后自动终止子会话"),
+    )
+    .child(render_inspector_row(
+        theme,
+        "巡检超时阈值",
+        Some("子会话连续静默超过该时长后进入 30 秒观察期".into()),
+        timeouts,
+        false,
+    ))
+    .child(render_inspector_row(
+        theme,
+        "二次确认模型（可选）",
+        Some("模型复核在后台独立执行，不写入主对话流；请确保对应引擎可用".into()),
+        judges,
+        false,
+    ))
+    .child(render_inspector_row(
+        theme,
+        "主会话卡死自动唤醒",
+        Some("检测到主会话长时间无响应时自动触发唤醒".into()),
+        wake,
+        true,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

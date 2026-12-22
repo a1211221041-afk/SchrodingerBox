@@ -176,6 +176,49 @@ pub struct UsageQueryResult {
     pub available_projects: Vec<String>,
 }
 
+/// Pure dollar back-calculation estimate for a 5h or weekly quota window (`WO-101` / `WO-118`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuotaWindowBackcalc {
+    pub window_cost_usd: f64,
+    pub window_tokens: u64,
+    pub used_pct: f64,
+    pub remaining_pct: f64,
+    pub estimated_total_usd: f64,
+    pub estimated_remaining_usd: f64,
+}
+
+/// Estimates remaining & total USD value for one quota window from local spend and reported
+/// utilization percentage (`WO-101` / `WO-118`).
+///
+/// Returns `None` when `used_pct < 1.0`, `window_cost_usd < 0.01`, or any input is non-finite.
+pub fn backcalculate_quota_window(
+    used_pct: f64,
+    remaining_pct: f64,
+    window_cost_usd: f64,
+    window_tokens: u64,
+) -> Option<QuotaWindowBackcalc> {
+    if !used_pct.is_finite()
+        || !remaining_pct.is_finite()
+        || !window_cost_usd.is_finite()
+        || used_pct < 1.0
+        || window_cost_usd < 0.01
+    {
+        return None;
+    }
+    let used_clamped = used_pct.clamp(1.0, 100.0);
+    let rem_clamped = remaining_pct.clamp(0.0, 100.0);
+    let estimated_total_usd = window_cost_usd / (used_clamped / 100.0);
+    let estimated_remaining_usd = (estimated_total_usd * (rem_clamped / 100.0)).max(0.0);
+    Some(QuotaWindowBackcalc {
+        window_cost_usd,
+        window_tokens,
+        used_pct: used_clamped,
+        remaining_pct: rem_clamped,
+        estimated_total_usd,
+        estimated_remaining_usd,
+    })
+}
+
 /// Keep the parser checkpoint with its byte offset, and itemized costs with the
 /// original request so partial hours never need to be repriced at query time.
 /// Triggers only fire for actual changes (including truncation and deduplication).
