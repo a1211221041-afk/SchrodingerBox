@@ -558,7 +558,7 @@ fn humorous_process_copy_card(
         .child(
             div()
                 .text_color(theme.text_muted)
-                .child("工具与思考过程收起时展示 100 条随机趣味文案，关闭后恢复标准统计文案"),
+                .child("工具与思考过程收起时展示 174 条随机趣味文案（覆盖全过程态），关闭后恢复标准统计文案"),
         )
         .child(boolean_choices(
             "settings-humorous-process-copy",
