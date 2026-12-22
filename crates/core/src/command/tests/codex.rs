@@ -5815,20 +5815,30 @@ fn wo_093_b2_staged_codex_permission_is_drained_on_failed_or_non_user_submit() {
         })
         .unwrap();
     let dl = Instant::now() + Duration::from_secs(5);
+    let mut clean_thread_id = String::new();
     let mut clean_perm = Some("unexpected".to_string());
     while Instant::now() < dl {
-        if let CoreEvent::PromptSubmitted { thread, .. } = wait_event(&handle, &mut guard).event {
-            clean_perm = thread.permission_mode;
-            break;
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } => {
+                clean_thread_id = thread.id;
+                clean_perm = thread.permission_mode;
+                break;
+            }
+            CoreEvent::Error { operation, message } => {
+                panic!("unexpected error creating clean user thread: {operation}: {message}");
+            }
+            _ => {}
         }
     }
+    assert!(!clean_thread_id.is_empty());
     assert_eq!(
         clean_perm, None,
         "staged permission must be drained on failed submit with zero residue"
     );
 
-    // 2. Stage full-access, then submit with a non-user origin (Delegation):
-    //    must neither apply to the non-user thread nor leak to a subsequent user thread.
+    // 2. Stage full-access, then submit with a non-user origin (Delegation referencing a valid
+    //    existing parent thread so the SQLite FK succeeds): must neither apply to the non-user
+    //    thread nor leak to a subsequent user thread.
     handle
         .try_send(UiCommand::StageNewCodexThreadPermission {
             mode_id: Some(crate::model::CODEX_MODE_FULL_ACCESS.to_string()),
@@ -5844,7 +5854,7 @@ fn wo_093_b2_staged_codex_permission_is_drained_on_failed_or_non_user_submit() {
             thinking_level: None,
             origin: SubmitOrigin::Delegation {
                 request_id: "req-b2".into(),
-                parent_thread_id: "parent-b2".into(),
+                parent_thread_id: clean_thread_id,
             },
             references: Vec::new(),
         })
@@ -5852,9 +5862,15 @@ fn wo_093_b2_staged_codex_permission_is_drained_on_failed_or_non_user_submit() {
     let dl = Instant::now() + Duration::from_secs(5);
     let mut non_user_perm = Some("unexpected".to_string());
     while Instant::now() < dl {
-        if let CoreEvent::PromptSubmitted { thread, .. } = wait_event(&handle, &mut guard).event {
-            non_user_perm = thread.permission_mode;
-            break;
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } => {
+                non_user_perm = thread.permission_mode;
+                break;
+            }
+            CoreEvent::Error { operation, message } => {
+                panic!("unexpected error on non-user submit: {operation}: {message}");
+            }
+            _ => {}
         }
     }
     assert_eq!(
@@ -5877,9 +5893,15 @@ fn wo_093_b2_staged_codex_permission_is_drained_on_failed_or_non_user_submit() {
     let dl = Instant::now() + Duration::from_secs(5);
     let mut followup_perm = Some("unexpected".to_string());
     while Instant::now() < dl {
-        if let CoreEvent::PromptSubmitted { thread, .. } = wait_event(&handle, &mut guard).event {
-            followup_perm = thread.permission_mode;
-            break;
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } => {
+                followup_perm = thread.permission_mode;
+                break;
+            }
+            CoreEvent::Error { operation, message } => {
+                panic!("unexpected error on followup user submit: {operation}: {message}");
+            }
+            _ => {}
         }
     }
     assert_eq!(
