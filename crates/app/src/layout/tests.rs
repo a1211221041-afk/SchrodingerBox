@@ -7646,14 +7646,16 @@ fn wo_119c1_remote_composer_stop_config_routing_and_blocks_local_paths() {
             item_id: "local-secret".into(),
             item_seq: 1,
             turn_index: 1,
-            preview: "LOCAL SECRET PROMPT".into(),
+            prompt_preview: "LOCAL SECRET PROMPT".into(),
+            reply_preview: None,
+            timestamp: "刚刚".into(),
         }],
     );
     let active_remote_ref = store.active_remote_thread().expect("active remote");
     let remote_anchors = store.prompt_anchors_for_thread(&active_remote_ref.thread);
     assert_eq!(remote_anchors.len(), 1);
     assert_eq!(remote_anchors[0].item_id, "u-remote-1");
-    assert!(remote_anchors[0].preview.contains("远端用户首条提示"));
+    assert!(remote_anchors[0].prompt_preview.contains("远端用户首条提示"));
 
     // 3. P0 security ban: remote direct send, queued send, drag-drop, and clipboard paste
     //    ALL block controller-local absolute file paths with the exact Chinese notice.

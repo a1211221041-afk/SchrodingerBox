@@ -2292,23 +2292,22 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         let delta_y: f32 = event.delta.pixel_delta(gpui::px(20.)).y.into();
-        let Some((pending_key, has_older, has_newer)) =
-            if let Some(ref remote) = self.store.active_remote_thread {
-                Some((
-                    remote.draft_key(),
-                    remote.thread.has_more_history(),
-                    remote.thread.has_newer_history,
-                ))
-            } else {
-                self.store.active_thread().map(|thread| {
-                    (
-                        thread.id.clone(),
-                        thread.has_more_history(),
-                        thread.has_newer_history,
-                    )
-                })
-            }
-        else {
+        let target = if let Some(ref remote) = self.store.active_remote_thread {
+            Some((
+                remote.draft_key(),
+                remote.thread.has_more_history(),
+                remote.thread.has_newer_history,
+            ))
+        } else {
+            self.store.active_thread().map(|thread| {
+                (
+                    thread.id.clone(),
+                    thread.has_more_history(),
+                    thread.has_newer_history,
+                )
+            })
+        };
+        let Some((pending_key, has_older, has_newer)) = target else {
             return;
         };
         let already_loading = self
