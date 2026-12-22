@@ -3,6 +3,7 @@
 //! Runs directly over any authenticated `AsyncRead + AsyncWrite + Unpin` stream (M6 Tailscale
 //! direct mTLS streams and M7 Relay WSS tunnel mTLS streams share the exact same framing layer).
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -22,7 +23,10 @@ use crate::watch::WatchTerminalOutcome;
 pub const MAX_PEER_RPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 pub const METHOD_LIST_SHARED_WORKSPACES: &str = "list_shared_workspaces";
+pub const METHOD_GET_CAPABILITIES: &str = "get_capabilities";
 pub const METHOD_LIST_THREADS: &str = "list_threads";
+pub const METHOD_CREATE_THREAD: &str = "create_thread";
+pub const METHOD_UPDATE_THREAD_CONFIG: &str = "update_thread_config";
 pub const METHOD_READ_THREAD: &str = "read_thread";
 pub const METHOD_DELEGATE_START: &str = "delegate_start";
 pub const METHOD_DELEGATE_RECONCILE: &str = "delegate_reconcile";
@@ -311,6 +315,10 @@ pub struct RemoteThreadSummary {
     pub thread_id: String,
     pub title: String,
     pub harness: HarnessKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<ThinkingLevel>,
     pub state: ThreadRunState,
     pub updated_label: String,
     pub updated_at_ms: i64,
@@ -337,6 +345,8 @@ impl RemoteThreadSummary {
             thread_id: summary.id.clone(),
             title: summary.title.clone(),
             harness: summary.harness,
+            model_id: summary.model_id.clone(),
+            thinking_level: summary.thinking_level,
             state: summary.state.clone(),
             updated_label: summary.updated_label.clone(),
             updated_at_ms: summary.updated_at_ms,
@@ -362,6 +372,79 @@ impl RemoteThreadSummary {
             self.harness,
         )
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteGetCapabilitiesParams {
+    #[serde(default)]
+    pub shared_workspace_id: Option<String>,
+}
+
+/// Caller-scoped effective capabilities trimmed strictly by the active [`super::PeerPermissionGrant`] (`WO-119C-1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteCapabilitiesResponse {
+    pub host_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_workspace_id: Option<String>,
+    pub harnesses: Vec<HarnessKind>,
+    pub models_by_harness: BTreeMap<HarnessKind, Vec<String>>,
+    pub capabilities: super::PeerCapabilities,
+}
+
+/// Request payload for Peer RPC `create_thread` (`WO-119C-1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteCreateThreadParams {
+    pub shared_workspace_id: String,
+    pub harness: HarnessKind,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub thinking_level: Option<ThinkingLevel>,
+    pub first_prompt: String,
+    #[serde(default)]
+    pub client_op_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotations: Vec<DraftAnnotation>,
+}
+
+/// Response returned after creating an ordinary remote thread and submitting its first message (`WO-119C-1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteCreateThreadResponse {
+    pub host_id: String,
+    pub thread_id: String,
+    pub shared_workspace_id: String,
+    pub harness: HarnessKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<ThinkingLevel>,
+    pub user_item_seq: i64,
+}
+
+/// Request payload for Peer RPC `update_thread_config` (`WO-119C-1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteUpdateThreadConfigParams {
+    #[serde(default)]
+    pub shared_workspace_id: Option<String>,
+    pub thread_id: String,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub thinking_level: Option<ThinkingLevel>,
+}
+
+/// Response returned after updating a remote thread's effective model/thinking config (`WO-119C-1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteUpdateThreadConfigResponse {
+    pub host_id: String,
+    pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<ThinkingLevel>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

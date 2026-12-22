@@ -151,6 +151,8 @@ fn shell_store_pairing_revocation_removal_shared_workspace_and_bidirectional_cro
         thread_id: "rthr-home-1".into(),
         title: "家用机编译日志".into(),
         harness: HarnessKind::Codex,
+        model_id: None,
+        thinking_level: None,
         state: ThreadRunState::Idle,
         updated_label: "刚刚".into(),
         updated_at_ms: 2000,
@@ -438,6 +440,8 @@ fn wo_033_remote_host_silent_sync_focus_gating_single_flight_and_head_merge() {
             thread_id: id.into(),
             title: title.into(),
             harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
             state,
             updated_label: "刚刚".into(),
             updated_at_ms: ts,
@@ -981,6 +985,8 @@ fn v3_06_remote_inbox_sync_at_host_and_inline_card_resolution() {
         thread_id: "rthr-99".into(),
         title: "远端发布构建".into(),
         harness: HarnessKind::Codex,
+        model_id: None,
+        thinking_level: None,
         state: ThreadRunState::NeedsAttention,
         updated_label: "刚刚".into(),
         updated_at_ms: 9000,
@@ -1730,6 +1736,8 @@ fn v3_15_mention_overlay_workspace_scan_history_chip_pinned_seq_and_ime_guard() 
             thread_id: "rthr-gpu-1".into(),
             title: "远端 GPU 回归压测".into(),
             harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
             state: ThreadRunState::Completed,
             updated_label: "2 分钟前".into(),
             updated_at_ms: 9000,
@@ -2183,6 +2191,8 @@ fn v3_14_clipboard_paste_intercepts_png_dib_hdrop_and_passes_plain_text() {
             thread_id: "remote-thr-1".into(),
             title: "Remote".into(),
             harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
             state: ThreadRunState::Idle,
             updated_label: "刚刚".into(),
             updated_at_ms: 0,
@@ -3156,6 +3166,8 @@ fn v4_18_global_needs_you_pinned_section_visibility_cap_isolation_and_truthful_p
             thread_id: "rthr-4".into(),
             title: "远端构建审批".into(),
             harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
             state: ThreadRunState::NeedsAttention,
             updated_label: "刚刚".into(),
             updated_at_ms: 4000,
@@ -5368,12 +5380,12 @@ fn wo_005_d1_d2_composer_actions_and_geometry_matrix() {
     // D1: Stop tooltip never misleads users with "(Esc)".
     assert!(!COMPOSER_STOP_TOOLTIP.contains("Esc"));
 
-    // Remote running must NEVER expose local stop button.
+    // WO-119C-1: Remote running exposes remote Stop (`UiCommand::StopRemoteThread`) alongside Queue.
     let remote_run = resolve_composer_actions(
         false, true, false, false, false, true, false, false, false, true, true, false, false, 0,
     );
-    assert!(!remote_run.can_stop);
-    assert_eq!(remote_run.primary, ComposerPrimaryAction::Queue);
+    assert!(remote_run.can_stop);
+    assert_eq!(remote_run.primary, ComposerPrimaryAction::Stop);
     assert!(remote_run.can_send_or_queue);
 
     // Local foreground running with valid draft exposes BOTH Stop and Queue.
@@ -6802,6 +6814,8 @@ fn wo_025_removes_topbar_children_signal_and_family_inspector_and_opens_watch_ta
         thread_id: "rthr-child-1".into(),
         title: "远端子会话".into(),
         harness: HarnessKind::Codex,
+        model_id: None,
+        thinking_level: None,
         state: ThreadRunState::Idle,
         updated_label: "刚刚".into(),
         updated_at_ms: 100,
@@ -7237,6 +7251,8 @@ fn wo_119b_remote_stream_batcher_isolates_host_thread_flushes_in_order_and_clear
         thread_id: shared_tid.clone(),
         title: "Remote A".into(),
         harness: HarnessKind::Codex,
+        model_id: None,
+        thinking_level: None,
         state: ThreadRunState::Running {
             action_summary: "流式输出中".into(),
         },
@@ -7496,4 +7512,255 @@ fn wo_119b_remote_stream_batcher_isolates_host_thread_flushes_in_order_and_clear
             .is_empty()
     );
     assert!(!remote_batcher.has_pending());
+}
+
+#[test]
+fn wo_119c1_remote_composer_stop_config_routing_and_blocks_local_paths() {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use gpui::{ClipboardEntry, ClipboardItem, ExternalPaths};
+    use workbench_core::model::{
+        FilePathAttachment, HarnessKind, ThinkingLevel, ThreadPromptAnchor, ThreadRunState,
+        TranscriptItem, TranscriptPage, WorkbenchStore,
+    };
+    use workbench_core::peer::{
+        PeerCapabilities, RemoteCapabilitiesResponse, RemoteThreadSummary,
+    };
+
+    use crate::composer::{ComposerPrimaryAction, resolve_composer_actions};
+    use super::compose::{
+        QueuedMessage, REMOTE_LOCAL_PATH_BLOCKED_MSG, compose_prompt_for_target,
+        ingest_clipboard_item_into_store, ingest_external_paths_into_store,
+        merge_queued_messages_for_target,
+    };
+
+    // 1. Remote running thread exposes `can_stop == true` + queue support, transitions to Stopping
+    //    when stop_pending, and disables Stop when remote host is disconnected.
+    let remote_running = resolve_composer_actions(
+        false, true, false, false, false, true, false, false, false, false, true, false, false, 0,
+    );
+    assert!(remote_running.can_stop);
+    assert_eq!(remote_running.primary, ComposerPrimaryAction::Stop);
+    assert!(remote_running.can_send_or_queue);
+
+    let remote_stopping = resolve_composer_actions(
+        false, true, false, false, false, true, false, false, true, false, true, false, false, 0,
+    );
+    assert!(remote_stopping.can_stop);
+    assert!(remote_stopping.stop_pending);
+    assert_eq!(remote_stopping.primary, ComposerPrimaryAction::Stopping);
+    assert!(!remote_stopping.can_send_or_queue);
+
+    let remote_offline = resolve_composer_actions(
+        false, true, true, false, false, true, false, false, false, false, true, false, false, 0,
+    );
+    assert!(!remote_offline.can_stop);
+    assert!(!remote_offline.can_send_or_queue);
+
+    // 2. Switching remote thread model/thinking or remote new-thread draft NEVER mutates local defaults.
+    let mut store = WorkbenchStore::with_demo_data();
+    let orig_local_ws = store.active_workspace_id.clone();
+    store.selected_model_id = "local-codex-default".into();
+    store.thinking_level = ThinkingLevel::Medium;
+    store.selected_new_thread_harness = HarnessKind::Codex;
+
+    let remote_summary = RemoteThreadSummary {
+        host_id: "host-remote-1".into(),
+        shared_workspace_id: "sws-prod".into(),
+        thread_id: "rthr-p0-1".into(),
+        title: "远端 P0 交互验证".into(),
+        harness: HarnessKind::Codex,
+        model_id: Some("remote-M1".into()),
+        thinking_level: Some(ThinkingLevel::Low),
+        state: ThreadRunState::Running {
+            action_summary: "远端执行中".into(),
+        },
+        updated_label: "刚刚".into(),
+        updated_at_ms: 2000,
+        total_transcript_items: 1,
+        parent_thread_id: None,
+        delegation_request_id: None,
+        delegation_phase: None,
+        pending_interaction_count: 0,
+    };
+    let mut models_by_harness = BTreeMap::new();
+    models_by_harness.insert(
+        HarnessKind::Codex,
+        vec!["remote-M1".to_string(), "remote-M2".to_string()],
+    );
+    store.apply_remote_capabilities_loaded(RemoteCapabilitiesResponse {
+        host_id: "host-remote-1".into(),
+        shared_workspace_id: Some("sws-prod".into()),
+        harnesses: vec![HarnessKind::Codex],
+        models_by_harness,
+        capabilities: PeerCapabilities::full_for_tests(),
+    });
+    store.apply_remote_thread_opened(
+        "host-remote-1".into(),
+        remote_summary,
+        TranscriptPage {
+            thread_id: "rthr-p0-1".into(),
+            items: vec![SequencedTranscriptItem {
+                item_seq: 1,
+                item: TranscriptItem::user("u-remote-1", "远端用户首条提示", "刚刚"),
+            }],
+            earliest_seq: Some(1),
+            latest_seq: Some(1),
+            total_items: 1,
+            has_more: true,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        },
+        77,
+    );
+
+    // Active composer displays remote thread's effective config without overwriting local defaults.
+    assert_eq!(
+        store.active_selected_model().map(|m| m.id),
+        Some("remote-M1".to_string())
+    );
+    assert_eq!(store.active_thinking_level(), ThinkingLevel::Low);
+    assert_eq!(store.selected_model_id, "local-codex-default");
+    assert_eq!(store.thinking_level, ThinkingLevel::Medium);
+
+    // Updating remote config updates only the remote thread, leaving local defaults intact.
+    assert!(store.apply_remote_thread_config_updated(
+        "host-remote-1",
+        "rthr-p0-1",
+        Some("remote-M2".into()),
+        Some(ThinkingLevel::XHigh),
+    ));
+    assert_eq!(
+        store.active_selected_model().map(|m| m.id),
+        Some("remote-M2".to_string())
+    );
+    assert_eq!(store.active_thinking_level(), ThinkingLevel::XHigh);
+    assert_eq!(store.selected_model_id, "local-codex-default");
+    assert_eq!(store.thinking_level, ThinkingLevel::Medium);
+
+    // Host-isolated Prompt Rail: colliding local thread_id cache must NEVER bleed into remote thread.
+    store.prompt_anchors.insert(
+        "rthr-p0-1".into(),
+        vec![ThreadPromptAnchor {
+            item_id: "local-secret".into(),
+            item_seq: 1,
+            turn_index: 1,
+            prompt_preview: "LOCAL SECRET PROMPT".into(),
+            reply_preview: None,
+            timestamp: "刚刚".into(),
+        }],
+    );
+    let active_remote_ref = store.active_remote_thread().expect("active remote");
+    let remote_anchors = store.prompt_anchors_for_thread(&active_remote_ref.thread);
+    assert_eq!(remote_anchors.len(), 1);
+    assert_eq!(remote_anchors[0].item_id, "u-remote-1");
+    assert!(remote_anchors[0].prompt_preview.contains("远端用户首条提示"));
+
+    // 3. P0 security ban: remote direct send, queued send, drag-drop, and clipboard paste
+    //    ALL block controller-local absolute file paths with the exact Chinese notice.
+    let local_abs_path = PathBuf::from(if cfg!(windows) {
+        r"C:\Users\secret\project\main.rs"
+    } else {
+        "/home/secret/project/main.rs"
+    });
+    let file_att = FilePathAttachment::from_path(&local_abs_path).expect("file path attachment");
+
+    let direct_err = compose_prompt_for_target(true, "请检查这个文件", std::slice::from_ref(&file_att))
+        .expect_err("remote direct send with local path must be blocked");
+    assert_eq!(direct_err, REMOTE_LOCAL_PATH_BLOCKED_MSG);
+
+    let local_ok = compose_prompt_for_target(false, "请检查这个文件", std::slice::from_ref(&file_att))
+        .expect("local direct send still allows local file paths");
+    assert!(local_ok.contains("main.rs"));
+
+    let queued_with_file = QueuedMessage {
+        id: 1,
+        text: "排队检查本机文件".into(),
+        references: Vec::new(),
+        annotations: Vec::new(),
+        images: Vec::new(),
+        files: vec![file_att],
+        confirmed_slash: None,
+    };
+    let queued_err = merge_queued_messages_for_target(
+        std::slice::from_ref(&queued_with_file),
+        HarnessKind::Codex,
+        true,
+    )
+    .expect_err("remote queued send with local path must be blocked");
+    assert_eq!(queued_err, REMOTE_LOCAL_PATH_BLOCKED_MSG);
+
+    let att_dir = std::env::temp_dir().join("wb-wo119c1-noop-att");
+    let mut drop_err = None;
+    let drop_outcome = ingest_external_paths_into_store(
+        std::slice::from_ref(&local_abs_path),
+        &mut store,
+        &att_dir,
+        &mut drop_err,
+    );
+    assert_eq!(drop_outcome.attached_files, 0);
+    assert_eq!(drop_outcome.attached_images, 0);
+    assert_eq!(drop_err.as_deref(), Some(REMOTE_LOCAL_PATH_BLOCKED_MSG));
+    let remote_draft_key = store.active_composer_draft_key();
+    assert!(store.draft_files_for(remote_draft_key.as_deref()).is_empty());
+
+    let clip = ClipboardItem {
+        entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+            vec![local_abs_path.clone()].into(),
+        ))],
+    };
+    let mut paste_err = None;
+    let paste_outcome =
+        ingest_clipboard_item_into_store(&clip, false, &mut store, &att_dir, &mut paste_err);
+    assert!(paste_outcome.handled);
+    assert!(paste_outcome.draft_payload.is_none());
+    assert_eq!(paste_err.as_deref(), Some(REMOTE_LOCAL_PATH_BLOCKED_MSG));
+
+    // Remote new-thread draft preserves local workspace & local defaults untouched.
+    store.start_remote_new_thread_draft(
+        "host-remote-1".into(),
+        "sws-prod".into(),
+        Some("Prod Repo".into()),
+    );
+    let draft = store
+        .remote_new_thread_draft
+        .as_ref()
+        .expect("remote new-thread draft active");
+    assert!(draft.header_label().contains('@'));
+    assert!(draft.header_label().contains("Prod Repo"));
+    assert_eq!(store.active_workspace_id, orig_local_ws);
+    assert_eq!(store.selected_model_id, "local-codex-default");
+    assert_eq!(store.thinking_level, ThinkingLevel::Medium);
+
+    // Loaded remote capabilities with unauthorized harness MUST NOT fall back to local catalog.
+    if let Some(d) = store.remote_new_thread_draft.as_mut() {
+        d.harness = HarnessKind::Pi;
+        d.model_id = None;
+    }
+    assert!(
+        store.active_available_models().is_empty(),
+        "unauthorized remote harness with loaded capabilities must not fall back to local models"
+    );
+
+    // Opening or switching to a local workspace MUST clear `remote_new_thread_draft` (B-1).
+    let existing_ws = store.workspaces[0].clone();
+    let all_ws = store.workspaces.clone();
+    store.apply_workspace_opened(existing_ws, all_ws);
+    assert!(
+        store.remote_new_thread_draft.is_none(),
+        "apply_workspace_opened must clear remote_new_thread_draft"
+    );
+
+    store.start_remote_new_thread_draft(
+        "host-remote-1".into(),
+        "sws-prod".into(),
+        Some("Prod Repo".into()),
+    );
+    assert!(store.remote_new_thread_draft.is_some());
+    assert!(store.select_workspace(&orig_local_ws));
+    assert!(
+        store.remote_new_thread_draft.is_none(),
+        "select_workspace must clear remote_new_thread_draft"
+    );
 }

@@ -219,10 +219,13 @@ impl WorkbenchShell {
             CoreEvent::WorkspaceOpened { project, projects } => {
                 let opened_ws_id = project.id.clone();
                 let prev_ws_id = self.store.active_workspace_id.clone();
-                let is_empty_state = self.store.active_thread_id.is_none()
-                    && self.store.active_remote_thread.is_none();
+                let was_remote_new_draft = self.store.remote_new_thread_draft.is_some();
+                let is_empty_state = self.is_new_session_draft();
                 self.store.apply_workspace_opened(project, projects);
                 self.unhide_workspace_in_sidebar(&opened_ws_id, cx);
+                if was_remote_new_draft {
+                    self.sync_composer_from_store_draft(window, cx);
+                }
                 if is_empty_state && prev_ws_id != opened_ws_id {
                     if self.empty_drafts.switch_empty_workspace(
                         &mut self.store,
@@ -1499,6 +1502,22 @@ impl WorkbenchShell {
                 self.cold_start_ignition.interrupt();
                 self.clear_remote_stream_batch();
                 let opened_tid = thread.thread_id.clone();
+                let opened_sw_id = thread.shared_workspace_id.clone();
+                if let Some(created_draft_key) = self
+                    .submit_guard
+                    .on_remote_thread_opened(&host_id, &opened_sw_id)
+                {
+                    self.clear_submit_guard_timeout();
+                    let create_scope =
+                        super::compose::remote_new_contextual_error_scope(&host_id, &opened_sw_id);
+                    self.clear_contextual_error_if_scope_matches(&create_scope);
+                    let ver = self.store.draft_version_for(Some(&created_draft_key));
+                    let _ = self
+                        .store
+                        .clear_draft_if_version_matches(Some(&created_draft_key), ver);
+                    self.confirmed_slash_commands
+                        .remove(&Some(created_draft_key));
+                }
                 let focus_id = self
                     .pending_remote_focus_interaction
                     .take()
@@ -1515,6 +1534,7 @@ impl WorkbenchShell {
                     })
                 });
                 let opened_key = crate::theme::remote_thread_pref_key(&host_id, &opened_tid);
+                let host_for_caps = host_id.clone();
                 self.store.apply_remote_thread_opened_with_pending(
                     host_id,
                     thread,
@@ -1522,6 +1542,17 @@ impl WorkbenchShell {
                     pending_interactions,
                     subscription_id,
                 );
+                if self.core_handle.is_some()
+                    && self
+                        .store
+                        .remote_capabilities_for(&host_for_caps, Some(&opened_sw_id))
+                        .is_none()
+                {
+                    self.dispatch_core_command(UiCommand::LoadRemoteCapabilities {
+                        host_id: host_for_caps,
+                        shared_workspace_id: Some(opened_sw_id),
+                    });
+                }
                 self.mark_thread_viewed_on_switch(&opened_key, cx);
                 self.on_session_tab_opened_key(&opened_key, cx);
                 self.composer_menu = None;
@@ -1638,6 +1669,10 @@ impl WorkbenchShell {
                         self.ensure_question_inputs_for_active_thread(window, cx);
                     }
                     if let Some(state) = next_remote_state {
+                        let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
+                        if !state.is_running() {
+                            self.clear_stop_pending_for(&remote_key);
+                        }
                         if prev_remote_running {
                             let pref_key =
                                 crate::theme::remote_thread_pref_key(&host_id, &thread_id);
@@ -1655,7 +1690,6 @@ impl WorkbenchShell {
                                 );
                             }
                         }
-                        let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
                         let has_queued = !self.queued_messages.is_empty_for(&remote_key);
                         let has_pending = self
                             .store
@@ -1689,16 +1723,44 @@ impl WorkbenchShell {
                 ..
             } => {
                 let _ = self.flush_remote_stream_batch(true, cx);
-                let was_detached_same = self
+                let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
+                let is_older_page = matches!(
+                    reason,
+                    workbench_core::peer::RemoteResyncReason::OlderHistoryPage { .. }
+                );
+                let is_newer_page = matches!(
+                    reason,
+                    workbench_core::peer::RemoteResyncReason::NewerHistoryPage { .. }
+                );
+                let saved_older_anchor = if self
+                    .pending_history_anchor
+                    .as_ref()
+                    .is_some_and(|(pending_tid, _)| pending_tid == &remote_key)
+                {
+                    self.pending_history_anchor
+                        .take()
+                        .and_then(|(_, anchor)| anchor)
+                } else {
+                    None
+                };
+                if is_newer_page
+                    && self.pending_newer_history_thread.as_deref() == Some(remote_key.as_str())
+                {
+                    self.pending_newer_history_thread = None;
+                }
+                let is_active_same = self
                     .store
                     .active_remote_thread
                     .as_ref()
-                    .is_some_and(|r| r.host_id == host_id && r.summary.thread_id == thread_id)
-                    && self.transcript.show_jump_to_bottom();
-                let anchor_before = if was_detached_same {
-                    self.store
-                        .active_display_thread()
-                        .and_then(|t| self.transcript.top_anchor_snapshot(t))
+                    .is_some_and(|r| r.host_id == host_id && r.summary.thread_id == thread_id);
+                let preserve_anchor = is_active_same
+                    && (is_older_page || is_newer_page || self.transcript.show_jump_to_bottom());
+                let anchor_before = if preserve_anchor {
+                    saved_older_anchor.or_else(|| {
+                        self.store
+                            .active_display_thread()
+                            .and_then(|t| self.transcript.top_anchor_snapshot(t))
+                    })
                 } else {
                     None
                 };
@@ -1710,13 +1772,15 @@ impl WorkbenchShell {
                     Some(pending_interactions),
                     reason,
                 ) {
-                    if was_detached_same {
+                    if preserve_anchor {
                         if let Some(display_thread) = self.store.active_display_thread() {
                             self.transcript.sync_with_thread(display_thread);
                             self.transcript
                                 .restore_top_anchor_snapshot(display_thread, anchor_before);
                         }
-                        self.transcript.record_detached_tail_changed(true);
+                        if !is_older_page && !is_newer_page {
+                            self.transcript.record_detached_tail_changed(true);
+                        }
                     } else {
                         let focused_id = self.store.focused_interaction_id.clone();
                         self.reset_transcript_for_thread_switch(focused_id.as_deref(), window, cx);
@@ -1726,6 +1790,18 @@ impl WorkbenchShell {
                 true
             }
             CoreEvent::RemoteThreadClosed { host_id, thread_id } => {
+                let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
+                self.clear_stop_pending_for(&remote_key);
+                if self
+                    .pending_history_anchor
+                    .as_ref()
+                    .is_some_and(|(k, _)| k == &remote_key)
+                {
+                    self.pending_history_anchor = None;
+                }
+                if self.pending_newer_history_thread.as_deref() == Some(remote_key.as_str()) {
+                    self.pending_newer_history_thread = None;
+                }
                 if self.remote_stream_batcher.matches_scope(&host_id, &thread_id) {
                     self.clear_remote_stream_batch();
                 }
@@ -1822,6 +1898,37 @@ impl WorkbenchShell {
                     }
                 }
                 self.sync_composer_placeholder(window, cx);
+                true
+            }
+            CoreEvent::RemoteThreadStopped { host_id, thread_id } => {
+                let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
+                let still_running = self
+                    .store
+                    .active_remote_thread
+                    .as_ref()
+                    .filter(|r| r.host_id == host_id && r.summary.thread_id == thread_id)
+                    .is_some_and(|r| r.summary.state.is_running());
+                if !still_running {
+                    self.clear_stop_pending_for(&remote_key);
+                }
+                true
+            }
+            CoreEvent::RemoteCapabilitiesLoaded(caps) => {
+                self.store.apply_remote_capabilities_loaded(caps);
+                true
+            }
+            CoreEvent::RemoteThreadConfigUpdated {
+                host_id,
+                thread_id,
+                model_id,
+                thinking_level,
+            } => {
+                self.store.apply_remote_thread_config_updated(
+                    &host_id,
+                    &thread_id,
+                    model_id,
+                    thinking_level,
+                );
                 true
             }
             CoreEvent::RemoteDelegationsReconciled { .. } => true,
@@ -2139,9 +2246,32 @@ impl WorkbenchShell {
                     self.editing_user_message_submitting = false;
                     self.show_toast(crate::theme::ToastTone::Error, message.clone(), cx);
                 }
-                if operation == "StopTurn" {
+                if operation == "StopTurn" || operation.starts_with("StopRemoteThread(") {
                     self.stop_pending_for = None;
                     self.stop_pending_timeout_task = None;
+                    if operation.starts_with("StopRemoteThread(") {
+                        self.show_toast(
+                            crate::theme::ToastTone::Error,
+                            format!("停止远端会话失败：{message}"),
+                            cx,
+                        );
+                    }
+                }
+                if operation.starts_with("UpdateRemoteThreadConfig(") {
+                    self.show_toast(
+                        crate::theme::ToastTone::Error,
+                        format!("切换远端配置失败：{message}"),
+                        cx,
+                    );
+                }
+                if operation.starts_with("LoadRemoteTranscriptPage(") {
+                    self.pending_history_anchor = None;
+                    self.pending_newer_history_thread = None;
+                    self.show_toast(
+                        crate::theme::ToastTone::Error,
+                        format!("加载远端历史失败：{message}"),
+                        cx,
+                    );
                 }
                 if operation == "LoadTranscriptUntilSeq" || operation == "SelectThreadAtSeq" {
                     self.pending_prompt_anchor_jump = None;
@@ -2187,6 +2317,7 @@ impl WorkbenchShell {
                 if matches!(operation.as_str(), "SubmitPrompt" | "SubmitMediaPrompt")
                     || operation.starts_with("SendRemoteThreadPrompt")
                     || operation.starts_with("SendRemoteAnnotatedPrompt")
+                    || operation.starts_with("CreateRemoteThread")
                 {
                     // F3: Attribute submit errors strictly to the matched originating submission
                     // scope or explicit `host_id/thread_id` target; never blindly attach an

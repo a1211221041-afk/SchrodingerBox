@@ -605,6 +605,80 @@ impl CoreWorker {
         }
     }
 
+    /// Applies per-thread `model_id` / `thinking_level` updates to an individual thread row (and
+    /// idle live Pi/Agy session if attached) without ever mutating global local harness defaults.
+    pub(super) fn apply_thread_config_update(
+        &mut self,
+        thread_id: &str,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
+        now: i64,
+    ) -> Result<Option<CoreEvent>, String> {
+        let live_result: Result<(), String> = (|| {
+            let mut applied_live_pi = false;
+            if !self.active_pi_turns.contains_key(thread_id)
+                && let Some(client) = self.pi_clients.get(thread_id)
+            {
+                if let Some(ref mid) = model_id {
+                    let Some((provider, id)) = split_pi_model_ref(mid, &self.pi_catalog) else {
+                        return Err(format!("Pi 模型 '{}' 不在当前可用模型目录中", mid.trim()));
+                    };
+                    client
+                        .set_model(&provider, &id)
+                        .map_err(|err| err.to_string())?;
+                    applied_live_pi = true;
+                }
+                if let Some(level) = thinking_level {
+                    let wire_level = validate_pi_thinking_level(
+                        &self.pi_catalog,
+                        &self.pi_thinking_levels,
+                        model_id.as_deref(),
+                        level,
+                    )
+                    .map_err(|err| err.to_string())?;
+                    client
+                        .set_thinking_level(wire_level)
+                        .map_err(|err| err.to_string())?;
+                    applied_live_pi = true;
+                }
+            }
+            if applied_live_pi {
+                self.touch_pi_activity(thread_id);
+            }
+            if !self.active_agy_turns.contains_key(thread_id)
+                && let Some(sid) = self.agy_session_ids.get(thread_id).cloned()
+            {
+                self.apply_agy_config_overrides(
+                    thread_id,
+                    &sid,
+                    model_id.as_deref(),
+                    thinking_level,
+                )
+                .map_err(|err| err.to_string())?;
+                self.touch_agy_activity(thread_id);
+            }
+            Ok(())
+        })();
+        match live_result {
+            Ok(()) => self
+                .db
+                .update_thread_config(thread_id, model_id.as_deref(), thinking_level, now)
+                .map(|updated| {
+                    if updated {
+                        Some(CoreEvent::ThreadConfigUpdated {
+                            thread_id: thread_id.to_string(),
+                            model_id,
+                            thinking_level,
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .map_err(|e| e.to_string()),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Emit a stop only after SQLite has committed the turn and its final transcript.
     pub(super) fn finish_stopped_turn(
         &mut self,
@@ -1627,72 +1701,7 @@ impl CoreWorker {
                 thread_id,
                 model_id,
                 thinking_level,
-            } => {
-                let live_result: Result<(), String> = (|| {
-                    let mut applied_live_pi = false;
-                    if !self.active_pi_turns.contains_key(&thread_id)
-                        && let Some(client) = self.pi_clients.get(&thread_id)
-                    {
-                        if let Some(ref mid) = model_id {
-                            let Some((provider, id)) = split_pi_model_ref(mid, &self.pi_catalog)
-                            else {
-                                return Err(format!("Pi 模型 '{}' 不在当前可用模型目录中", mid.trim()));
-                            };
-                            client
-                                .set_model(&provider, &id)
-                                .map_err(|err| err.to_string())?;
-                            applied_live_pi = true;
-                        }
-                        if let Some(level) = thinking_level {
-                            let wire_level = validate_pi_thinking_level(
-                                &self.pi_catalog,
-                                &self.pi_thinking_levels,
-                                model_id.as_deref(),
-                                level,
-                            )
-                            .map_err(|err| err.to_string())?;
-                            client
-                                .set_thinking_level(wire_level)
-                                .map_err(|err| err.to_string())?;
-                            applied_live_pi = true;
-                        }
-                    }
-                    if applied_live_pi {
-                        self.touch_pi_activity(&thread_id);
-                    }
-                    if !self.active_agy_turns.contains_key(&thread_id)
-                        && let Some(sid) = self.agy_session_ids.get(&thread_id).cloned()
-                    {
-                        self.apply_agy_config_overrides(
-                            &thread_id,
-                            &sid,
-                            model_id.as_deref(),
-                            thinking_level,
-                        )
-                        .map_err(|err| err.to_string())?;
-                        self.touch_agy_activity(&thread_id);
-                    }
-                    Ok(())
-                })();
-                match live_result {
-                    Ok(()) => self
-                        .db
-                        .update_thread_config(&thread_id, model_id.as_deref(), thinking_level, now)
-                        .map(|updated| {
-                            if updated {
-                                Some(CoreEvent::ThreadConfigUpdated {
-                                    thread_id,
-                                    model_id,
-                                    thinking_level,
-                                })
-                            } else {
-                                None
-                            }
-                        })
-                        .map_err(|e| e.to_string()),
-                    Err(err) => Err(err),
-                }
-            }
+            } => self.apply_thread_config_update(&thread_id, model_id, thinking_level, now),
             UiCommand::UpdateNativeSessionId {
                 thread_id,
                 native_session_id,
@@ -2211,6 +2220,71 @@ impl CoreWorker {
                     shared_workspace_id,
                     tail_limit,
                     stream_queue_capacity,
+                );
+                Ok(None)
+            }
+            UiCommand::CreateRemoteThread {
+                host_id,
+                shared_workspace_id,
+                harness,
+                model_id,
+                thinking_level,
+                first_prompt,
+                annotations,
+            } => {
+                self.dispatch_create_remote_thread(
+                    &host_id,
+                    &shared_workspace_id,
+                    harness,
+                    model_id,
+                    thinking_level,
+                    first_prompt,
+                    annotations,
+                );
+                Ok(None)
+            }
+            UiCommand::StopRemoteThread { host_id, thread_id } => {
+                self.dispatch_stop_remote_thread(&host_id, &thread_id);
+                Ok(None)
+            }
+            UiCommand::LoadRemoteCapabilities {
+                host_id,
+                shared_workspace_id,
+            } => {
+                self.dispatch_load_remote_capabilities(&host_id, shared_workspace_id);
+                Ok(None)
+            }
+            UiCommand::UpdateRemoteThreadConfig {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+                model_id,
+                thinking_level,
+            } => {
+                self.dispatch_update_remote_thread_config(
+                    &host_id,
+                    &thread_id,
+                    shared_workspace_id,
+                    model_id,
+                    thinking_level,
+                );
+                Ok(None)
+            }
+            UiCommand::LoadRemoteTranscriptPage {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+                before_seq,
+                after_seq,
+                limit,
+            } => {
+                self.dispatch_load_remote_transcript_page(
+                    &host_id,
+                    &thread_id,
+                    shared_workspace_id,
+                    before_seq,
+                    after_seq,
+                    limit,
                 );
                 Ok(None)
             }

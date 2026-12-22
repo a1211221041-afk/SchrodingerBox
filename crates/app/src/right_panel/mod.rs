@@ -4074,6 +4074,8 @@ mod tests {
                 thread_id: "rthr-99".into(),
                 title: "远端构建任务".into(),
                 harness: HarnessKind::Pi,
+                model_id: None,
+                thinking_level: None,
                 state: ThreadRunState::Running {
                     action_summary: "运行中".into(),
                 },

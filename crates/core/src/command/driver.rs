@@ -613,6 +613,123 @@ impl CoreWorker {
                     });
                 }
             },
+            WorkerAsyncResult::RemoteThreadCreated {
+                host_id,
+                shared_workspace_id,
+                result,
+            } => match result {
+                Ok(resp) => {
+                    self.dispatch_open_remote_thread(
+                        &host_id,
+                        &resp.thread_id,
+                        Some(resp.shared_workspace_id),
+                        DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                        None,
+                    );
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::Error {
+                        operation: format!("CreateRemoteThread({host_id}/{shared_workspace_id})"),
+                        message: err.to_string(),
+                    });
+                }
+            },
+            WorkerAsyncResult::RemoteThreadStopped {
+                host_id,
+                thread_id,
+                result,
+            } => match result {
+                Ok(_) => {
+                    self.emit(CoreEvent::RemoteThreadStopped { host_id, thread_id });
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::Error {
+                        operation: format!("StopRemoteThread({host_id}/{thread_id})"),
+                        message: err.to_string(),
+                    });
+                }
+            },
+            WorkerAsyncResult::RemoteCapabilitiesLoaded { host_id, result } => match result {
+                Ok(resp) => {
+                    self.emit(CoreEvent::RemoteCapabilitiesLoaded(resp));
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::Error {
+                        operation: format!("LoadRemoteCapabilities({host_id})"),
+                        message: err.to_string(),
+                    });
+                }
+            },
+            WorkerAsyncResult::RemoteThreadConfigUpdated {
+                host_id,
+                thread_id,
+                result,
+            } => match result {
+                Ok(resp) => {
+                    self.remote_views.update_active_config(
+                        &resp.host_id,
+                        &resp.thread_id,
+                        resp.model_id.clone(),
+                        resp.thinking_level,
+                    );
+                    self.emit(CoreEvent::RemoteThreadConfigUpdated {
+                        host_id: resp.host_id,
+                        thread_id: resp.thread_id,
+                        model_id: resp.model_id,
+                        thinking_level: resp.thinking_level,
+                    });
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::Error {
+                        operation: format!("UpdateRemoteThreadConfig({host_id}/{thread_id})"),
+                        message: err.to_string(),
+                    });
+                }
+            },
+            WorkerAsyncResult::RemoteTranscriptPageLoaded {
+                host_id,
+                thread_id,
+                is_older,
+                is_newer,
+                result,
+            } => match result {
+                Ok(page) => {
+                    let reason = if is_older {
+                        RemoteResyncReason::OlderHistoryPage {
+                            has_more: page.has_more,
+                        }
+                    } else if is_newer {
+                        RemoteResyncReason::NewerHistoryPage {
+                            has_more: page.has_more,
+                        }
+                    } else {
+                        RemoteResyncReason::Reconnected
+                    };
+                    if let Some((items, latest_seq, synced_summary, synced_pending)) = self
+                        .remote_views
+                        .apply_history_page(&host_id, &thread_id, page, is_older, is_newer)
+                    {
+                        self.peer_shared.set_remote_view_cached_items(
+                            self.remote_views.cached_active_item_count(),
+                        );
+                        self.emit(CoreEvent::RemoteThreadResynced {
+                            host_id,
+                            thread_id,
+                            items,
+                            latest_seq,
+                            thread: Some(synced_summary),
+                            pending_interactions: synced_pending,
+                            reason,
+                        });
+                    }
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::Error {
+                        operation: format!("LoadRemoteTranscriptPage({host_id}/{thread_id})"),
+                        message: err.to_string(),
+                    });
+                }
+            },
             WorkerAsyncResult::RemoteViewStream(signal) => {
                 self.handle_remote_view_stream_signal(signal);
             }

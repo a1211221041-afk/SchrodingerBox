@@ -488,10 +488,59 @@ impl WorkbenchShell {
         if self.core_handle.is_some() {
             self.dispatch_core_command(UiCommand::CloseRemoteThread);
         }
-        if self.store.close_active_remote_thread() {
+        let closed_remote = self.store.close_active_remote_thread();
+        let closed_draft = self.store.clear_remote_new_thread_draft();
+        if closed_remote || closed_draft {
             self.reset_transcript_for_thread_switch(None, window, cx);
             self.sync_composer_from_store_draft(window, cx);
         }
+        cx.notify();
+    }
+
+    /// Enters remote new-thread draft mode for `(host_id, shared_workspace_id)` without touching
+    /// local workspace selection or local default preferences (`WO-119C-1`).
+    pub fn start_remote_new_thread(
+        &mut self,
+        host_id: String,
+        shared_workspace_id: String,
+        workspace_name: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cold_start_ignition.interrupt();
+        self.composer_menu = None;
+        self.new_thread_menu_open = false;
+        self.add_workspace_menu_open = false;
+        self.workspace_quick_menu = None;
+        self.workspace_context_menu = None;
+        self.thread_context_menu = None;
+        self.clear_remote_stream_batch();
+        self.flush_pending_draft_save();
+        self.pending_history_anchor = None;
+        self.pending_newer_history_thread = None;
+        self.pending_remote_focus_interaction = None;
+        if self.store.active_remote_thread.is_some() && self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::CloseRemoteThread);
+        }
+        self.store.start_remote_new_thread_draft(
+            host_id.clone(),
+            shared_workspace_id.clone(),
+            workspace_name,
+        );
+        self.question_inputs.clear();
+        self.question_textareas.clear();
+        self.reset_transcript_for_thread_switch(None, window, cx);
+        self.layout
+            .close_drawer_if_narrow(f32::from(window.viewport_size().width));
+        self.sync_composer_from_store_draft(window, cx);
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::LoadRemoteCapabilities {
+                host_id,
+                shared_workspace_id: Some(shared_workspace_id),
+            });
+        }
+        self.composer_textarea
+            .update(cx, |textarea, cx| textarea.focus(window, cx));
         cx.notify();
     }
 
@@ -652,7 +701,12 @@ impl WorkbenchShell {
             .store
             .active_remote_thread
             .as_ref()
-            .is_some_and(|v| v.host_id == peer_id);
+            .is_some_and(|v| v.host_id == peer_id)
+            || self
+                .store
+                .remote_new_thread_draft
+                .as_ref()
+                .is_some_and(|d| d.host_id == peer_id);
         self.remote_sync.mark_finished(peer_id);
         self.peer_host_groups.remove_remote_host(peer_id);
         let collapse_prefix =

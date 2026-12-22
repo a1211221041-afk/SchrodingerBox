@@ -468,15 +468,15 @@ impl WorkbenchShell {
     pub(super) fn build_composer_usage_metrics_state(
         &self,
     ) -> crate::composer::ComposerUsageMetricsState {
-        let is_remote = self.store.active_remote_thread.is_some();
+        let is_remote = self.store.is_remote_composer_target();
         let harness = self.store.active_harness();
         let model_id = self
             .store
-            .selected_model()
-            .map(|m| m.id.clone())
+            .active_selected_model()
+            .map(|m| m.id)
             .or_else(|| {
                 self.store
-                    .active_thread()
+                    .active_display_thread()
                     .and_then(|t| t.model_id.clone())
             });
         let usage = if is_remote {
@@ -716,8 +716,7 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         self.workspace_quick_menu = None;
-        let is_empty_state =
-            self.store.active_thread_id.is_none() && self.store.active_remote_thread.is_none();
+        let is_empty_state = self.is_new_session_draft();
         if is_empty_state {
             self.select_workspace_with_window(workspace_id, window, cx);
             return;
@@ -725,7 +724,7 @@ impl WorkbenchShell {
         // Historical thread safety: if user picks the same workspace as the active local thread,
         // keep the thread view undisturbed; switching to another workspace flushes the thread's
         // own draft and opens the target workspace's empty-state draft via `WorkspaceEmptyDraftCache`.
-        if self.store.active_remote_thread.is_none()
+        if !self.store.is_remote_composer_target()
             && self
                 .store
                 .active_thread_workspace()
@@ -1584,7 +1583,7 @@ impl WorkbenchShell {
         }
         let store = &self.store;
         let remote = store.active_remote_thread();
-        if remote.is_some() {
+        if remote.is_some() || store.remote_new_thread_draft.is_some() {
             return true;
         }
         let Some(thread) = store.active_thread() else {
@@ -2248,13 +2247,18 @@ fn context_strip(
     cx: &mut Context<WorkbenchShell>,
 ) -> AnyElement {
     let remote = store.active_remote_thread();
-    let thread = store.active_thread().filter(|_| remote.is_none());
+    let remote_draft = store.remote_new_thread_draft.as_ref();
+    let thread = store
+        .active_thread()
+        .filter(|_| remote.is_none() && remote_draft.is_none());
     let worktree = thread.and_then(|t| store.thread_worktree_for(&t.id));
     let fork = thread.and_then(|t| store.thread_fork_for(&t.id));
     let plan = thread
         .filter(|t| t.harness == HarnessKind::Agy)
         .and_then(|t| store.agy_plan_for(&t.id).map(|plan| (t.id.clone(), plan)));
-    let workspace = store.active_thread_workspace().filter(|_| remote.is_none());
+    let workspace = store
+        .active_thread_workspace()
+        .filter(|_| remote.is_none() && remote_draft.is_none());
 
     // A2: Ordinary local sessions (no worktree, fork, plan, remote, or in-flight fork) return
     // zero height to save 34 DIP of vertical reading space; terminal/folder live in Workspace Quick Menu.
@@ -2263,6 +2267,7 @@ fn context_strip(
         && fork.is_none()
         && plan.is_none()
         && remote.is_none()
+        && remote_draft.is_none()
     {
         return div().into_any_element();
     }
@@ -2413,6 +2418,16 @@ fn context_strip(
                 })
                 .when(worktree.is_none(), |row| {
                     row.when_some(remote, |row, r| {
+                        let ws_name = store
+                            .remote_host_states
+                            .get(&r.host_id)
+                            .and_then(|hs| {
+                                hs.shared_workspaces
+                                    .iter()
+                                    .find(|sw| sw.shared_workspace_id == r.shared_workspace_id)
+                                    .map(|sw| sw.name.as_str())
+                            })
+                            .unwrap_or(r.shared_workspace_id.as_str());
                         row.child(
                             div()
                                 .id("shell-remote-meta")
@@ -2429,34 +2444,60 @@ fn context_strip(
                                         .flex_shrink_0(),
                                 )
                                 .child(div().min_w(px(0.)).truncate().child(format!(
-                                    "{} · {}",
-                                    r.host_display_name, r.shared_workspace_id
+                                    "@{} · {}",
+                                    r.host_display_name, ws_name
                                 ))),
                         )
                     })
                     .when(remote.is_none(), |row| {
-                        row.when_some(workspace, |row, ws| {
-                            let ws_path = ws.path.clone();
+                        row.when_some(remote_draft, |row, draft| {
                             row.child(
                                 div()
-                                    .id("shell-workspace-meta")
+                                    .id("shell-remote-new-draft-meta")
                                     .min_w(px(0.))
                                     .flex()
                                     .items_center()
                                     .gap(px(5.))
-                                    .text_color(theme.text_muted)
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(ws_path.clone()).build(window, cx)
-                                    })
+                                    .text_color(theme.signal_running_ink)
                                     .child(
                                         svg()
-                                            .path(IconName::Folder.path())
+                                            .path(IconName::Server.path())
                                             .size(px(13.))
-                                            .flex_shrink_0()
-                                            .text_color(theme.text_faint),
+                                            .text_color(theme.signal_running_ink)
+                                            .flex_shrink_0(),
                                     )
-                                    .child(div().min_w(px(0.)).truncate().child(ws.name.clone())),
+                                    .child(div().min_w(px(0.)).truncate().child(format!(
+                                        "{} · 新建远端会话",
+                                        draft.header_label()
+                                    ))),
                             )
+                        })
+                        .when(remote_draft.is_none(), |row| {
+                            row.when_some(workspace, |row, ws| {
+                                let ws_path = ws.path.clone();
+                                row.child(
+                                    div()
+                                        .id("shell-workspace-meta")
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .text_color(theme.text_muted)
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(ws_path.clone()).build(window, cx)
+                                        })
+                                        .child(
+                                            svg()
+                                                .path(IconName::Folder.path())
+                                                .size(px(13.))
+                                                .flex_shrink_0()
+                                                .text_color(theme.text_faint),
+                                        )
+                                        .child(
+                                            div().min_w(px(0.)).truncate().child(ws.name.clone()),
+                                        ),
+                                )
+                            })
                         })
                     })
                 })
@@ -3726,7 +3767,7 @@ impl Render for WorkbenchShell {
         }
         let (show_load_earlier, archived_pages_remaining) = self
             .store
-            .active_thread()
+            .active_display_thread()
             .map(|thread| {
                 (
                     self.transcript.show_load_earlier_banner(thread),
