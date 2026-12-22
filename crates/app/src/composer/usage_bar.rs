@@ -16,9 +16,10 @@ use std::collections::BTreeMap;
 use gpui::{
     Bounds, Context, Corners, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div,
-    fill, point, prelude::FluentBuilder, px, size,
+    fill, point, prelude::FluentBuilder, px, size, svg,
 };
 use gpui_component::tooltip::Tooltip;
+use gpui_kit_assets::IconName;
 use workbench_core::model::{
     AgyQuotaSnapshot, BiliHarnessStrategy, BiliRouteState, BiliServiceStatus, BiliSessionOffload,
     CodexRateLimitWindow, CodexRateLimitsSnapshot, HarnessKind, QuotaBucket, QuotaPeriodKind,
@@ -644,25 +645,29 @@ pub struct UsageStripItem {
     pub tone: UsageMetricTone,
 }
 
-/// Pure, GPUI-free projection of the 5 session-bottom telemetry indicators split into the
-/// independent quota trigger segment (`agy` local only), context/session metrics segment, and
-/// minimal `bili` context-offload light hint (`WO-023`).
+/// Pure, GPUI-free projection of the Scheme A integrated dock footer meters (`WO-104`):
+/// 3 core meters (`额度` for local agy/Codex, `上下文`, `费用`) + right-side `bili` offload
+/// status (`WO-023`). Secondary performance & cache metrics remain accessible in hover tooltips
+/// and the expandable `UsagePopoverKind::Context` detail popover.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageStripSummary {
     pub quota_item: Option<UsageStripItem>,
+    pub quota_remaining_permille: Option<u16>,
     pub quota_tooltip_text: Option<String>,
     pub context_items: Vec<UsageStripItem>,
+    pub context_usage_permille: Option<u16>,
     pub context_tooltip_text: String,
     pub offload_item: Option<UsageStripItem>,
+    pub offload_phase: ContextOffloadPhase,
     pub offload_tooltip_text: Option<String>,
     pub items: Vec<UsageStripItem>,
     pub compact_text: String,
     pub tooltip_text: String,
 }
 
-/// Vertical height (DIP) reserved by the single-row session-bottom usage metrics bar
-/// (`pt(5) + py(3)*2 + ~19 DIP caption line`), incorporated into `ComposerGeometry` (R-007 P1-7).
-pub const COMPOSER_USAGE_BAR_HEIGHT: f32 = 30.0;
+/// Vertical height (DIP) reserved by the Scheme A integrated dock footer metrics bar
+/// (`WO-104`), incorporated into `ComposerGeometry` (`WO-086` / `R-007 P1-7`).
+pub const COMPOSER_USAGE_BAR_HEIGHT: f32 = 40.0;
 
 /// Resolves the currently visible usage popover kind, auto-suppressing `Quota` on sessions
 /// that do not support `agy` account quota (`WO-010`).
@@ -987,7 +992,7 @@ fn quota_tone(used_percent: u8) -> UsageMetricTone {
 fn context_tone(permille: Option<u16>) -> UsageMetricTone {
     match permille {
         Some(p) if p >= 900 => UsageMetricTone::Danger,
-        Some(p) if p >= 750 => UsageMetricTone::Caution,
+        Some(p) if p >= 700 => UsageMetricTone::Caution,
         _ => UsageMetricTone::Muted,
     }
 }
@@ -1110,13 +1115,15 @@ pub fn build_usage_strip_summary(state: &ComposerUsageMetricsState) -> UsageStri
     build_usage_strip_summary_with_codex_limits(state, None)
 }
 
-/// Builds the truthful compact summary items for the session-bottom status bar with optional live
-/// Codex rate limits (`WO-091`).
+/// Builds the truthful compact summary items for the Scheme A integrated dock footer (`WO-104`)
+/// with optional live Codex rate limits (`WO-091`).
 ///
-/// - For `agy` (local), renders `额度` | `上下文 · 性能 · 缓存 · 费用`.
+/// - For `agy` (local), renders `额度` | `上下文` | `费用` (+ right-side `卸载`).
 /// - For `Codex` (local), renders Codex `额度` once a snapshot is received; omits before receipt
 ///   so `0%` is never fabricated.
-/// - For `Pi` (or remote), omits the quota trigger and renders `上下文 · 性能 · 缓存 · 费用`.
+/// - For `Pi` (or remote), omits the quota trigger and renders `上下文` | `费用`.
+/// - Secondary performance (`首字` / `tok/s` / `耗时`) & cache metrics are surfaced in the hover
+///   tooltip and the `UsagePopoverKind::Context` detail popover instead of crowding the strip.
 /// - Any unmeasured dimension explicitly renders `—` rather than fabricating zeroes.
 pub fn build_usage_strip_summary_with_codex_limits(
     state: &ComposerUsageMetricsState,
@@ -1125,8 +1132,8 @@ pub fn build_usage_strip_summary_with_codex_limits(
     let usage = state.usage.as_ref();
 
     // 1. Quota (dynamically switched by active local Harness: Agy / Codex; Pi & remote hidden)
-    let quota_item = if state.supports_agy_quota() {
-        let (quota_text, tone) = if let Some(ref snap) = state.agy_quota
+    let (quota_item, quota_remaining_permille) = if state.supports_agy_quota() {
+        let (quota_text, tone, rem_pm) = if let Some(ref snap) = state.agy_quota
             && let Some(bucket) = snap.leading_bucket_for_model(state.model_id.as_deref())
         {
             (
@@ -1136,19 +1143,23 @@ pub fn build_usage_strip_summary_with_codex_limits(
                     bucket.period.short_label()
                 ),
                 quota_tone(bucket.used_percent),
+                Some(bucket.remaining_permille.min(1000)),
             )
         } else if state.agy_quota_refreshing {
-            ("额度 查询中…".to_string(), UsageMetricTone::Muted)
+            ("额度 查询中…".to_string(), UsageMetricTone::Muted, None)
         } else if state.agy_quota_error.is_some() {
-            ("额度 获取失败".to_string(), UsageMetricTone::Caution)
+            ("额度 获取失败".to_string(), UsageMetricTone::Caution, None)
         } else {
-            ("额度 —".to_string(), UsageMetricTone::Muted)
+            ("额度 —".to_string(), UsageMetricTone::Muted, None)
         };
-        Some(UsageStripItem {
-            id: "usage-strip-quota",
-            text: quota_text,
-            tone,
-        })
+        (
+            Some(UsageStripItem {
+                id: "usage-strip-quota",
+                text: quota_text,
+                tone,
+            }),
+            rem_pm,
+        )
     } else if state.has_codex_quota_data(codex_rate_limits)
         && let Some(snap) = codex_rate_limits
     {
@@ -1163,7 +1174,7 @@ pub fn build_usage_strip_summary_with_codex_limits(
                     .filter(|w| w.used_percent.is_some())
                     .map(|w| (w, "副窗口"))
             });
-        let (quota_text, tone) = if let Some((win, fallback)) = leading
+        let (quota_text, tone, rem_pm) = if let Some((win, fallback)) = leading
             && let Some(used) = win.used_percent
         {
             let remaining = 100u8.saturating_sub(used.min(100));
@@ -1173,24 +1184,33 @@ pub fn build_usage_strip_summary_with_codex_limits(
             } else {
                 quota_tone(used)
             };
-            (format!("额度 {remaining}% ({short})"), tone)
+            (
+                format!("额度 {remaining}% ({short})"),
+                tone,
+                Some(u16::from(remaining) * 10),
+            )
         } else if snap.rate_limit_reached_type.is_some() {
-            ("额度 已达上限".to_string(), UsageMetricTone::Danger)
+            (
+                "额度 已达上限".to_string(),
+                UsageMetricTone::Danger,
+                Some(0),
+            )
         } else {
-            ("额度 —".to_string(), UsageMetricTone::Muted)
+            ("额度 —".to_string(), UsageMetricTone::Muted, None)
         };
-        Some(UsageStripItem {
-            id: "usage-strip-quota",
-            text: quota_text,
-            tone,
-        })
+        (
+            Some(UsageStripItem {
+                id: "usage-strip-quota",
+                text: quota_text,
+                tone,
+            }),
+            rem_pm,
+        )
     } else {
-        None
+        (None, None)
     };
 
-    let mut context_items = Vec::with_capacity(4);
-
-    // 2. Context window
+    // 2. Context window (core meter #2)
     let ctx_used = usage
         .and_then(|u| u.context_used_tokens)
         .or(state.turn_metrics.context_used_tokens);
@@ -1214,13 +1234,13 @@ pub fn build_usage_strip_summary_with_codex_limits(
         (Some(used), None, _) => format!("上下文 {}", format_compact_tokens(used)),
         _ => "上下文 —".to_string(),
     };
-    context_items.push(UsageStripItem {
+    let ctx_item = UsageStripItem {
         id: "usage-strip-context",
         text: ctx_text,
         tone: context_tone(ctx_permille),
-    });
+    };
 
-    // 3. Performance (TTFT / tok/s / turn duration)
+    // Secondary metrics kept for hover tooltip & detail popover (omitted from the slimmed footer)
     let ttft = usage.and_then(SessionUsageSnapshot::effective_ttft_ms);
     let speed = usage.and_then(SessionUsageSnapshot::effective_speed_x10);
     let duration_ms = usage
@@ -1241,24 +1261,13 @@ pub fn build_usage_strip_summary_with_codex_limits(
     } else {
         perf_parts.join(" · ")
     };
-    context_items.push(UsageStripItem {
-        id: "usage-strip-perf",
-        text: perf_text,
-        tone: UsageMetricTone::Muted,
-    });
 
-    // 4. Cache hit rate
     let cache_text = match usage.and_then(SessionUsageSnapshot::effective_cache_hit_permille) {
         Some(pm) => format!("缓存 {}", format_permille_percent(pm)),
         None => "缓存 —".to_string(),
     };
-    context_items.push(UsageStripItem {
-        id: "usage-strip-cache",
-        text: cache_text,
-        tone: UsageMetricTone::Muted,
-    });
 
-    // 5. Estimated token cost
+    // 3. Estimated token cost (core meter #3)
     let cost_text = match usage.and_then(|u| u.estimated_cost_micros) {
         Some(micros) => {
             let has_unpriced = usage.is_some_and(|u| !u.unpriced_models.is_empty());
@@ -1266,11 +1275,13 @@ pub fn build_usage_strip_summary_with_codex_limits(
         }
         None => "费用 —".to_string(),
     };
-    context_items.push(UsageStripItem {
+    let cost_item = UsageStripItem {
         id: "usage-strip-cost",
         text: cost_text,
         tone: UsageMetricTone::Muted,
-    });
+    };
+
+    let context_items = vec![ctx_item.clone(), cost_item.clone()];
 
     let mut items = Vec::with_capacity(context_items.len() + usize::from(quota_item.is_some()));
     if let Some(ref quota) = quota_item {
@@ -1281,12 +1292,10 @@ pub fn build_usage_strip_summary_with_codex_limits(
     let quota_tooltip_text = quota_item
         .as_ref()
         .map(|item| format!("{}（点击展开账户额度）", item.text));
-    let context_compact = context_items
-        .iter()
-        .map(|i| i.text.as_str())
-        .collect::<Vec<_>>()
-        .join(" · ");
-    let context_tooltip_text = format!("{context_compact}（点击展开上下文与会话明细）");
+    let context_tooltip_text = format!(
+        "{} · {} · {} · {}（点击展开上下文与会话明细）",
+        ctx_item.text, perf_text, cache_text, cost_item.text
+    );
     let compact_text = items
         .iter()
         .map(|i| i.text.as_str())
@@ -1294,6 +1303,7 @@ pub fn build_usage_strip_summary_with_codex_limits(
         .join(" · ");
     let tooltip_text = format!("{compact_text}（点击展开额度与明细）");
 
+    let offload_phase = resolve_offload_phase(state);
     let offload_item = offload_strip_item(state);
     let offload_tooltip_text = offload_item
         .as_ref()
@@ -1301,10 +1311,13 @@ pub fn build_usage_strip_summary_with_codex_limits(
 
     UsageStripSummary {
         quota_item,
+        quota_remaining_permille,
         quota_tooltip_text,
         context_items,
+        context_usage_permille: ctx_permille,
         context_tooltip_text,
         offload_item,
+        offload_phase,
         offload_tooltip_text,
         items,
         compact_text,
@@ -1330,17 +1343,73 @@ fn bar_fill_color(theme: &GpuiTheme, tone: UsageMetricTone) -> gpui::Hsla {
     }
 }
 
-/// Renders the low-profile session-bottom status bar directly below the composer box with two
-/// independent popover triggers:
-/// 1. **Quota trigger** (`agy` local only) — toggles `UsagePopoverKind::Quota` (which houses the
-///    manual `刷新额度` button);
-/// 2. **Context & session metrics trigger** — toggles `UsagePopoverKind::Context`.
+fn mini_meter_bar(theme: &GpuiTheme, ratio: f32, fill_color: gpui::Hsla) -> impl IntoElement {
+    let clamped = ratio.clamp(0.02, 1.0);
+    div()
+        .w(px(40.))
+        .h(px(5.))
+        .flex_shrink_0()
+        .rounded(px(3.))
+        .bg(theme.active)
+        .overflow_hidden()
+        .child(
+            div()
+                .h_full()
+                .w(gpui::relative(clamped))
+                .rounded(px(3.))
+                .bg(fill_color),
+        )
+}
+
+fn mini_offload_switch(theme: &GpuiTheme, phase: ContextOffloadPhase) -> impl IntoElement {
+    let (is_on, track_bg, track_border, knob_color) = match phase {
+        ContextOffloadPhase::Active { .. }
+        | ContextOffloadPhase::AwaitingFirstTurn
+        | ContextOffloadPhase::ToolsOnly => (
+            true,
+            theme.signal_success.opacity(0.16),
+            theme.signal_success.opacity(0.70),
+            theme.signal_success,
+        ),
+        ContextOffloadPhase::Starting
+        | ContextOffloadPhase::ServiceDown
+        | ContextOffloadPhase::Degraded
+        | ContextOffloadPhase::RestartRequired
+        | ContextOffloadPhase::NotRouted => (
+            true,
+            theme.signal_pending.opacity(0.16),
+            theme.signal_pending.opacity(0.65),
+            theme.signal_pending,
+        ),
+        ContextOffloadPhase::Off
+        | ContextOffloadPhase::HarnessOff
+        | ContextOffloadPhase::NotApplicable => {
+            (false, theme.active, theme.line_strong, theme.text_faint)
+        }
+    };
+    div()
+        .w(px(28.))
+        .h(px(16.))
+        .px(px(2.))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(track_bg)
+        .border_1()
+        .border_color(track_border)
+        .flex()
+        .items_center()
+        .when(is_on, |el| el.justify_end())
+        .when(!is_on, |el| el.justify_start())
+        .child(div().size(px(10.)).rounded_full().bg(knob_color))
+}
+
+/// Renders the Scheme A integrated dock footer telemetry strip (`WO-104`) with 3 core meters
+/// (`额度` for local agy/Codex, `上下文`, `费用`) and the right-side `卸载` switch.
 ///
 /// Trigger clicks are handled in `capture_any_mouse_down` (left button only) with
-/// `cx.stop_propagation()`, and the usage bar is mounted before the usage popover in
-/// `render_composer_card`. Consequently, GPUI's capture-phase dispatch invokes the trigger handler
-/// BEFORE the popover's `on_mouse_down_out`, eliminating any close-then-reopen race or switch
-/// flicker when toggling or switching directly between the two popovers.
+/// `cx.stop_propagation()`, and this footer is mounted inside the Unified Dock BEFORE the usage
+/// popover sibling in `render_composer_card`, preserving capture-phase ordering and full `WO-101`
+/// first-open quota snap & back-calculation behavior.
 pub fn render_usage_metrics_bar(
     theme: &GpuiTheme,
     state: &ComposerUsageMetricsState,
@@ -1354,49 +1423,109 @@ pub fn render_usage_metrics_bar(
     let summary = build_usage_strip_summary_with_codex_limits(state, codex_rate_limits.as_ref());
     let quota_open = open_popover == Some(UsagePopoverKind::Quota);
     let context_open = open_popover == Some(UsagePopoverKind::Context);
-    let show_chevron = host_width >= 380.0;
+    let show_mini_bars = host_width >= 520.0;
+    let show_cost_meter = host_width >= 360.0;
+    let show_chevron = host_width >= 420.0;
     let show_offload_hint = host_width >= 480.0;
     let quota_item = summary.quota_item;
+    let quota_remaining_permille = summary.quota_remaining_permille;
     let quota_tooltip = summary.quota_tooltip_text;
-    let has_quota_trigger = quota_item.is_some();
+    let context_usage_permille = summary.context_usage_permille;
     let context_tooltip = summary.context_tooltip_text;
+    let offload_phase = summary.offload_phase;
     let offload_item = show_offload_hint.then_some(summary.offload_item).flatten();
     let offload_tooltip = summary.offload_tooltip_text;
+
+    let mut ctx_iter = summary.context_items.into_iter();
+    let ctx_item = ctx_iter.next().unwrap_or(UsageStripItem {
+        id: "usage-strip-context",
+        text: "上下文 —".to_string(),
+        tone: UsageMetricTone::Muted,
+    });
+    let cost_item = ctx_iter.next().unwrap_or(UsageStripItem {
+        id: "usage-strip-cost",
+        text: "费用 —".to_string(),
+        tone: UsageMetricTone::Muted,
+    });
+    let ctx_value_text = ctx_item
+        .text
+        .strip_prefix("上下文 ")
+        .unwrap_or(&ctx_item.text)
+        .to_string();
+    let cost_value_text = cost_item
+        .text
+        .strip_prefix("费用 ")
+        .unwrap_or(&cost_item.text)
+        .to_string();
+    let cost_tooltip = format!("{}（点击展开 Token 与费用明细）", cost_item.text);
+
+    let quota_bar_color = |tone: UsageMetricTone| match tone {
+        UsageMetricTone::Danger => theme.signal_error,
+        UsageMetricTone::Caution => theme.signal_pending,
+        UsageMetricTone::Muted => theme.signal_success,
+        UsageMetricTone::Faint => theme.line_strong,
+    };
+    let ctx_bar_color = |tone: UsageMetricTone| match tone {
+        UsageMetricTone::Danger => theme.signal_error,
+        UsageMetricTone::Caution => theme.signal_pending,
+        UsageMetricTone::Muted => theme.signal_running,
+        UsageMetricTone::Faint => theme.line_strong,
+    };
+    let meter_value_color = |tone: UsageMetricTone| match tone {
+        UsageMetricTone::Caution => theme.signal_pending_ink,
+        UsageMetricTone::Danger => theme.signal_error_ink,
+        UsageMetricTone::Faint => theme.text_faint,
+        UsageMetricTone::Muted => theme.text,
+    };
 
     div()
         .id("composer-usage-metrics-bar")
         .w_full()
-        .pt(px(5.))
-        .px(px(6.))
+        .h(px(COMPOSER_USAGE_BAR_HEIGHT))
+        .flex_shrink_0()
+        .px(px(8.))
+        .border_t_1()
+        .border_color(theme.line)
+        .bg(theme.inset.opacity(0.65))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(8.))
+        .gap(px(6.))
         .child(
             div()
                 .flex_1()
                 .min_w(px(0.))
                 .flex()
                 .items_center()
-                .gap(px(4.))
+                .gap(px(2.))
                 .overflow_hidden()
                 .when_some(quota_item, |row, item| {
                     let tip = quota_tooltip
                         .clone()
                         .unwrap_or_else(|| format!("{}（点击展开账户额度）", item.text));
+                    let value_text = item
+                        .text
+                        .strip_prefix("额度 ")
+                        .unwrap_or(&item.text)
+                        .to_string();
+                    let bar_ratio = quota_remaining_permille
+                        .filter(|_| show_mini_bars)
+                        .map(|pm| f32::from(pm) / 1000.0);
+                    let bar_col = quota_bar_color(item.tone);
+                    let val_col = meter_value_color(item.tone);
                     row.child(
                         div()
                             .id("btn-composer-usage-quota-toggle")
+                            .h(px(30.))
                             .flex_shrink_0()
                             .px(px(8.))
-                            .py(px(3.))
                             .rounded(theme.r_control)
                             .when(quota_open, |el| el.bg(theme.active))
                             .cursor_pointer()
                             .hover(|s| s.bg(theme.hover))
                             .flex()
                             .items_center()
-                            .gap(px(4.))
+                            .gap(px(6.))
                             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                             .capture_any_mouse_down(cx.listener(
                                 |this, event: &MouseDownEvent, window, cx| {
@@ -1411,42 +1540,51 @@ pub fn render_usage_metrics_bar(
                             ))
                             .child(
                                 div()
-                                    .id(SharedString::from(item.id))
                                     .flex_shrink_0()
                                     .text_size(theme.fonts.meta())
-                                    .text_color(tone_color(theme, item.tone))
+                                    .text_color(theme.text_muted)
                                     .whitespace_nowrap()
-                                    .child(item.text),
+                                    .child("额度"),
                             )
+                            .when_some(bar_ratio, |el, ratio| {
+                                el.child(mini_meter_bar(theme, ratio, bar_col))
+                            })
                             .child(
                                 div()
+                                    .id(SharedString::from(item.id))
                                     .flex_shrink_0()
+                                    .font_features(theme.tabular_nums())
                                     .text_size(theme.fonts.meta())
-                                    .text_color(if quota_open {
-                                        theme.text_muted
-                                    } else {
-                                        theme.text_faint
-                                    })
-                                    .child(if quota_open { "▴" } else { "▾" }),
-                            ),
+                                    .text_color(val_col)
+                                    .whitespace_nowrap()
+                                    .child(value_text),
+                            )
+                            .when(show_chevron, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(theme.fonts.meta())
+                                        .text_color(if quota_open {
+                                            theme.text_muted
+                                        } else {
+                                            theme.text_faint
+                                        })
+                                        .child(if quota_open { "▴" } else { "▾" }),
+                                )
+                            }),
                     )
                 })
-                .when(has_quota_trigger, |row| {
-                    row.child(
-                        div()
-                            .flex_shrink_0()
-                            .w(px(1.))
-                            .h(px(12.))
-                            .bg(theme.line),
-                    )
-                })
-                .child(
+                .child({
+                    let bar_ratio = context_usage_permille
+                        .filter(|_| show_mini_bars)
+                        .map(|pm| f32::from(pm) / 1000.0);
+                    let bar_col = ctx_bar_color(ctx_item.tone);
+                    let val_col = meter_value_color(ctx_item.tone);
                     div()
                         .id("btn-composer-usage-context-toggle")
-                        .flex_1()
+                        .h(px(30.))
                         .min_w(px(0.))
                         .px(px(8.))
-                        .py(px(3.))
                         .rounded(theme.r_control)
                         .when(context_open, |el| el.bg(theme.active))
                         .cursor_pointer()
@@ -1467,36 +1605,30 @@ pub fn render_usage_metrics_bar(
                                 }
                             },
                         ))
-                        .children(summary.context_items.into_iter().enumerate().flat_map(
-                            |(idx, item)| {
-                                let mut nodes: Vec<gpui::AnyElement> = Vec::with_capacity(2);
-                                if idx > 0 {
-                                    nodes.push(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(theme.fonts.meta())
-                                            .text_color(theme.text_faint)
-                                            .child("·")
-                                            .into_any_element(),
-                                    );
-                                }
-                                nodes.push(
-                                    div()
-                                        .id(SharedString::from(item.id))
-                                        .flex_shrink_0()
-                                        .text_size(theme.fonts.meta())
-                                        .text_color(tone_color(theme, item.tone))
-                                        .whitespace_nowrap()
-                                        .child(item.text)
-                                        .into_any_element(),
-                                );
-                                nodes
-                            },
-                        ))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(theme.fonts.meta())
+                                .text_color(theme.text_muted)
+                                .whitespace_nowrap()
+                                .child("上下文"),
+                        )
+                        .when_some(bar_ratio, |el, ratio| {
+                            el.child(mini_meter_bar(theme, ratio, bar_col))
+                        })
+                        .child(
+                            div()
+                                .id(SharedString::from(ctx_item.id))
+                                .min_w(px(0.))
+                                .font_features(theme.tabular_nums())
+                                .text_size(theme.fonts.meta())
+                                .text_color(val_col)
+                                .truncate()
+                                .child(ctx_value_text),
+                        )
                         .when(show_chevron, |row| {
                             row.child(
                                 div()
-                                    .ml(px(2.))
                                     .flex_shrink_0()
                                     .text_size(theme.fonts.meta())
                                     .text_color(if context_open {
@@ -1506,25 +1638,87 @@ pub fn render_usage_metrics_bar(
                                     })
                                     .child(if context_open { "▴" } else { "▾" }),
                             )
-                        }),
-                ),
+                        })
+                })
+                .when(show_cost_meter, |row| {
+                    let val_col = meter_value_color(cost_item.tone);
+                    row.child(
+                        div()
+                            .id("btn-composer-usage-cost-toggle")
+                            .h(px(30.))
+                            .flex_shrink_0()
+                            .px(px(8.))
+                            .rounded(theme.r_control)
+                            .when(context_open, |el| el.bg(theme.active))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(cost_tooltip.clone()).build(window, cx)
+                            })
+                            .capture_any_mouse_down(cx.listener(
+                                |this, event: &MouseDownEvent, window, cx| {
+                                    if event.button == MouseButton::Left
+                                        && !window.has_active_prompt()
+                                    {
+                                        this.toggle_usage_popover(UsagePopoverKind::Context, cx);
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(theme.fonts.meta())
+                                    .text_color(theme.text_muted)
+                                    .whitespace_nowrap()
+                                    .child("费用"),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(cost_item.id))
+                                    .flex_shrink_0()
+                                    .font_features(theme.tabular_nums())
+                                    .text_size(theme.fonts.meta())
+                                    .text_color(val_col)
+                                    .whitespace_nowrap()
+                                    .child(cost_value_text),
+                            ),
+                    )
+                }),
         )
         .when_some(offload_item, |bar, item| {
             let tip = offload_tooltip
                 .clone()
                 .unwrap_or_else(|| format!("{}（点击打开右侧栏上下文卸载）", item.text));
+            let status_text = item
+                .text
+                .strip_prefix("卸载 ")
+                .unwrap_or(&item.text)
+                .to_string();
+            let icon_color = match offload_phase {
+                ContextOffloadPhase::Active { .. } => theme.good_ink,
+                ContextOffloadPhase::ServiceDown
+                | ContextOffloadPhase::Degraded
+                | ContextOffloadPhase::RestartRequired
+                | ContextOffloadPhase::NotRouted => theme.signal_pending_ink,
+                _ => theme.text_muted,
+            };
             bar.child(
                 div()
                     .id("btn-composer-usage-offload-toggle")
+                    .h(px(30.))
                     .flex_shrink_0()
-                    .px(px(7.))
-                    .py(px(3.))
+                    .px(px(8.))
                     .rounded(theme.r_control)
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.hover))
                     .active(|s| s.bg(theme.active))
                     .flex()
                     .items_center()
+                    .gap(px(6.))
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .capture_any_mouse_down(cx.listener(
                         |this, event: &MouseDownEvent, window, cx| {
@@ -1535,13 +1729,30 @@ pub fn render_usage_metrics_bar(
                         },
                     ))
                     .child(
+                        svg()
+                            .path(IconName::Layers.path())
+                            .size(px(14.))
+                            .flex_shrink_0()
+                            .text_color(icon_color),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(theme.fonts.meta())
+                            .text_color(theme.text_muted)
+                            .whitespace_nowrap()
+                            .child("卸载"),
+                    )
+                    .child(mini_offload_switch(theme, offload_phase))
+                    .child(
                         div()
                             .id(SharedString::from(item.id))
                             .flex_shrink_0()
+                            .font_features(theme.tabular_nums())
                             .text_size(theme.fonts.meta())
                             .text_color(tone_color(theme, item.tone))
                             .whitespace_nowrap()
-                            .child(item.text),
+                            .child(status_text),
                     ),
             )
         })
@@ -2457,18 +2668,16 @@ mod tests {
             summary.quota_tooltip_text.as_deref(),
             Some("额度 —（点击展开账户额度）")
         );
-        assert_eq!(summary.context_items.len(), 4);
+        assert_eq!(summary.context_items.len(), 2);
         assert_eq!(summary.context_items[0].text, "上下文 —");
-        assert_eq!(summary.context_items[1].text, "性能 —");
-        assert_eq!(summary.context_items[2].text, "缓存 —");
-        assert_eq!(summary.context_items[3].text, "费用 —");
+        assert_eq!(summary.context_items[1].text, "费用 —");
+        assert!(summary.context_tooltip_text.contains("性能 —"));
+        assert!(summary.context_tooltip_text.contains("缓存 —"));
         assert!(summary.context_tooltip_text.contains("点击展开上下文与会话明细"));
-        assert_eq!(summary.items.len(), 5);
+        assert_eq!(summary.items.len(), 3);
         assert_eq!(summary.items[0].text, "额度 —");
         assert_eq!(summary.items[1].text, "上下文 —");
-        assert_eq!(summary.items[2].text, "性能 —");
-        assert_eq!(summary.items[3].text, "缓存 —");
-        assert_eq!(summary.items[4].text, "费用 —");
+        assert_eq!(summary.items[2].text, "费用 —");
 
         let codex_empty = ComposerUsageMetricsState {
             harness: HarnessKind::Codex,
@@ -2478,10 +2687,10 @@ mod tests {
         assert!(!codex_empty.supports_agy_quota());
         assert!(codex_summary.quota_item.is_none());
         assert!(codex_summary.quota_tooltip_text.is_none());
-        assert_eq!(codex_summary.context_items.len(), 4);
-        assert_eq!(codex_summary.items.len(), 4);
+        assert_eq!(codex_summary.context_items.len(), 2);
+        assert_eq!(codex_summary.items.len(), 2);
         assert_eq!(codex_summary.items[0].text, "上下文 —");
-        assert_eq!(codex_summary.items[3].text, "费用 —");
+        assert_eq!(codex_summary.items[1].text, "费用 —");
 
         let remote_agy_empty = ComposerUsageMetricsState {
             harness: HarnessKind::Agy,
@@ -2640,16 +2849,24 @@ mod tests {
         };
 
         let summary = build_usage_strip_summary(&state);
+        assert_eq!(summary.items.len(), 3);
         assert_eq!(summary.items[0].text, "额度 24% (5h)");
         assert_eq!(summary.items[0].tone, UsageMetricTone::Caution);
+        assert_eq!(summary.quota_remaining_permille, Some(240));
         assert_eq!(
             summary.quota_item.as_ref().map(|i| i.text.as_str()),
             Some("额度 24% (5h)")
         );
+        assert_eq!(summary.context_items.len(), 2);
         assert_eq!(summary.context_items[0].text, "上下文 10% (100k/1.0M)");
-        assert_eq!(summary.context_items[1].text, "首字 1.1s · 84.5 tok/s · 12s");
-        assert_eq!(summary.context_items[2].text, "缓存 80%");
-        assert_eq!(summary.context_items[3].text, "费用 $0.095");
+        assert_eq!(summary.context_items[1].text, "费用 $0.095");
+        assert_eq!(summary.context_usage_permille, Some(100));
+        assert!(
+            summary
+                .context_tooltip_text
+                .contains("首字 1.1s · 84.5 tok/s · 12s")
+        );
+        assert!(summary.context_tooltip_text.contains("缓存 80%"));
         let reset = Some("2026-12-20T04:41:26Z");
         // The transcript uses the same system zone. A different reference year forces a full date.
         let local = workbench_core::store::format_transcript_timestamp_label(1_797_741_686_000, 0);
@@ -2889,13 +3106,10 @@ mod tests {
         let strip_off = offload_strip_item(&off_none).expect("local Off shows subtle hint");
         assert_eq!(strip_off.text, "卸载 未开");
         assert_eq!(strip_off.tone, UsageMetricTone::Faint);
-        // Existing context_items / compact_text stay completely untouched.
+        // Scheme A footer exposes the 2 non-quota core meters (context + cost) cleanly.
         let base_summary = build_usage_strip_summary(&off_none);
-        assert_eq!(base_summary.context_items.len(), 4);
-        assert_eq!(
-            base_summary.compact_text,
-            "上下文 — · 性能 — · 缓存 — · 费用 —"
-        );
+        assert_eq!(base_summary.context_items.len(), 2);
+        assert_eq!(base_summary.compact_text, "上下文 — · 费用 —");
 
         let off_flag = ComposerUsageMetricsState {
             offload: Some(make_view(
@@ -3414,5 +3628,74 @@ mod tests {
         let (fb_start, fb_end) = resolve_quota_window_bounds(None, QUOTA_WEEKLY_MS, now_ms);
         assert_eq!(fb_start, now_ms - QUOTA_WEEKLY_MS);
         assert_eq!(fb_end, now_ms + 1);
+    }
+
+    #[test]
+    fn wo_104_scheme_a_slim_footer_and_wo_101_quota_popover_compatibility() {
+        // 1. Threshold highlighting for Scheme A footer meters (context >= 70%, quota <= 20%).
+        assert_eq!(context_tone(Some(699)), UsageMetricTone::Muted);
+        assert_eq!(context_tone(Some(700)), UsageMetricTone::Caution);
+        assert_eq!(context_tone(Some(900)), UsageMetricTone::Danger);
+        assert_eq!(quota_tone(69), UsageMetricTone::Muted);
+        assert_eq!(quota_tone(80), UsageMetricTone::Caution);
+        assert_eq!(quota_tone(92), UsageMetricTone::Danger);
+
+        // 2. Slimmed footer contains ONLY core 3 meters (quota?, context, cost); secondary perf
+        //    & cache metrics stay out of `items` while remaining in hover tooltip & detail popover.
+        let state = ComposerUsageMetricsState {
+            harness: HarnessKind::Agy,
+            model_id: Some("gemini-4-neon-high".into()),
+            usage: Some(SessionUsageSnapshot {
+                context_used_tokens: Some(360_000),
+                context_window_tokens: Some(500_000),
+                context_usage_permille: Some(720),
+                latest_request_ttft_ms: Some(1_800),
+                output_tokens_per_sec_x10: Some(712),
+                latest_cache_hit_permille: Some(954),
+                estimated_cost_micros: Some(1_250_000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let summary = build_usage_strip_summary(&state);
+        let ids: Vec<&str> = summary.items.iter().map(|i| i.id).collect();
+        assert_eq!(
+            ids,
+            vec!["usage-strip-quota", "usage-strip-context", "usage-strip-cost"]
+        );
+        assert_eq!(summary.context_items[0].tone, UsageMetricTone::Caution);
+        assert_eq!(summary.context_usage_permille, Some(720));
+        assert!(summary.context_tooltip_text.contains("首字 1.8s"));
+        assert!(summary.context_tooltip_text.contains("缓存 95.4%"));
+
+        // 3. Static compatibility guard: WO-101 Thanos-snap + backcalc wiring & SVG `.text_color`
+        //    must remain 100% intact in `usage_bar.rs`.
+        let raw = include_str!("usage_bar.rs");
+        let prod = raw.split("#[cfg(test)]").next().expect("prod section");
+        assert!(prod.contains("btn-composer-usage-quota-toggle"));
+        assert!(prod.contains("btn-composer-usage-context-toggle"));
+        assert!(prod.contains("btn-composer-usage-cost-toggle"));
+        assert!(prod.contains("btn-composer-usage-offload-toggle"));
+        assert!(prod.contains("this.on_quota_popover_toggled(cx)"));
+        assert!(prod.contains("ComposerQuotaVisualState"));
+        assert!(prod.contains("compute_quota_snap_state("));
+        assert!(prod.contains("progress_bar_with_snap("));
+        assert!(prod.contains("render_quota_backcalc_badge("));
+        assert!(prod.contains("window.paint_quad("));
+
+        let mut cursor = 0usize;
+        while let Some(rel) = prod[cursor..].find("svg()") {
+            let start = cursor + rel;
+            let mut end = (start + 260).min(prod.len());
+            while end < prod.len() && !prod.is_char_boundary(end) {
+                end += 1;
+            }
+            let snippet = &prod[start..end];
+            assert!(
+                snippet.contains(".text_color("),
+                "svg() near byte {start} in usage_bar.rs must set explicit .text_color(...): {snippet}"
+            );
+            cursor = start + 5;
+        }
     }
 }

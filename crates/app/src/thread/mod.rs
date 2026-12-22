@@ -4320,15 +4320,9 @@ fn render_thread_transcript_body(
     let last_active_user_msg_id: Option<String> =
         resolve_last_active_user_message_id(thread.state.is_running(), &thread.transcript)
             .map(str::to_string);
-    let running_footer_turn_id =
-        resolve_last_active_user_message_id(running_footer_state.is_some(), &thread.transcript);
-    let running_footer_key = format!(
-        "running-footer:{}:{}",
-        thread.id,
-        running_footer_turn_id.unwrap_or("initial")
-    );
-    let completed_label = matches!(thread.state, ThreadRunState::Completed)
-        .then(|| format!("回合已完成 · {}", thread.updated_label));
+    let completed_label = (running_footer_state.is_none()
+        && matches!(thread.state, ThreadRunState::Completed))
+    .then(|| format!("回合已完成 · {}", thread.updated_label));
     let show_fork_empty_banner = thread.transcript.is_empty() && active_fork_info.is_some();
     let list_viewport_h = f32::from(list_state.viewport_bounds().size.height);
     let transcript_viewport_height = if list_viewport_h > 80.0 {
@@ -5316,8 +5310,9 @@ fn render_thread_transcript_body(
             .min_h(px(0.))
             .w_full(),
         )
-        // Slim turn status strip above the composer dock (keeps ListState 1:1 with transcript items)
-        .when(running_footer_state.is_some() || completed_label.is_some(), |col| {
+        // Completed-turn caption strip above the composer dock. Active running/waiting states
+        // are rendered inside the Scheme A Unified Dock top cap (`WO-104`) to avoid duplication.
+        .when_some(completed_label.clone(), |col, label| {
             col.child(
                 div()
                     .px(px(32.))
@@ -5330,16 +5325,7 @@ fn render_thread_transcript_body(
                         div()
                             .w_full()
                             .max_w(px(content_width))
-                            .when_some(running_footer_state, |strip, footer| {
-                                strip.child(render_running_footer(
-                                    theme,
-                                    footer,
-                                    &running_footer_key,
-                                ))
-                            })
-                            .when_some(completed_label.clone(), |strip, label| {
-                                strip.child(render_completed_footer(theme, &label))
-                            }),
+                            .child(render_completed_footer(theme, &label)),
                     ),
             )
         })
@@ -6216,6 +6202,34 @@ fn resolve_running_footer_state(thread: &ThreadSummary) -> Option<RunningFooterS
         waiting_user: is_thread_waiting_user(thread),
         has_active_tools: active_turn_has_non_reasoning_tool(&thread.transcript),
     })
+}
+
+/// Builds the per-render active-turn status snapshot for the Scheme A Unified Dock top cap
+/// (`WO-104`), sharing `WO-095`'s exact `Running` / `Thinking` / `WaitingUser` routing.
+pub(crate) fn build_composer_dock_status_state(
+    thread: &ThreadSummary,
+) -> crate::composer::ComposerDockStatusState {
+    let Some(footer) = resolve_running_footer_state(thread) else {
+        return crate::composer::ComposerDockStatusState {
+            thread_id: thread.id.clone(),
+            ..Default::default()
+        };
+    };
+    let turn_id = resolve_last_active_user_message_id(true, &thread.transcript);
+    let footer_key = format!("running-footer:{}:{}", thread.id, turn_id.unwrap_or("initial"));
+    let pending_summary = thread
+        .first_pending_interaction()
+        .map(|pending| pending.summary.trim().to_string())
+        .filter(|summary| !summary.is_empty());
+    crate::composer::ComposerDockStatusState {
+        thread_id: thread.id.clone(),
+        active: true,
+        elapsed_secs: footer.elapsed_secs,
+        waiting_user: footer.waiting_user,
+        has_active_tools: footer.has_active_tools,
+        footer_key,
+        pending_summary,
+    }
 }
 
 fn resolve_last_active_user_message_id(
@@ -8054,56 +8068,6 @@ pub(crate) fn format_running_footer_text(elapsed_secs: u64) -> String {
     format!("工作中… {elapsed}")
 }
 
-fn render_running_footer(
-    theme: &GpuiTheme,
-    footer: RunningFooterState,
-    footer_key: &str,
-) -> impl IntoElement {
-    let footer_text = if theme.humorous_process_copy {
-        let elapsed = format_running_footer_elapsed(footer.elapsed_secs);
-        crate::cards::format_running_footer_humor(
-            footer_key,
-            footer.waiting_user,
-            footer.has_active_tools,
-            &elapsed,
-        )
-    } else {
-        format_running_footer_text(footer.elapsed_secs)
-    };
-    div()
-        .w_full()
-        .min_w(px(0.))
-        .overflow_hidden()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.))
-        .child(
-            div()
-                .w(px(7.))
-                .h(px(7.))
-                .rounded_full()
-                .bg(if footer.waiting_user {
-                    theme.signal_pending
-                } else {
-                    theme.signal_running
-                })
-                .flex_shrink_0(),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .truncate()
-                .font_features(theme.tabular_nums())
-                .text_size(px(theme.typo.ui_sm_size))
-                .text_color(theme.text_muted)
-                .child(footer_text),
-        )
-}
-
 fn render_completed_footer(theme: &GpuiTheme, label: &str) -> impl IntoElement {
     div()
         .flex()
@@ -9810,6 +9774,71 @@ mod tests {
         assert!(
             crate::cards::HUMOR_THINKING
                 .contains(&thinking_text.strip_suffix(" · 2秒").unwrap())
+        );
+    }
+
+    #[test]
+    fn wo_104_active_turn_status_moves_to_unified_dock_without_external_duplicate() {
+        // 1. Idle thread yields inactive dock status state.
+        let idle = make_thread("thr-idle", vec![TranscriptItem::user("u1", "hi", "10:00")]);
+        let idle_dock = build_composer_dock_status_state(&idle);
+        assert!(!idle_dock.active);
+        assert_eq!(idle_dock.thread_id, "thr-idle");
+
+        // 2. Running with tools sets active=true, has_active_tools=true, waiting_user=false.
+        let mut running = make_thread(
+            "thr-run",
+            vec![
+                TranscriptItem::user("u2", "修 bug", "10:01"),
+                make_tool("t1", ToolCategory::Exec, "shell"),
+            ],
+        );
+        running.state = ThreadRunState::Running {
+            action_summary: "运行中".into(),
+        };
+        running.turn_metrics.elapsed_secs = Some(23);
+        let run_dock = build_composer_dock_status_state(&running);
+        assert!(run_dock.active);
+        assert!(!run_dock.waiting_user);
+        assert!(run_dock.has_active_tools);
+        assert_eq!(run_dock.elapsed_secs, 23);
+        assert_eq!(run_dock.footer_key, "running-footer:thr-run:u2");
+
+        // 3. NeedsAttention with pending interaction projects waiting_user=true & pending_summary.
+        let mut waiting = make_thread(
+            "thr-wait",
+            vec![
+                TranscriptItem::user("u3", "执行部署", "10:02"),
+                make_approval("ia-9", false),
+            ],
+        );
+        waiting.state = ThreadRunState::NeedsAttention;
+        waiting.turn_metrics.elapsed_secs = Some(9);
+        waiting.pending_interactions.push(
+            workbench_core::model::PendingInteractionRef {
+                id: "ia-9".into(),
+                kind: workbench_core::model::PendingInteractionKind::Approval,
+                summary: "git push origin main".into(),
+            },
+        );
+        let wait_dock = build_composer_dock_status_state(&waiting);
+        assert!(wait_dock.active);
+        assert!(wait_dock.waiting_user);
+        assert_eq!(wait_dock.elapsed_secs, 9);
+        assert_eq!(
+            wait_dock.pending_summary.as_deref(),
+            Some("git push origin main")
+        );
+
+        // 4. Static guard: thread/mod.rs production code must no longer render an external floating
+        //    `render_running_footer` row outside the Unified Dock.
+        let prod_src = include_str!("mod.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("thread/mod.rs production source");
+        assert!(
+            !prod_src.contains("render_running_footer("),
+            "running status must render exclusively inside the Scheme A Unified Dock top cap"
         );
     }
 

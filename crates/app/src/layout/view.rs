@@ -418,6 +418,17 @@ pub(super) fn collect_visible_f6_regions(
 }
 
 impl WorkbenchShell {
+    /// Toggles the Scheme A embedded queue drawer inside the Unified Dock (`WO-104`).
+    pub fn toggle_composer_queue_drawer(&mut self, thread_id: String, cx: &mut Context<Self>) {
+        let mut state = cx
+            .try_global::<crate::composer::ComposerQueueDrawerState>()
+            .cloned()
+            .unwrap_or_default();
+        state.toggle(&thread_id);
+        cx.set_global(state);
+        cx.notify();
+    }
+
     pub(super) fn build_composer_agy_mode_state(&self) -> ComposerAgyModeState {
         let harness = self.store.active_harness();
         let view = match harness {
@@ -3519,7 +3530,22 @@ impl Render for WorkbenchShell {
         let queue_state = self.build_composer_queued_messages_state();
         let queue_has_plan = queue_state.execution_plan.is_some();
         let queue_item_count = queue_state.items.len();
+        let queue_go_pending =
+            queue_state.actions.primary == crate::composer::ComposerPrimaryAction::GoPending;
         cx.set_global(queue_state);
+        let dock_status_state = self
+            .store
+            .active_display_thread()
+            .map(crate::thread::build_composer_dock_status_state)
+            .unwrap_or_default();
+        let dock_status_thread_id = dock_status_state.thread_id.clone();
+        let dock_cap_visible = !is_empty_state
+            && (dock_status_state.active || queue_item_count > 0 || queue_go_pending);
+        let queue_drawer_expanded = queue_item_count > 0
+            && cx
+                .try_global::<crate::composer::ComposerQueueDrawerState>()
+                .is_none_or(|st| st.is_expanded(&dock_status_thread_id));
+        cx.set_global(dock_status_state);
         self.sync_composer_placeholder(window, cx);
         let active_draft_key = self.store.active_composer_draft_key();
         // Sync persistent annotation & search jump range highlights for the active thread and
@@ -3715,13 +3741,22 @@ impl Render for WorkbenchShell {
             || active_draft_refs_count > 0
             || has_confirmed_slash
             || (is_empty_state && active_draft_anns_count > 0);
+        let effective_queue_count = if queue_drawer_expanded {
+            queue_item_count
+        } else {
+            0
+        };
         let actual_tray_h = crate::composer::estimate_composer_tray_height(
             queue_has_plan,
-            queue_item_count,
+            effective_queue_count,
             active_draft_anns_count,
             has_tray_chips,
             is_empty_state,
-        );
+        ) + if dock_cap_visible {
+            crate::composer::COMPOSER_DOCK_CAP_HEIGHT
+        } else {
+            0.0
+        };
         let shared_composer_geom = crate::composer::compute_composer_geometry(
             vh - 96.0,
             (theme.typo.ui_size * 1.5).max(24.0),
