@@ -6164,10 +6164,18 @@ fn is_process_range_in_live_turn(
     if !thread_active {
         return false;
     }
-    let last_user_idx = transcript
-        .iter()
-        .rposition(|item| matches!(item, TranscriptItem::UserMessage { .. }));
-    !last_user_idx.is_some_and(|idx| range_end <= idx)
+    let tail = transcript.get(range_end..).unwrap_or(&[]);
+    !tail.iter().any(|item| {
+        matches!(
+            item,
+            TranscriptItem::UserMessage { .. }
+                | TranscriptItem::AssistantMessage {
+                    is_streaming: false,
+                    ..
+                }
+                | TranscriptItem::ToolCall(_)
+        )
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9619,14 +9627,16 @@ mod tests {
         assert!(!crate::cards::HUMOR_PARTIAL.contains(&midturn_quip));
         assert!(!crate::cards::HUMOR_FAILED.contains(&midturn_quip));
 
-        // Continuing tool calls after the intermediate AssistantMessage in the same turn keeps preceding process live.
+        // Continuing tool calls after the intermediate AssistantMessage supersedes the prior
+        // process group (settling it immediately) while keeping the newest trailing group live.
         transcript.push(make_tool("t5", ToolCategory::Edit, "edit_file"));
         transcript.push(make_tool("t6", ToolCategory::Exec, "shell"));
-        assert!(is_process_range_in_live_turn(true, &transcript, 7));
+        assert!(!is_process_range_in_live_turn(true, &transcript, 7));
         assert!(is_process_range_in_live_turn(true, &transcript, 10));
 
-        // When the turn finishes (thread no longer active), Turn 2 settles to terminal state.
+        // When the turn finishes (thread no longer active), both prior and trailing groups settle.
         assert!(!is_process_range_in_live_turn(false, &transcript, 7));
+        assert!(!is_process_range_in_live_turn(false, &transcript, 10));
         let settled_sentence = crate::cards::format_collapsed_turn_process_sentence(
             "turn:u2",
             &turn2_summary,
@@ -9660,6 +9670,141 @@ mod tests {
 
         thread.state = ThreadRunState::Completed;
         assert!(!is_thread_turn_active(&thread));
+    }
+
+    #[test]
+    fn wo_105_superseded_process_groups_settle_while_trailing_stage_stays_live() {
+        let group_quip = |transcript: &[TranscriptItem], group_key: &str, range: std::ops::Range<usize>, live: bool| {
+            let records: Vec<ToolCallRecord> = transcript[range]
+                .iter()
+                .filter_map(|item| match item {
+                    TranscriptItem::ToolCall(rec) => Some(rec.clone()),
+                    _ => None,
+                })
+                .collect();
+            let summary = crate::cards::summarize_tool_call_group(&records);
+            let sentence = crate::cards::format_collapsed_tool_group_sentence(
+                group_key,
+                &records,
+                &summary,
+                live,
+                false,
+                true,
+            );
+            sentence.split(" · ").next().unwrap().to_string()
+        };
+
+        // Scenario 1 (anti-flicker): trailing tool group stays live during tool-call gaps
+        // and when followed only by a streaming AssistantMessage.
+        let mut transcript = vec![
+            TranscriptItem::user("u1", "跑完多阶段排查", "11:00"),
+            make_tool("t1", ToolCategory::Read, "read_file"),
+            make_tool("t2", ToolCategory::Exec, "shell"),
+        ];
+        assert!(is_process_range_in_live_turn(true, &transcript, 3));
+        assert!(crate::cards::HUMOR_RUNNING.contains(&group_quip(&transcript, "t1", 1..3, true).as_str()));
+
+        transcript.push(TranscriptItem::assistant("a1", "第一阶段排查中…", "11:01", true));
+        assert!(is_process_range_in_live_turn(true, &transcript, 3));
+
+        // Scenario 2a: once the stage narration settles (`is_streaming == false`), the preceding
+        // process group immediately settles even before the next tool batch starts.
+        transcript[3] = TranscriptItem::assistant("a1", "第一阶段已完成。", "11:01", false);
+        assert!(!is_process_range_in_live_turn(true, &transcript, 3));
+        assert!(
+            crate::cards::HUMOR_SUCCEEDED
+                .contains(&group_quip(&transcript, "t1", 1..3, false).as_str())
+        );
+
+        // Scenario 2b: long active turn with 3 process stages separated by settled assistant
+        // narrations — prior stages settle immediately while only the trailing stage stays live.
+        transcript.extend([
+            make_tool("t3", ToolCategory::Read, "read_file"),
+            make_tool("t4", ToolCategory::Edit, "edit_file"),
+            TranscriptItem::assistant("a2", "第二阶段修改完成。", "11:03", false),
+            make_tool("t5", ToolCategory::Exec, "shell"),
+            make_tool("t6", ToolCategory::Exec, "shell"),
+        ]);
+        let live_proj = build_transcript_display_projection(&transcript);
+        let group_ranges: Vec<(String, std::ops::Range<usize>)> = live_proj
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                TranscriptDisplayRow::ToolGroup { group_key, range } => {
+                    Some((group_key.clone(), range.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(group_ranges.len(), 3);
+        assert_eq!(group_ranges[0].1, 1..3);
+        assert_eq!(group_ranges[1].1, 4..6);
+        assert_eq!(group_ranges[2].1, 7..9);
+
+        let stage1_live = is_process_range_in_live_turn(true, &transcript, group_ranges[0].1.end);
+        let stage2_live = is_process_range_in_live_turn(true, &transcript, group_ranges[1].1.end);
+        let stage3_live = is_process_range_in_live_turn(true, &transcript, group_ranges[2].1.end);
+        assert!(!stage1_live);
+        assert!(!stage2_live);
+        assert!(stage3_live);
+        assert!(
+            crate::cards::HUMOR_SUCCEEDED
+                .contains(&group_quip(&transcript, &group_ranges[0].0, 1..3, stage1_live).as_str())
+        );
+        assert!(
+            crate::cards::HUMOR_SUCCEEDED
+                .contains(&group_quip(&transcript, &group_ranges[1].0, 4..6, stage2_live).as_str())
+        );
+        assert!(
+            crate::cards::HUMOR_RUNNING
+                .contains(&group_quip(&transcript, &group_ranges[2].0, 7..9, stage3_live).as_str())
+        );
+
+        // When a streaming reply begins after Stage 3, the folded TurnProcess and Stage 3 stay
+        // live (anti-flicker), while child Stage 1 and Stage 2 remain settled.
+        transcript.push(TranscriptItem::assistant("a3", "整理最终结论…", "11:05", true));
+        let folded_proj = build_transcript_display_projection(&transcript);
+        match &folded_proj.rows[1] {
+            TranscriptDisplayRow::TurnProcess { range, items, .. } => {
+                assert_eq!(range, &(1..9));
+                assert!(is_process_range_in_live_turn(true, &transcript, range.end));
+                let child_ends: Vec<usize> = items
+                    .iter()
+                    .filter_map(|sub| match sub {
+                        ProcessDisplayItem::ToolGroup { range, .. } => Some(range.end),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(child_ends, vec![3, 6, 9]);
+                assert!(!is_process_range_in_live_turn(true, &transcript, 3));
+                assert!(!is_process_range_in_live_turn(true, &transcript, 6));
+                assert!(is_process_range_in_live_turn(true, &transcript, 9));
+            }
+            other => panic!("expected folded TurnProcess above streaming reply, got {other:?}"),
+        }
+
+        // Scenario 2c: even if an intermediate AssistantMessage remained `is_streaming == true`,
+        // a subsequent ToolCall still supersedes the prior process group.
+        let streaming_interrupted = vec![
+            TranscriptItem::user("u1", "多批工具", "11:10"),
+            make_tool("t1", ToolCategory::Read, "read_file"),
+            make_tool("t2", ToolCategory::Read, "read_file"),
+            TranscriptItem::assistant("a1", "继续查…", "11:10", true),
+            make_tool("t3", ToolCategory::Exec, "shell"),
+            make_tool("t4", ToolCategory::Exec, "shell"),
+        ];
+        assert!(!is_process_range_in_live_turn(true, &streaming_interrupted, 3));
+        assert!(is_process_range_in_live_turn(true, &streaming_interrupted, 6));
+
+        // Scenario 3: historical turn without an AssistantMessage still settles once a new
+        // UserMessage arrives.
+        let interrupted_turn = vec![
+            TranscriptItem::user("u1", "被打断的一轮", "11:20"),
+            make_tool("t1", ToolCategory::Exec, "shell"),
+            make_tool("t2", ToolCategory::Exec, "shell"),
+            TranscriptItem::user("u2", "新一轮", "11:21"),
+        ];
+        assert!(!is_process_range_in_live_turn(true, &interrupted_turn, 3));
     }
 
     #[test]
