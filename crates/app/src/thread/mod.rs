@@ -115,7 +115,14 @@ impl TranscriptDisplayRow {
     pub fn first_transcript_index(&self) -> usize {
         match self {
             Self::Single { transcript_index } => *transcript_index,
-            Self::ToolGroup { range, .. } | Self::TurnProcess { range, .. } => range.start,
+            Self::ToolGroup { range, .. } => range.start,
+            Self::TurnProcess { range, items, .. } => items
+                .first()
+                .map(|sub| match sub {
+                    ProcessDisplayItem::Single { transcript_index } => *transcript_index,
+                    ProcessDisplayItem::ToolGroup { range, .. } => range.start,
+                })
+                .unwrap_or(range.start),
         }
     }
 
@@ -145,7 +152,10 @@ pub struct TranscriptDisplayProjection {
 
 impl TranscriptDisplayProjection {
     pub fn display_row_for_transcript_index(&self, raw_index: usize) -> Option<usize> {
-        self.item_to_row.get(raw_index).copied()
+        self.item_to_row
+            .get(raw_index)
+            .copied()
+            .filter(|&row_ix| row_ix < self.rows.len())
     }
 
     pub fn find_tool_group(&self, group_key: &str) -> Option<(usize, Range<usize>)> {
@@ -320,6 +330,24 @@ pub(crate) fn estimate_intra_row_offset_for_display_row(
     }
 }
 
+const AGY_BACKGROUND_SETTLEMENT_ID_PREFIX: &str = "agy-bg-settled-";
+
+/// Returns `true` when `item` is an `agy` background-task settlement `SystemNotice`
+/// (e.g. `后台任务 <id> 已结清（finished…）` / `后台任务 <id> 已取消（cancelled）`) that should
+/// stay hidden from the conversation stream (`WO-103`) while remaining persisted in storage
+/// and reflected by the underlying tool card.
+pub fn is_hidden_background_task_settlement_notice(item: &TranscriptItem) -> bool {
+    let TranscriptItem::SystemNotice { id, content, .. } = item else {
+        return false;
+    };
+    if id.starts_with(AGY_BACKGROUND_SETTLEMENT_ID_PREFIX) {
+        return true;
+    }
+    let trimmed = content.trim_start();
+    trimmed.starts_with("后台任务")
+        && (trimmed.contains("已结清") || trimmed.contains("已取消"))
+}
+
 /// Identifies the final assistant reply index for a single turn body `body_start..turn_end`
 /// when that turn also has at least one preceding process item ready to fold (`WO-006`).
 ///
@@ -357,6 +385,12 @@ fn find_turn_final_reply_with_process(
     if final_reply_idx <= body_start {
         return None;
     }
+    let has_visible_process_item = items[body_start..final_reply_idx]
+        .iter()
+        .any(|item| !is_hidden_background_task_settlement_notice(item));
+    if !has_visible_process_item {
+        return None;
+    }
     let has_pending_interaction = items[body_start..final_reply_idx]
         .iter()
         .any(|item| matches!(item, TranscriptItem::Interaction { card, .. } if card.is_pending()));
@@ -373,6 +407,10 @@ fn build_process_sub_items(
     let mut sub_items = Vec::with_capacity(range.len());
     let mut i = range.start;
     while i < range.end {
+        if is_hidden_background_task_settlement_notice(&items[i]) {
+            i += 1;
+            continue;
+        }
         if matches!(items[i], TranscriptItem::ToolCall(_)) {
             let start = i;
             let mut end = i + 1;
@@ -409,6 +447,10 @@ fn push_live_slice_rows(
 ) {
     let mut i = range.start;
     while i < range.end {
+        if is_hidden_background_task_settlement_notice(&items[i]) {
+            i += 1;
+            continue;
+        }
         let row_idx = rows.len();
         if matches!(items[i], TranscriptItem::ToolCall(_)) {
             let start = i;
@@ -458,7 +500,7 @@ pub fn build_transcript_display_projection(
 ) -> TranscriptDisplayProjection {
     let mut rows = Vec::with_capacity(items.len());
     let mut row_keys = Vec::with_capacity(items.len());
-    let mut item_to_row = vec![0usize; items.len()];
+    let mut item_to_row = vec![usize::MAX; items.len()];
 
     let mut turn_start = 0usize;
     while turn_start < items.len() {
@@ -494,12 +536,18 @@ pub fn build_transcript_display_projection(
                 items: sub_items,
             });
             row_keys.push(turn_key);
-            for slot in &mut item_to_row[process_range] {
-                *slot = process_row_idx;
+            for idx in process_range {
+                if !is_hidden_background_task_settlement_notice(&items[idx]) {
+                    item_to_row[idx] = process_row_idx;
+                }
             }
 
-            // Final assistant reply and any trailing SystemNotice stay isolated below TurnProcess.
+            // Final assistant reply and any visible trailing SystemNotice stay isolated below
+            // TurnProcess, omitting hidden background-task settlement notices (`WO-103`).
             for idx in final_reply_idx..turn_end {
+                if is_hidden_background_task_settlement_notice(&items[idx]) {
+                    continue;
+                }
                 let row_idx = rows.len();
                 rows.push(TranscriptDisplayRow::Single {
                     transcript_index: idx,
@@ -604,10 +652,18 @@ fn matches_process_sub_items(
 ) -> bool {
     let mut expected_next = range.start;
     for sub in sub_items {
+        while expected_next < range.end
+            && is_hidden_background_task_settlement_notice(&items[expected_next])
+        {
+            expected_next += 1;
+        }
         match sub {
             ProcessDisplayItem::Single { transcript_index } => {
                 let idx = *transcript_index;
-                if idx != expected_next || idx >= range.end {
+                if idx != expected_next
+                    || idx >= range.end
+                    || is_hidden_background_task_settlement_notice(&items[idx])
+                {
                     return false;
                 }
                 if matches!(items[idx], TranscriptItem::ToolCall(_)) {
@@ -649,6 +705,11 @@ fn matches_process_sub_items(
             }
         }
     }
+    while expected_next < range.end
+        && is_hidden_background_task_settlement_notice(&items[expected_next])
+    {
+        expected_next += 1;
+    }
     expected_next == range.end
 }
 
@@ -660,6 +721,10 @@ fn matches_live_slice_rows(
 ) -> bool {
     let mut expected_next = range.start;
     while expected_next < range.end {
+        if is_hidden_background_task_settlement_notice(&items[expected_next]) {
+            expected_next += 1;
+            continue;
+        }
         let Some(row) = projection.rows.get(*row_cursor) else {
             return false;
         };
@@ -777,6 +842,9 @@ fn projection_matches_transcript(
             row_cursor += 1;
 
             for idx in final_reply_idx..turn_end {
+                if is_hidden_background_task_settlement_notice(&items[idx]) {
+                    continue;
+                }
                 let Some(TranscriptDisplayRow::Single { transcript_index }) =
                     projection.rows.get(row_cursor)
                 else {
@@ -4708,7 +4776,21 @@ fn render_thread_transcript_body(
                                 range_end,
                             );
                             let waiting_user = turn_is_live && thread_waiting_user;
-                            let summary = summarize_turn_process(slice);
+                            let summary = if slice
+                                .iter()
+                                .any(is_hidden_background_task_settlement_notice)
+                            {
+                                let visible: Vec<TranscriptItem> = slice
+                                    .iter()
+                                    .filter(|item| {
+                                        !is_hidden_background_task_settlement_notice(item)
+                                    })
+                                    .cloned()
+                                    .collect();
+                                summarize_turn_process(&visible)
+                            } else {
+                                summarize_turn_process(slice)
+                            };
                             let expanded =
                                 shell_ref.is_turn_process_expanded(&active_thread.id, &turn_key);
                             let active_search_id = shell_ref
@@ -9729,5 +9811,253 @@ mod tests {
             crate::cards::HUMOR_THINKING
                 .contains(&thinking_text.strip_suffix(" · 2秒").unwrap())
         );
+    }
+
+    #[test]
+    fn wo_103_hidden_background_task_settlement_notice_predicate_matches_only_settlement_notices() {
+        let settled_with_code = TranscriptItem::system_notice(
+            "agy-bg-settled-2caf3a59-t2496-s12",
+            "后台任务 2caf3a59-dead-beef/task-2496 已结清（finished，exit_code=1）",
+            "14:20",
+        );
+        let settled_by_id_only = TranscriptItem::system_notice(
+            "agy-bg-settled-sess-t1-s1",
+            "custom settlement detail",
+            "14:20",
+        );
+        let settled_legacy_text = TranscriptItem::system_notice(
+            "legacy-notice-1",
+            "  后台任务 task-99 已结清（finished）",
+            "14:21",
+        );
+        let cancelled_legacy_text = TranscriptItem::system_notice(
+            "legacy-notice-2",
+            "后台任务 task-100 已取消（cancelled）",
+            "14:22",
+        );
+        assert!(is_hidden_background_task_settlement_notice(
+            &settled_with_code
+        ));
+        assert!(is_hidden_background_task_settlement_notice(
+            &settled_by_id_only
+        ));
+        assert!(is_hidden_background_task_settlement_notice(
+            &settled_legacy_text
+        ));
+        assert!(is_hidden_background_task_settlement_notice(
+            &cancelled_legacy_text
+        ));
+
+        // Unrelated SystemNotices must remain visible.
+        let manual_stop =
+            TranscriptItem::system_notice("stop-1", "已手动停止当前回合，保留已生成内容。", "14:23");
+        let disconnected =
+            TranscriptItem::system_notice("agy-disconnected-1", "agy ACP 进程已退出：EOF", "14:23");
+        let bg_other_error =
+            TranscriptItem::system_notice("agy-err-1", "后台任务启动失败：权限不足", "14:23");
+        assert!(!is_hidden_background_task_settlement_notice(&manual_stop));
+        assert!(!is_hidden_background_task_settlement_notice(&disconnected));
+        assert!(!is_hidden_background_task_settlement_notice(
+            &bg_other_error
+        ));
+
+        // Non-SystemNotice items must never be hidden even if ID or text resembles a settlement notice.
+        let user_msg = TranscriptItem::user(
+            "agy-bg-settled-u1",
+            "后台任务 task-1 已结清（finished）",
+            "14:24",
+        );
+        let assistant_msg = TranscriptItem::assistant(
+            "agy-bg-settled-a1",
+            "后台任务 task-1 已结清（finished）",
+            "14:24",
+            false,
+        );
+        let tool_call = make_tool("agy-bg-settled-t1", ToolCategory::Exec, "shell");
+        assert!(!is_hidden_background_task_settlement_notice(&user_msg));
+        assert!(!is_hidden_background_task_settlement_notice(
+            &assistant_msg
+        ));
+        assert!(!is_hidden_background_task_settlement_notice(&tool_call));
+    }
+
+    #[test]
+    fn wo_103_projection_omits_background_task_settlement_notices_across_turn_positions() {
+        // 1. Trailing after a folded turn's final reply: hidden notice is omitted while visible
+        //    SystemNotice remains isolated below the final reply.
+        let before = vec![
+            TranscriptItem::user("u1", "跑后台测试", "14:00"),
+            make_tool("t1", ToolCategory::Exec, "shell"),
+            TranscriptItem::assistant("a1", "已启动后台测试。", "14:01", false),
+        ];
+        let proj_before = build_transcript_display_projection(&before);
+
+        let mut after_hidden = before.clone();
+        after_hidden.push(TranscriptItem::system_notice(
+            "agy-bg-settled-sess1-t1-s5",
+            "后台任务 sess1/task-1 已结清（finished，exit_code=0）",
+            "14:02",
+        ));
+        let proj_after_hidden = build_transcript_display_projection(&after_hidden);
+        assert_eq!(proj_after_hidden.rows, proj_before.rows);
+        assert_eq!(proj_after_hidden.row_keys, proj_before.row_keys);
+        assert_eq!(proj_after_hidden.display_row_for_transcript_index(3), None);
+        assert!(projection_matches_transcript(
+            &proj_after_hidden,
+            &after_hidden
+        ));
+        assert_eq!(
+            compute_display_list_patch(
+                &proj_before.rows,
+                &proj_before.row_keys,
+                proj_before.rows.len(),
+                &proj_after_hidden.rows,
+                &proj_after_hidden.row_keys,
+                true,
+            ),
+            DisplayListPatch::None
+        );
+
+        let mut with_visible_tail = after_hidden;
+        with_visible_tail.push(TranscriptItem::system_notice(
+            "stop-1",
+            "已手动停止当前回合。",
+            "14:03",
+        ));
+        let proj_visible_tail = build_transcript_display_projection(&with_visible_tail);
+        assert_eq!(
+            proj_visible_tail.rows,
+            vec![
+                TranscriptDisplayRow::Single {
+                    transcript_index: 0,
+                },
+                TranscriptDisplayRow::TurnProcess {
+                    turn_key: "turn:u1".to_string(),
+                    range: 1..2,
+                    items: vec![ProcessDisplayItem::Single {
+                        transcript_index: 1,
+                    }],
+                },
+                TranscriptDisplayRow::Single {
+                    transcript_index: 2,
+                },
+                TranscriptDisplayRow::Single {
+                    transcript_index: 4,
+                },
+            ]
+        );
+        assert_eq!(proj_visible_tail.display_row_for_transcript_index(3), None);
+        assert_eq!(
+            proj_visible_tail.display_row_for_transcript_index(4),
+            Some(3)
+        );
+        assert!(projection_matches_transcript(
+            &proj_visible_tail,
+            &with_visible_tail
+        ));
+
+        // 2. Hidden notice as the ONLY item before final reply must NOT create an empty TurnProcess.
+        let hidden_only_before_reply = vec![
+            TranscriptItem::user("u2", "继续", "14:04"),
+            TranscriptItem::system_notice(
+                "legacy-settled",
+                "后台任务 sess1/task-2 已取消（cancelled）",
+                "14:05",
+            ),
+            TranscriptItem::assistant("a2", "好的，继续处理。", "14:05", false),
+        ];
+        let proj_pure = build_transcript_display_projection(&hidden_only_before_reply);
+        assert_eq!(
+            proj_pure.rows,
+            vec![
+                TranscriptDisplayRow::Single {
+                    transcript_index: 0,
+                },
+                TranscriptDisplayRow::Single {
+                    transcript_index: 2,
+                },
+            ]
+        );
+        assert_eq!(proj_pure.display_row_for_transcript_index(1), None);
+        assert!(projection_matches_transcript(
+            &proj_pure,
+            &hidden_only_before_reply
+        ));
+
+        // 3. Hidden notice sitting inside a folded TurnProcess (including at range.start) is
+        //    omitted from sub-items and first_transcript_index points to the first visible item.
+        let hidden_inside_process = vec![
+            TranscriptItem::user("u3", "核查结果", "14:06"),
+            TranscriptItem::system_notice(
+                "agy-bg-settled-sess1-t3-s8",
+                "后台任务 sess1/task-3 已结清（finished，exit_code=1）",
+                "14:06",
+            ),
+            make_tool("t3", ToolCategory::Read, "read_file"),
+            TranscriptItem::system_notice(
+                "agy-bg-settled-sess1-t4-s9",
+                "后台任务 sess1/task-4 已结清（finished）",
+                "14:07",
+            ),
+            TranscriptItem::assistant("a3", "核查完成。", "14:07", false),
+        ];
+        let proj_inside = build_transcript_display_projection(&hidden_inside_process);
+        assert_eq!(
+            proj_inside.rows,
+            vec![
+                TranscriptDisplayRow::Single {
+                    transcript_index: 0,
+                },
+                TranscriptDisplayRow::TurnProcess {
+                    turn_key: "turn:u3".to_string(),
+                    range: 1..4,
+                    items: vec![ProcessDisplayItem::Single {
+                        transcript_index: 2,
+                    }],
+                },
+                TranscriptDisplayRow::Single {
+                    transcript_index: 4,
+                },
+            ]
+        );
+        assert_eq!(proj_inside.rows[1].first_transcript_index(), 2);
+        assert_eq!(proj_inside.display_row_for_transcript_index(1), None);
+        assert_eq!(proj_inside.display_row_for_transcript_index(2), Some(1));
+        assert_eq!(proj_inside.display_row_for_transcript_index(3), None);
+        assert!(projection_matches_transcript(
+            &proj_inside,
+            &hidden_inside_process
+        ));
+
+        // 4. Live turn (no final reply yet) omits hidden settlement notices while preserving
+        //    visible tools and notices.
+        let live_turn = vec![
+            TranscriptItem::user("u4", "实时执行", "14:08"),
+            make_tool("t4", ToolCategory::Exec, "shell"),
+            TranscriptItem::system_notice(
+                "agy-bg-settled-sess1-t5-s10",
+                "后台任务 sess1/task-5 已结清（finished，exit_code=0）",
+                "14:09",
+            ),
+            TranscriptItem::system_notice("warn-1", "检测到工作区变更", "14:09"),
+        ];
+        let proj_live = build_transcript_display_projection(&live_turn);
+        assert_eq!(
+            proj_live.rows,
+            vec![
+                TranscriptDisplayRow::Single {
+                    transcript_index: 0,
+                },
+                TranscriptDisplayRow::Single {
+                    transcript_index: 1,
+                },
+                TranscriptDisplayRow::Single {
+                    transcript_index: 3,
+                },
+            ]
+        );
+        assert_eq!(proj_live.display_row_for_transcript_index(2), None);
+        assert_eq!(proj_live.display_row_for_transcript_index(3), Some(2));
+        assert!(projection_matches_transcript(&proj_live, &live_turn));
     }
 }
