@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -445,7 +445,7 @@ async fn dispatch_server_request(
                     event_sub,
                     resync_rx,
                     out_tx.clone(),
-                    Arc::clone(active_subs),
+                    Arc::downgrade(active_subs),
                     Arc::clone(&backend.metrics),
                 );
                 guard.insert(sub_id, ActiveRemoteViewSub { resync_tx, task });
@@ -547,7 +547,7 @@ fn spawn_thread_view_forwarder(
     subscription: EventSubscription<SequencedEvent>,
     mut resync_rx: mpsc::UnboundedReceiver<()>,
     out_tx: mpsc::Sender<PeerRpcFrame>,
-    active_subs: Arc<Mutex<HashMap<u64, ActiveRemoteViewSub>>>,
+    active_subs: Weak<Mutex<HashMap<u64, ActiveRemoteViewSub>>>,
     metrics: Arc<PeerRpcServerMetrics>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -663,12 +663,12 @@ fn spawn_thread_view_forwarder(
             }
         }
         drop(subscription);
-        let removed_self = {
-            let mut guard = active_subs
+        let removed_self = active_subs.upgrade().is_some_and(|subs| {
+            let mut guard = subs
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.remove(&subscription_id).is_some()
-        };
+        });
         if removed_self {
             metrics
                 .active_view_subscriptions
