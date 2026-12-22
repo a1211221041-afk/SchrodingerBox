@@ -479,7 +479,18 @@ impl WorkbenchShell {
                 true
             }
             CoreEvent::SessionModeUpdated { thread_id, mode_id } => {
-                let normalized = AgyModeOption::normalize_mode_id(&mode_id);
+                let is_codex = self
+                    .store
+                    .threads
+                    .iter()
+                    .find(|t| t.id == thread_id)
+                    .is_some_and(|t| t.harness == HarnessKind::Codex);
+                let normalized = if is_codex {
+                    workbench_core::model::normalize_codex_permission_mode(&mode_id)
+                        .unwrap_or_else(|| AgyModeOption::normalize_mode_id(&mode_id))
+                } else {
+                    AgyModeOption::normalize_mode_id(&mode_id)
+                };
                 let changed = self
                     .store
                     .apply_session_mode_updated(&thread_id, normalized.clone());
@@ -487,9 +498,16 @@ impl WorkbenchShell {
                     .pending_agy_mode_switch
                     .as_ref()
                     .is_some_and(|(tid, pending_mode)| {
-                        tid == &thread_id
-                            && AgyModeOption::normalize_mode_id(pending_mode)
-                                .eq_ignore_ascii_case(&normalized)
+                        if tid != &thread_id {
+                            return false;
+                        }
+                        let pending_norm = if is_codex {
+                            workbench_core::model::normalize_codex_permission_mode(pending_mode)
+                                .unwrap_or_else(|| AgyModeOption::normalize_mode_id(pending_mode))
+                        } else {
+                            AgyModeOption::normalize_mode_id(pending_mode)
+                        };
+                        pending_norm.eq_ignore_ascii_case(&normalized)
                     });
                 if cleared_pending {
                     self.pending_agy_mode_switch = None;
@@ -528,6 +546,8 @@ impl WorkbenchShell {
 
                 let is_new_local_agy =
                     created_new_thread && origin.is_user() && thread.harness == HarnessKind::Agy;
+                let is_new_local_codex =
+                    created_new_thread && origin.is_user() && thread.harness == HarnessKind::Codex;
                 if let Some(ref temp_id) = optimistic_temp_id {
                     self.turn_start_sweep.rekey(temp_id, &target_thread_id);
                     self.queued_messages.rekey_thread(temp_id, &target_thread_id);
@@ -561,6 +581,8 @@ impl WorkbenchShell {
                         thread_id: target_thread_id.clone(),
                         mode_id: safe_mode,
                     });
+                } else if is_new_local_codex {
+                    let _ = self.store.take_codex_new_thread_permission_pref();
                 }
 
                 if origin.is_user() {
@@ -1890,7 +1912,10 @@ impl WorkbenchShell {
                     false
                 }
             }
-            CoreEvent::CodexRateLimitsUpdated(_) => false,
+            CoreEvent::CodexRateLimitsUpdated(snapshot) => {
+                self.codex_rate_limits = snapshot;
+                true
+            }
             CoreEvent::Error { operation, message } => {
                 if let Some(fork_err_toast) =
                     super::finish_fork_error(&mut self.forking_in_progress, &operation, &message)

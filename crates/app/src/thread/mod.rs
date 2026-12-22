@@ -26,6 +26,7 @@ use gpui_component::input::{InputState, Textarea, TextareaState};
 use gpui_component::text::{TextView, TextViewState};
 use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
+use workbench_core::harness::pi::PI_NOT_SIGNED_IN_PREFIX;
 use workbench_core::layout::{
     LayoutMetrics, MAIN_CONTENT_COMPOSER_EXTRA, MainContentResizeSide, THREAD_HEADER_HEIGHT,
     WINDOW_CONTROL_SIZE, WindowChromeMode, WindowControlsSlot,
@@ -4423,6 +4424,7 @@ fn render_thread_transcript_body(
                     },
                     TurnProcess {
                         thread_id: String,
+                        harness: HarnessKind,
                         turn_key: String,
                         summary: Box<TurnProcessSummary>,
                         expanded: bool,
@@ -4771,6 +4773,7 @@ fn render_thread_transcript_body(
                             }
                             RowRenderSnapshot::TurnProcess {
                                 thread_id: active_thread.id.clone(),
+                                harness: active_thread.harness,
                                 turn_key,
                                 summary: Box::new(summary),
                                 expanded,
@@ -4787,6 +4790,7 @@ fn render_thread_transcript_body(
                 let row = match row_snapshot {
                     RowRenderSnapshot::TurnProcess {
                         thread_id,
+                        harness,
                         turn_key,
                         summary,
                         expanded,
@@ -4895,6 +4899,7 @@ fn render_thread_transcript_body(
                                         let el = render_interaction_card(
                                             &theme,
                                             &thread_id,
+                                            harness,
                                             card,
                                             is_focused,
                                             remote_host_label.as_deref(),
@@ -4918,10 +4923,17 @@ fn render_thread_transcript_body(
                                         }
                                     }
                                     TranscriptItem::SystemNotice {
-                                        content, timestamp, ..
+                                        id,
+                                        content,
+                                        timestamp,
                                     } => {
-                                        let notice =
-                                            render_system_notice(&theme, content, timestamp);
+                                        let notice = render_system_notice(
+                                            &theme,
+                                            id,
+                                            content,
+                                            timestamp,
+                                            list_shell.clone(),
+                                        );
                                         if is_search_target {
                                             rendered_children.push(
                                                 div()
@@ -5790,6 +5802,7 @@ fn render_transcript_item(
             render_interaction_card(
                 theme,
                 thread_id,
+                harness,
                 card,
                 is_focused,
                 remote_host_label,
@@ -5801,22 +5814,69 @@ fn render_transcript_item(
             .into_any_element()
         }
         TranscriptItem::SystemNotice {
-            content, timestamp, ..
-        } => render_system_notice(theme, content, timestamp).into_any_element(),
+            id,
+            content,
+            timestamp,
+        } => render_system_notice(theme, id, content, timestamp, shell).into_any_element(),
     }
 }
 
-fn render_system_notice(theme: &GpuiTheme, content: &str, timestamp: &str) -> impl IntoElement {
+/// Detects WO-090's `[pi-not-signed-in]` diagnostic marker inside a `SystemNotice` and returns
+/// the cleaned human-readable message with the raw protocol prefix stripped (`WO-091` / `P-04`).
+pub fn parse_pi_not_signed_in_notice(content: &str) -> Option<String> {
+    let marker_pos = content.find(PI_NOT_SIGNED_IN_PREFIX)?;
+    let before = content[..marker_pos].trim_end();
+    let after = content[marker_pos + PI_NOT_SIGNED_IN_PREFIX.len()..].trim_start();
+    let cleaned = match (before.is_empty(), after.is_empty()) {
+        (true, true) => {
+            "Pi 尚未登录或未配置可用模型提供方，请点击右侧按钮打开终端运行 pi 完成登录。"
+                .to_string()
+        }
+        (true, false) => after.to_string(),
+        (false, true) => before.to_string(),
+        (false, false) => {
+            if before.ends_with('：') || before.ends_with(':') {
+                format!("{before}{after}")
+            } else {
+                format!("{before} {after}")
+            }
+        }
+    };
+    Some(cleaned)
+}
+
+fn render_system_notice(
+    theme: &GpuiTheme,
+    item_id: &str,
+    content: &str,
+    timestamp: &str,
+    shell: WeakEntity<WorkbenchShell>,
+) -> impl IntoElement {
+    let pi_login_text = parse_pi_not_signed_in_notice(content);
+    let is_pi_not_signed_in = pi_login_text.is_some();
+    let display_text = pi_login_text.unwrap_or_else(|| content.to_string());
+    let pending_sig = theme.signal(SignalPriority::Pending);
+    let btn_id = SharedString::from(format!("btn-pi-login-terminal-{item_id}"));
+
     div()
         .w_full()
         .px(px(12.))
         .py(px(8.))
         .rounded(theme.r_control)
-        .bg(theme.inset)
+        .bg(if is_pi_not_signed_in {
+            pending_sig.bg
+        } else {
+            theme.inset
+        })
         .border_1()
-        .border_color(theme.line)
+        .border_color(if is_pi_not_signed_in {
+            pending_sig.border
+        } else {
+            theme.line
+        })
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap(px(10.))
@@ -5833,22 +5893,80 @@ fn render_system_notice(theme: &GpuiTheme, content: &str, timestamp: &str) -> im
                         .path(IconName::CircleAlert.path())
                         .size(px(13.))
                         .flex_shrink_0()
-                        .text_color(theme.text_faint),
+                        .text_color(if is_pi_not_signed_in {
+                            pending_sig.dot
+                        } else {
+                            theme.text_faint
+                        }),
                 )
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.))
                         .text_size(px(theme.typo.ui_sm_size))
-                        .text_color(theme.text_muted)
-                        .child(content.to_string()),
+                        .text_color(if is_pi_not_signed_in {
+                            theme.text
+                        } else {
+                            theme.text_muted
+                        })
+                        .child(display_text),
                 ),
         )
         .child(
             div()
-                .font_features(theme.tabular_nums())
-                .text_size(px(theme.typo.caption_size))
-                .text_color(theme.text_faint)
                 .flex_shrink_0()
-                .child(timestamp.to_string()),
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .when(is_pi_not_signed_in, |right| {
+                    right.child(
+                        div()
+                            .id(btn_id)
+                            .h(px(30.))
+                            .px(px(12.))
+                            .rounded(theme.r_control)
+                            .bg(theme.panel)
+                            .border_1()
+                            .border_color(theme.line_strong)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.))
+                            .on_click(move |_, _window, cx| {
+                                cx.stop_propagation();
+                                let _ = shell.update(cx, |this, cx| {
+                                    this.open_pi_login_terminal(cx);
+                                });
+                            })
+                            .child(
+                                svg()
+                                    .path(IconName::Terminal.path())
+                                    .size(px(13.))
+                                    .flex_shrink_0()
+                                    .text_color(theme.text),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.ui_sm_size))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .whitespace_nowrap()
+                                    .child("打开终端登录 Pi"),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .font_features(theme.tabular_nums())
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(theme.text_faint)
+                        .flex_shrink_0()
+                        .child(timestamp.to_string()),
+                ),
         )
 }
 
@@ -9208,5 +9326,55 @@ mod tests {
             "Wish Slip ribbon animation must be one-shot (no .repeat())"
         );
         assert!(ribbon_src.contains("theme.reduce_motion"));
+    }
+
+    #[test]
+    fn wo_091_pi_not_signed_in_notice_detection_strips_prefix_and_builds_terminal_candidates() {
+        let direct = format!(
+            "{PI_NOT_SIGNED_IN_PREFIX} Pi 未登录或未配置可用模型提供方，请先完成登录。"
+        );
+        let parsed_direct =
+            parse_pi_not_signed_in_notice(&direct).expect("direct prefix must match");
+        assert!(!parsed_direct.contains(PI_NOT_SIGNED_IN_PREFIX));
+        assert_eq!(
+            parsed_direct,
+            "Pi 未登录或未配置可用模型提供方，请先完成登录。"
+        );
+
+        let wrapped = format!(
+            "Pi 会话启动失败：{PI_NOT_SIGNED_IN_PREFIX} Pi 未登录或未配置可用模型提供方。"
+        );
+        let parsed_wrapped =
+            parse_pi_not_signed_in_notice(&wrapped).expect("wrapped prefix must match");
+        assert!(!parsed_wrapped.contains(PI_NOT_SIGNED_IN_PREFIX));
+        assert_eq!(
+            parsed_wrapped,
+            "Pi 会话启动失败：Pi 未登录或未配置可用模型提供方。"
+        );
+
+        let marker_only =
+            parse_pi_not_signed_in_notice(PI_NOT_SIGNED_IN_PREFIX).expect("marker only matches");
+        assert!(!marker_only.contains(PI_NOT_SIGNED_IN_PREFIX));
+        assert!(!marker_only.is_empty());
+
+        assert_eq!(parse_pi_not_signed_in_notice("普通系统通知"), None);
+
+        let dir = std::env::temp_dir();
+        let candidates = crate::layout::pi_login_terminal_command_candidates(&dir);
+        assert!(
+            !candidates.is_empty(),
+            "platform must provide at least one Pi login terminal launch candidate"
+        );
+        for (_, args) in &candidates {
+            let joined = args
+                .iter()
+                .map(|a| a.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                joined.contains("pi"),
+                "terminal candidate must prefill/launch pi command: {joined}"
+            );
+        }
     }
 }
