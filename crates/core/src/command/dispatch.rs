@@ -1874,6 +1874,165 @@ impl CoreWorker {
                     .map(|issued| Some(CoreEvent::PairingCodeGenerated(issued)))
                     .map_err(|e| e.to_string())
             }
+            UiCommand::GeneratePermissionedPairingCode { draft, ttl_ms } => {
+                let ttl = ttl_ms.unwrap_or(crate::peer::DEFAULT_PAIRING_TTL_MS);
+                if ttl <= 0 || ttl > 24 * 60 * 60 * 1000 {
+                    Err(format!(
+                        "pairing ttl_ms must be between 1 and {}, got {ttl}",
+                        24 * 60 * 60 * 1000
+                    ))
+                } else {
+                    match crate::peer::validate_grant_draft(&draft)
+                        .and_then(|validated| {
+                            crate::peer::generate_pairing_v2_secret_hex()
+                                .map(|secret| (validated, secret))
+                        })
+                        .map_err(|e| e.to_string())
+                    {
+                        Err(err) => Err(err),
+                        Ok((validated, secret)) => {
+                            let invite_id = self.next_notice_id("inv");
+                            let secret_hash = crate::peer::hash_pairing_secret_hex(&secret);
+                            let grant_digest = validated.digest_hex();
+                            let expires_at_ms = now.saturating_add(ttl);
+                            let effective_endpoints = if self.peer_disable_direct_for_test {
+                                Vec::new()
+                            } else if let Some(addr) = self.peer_shared.server_addr() {
+                                vec![addr.to_string()]
+                            } else {
+                                discover_local_interface_tailnet_ips()
+                                    .into_iter()
+                                    .take(2)
+                                    .map(|ip| match ip {
+                                        std::net::IpAddr::V4(v4) => format!("{v4}:41234"),
+                                        std::net::IpAddr::V6(v6) => format!("[{v6}]:41234"),
+                                    })
+                                    .collect()
+                            };
+                            let issuer_display_name = std::env::var("COMPUTERNAME")
+                                .or_else(|_| std::env::var("HOSTNAME"))
+                                .ok()
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| self.host_identity.host_id().to_string());
+                            let create_params = crate::store::CreatePeerInviteParams {
+                                invite_id: invite_id.clone(),
+                                secret_hash,
+                                issuer_host_id: self.host_identity.host_id().to_string(),
+                                issuer_fp: self.host_identity.cert_sha256().to_string(),
+                                draft: validated.clone(),
+                                grant_digest: grant_digest.clone(),
+                                expires_at_ms,
+                            };
+                            match self.db.create_peer_invite(&create_params, now) {
+                                Err(e) => Err(e.to_string()),
+                                Ok(_) => {
+                                    let payload = crate::peer::PairingV2Payload {
+                                        version: crate::peer::PAIRING_V2_VERSION,
+                                        invite_id: invite_id.clone(),
+                                        secret,
+                                        issuer_host_id: self.host_identity.host_id().to_string(),
+                                        issuer_display_name,
+                                        issuer_fp: self.host_identity.cert_sha256().to_string(),
+                                        endpoints: effective_endpoints,
+                                        relay_url: self.peer_relay_url.clone(),
+                                        expires_at_ms,
+                                        summary: crate::peer::PairingV2Summary::from_draft(
+                                            &validated,
+                                        ),
+                                        grant_digest: grant_digest.clone(),
+                                    };
+                                    crate::peer::encode_pairing_v2_code(&payload)
+                                        .map(|code| {
+                                            Some(CoreEvent::PermissionedPairingCodeGenerated {
+                                                invite_id,
+                                                code,
+                                                expires_at_ms,
+                                                grant_digest,
+                                            })
+                                        })
+                                        .map_err(|e| e.to_string())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            UiCommand::CancelPeerInvite { invite_id } => self
+                .db
+                .cancel_peer_invite(&invite_id, now)
+                .map(|cancelled| {
+                    Some(CoreEvent::PeerInviteCancelled {
+                        invite_id,
+                        cancelled,
+                    })
+                })
+                .map_err(|e| e.to_string()),
+            UiCommand::UpdatePeerGrant {
+                peer_id,
+                expected_version,
+                draft,
+            } => match self
+                .db
+                .upsert_peer_grant_with_version(&peer_id, expected_version, &draft, now)
+            {
+                Err(e) => Err(e.to_string()),
+                Ok(grant) => {
+                    if !grant.has_capability(crate::peer::PeerCapabilityKind::Watch) {
+                        for subs in self.remote_watch_subscribers.values_mut() {
+                            subs.retain(|s| s.caller_host_id != grant.peer_id);
+                        }
+                    } else {
+                        for (tid, subs) in self.remote_watch_subscribers.iter_mut() {
+                            let allowed = self
+                                .db
+                                .get_thread_metadata(tid, now)
+                                .ok()
+                                .flatten()
+                                .and_then(|meta| {
+                                    self.db
+                                        .resolve_authorized_shared_workspace_for_project(
+                                            &meta.workspace_id,
+                                        )
+                                        .ok()
+                                        .flatten()
+                                        .map(|ws| (meta, ws))
+                                })
+                                .is_some_and(|(meta, ws)| {
+                                    grant.allows_workspace(&ws.shared_workspace_id)
+                                        && grant.allows_harness_and_model(
+                                            meta.harness,
+                                            meta.model_id.as_deref(),
+                                        )
+                                });
+                            if !allowed {
+                                subs.retain(|s| s.caller_host_id != grant.peer_id);
+                            }
+                        }
+                    }
+                    self.remote_watch_subscribers
+                        .retain(|_, subs| !subs.is_empty());
+                    Ok(Some(CoreEvent::PeerGrantUpdated { grant }))
+                }
+            },
+            UiCommand::RevokePeerGrant { peer_id } => match self.db.revoke_peer_grant(&peer_id, now)
+            {
+                Err(e) => Err(e.to_string()),
+                Ok(false) => Err(format!("peer grant for '{peer_id}' not found")),
+                Ok(true) => {
+                    for subs in self.remote_watch_subscribers.values_mut() {
+                        subs.retain(|s| s.caller_host_id != peer_id);
+                    }
+                    self.remote_watch_subscribers
+                        .retain(|_, subs| !subs.is_empty());
+                    Ok(Some(CoreEvent::PeerGrantRevoked { peer_id }))
+                }
+            },
+            UiCommand::ListPeerGrants => self
+                .db
+                .list_peer_grants()
+                .map(|grants| Some(CoreEvent::PeerGrantsLoaded { grants }))
+                .map_err(|e| e.to_string()),
             UiCommand::ConsumePairingCode { code } => consume_peer_pairing_code_into_db(
                 &mut self.db,
                 self.host_identity.host_id(),

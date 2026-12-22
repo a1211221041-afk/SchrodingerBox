@@ -38,9 +38,9 @@ use crate::model::{
     UnifiedDiffFile, WorkspaceProject, WorktreePolicy,
 };
 use crate::peer::{
-    HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, RelayTlsConfig,
-    RemoteHostThreadsPage, RemoteInteractionAction, RemotePendingInteraction, RemoteResyncReason,
-    RemoteThreadSummary, RemoteThreadViewUpdate, SharedWorkspaceRecord,
+    HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, PeerGrantDraft, PeerPermissionGrant,
+    RelayTlsConfig, RemoteHostThreadsPage, RemoteInteractionAction, RemotePendingInteraction,
+    RemoteResyncReason, RemoteThreadSummary, RemoteThreadViewUpdate, SharedWorkspaceRecord,
 };
 use crate::process::ProcessTreeTelemetry;
 
@@ -600,6 +600,27 @@ pub enum UiCommand {
         relay_url: Option<String>,
         ttl_ms: Option<i64>,
     },
+    /// Generates a permissioned one-time `wbpair2:` pairing code persisted in `peer_invites` (`WO-119A-1`).
+    GeneratePermissionedPairingCode {
+        draft: PeerGrantDraft,
+        ttl_ms: Option<i64>,
+    },
+    /// Cancels an active one-time permissioned pairing invite (`WO-119A-1`).
+    CancelPeerInvite {
+        invite_id: String,
+    },
+    /// Creates (`expected_version == 0`) or optimistically updates a peer's inbound permission grant (`WO-119A-1`).
+    UpdatePeerGrant {
+        peer_id: String,
+        expected_version: i64,
+        draft: PeerGrantDraft,
+    },
+    /// Revokes a peer's inbound permission grant immediately without removing outbound peer trust (`WO-119A-1`).
+    RevokePeerGrant {
+        peer_id: String,
+    },
+    /// Lists all persisted inbound peer permission grants (`WO-119A-1`).
+    ListPeerGrants,
     /// Validates and consumes a remote peer's pairing code into SQLite `paired_peers` (`M6-01`).
     ConsumePairingCode {
         code: String,
@@ -850,6 +871,11 @@ impl UiCommand {
             Self::SetBackgroundHostMode { .. } => "SetBackgroundHostMode",
             Self::GetLocalHostIdentity => "GetLocalHostIdentity",
             Self::GeneratePairingCode { .. } => "GeneratePairingCode",
+            Self::GeneratePermissionedPairingCode { .. } => "GeneratePermissionedPairingCode",
+            Self::CancelPeerInvite { .. } => "CancelPeerInvite",
+            Self::UpdatePeerGrant { .. } => "UpdatePeerGrant",
+            Self::RevokePeerGrant { .. } => "RevokePeerGrant",
+            Self::ListPeerGrants => "ListPeerGrants",
             Self::ConsumePairingCode { .. } => "ConsumePairingCode",
             Self::ListPairedPeers { .. } => "ListPairedPeers",
             Self::SetPairedPeerRevoked { .. } => "SetPairedPeerRevoked",
@@ -1143,6 +1169,30 @@ pub enum CoreEvent {
     LocalHostIdentityLoaded(HostIdentitySummary),
     /// Newly issued one-time out-of-band pairing code (`M6-01`).
     PairingCodeGenerated(IssuedPairingCode),
+    /// Newly issued permissioned one-time `wbpair2:` pairing code (`WO-119A-1`).
+    PermissionedPairingCodeGenerated {
+        invite_id: String,
+        code: String,
+        expires_at_ms: i64,
+        grant_digest: String,
+    },
+    /// Result of cancelling a persisted `wbpair2:` invite (`WO-119A-1`).
+    PeerInviteCancelled {
+        invite_id: String,
+        cancelled: bool,
+    },
+    /// Inbound peer permission grant created or updated (`WO-119A-1`).
+    PeerGrantUpdated {
+        grant: PeerPermissionGrant,
+    },
+    /// Inbound peer permission grant revoked (`WO-119A-1`).
+    PeerGrantRevoked {
+        peer_id: String,
+    },
+    /// Snapshot of persisted inbound peer permission grants (`WO-119A-1`).
+    PeerGrantsLoaded {
+        grants: Vec<PeerPermissionGrant>,
+    },
     /// Remote peer paired and persisted into SQLite `paired_peers` (`M6-01`).
     PeerPaired {
         peer: PairedPeerRecord,

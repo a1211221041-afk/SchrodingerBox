@@ -18,6 +18,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
+use super::grant::PeerCapabilityKind;
 use super::mtls::{
     AuthenticatedClientStream, AuthenticatedServerStream, PeerMtlsAcceptor, PeerMtlsConnector,
 };
@@ -52,6 +53,8 @@ const DEFAULT_VIEW_SUBSCRIPTION_CAPACITY: usize = 64;
 const MAX_VIEW_SUBSCRIPTION_CAPACITY: usize = 1024;
 const STREAM_WRITE_QUEUE_CAPACITY: usize = 128;
 const CLIENT_PUSH_QUEUE_CAPACITY: usize = 256;
+
+static NEXT_PEER_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Live server-side counters for Peer RPC traffic and remote view subscriptions (observability & tests).
 #[derive(Debug, Default)]
@@ -137,6 +140,8 @@ impl PeerRpcBackend {
     async fn call_core(
         &self,
         caller_host_id: &str,
+        caller_fp: &str,
+        conn_id: u64,
         method: &str,
         params: Value,
     ) -> PeerRpcControlReply {
@@ -144,6 +149,8 @@ impl PeerRpcBackend {
             .control
             .call_async(ControlRequest::PeerRpcCall {
                 caller_host_id: caller_host_id.to_string(),
+                caller_fp: caller_fp.to_string(),
+                conn_id,
                 method: method.to_string(),
                 params,
             })
@@ -192,6 +199,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let caller_host_id = stream.peer().host_id.clone();
+    let caller_fp = stream.peer().cert_sha256.clone();
+    let conn_id = NEXT_PEER_CONN_ID.fetch_add(1, Ordering::Relaxed);
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (out_tx, mut out_rx) = mpsc::channel::<PeerRpcFrame>(STREAM_WRITE_QUEUE_CAPACITY);
 
@@ -278,6 +287,7 @@ where
                 let backend_c = Arc::clone(&backend);
                 let out_tx_c = out_tx.clone();
                 let caller_c = caller_host_id.clone();
+                let caller_fp_c = caller_fp.clone();
                 let active_subs_c = Arc::clone(&active_subs);
                 let next_sub_id_c = Arc::clone(&next_sub_id);
 
@@ -285,6 +295,8 @@ where
                     let reply = dispatch_server_request(
                         &backend_c,
                         &caller_c,
+                        &caller_fp_c,
+                        conn_id,
                         &method,
                         params,
                         &out_tx_c,
@@ -336,9 +348,12 @@ where
     loop_result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_server_request(
     backend: &Arc<PeerRpcBackend>,
     caller_host_id: &str,
+    caller_fp: &str,
+    conn_id: u64,
     method: &str,
     params: Value,
     out_tx: &mpsc::Sender<PeerRpcFrame>,
@@ -346,6 +361,12 @@ async fn dispatch_server_request(
     next_sub_id: &Arc<AtomicU64>,
 ) -> PeerRpcControlReply {
     match method {
+        // Internal-only control method; MUST NEVER be directly reachable from the wire.
+        METHOD_AUTHORIZE_THREAD_VIEW => PeerRpcControlReply::err(
+            404,
+            "unknown_method",
+            format!("unsupported Peer RPC method '{METHOD_AUTHORIZE_THREAD_VIEW}'"),
+        ),
         METHOD_SUBSCRIBE_THREAD_VIEW => {
             let parsed: SubscribeThreadViewParams = match serde_json::from_value(params.clone()) {
                 Ok(v) => v,
@@ -368,7 +389,13 @@ async fn dispatch_server_request(
             let event_sub = backend.subscriptions.subscribe(queue_cap);
 
             let auth_reply = backend
-                .call_core(caller_host_id, METHOD_AUTHORIZE_THREAD_VIEW, params)
+                .call_core(
+                    caller_host_id,
+                    caller_fp,
+                    conn_id,
+                    METHOD_AUTHORIZE_THREAD_VIEW,
+                    params,
+                )
                 .await;
             if !auth_reply.ok {
                 drop(event_sub);
@@ -397,13 +424,16 @@ async fn dispatch_server_request(
 
             let sub_id = next_sub_id.fetch_add(1, Ordering::Relaxed);
             let target_thread_id = snapshot_bundle.thread.thread_id.clone();
+            let target_shared_workspace_id = snapshot_bundle.thread.shared_workspace_id.clone();
             let host_id = snapshot_bundle.host_id.clone();
             let (resync_tx, resync_rx) = mpsc::unbounded_channel::<()>();
 
             let task = spawn_thread_view_forwarder(
                 sub_id,
+                caller_host_id.to_string(),
                 host_id.clone(),
                 target_thread_id,
+                target_shared_workspace_id,
                 event_sub,
                 resync_rx,
                 out_tx.clone(),
@@ -471,7 +501,13 @@ async fn dispatch_server_request(
                 .get("ack_subscription_id")
                 .and_then(Value::as_u64);
             let reply = backend
-                .call_core(caller_host_id, METHOD_THREAD_TRANSCRIPT_SNAPSHOT, params)
+                .call_core(
+                    caller_host_id,
+                    caller_fp,
+                    conn_id,
+                    METHOD_THREAD_TRANSCRIPT_SNAPSHOT,
+                    params,
+                )
                 .await;
             if reply.ok
                 && let Some(sub_id) = ack_sub_id
@@ -485,14 +521,21 @@ async fn dispatch_server_request(
             }
             reply
         }
-        other => backend.call_core(caller_host_id, other, params).await,
+        other => {
+            backend
+                .call_core(caller_host_id, caller_fp, conn_id, other, params)
+                .await
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_thread_view_forwarder(
     subscription_id: u64,
+    caller_host_id: String,
     host_id: String,
     target_thread_id: String,
+    target_shared_workspace_id: String,
     subscription: EventSubscription<SequencedEvent>,
     mut resync_rx: mpsc::UnboundedReceiver<()>,
     out_tx: mpsc::Sender<PeerRpcFrame>,
@@ -515,6 +558,30 @@ fn spawn_thread_view_forwarder(
                     };
                     match frame {
                         SubscriberFrame::Event(seq_ev) => {
+                            match &seq_ev.event {
+                                CoreEvent::PeerGrantRevoked { peer_id } if peer_id == &caller_host_id => {
+                                    break;
+                                }
+                                CoreEvent::PeerGrantUpdated { grant }
+                                    if grant.peer_id == caller_host_id
+                                        && (!grant.has_capability(PeerCapabilityKind::ReadThread)
+                                            || !grant.allows_workspace(&target_shared_workspace_id)) =>
+                                {
+                                    break;
+                                }
+                                CoreEvent::PairedPeerRevocationUpdated {
+                                    host_id: revoked_id,
+                                    revoked: true,
+                                    ..
+                                }
+                                | CoreEvent::PairedPeerRemoved {
+                                    host_id: revoked_id,
+                                    ..
+                                } if revoked_id == &caller_host_id => {
+                                    break;
+                                }
+                                _ => {}
+                            }
                             if let Some(update) = project_event_for_thread(&target_thread_id, seq_ev.event) {
                                 let push = PeerRpcFrame::Event {
                                     event: PeerPushEvent::ThreadViewUpdate {

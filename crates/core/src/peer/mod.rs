@@ -15,6 +15,7 @@
 //!   sanitization rejecting arbitrary local paths, custom executables, `env`, and approval/sandbox
 //!   escalation fields.
 
+pub mod grant;
 pub mod identity;
 pub mod mtls;
 pub mod pairing;
@@ -23,6 +24,7 @@ pub mod relay_client;
 pub mod remote_view;
 pub mod rpc;
 pub mod runtime;
+pub mod scoped_fs;
 pub mod service;
 pub mod tailnet;
 
@@ -30,9 +32,19 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub use grant::{
+    PAIRING_V2_PREFIX, PAIRING_V2_VERSION, PairingV2Payload, PairingV2Summary, PeerCapabilities,
+    PeerCapabilityKind, PeerContext, PeerGrantDraft, PeerPermissionGrant, constant_time_eq_ascii,
+    decode_pairing_v2_code, encode_pairing_v2_code, generate_pairing_v2_secret_hex,
+    hash_pairing_secret_hex, validate_grant_draft,
+};
 pub use identity::{
     HostIdentity, HostIdentitySummary, PEER_CERT_FILE_NAME, PEER_KEY_FILE_NAME,
     PEER_META_FILE_NAME, normalize_sha256_hex, peer_dns_name, sha256_hex,
+};
+pub use scoped_fs::{
+    ScopedDirEntry, ScopedDirListing, ScopedFileRead, ScopedFsError, ScopedPath,
+    list_scoped_dir_entries, read_scoped_file_bounded, resolve_scoped_workspace_path,
 };
 pub use mtls::{
     AuthenticatedClientStream, AuthenticatedServerStream, LivePeerTrustStore, PEER_ALPN_PROTOCOL,

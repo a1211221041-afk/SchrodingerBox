@@ -146,14 +146,20 @@ impl CoreWorker {
             }
             ControlRequest::PeerRpcCall {
                 caller_host_id,
+                caller_fp,
+                conn_id,
                 method,
                 params,
-            } => Ok(ControlResponse::PeerRpcResult(self.handle_peer_rpc_call(
-                &caller_host_id,
-                &method,
-                params,
-                now,
-            ))),
+            } => {
+                let ctx = crate::peer::PeerContext {
+                    caller_host_id,
+                    caller_fp,
+                    conn_id,
+                };
+                Ok(ControlResponse::PeerRpcResult(
+                    self.handle_peer_rpc_call(&ctx, &method, params, now),
+                ))
+            }
         };
         let _ = reply_tx.send(response);
     }

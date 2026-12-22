@@ -5,8 +5,9 @@ use std::collections::BTreeSet;
 use super::*;
 use crate::model::InteractionPayload;
 use crate::peer::{
-    METHOD_RESOLVE_INTERACTION, RemoteInteractionAction, RemotePendingInteraction,
-    RemoteResolveInteractionParams, RemoteResolveInteractionResponse,
+    METHOD_RESOLVE_INTERACTION, PeerCapabilityKind, PeerContext, PeerPermissionGrant,
+    RemoteInteractionAction, RemotePendingInteraction, RemoteResolveInteractionParams,
+    RemoteResolveInteractionResponse, constant_time_eq_ascii,
 };
 
 impl CoreWorker {
@@ -140,8 +141,122 @@ impl CoreWorker {
         })
     }
 
-    fn authorize_shared_thread(
+    /// Uniform default-deny authorization guard for all inbound Peer RPC calls (`WO-119A-1`).
+    ///
+    /// Verifies:
+    /// 1. `ctx.caller_host_id` is an active (unrevoked) paired peer whose pinned certificate
+    ///    fingerprint matches `ctx.caller_fp` (from mTLS `stream.peer()`).
+    /// 2. A persisted `peer_grants` record exists and is active (unrevoked, unexpired, bound to
+    ///    `ctx.caller_fp`). Peers without an active grant are ALWAYS denied (strict default-deny).
+    /// 3. Every capability in `required_caps` is enabled on the grant.
+    fn authorize_peer_request(
         &self,
+        ctx: &PeerContext,
+        required_caps: &[PeerCapabilityKind],
+        now: i64,
+    ) -> Result<PeerPermissionGrant, Box<PeerRpcControlReply>> {
+        let norm_fp = normalize_sha256_hex(&ctx.caller_fp).map_err(|_| {
+            Box::new(PeerRpcControlReply::err(
+                403,
+                "permission_denied",
+                "invalid caller certificate fingerprint",
+            ))
+        })?;
+        let peer = match self.db.get_paired_peer(&ctx.caller_host_id) {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                return Err(Box::new(PeerRpcControlReply::err(
+                    403,
+                    "permission_denied",
+                    "caller peer is not paired",
+                )));
+            }
+            Err(err) => {
+                return Err(Box::new(PeerRpcControlReply::err(
+                    500,
+                    "store_error",
+                    err.to_string(),
+                )));
+            }
+        };
+        if peer.revoked || !constant_time_eq_ascii(&peer.cert_sha256, &norm_fp) {
+            return Err(Box::new(PeerRpcControlReply::err(
+                403,
+                "permission_denied",
+                "caller peer trust is revoked or fingerprint-mismatched",
+            )));
+        }
+
+        let grant = match self.db.get_peer_grant(&ctx.caller_host_id) {
+            Ok(Some(g)) => g,
+            Ok(None) => {
+                return Err(Box::new(PeerRpcControlReply::err(
+                    403,
+                    "permission_denied",
+                    "caller peer has no active permission grant",
+                )));
+            }
+            Err(err) => {
+                return Err(Box::new(PeerRpcControlReply::err(
+                    500,
+                    "store_error",
+                    err.to_string(),
+                )));
+            }
+        };
+        if !grant.is_active(now, &norm_fp) {
+            return Err(Box::new(PeerRpcControlReply::err(
+                403,
+                "permission_denied",
+                "caller peer permission grant is inactive, expired, revoked, or fingerprint-mismatched",
+            )));
+        }
+        for cap in required_caps {
+            if !grant.has_capability(*cap) {
+                return Err(Box::new(PeerRpcControlReply::err(
+                    403,
+                    "permission_denied",
+                    format!("caller peer grant lacks required capability '{}'", cap.code()),
+                )));
+            }
+        }
+        Ok(grant)
+    }
+
+    fn authorize_peer_workspace(
+        &self,
+        grant: &PeerPermissionGrant,
+        shared_workspace_id: &str,
+    ) -> Result<crate::peer::AuthorizedSharedWorkspace, Box<PeerRpcControlReply>> {
+        let valid = validate_opaque_remote_id("shared_workspace_id", shared_workspace_id)
+            .map_err(|rej| {
+                Box::new(PeerRpcControlReply::err(rej.status_code, rej.code, rej.reason))
+            })?;
+        if !grant.allows_workspace(&valid) {
+            return Err(Box::new(PeerRpcControlReply::err(
+                404,
+                "not_found",
+                "resource not found",
+            )));
+        }
+        match self.db.resolve_authorized_shared_workspace(&valid) {
+            Ok(Some(ws)) => Ok(ws),
+            Ok(None) => Err(Box::new(PeerRpcControlReply::err(
+                404,
+                "not_found",
+                "resource not found",
+            ))),
+            Err(err) => Err(Box::new(PeerRpcControlReply::err(
+                500,
+                "store_error",
+                err.to_string(),
+            ))),
+        }
+    }
+
+    fn authorize_peer_thread(
+        &self,
+        grant: &PeerPermissionGrant,
         thread_id: &str,
         expected_shared_workspace_id: Option<&str>,
         now: i64,
@@ -149,13 +264,25 @@ impl CoreWorker {
         let tid = validate_opaque_remote_id("thread_id", thread_id).map_err(|rej| {
             Box::new(PeerRpcControlReply::err(rej.status_code, rej.code, rej.reason))
         })?;
+        let valid_expected = if let Some(expected) = expected_shared_workspace_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(
+                validate_opaque_remote_id("shared_workspace_id", expected).map_err(|rej| {
+                    Box::new(PeerRpcControlReply::err(rej.status_code, rej.code, rej.reason))
+                })?,
+            )
+        } else {
+            None
+        };
         let meta = match self.db.get_thread_metadata(&tid, now) {
             Ok(Some(m)) => m,
             Ok(None) => {
                 return Err(Box::new(PeerRpcControlReply::err(
                     404,
                     "not_found",
-                    format!("thread '{tid}' not found"),
+                    "resource not found",
                 )));
             }
             Err(err) => {
@@ -170,8 +297,8 @@ impl CoreWorker {
             Ok(Some(_)) => {
                 return Err(Box::new(PeerRpcControlReply::err(
                     404,
-                    "thread_archived",
-                    format!("thread '{tid}' is archived"),
+                    "not_found",
+                    "resource not found",
                 )));
             }
             Ok(None) => {}
@@ -190,9 +317,9 @@ impl CoreWorker {
             Ok(Some(ws)) => ws,
             Ok(None) => {
                 return Err(Box::new(PeerRpcControlReply::err(
-                    403,
-                    "workspace_not_shared",
-                    format!("thread '{tid}' does not belong to an enabled shared workspace"),
+                    404,
+                    "not_found",
+                    "resource not found",
                 )));
             }
             Err(err) => {
@@ -203,30 +330,47 @@ impl CoreWorker {
                 )));
             }
         };
-        if let Some(expected) = expected_shared_workspace_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        if let Some(ref expected) = valid_expected
+            && &auth_ws.shared_workspace_id != expected
         {
-            let valid_expected =
-                validate_opaque_remote_id("shared_workspace_id", expected).map_err(|rej| {
-                    Box::new(PeerRpcControlReply::err(rej.status_code, rej.code, rej.reason))
-                })?;
-            if auth_ws.shared_workspace_id != valid_expected {
-                return Err(Box::new(PeerRpcControlReply::err(
-                    403,
-                    "workspace_not_shared",
-                    format!(
-                        "thread '{tid}' does not belong to shared_workspace_id '{valid_expected}'"
-                    ),
-                )));
-            }
+            return Err(Box::new(PeerRpcControlReply::err(
+                404,
+                "not_found",
+                "resource not found",
+            )));
+        }
+        if !grant.allows_workspace(&auth_ws.shared_workspace_id)
+            || !grant.allows_harness_and_model(meta.harness, meta.model_id.as_deref())
+        {
+            return Err(Box::new(PeerRpcControlReply::err(
+                404,
+                "not_found",
+                "resource not found",
+            )));
         }
         Ok((meta, auth_ws))
     }
 
+    fn delegation_visible_to_grant(
+        &self,
+        grant: &PeerPermissionGrant,
+        rec: &DelegationRecord,
+    ) -> bool {
+        if !grant.allowed_harnesses.contains(&rec.harness) {
+            return false;
+        }
+        let Ok(Some(ws)) = self
+            .db
+            .resolve_authorized_shared_workspace_for_project(&rec.workspace_id)
+        else {
+            return false;
+        };
+        grant.allows_workspace(&ws.shared_workspace_id)
+    }
+
     pub(super) fn handle_peer_rpc_call(
         &mut self,
-        caller_host_id: &str,
+        ctx: &PeerContext,
         method: &str,
         params: serde_json::Value,
         now: i64,
@@ -234,60 +378,55 @@ impl CoreWorker {
         if let Err(rej) = audit_remote_json_value(&params) {
             return PeerRpcControlReply::err(rej.status_code, rej.code, rej.reason);
         }
+        let caller_host_id = ctx.caller_host_id.as_str();
+        let _conn_id = ctx.conn_id;
         let local_host_id = self.host_identity.host_id().to_string();
         let caller_principal = format!("peer:{caller_host_id}");
 
         match method {
-            METHOD_LIST_SHARED_WORKSPACES => match self.db.list_authorized_shared_workspaces() {
-                Ok(rows) => {
-                    let workspaces: Vec<RemoteSharedWorkspaceInfo> = rows
-                        .into_iter()
-                        .map(|ws| RemoteSharedWorkspaceInfo {
-                            shared_workspace_id: ws.shared_workspace_id,
-                            name: ws.project_name,
-                        })
-                        .collect();
-                    PeerRpcControlReply::ok(
-                        serde_json::to_value(ListSharedWorkspacesResponse {
-                            host_id: local_host_id,
-                            workspaces,
-                        })
-                        .unwrap_or_else(|_| serde_json::json!({})),
-                    )
+            METHOD_LIST_SHARED_WORKSPACES => {
+                let grant = match self.authorize_peer_request(ctx, &[], now) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
+                match self.db.list_authorized_shared_workspaces() {
+                    Ok(rows) => {
+                        let workspaces: Vec<RemoteSharedWorkspaceInfo> = rows
+                            .into_iter()
+                            .filter(|ws| grant.allows_workspace(&ws.shared_workspace_id))
+                            .map(|ws| RemoteSharedWorkspaceInfo {
+                                shared_workspace_id: ws.shared_workspace_id,
+                                name: ws.project_name,
+                            })
+                            .collect();
+                        PeerRpcControlReply::ok(
+                            serde_json::to_value(ListSharedWorkspacesResponse {
+                                host_id: local_host_id,
+                                workspaces,
+                            })
+                            .unwrap_or_else(|_| serde_json::json!({})),
+                        )
+                    }
+                    Err(err) => PeerRpcControlReply::err(500, "store_error", err.to_string()),
                 }
-                Err(err) => PeerRpcControlReply::err(500, "store_error", err.to_string()),
-            },
+            }
             METHOD_LIST_THREADS => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::ListThreads],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
                 let req: ListRemoteThreadsParams = match parse_strict_rpc_params(params) {
                     Ok(v) => v,
                     Err(reply) => return *reply,
                 };
-                if let Some(ref sw_id) = req.shared_workspace_id {
-                    let valid = match validate_opaque_remote_id("shared_workspace_id", sw_id) {
-                        Ok(v) => v,
-                        Err(rej) => {
-                            return PeerRpcControlReply::err(
-                                rej.status_code,
-                                rej.code,
-                                rej.reason,
-                            );
-                        }
-                    };
-                    match self.db.resolve_authorized_shared_workspace(&valid) {
-                        Ok(Some(_)) => {}
-                        Ok(None) => {
-                            return PeerRpcControlReply::err(
-                                403,
-                                "workspace_not_shared",
-                                format!(
-                                    "shared_workspace_id '{valid}' is not enabled in the shared workspace whitelist"
-                                ),
-                            );
-                        }
-                        Err(err) => {
-                            return PeerRpcControlReply::err(500, "store_error", err.to_string());
-                        }
-                    }
+                if let Some(ref sw_id) = req.shared_workspace_id
+                    && let Err(reply) = self.authorize_peer_workspace(&grant, sw_id)
+                {
+                    return *reply;
                 }
                 let limit = req.limit.unwrap_or(20).clamp(1, 100);
                 let hydrate_ancestors = req
@@ -295,7 +434,8 @@ impl CoreWorker {
                     .as_deref()
                     .map(str::trim)
                     .is_none_or(str::is_empty);
-                match self.db.list_shared_workspace_threads(
+                match self.db.list_granted_shared_workspace_threads(
+                    &grant,
                     req.shared_workspace_id.as_deref(),
                     req.search.as_deref(),
                     req.cursor.as_deref(),
@@ -345,7 +485,8 @@ impl CoreWorker {
                             if !seen_ids.insert(pid.clone()) {
                                 continue;
                             }
-                            let Ok((meta, auth_ws)) = self.authorize_shared_thread(
+                            let Ok((meta, auth_ws)) = self.authorize_peer_thread(
+                                &grant,
                                 &pid,
                                 req.shared_workspace_id.as_deref(),
                                 now,
@@ -395,11 +536,20 @@ impl CoreWorker {
                 }
             }
             METHOD_READ_THREAD => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::ReadThread],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
                 let req: ReadRemoteThreadParams = match parse_strict_rpc_params(params) {
                     Ok(v) => v,
                     Err(reply) => return *reply,
                 };
-                let (meta, _ws) = match self.authorize_shared_thread(
+                let (meta, _ws) = match self.authorize_peer_thread(
+                    &grant,
                     &req.thread_id,
                     req.shared_workspace_id.as_deref(),
                     now,
@@ -653,21 +803,30 @@ impl CoreWorker {
                     Ok(v) => v,
                     Err(reply) => return *reply,
                 };
+                let mut required_caps = vec![
+                    PeerCapabilityKind::Delegate,
+                    PeerCapabilityKind::CreateThread,
+                    PeerCapabilityKind::Send,
+                ];
+                if req.watch {
+                    required_caps.push(PeerCapabilityKind::Watch);
+                }
+                let grant = match self.authorize_peer_request(ctx, &required_caps, now) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
                 let request_id = match validate_opaque_remote_id("request_id", &req.request_id) {
                     Ok(v) => v,
                     Err(rej) => {
                         return PeerRpcControlReply::err(rej.status_code, rej.code, rej.reason);
                     }
                 };
-                let shared_ws_id = match validate_opaque_remote_id(
-                    "shared_workspace_id",
-                    &req.shared_workspace_id,
-                ) {
-                    Ok(v) => v,
-                    Err(rej) => {
-                        return PeerRpcControlReply::err(rej.status_code, rej.code, rej.reason);
-                    }
+                let workspace = match self.authorize_peer_workspace(&grant, &req.shared_workspace_id)
+                {
+                    Ok(ws) => ws,
+                    Err(reply) => return *reply,
                 };
+                let shared_ws_id = workspace.shared_workspace_id.clone();
                 let parent_tid = match req.parent_thread_id {
                     Some(ref p) => match validate_opaque_remote_id("parent_thread_id", p) {
                         Ok(v) => Some(v),
@@ -701,20 +860,35 @@ impl CoreWorker {
                         );
                     }
                 };
-                let workspace = match self.db.resolve_authorized_shared_workspace(&shared_ws_id) {
-                    Ok(Some(ws)) => ws,
-                    Ok(None) => {
+                let requested_model = req
+                    .model_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let effective_model_id: String = if let Some(m) = requested_model {
+                    if !grant.allows_harness_and_model(req.harness, Some(m)) {
                         return PeerRpcControlReply::err(
                             403,
-                            "workspace_not_shared",
+                            "permission_denied",
                             format!(
-                                "shared_workspace_id '{shared_ws_id}' is not enabled in the shared workspace whitelist"
+                                "harness '{}' with model '{}' is not permitted by peer grant",
+                                req.harness.code(),
+                                m
                             ),
                         );
                     }
-                    Err(err) => {
-                        return PeerRpcControlReply::err(500, "store_error", err.to_string());
-                    }
+                    m.to_string()
+                } else if let Some(default_model) = grant.default_model_for_harness(req.harness) {
+                    default_model.to_string()
+                } else {
+                    return PeerRpcControlReply::err(
+                        403,
+                        "permission_denied",
+                        format!(
+                            "harness '{}' is not permitted by peer grant",
+                            req.harness.code()
+                        ),
+                    );
                 };
                 if worktree_spec.is_some()
                     && let Err(err) = ensure_worktree_allowed(&self.db, &workspace.project_id)
@@ -823,7 +997,7 @@ impl CoreWorker {
                                 None,
                                 &req.prompt,
                                 req.harness,
-                                req.model_id.as_deref(),
+                                Some(effective_model_id.as_str()),
                                 req.thinking_level,
                                 &origin,
                                 &req.references,
@@ -912,7 +1086,7 @@ impl CoreWorker {
                         self.enqueue_and_dispatch_prompt(
                             child_thread.clone(),
                             effective_prompt,
-                            req.model_id,
+                            Some(effective_model_id),
                             req.thinking_level,
                             now,
                         );
@@ -935,6 +1109,14 @@ impl CoreWorker {
                 }
             }
             METHOD_DELEGATE_RECONCILE => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::Delegate],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
                 let req: RemoteDelegateReconcileParams = match parse_strict_rpc_params(params) {
                     Ok(v) => v,
                     Err(reply) => return *reply,
@@ -946,7 +1128,7 @@ impl CoreWorker {
                     }
                 };
                 match get_delegation_by_key(&self.db, &caller_principal, &request_id) {
-                    Ok(Some(existing)) => {
+                    Ok(Some(existing)) if self.delegation_visible_to_grant(&grant, &existing) => {
                         if existing.payload_hash != req.payload_hash.trim() {
                             return PeerRpcControlReply::err(
                                 409,
@@ -967,7 +1149,7 @@ impl CoreWorker {
                             .unwrap_or_else(|_| serde_json::json!({})),
                         )
                     }
-                    Ok(None) => PeerRpcControlReply::ok(
+                    Ok(Some(_)) | Ok(None) => PeerRpcControlReply::ok(
                         serde_json::to_value(RemoteDelegateReconcileResponse {
                             host_id: local_host_id,
                             found: false,
@@ -982,28 +1164,34 @@ impl CoreWorker {
                 }
             }
             METHOD_DELEGATE_STATUS => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::Delegate],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
                 let req: RemoteDelegateStatusParams = match parse_strict_rpc_params(params) {
                     Ok(v) => v,
                     Err(reply) => return *reply,
                 };
                 if let Some(ref del_id) = req.delegation_id {
                     match get_delegation(&self.db, del_id) {
-                        Ok(Some(rec)) if rec.caller_principal == caller_principal => {
+                        Ok(Some(rec))
+                            if rec.caller_principal == caller_principal
+                                && self.delegation_visible_to_grant(&grant, &rec) =>
+                        {
                             PeerRpcControlReply::ok(serde_json::json!({
                                 "ok": true,
                                 "host_id": local_host_id,
                                 "delegation": rec,
                             }))
                         }
-                        Ok(Some(_)) => PeerRpcControlReply::err(
-                            403,
-                            "forbidden",
-                            "delegation belongs to a different peer caller",
-                        ),
-                        Ok(None) => PeerRpcControlReply::err(
+                        Ok(Some(_)) | Ok(None) => PeerRpcControlReply::err(
                             404,
                             "not_found",
-                            format!("delegation '{del_id}' not found"),
+                            "resource not found",
                         ),
                         Err(err) => PeerRpcControlReply::err(
                             err.status_code(),
@@ -1013,15 +1201,17 @@ impl CoreWorker {
                     }
                 } else if let Some(ref req_id) = req.request_id {
                     match get_delegation_by_key(&self.db, &caller_principal, req_id) {
-                        Ok(Some(rec)) => PeerRpcControlReply::ok(serde_json::json!({
-                            "ok": true,
-                            "host_id": local_host_id,
-                            "delegation": rec,
-                        })),
-                        Ok(None) => PeerRpcControlReply::err(
+                        Ok(Some(rec)) if self.delegation_visible_to_grant(&grant, &rec) => {
+                            PeerRpcControlReply::ok(serde_json::json!({
+                                "ok": true,
+                                "host_id": local_host_id,
+                                "delegation": rec,
+                            }))
+                        }
+                        Ok(Some(_)) | Ok(None) => PeerRpcControlReply::err(
                             404,
                             "not_found",
-                            format!("delegation for request_id '{req_id}' not found"),
+                            "resource not found",
                         ),
                         Err(err) => PeerRpcControlReply::err(
                             err.status_code(),
@@ -1043,7 +1233,10 @@ impl CoreWorker {
                         Ok(all) => {
                             let mine: Vec<DelegationRecord> = all
                                 .into_iter()
-                                .filter(|r| r.caller_principal == caller_principal)
+                                .filter(|r| {
+                                    r.caller_principal == caller_principal
+                                        && self.delegation_visible_to_grant(&grant, r)
+                                })
                                 .take(limit)
                                 .collect();
                             PeerRpcControlReply::ok(serde_json::json!({
@@ -1061,6 +1254,14 @@ impl CoreWorker {
                 }
             }
             METHOD_THREAD_SEND => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::Send],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
                 let req: RemoteThreadSendParams = match parse_strict_rpc_params(params) {
                     Ok(v) => v,
                     Err(reply) => return *reply,
@@ -1072,7 +1273,8 @@ impl CoreWorker {
                         "thread_send message must not be empty",
                     );
                 }
-                let (meta, _ws) = match self.authorize_shared_thread(
+                let (meta, _ws) = match self.authorize_peer_thread(
+                    &grant,
                     &req.thread_id,
                     req.shared_workspace_id.as_deref(),
                     now,
@@ -1125,14 +1327,33 @@ impl CoreWorker {
                 }))
             }
             METHOD_THREAD_CANCEL => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::Stop],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
                 let req: RemoteThreadCancelParams = match parse_strict_rpc_params(params) {
                     Ok(v) => v,
                     Err(reply) => return *reply,
                 };
                 if let Some(ref del_id) = req.delegation_id {
                     match get_delegation(&self.db, del_id) {
-                        Ok(Some(rec)) if rec.caller_principal == caller_principal => {
+                        Ok(Some(rec))
+                            if rec.caller_principal == caller_principal
+                                && self.delegation_visible_to_grant(&grant, &rec) =>
+                        {
                             if let Some(ref child_tid) = rec.child_thread_id {
+                                if let Err(reply) = self.authorize_peer_thread(
+                                    &grant,
+                                    child_tid,
+                                    req.shared_workspace_id.as_deref(),
+                                    now,
+                                ) {
+                                    return *reply;
+                                }
                                 self.handle_command(UiCommand::StopTurn {
                                     thread_id: child_tid.clone(),
                                 });
@@ -1153,15 +1374,10 @@ impl CoreWorker {
                                 "delegation": updated,
                             }))
                         }
-                        Ok(Some(_)) => PeerRpcControlReply::err(
-                            403,
-                            "forbidden",
-                            "delegation belongs to a different peer caller",
-                        ),
-                        Ok(None) => PeerRpcControlReply::err(
+                        Ok(Some(_)) | Ok(None) => PeerRpcControlReply::err(
                             404,
                             "not_found",
-                            format!("delegation '{del_id}' not found"),
+                            "resource not found",
                         ),
                         Err(err) => PeerRpcControlReply::err(
                             err.status_code(),
@@ -1171,8 +1387,16 @@ impl CoreWorker {
                     }
                 } else if let Some(ref req_id) = req.request_id {
                     match get_delegation_by_key(&self.db, &caller_principal, req_id) {
-                        Ok(Some(rec)) => {
+                        Ok(Some(rec)) if self.delegation_visible_to_grant(&grant, &rec) => {
                             if let Some(ref child_tid) = rec.child_thread_id {
+                                if let Err(reply) = self.authorize_peer_thread(
+                                    &grant,
+                                    child_tid,
+                                    req.shared_workspace_id.as_deref(),
+                                    now,
+                                ) {
+                                    return *reply;
+                                }
                                 self.handle_command(UiCommand::StopTurn {
                                     thread_id: child_tid.clone(),
                                 });
@@ -1193,10 +1417,10 @@ impl CoreWorker {
                                 "delegation": updated,
                             }))
                         }
-                        Ok(None) => PeerRpcControlReply::err(
+                        Ok(Some(_)) | Ok(None) => PeerRpcControlReply::err(
                             404,
                             "not_found",
-                            format!("delegation for request_id '{req_id}' not found"),
+                            "resource not found",
                         ),
                         Err(err) => PeerRpcControlReply::err(
                             err.status_code(),
@@ -1205,7 +1429,8 @@ impl CoreWorker {
                         ),
                     }
                 } else if let Some(ref tid) = req.thread_id {
-                    let (meta, _ws) = match self.authorize_shared_thread(
+                    let (meta, _ws) = match self.authorize_peer_thread(
+                        &grant,
                         tid,
                         req.shared_workspace_id.as_deref(),
                         now,
@@ -1232,11 +1457,20 @@ impl CoreWorker {
                 }
             }
             METHOD_WATCH_REGISTER => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::Watch, PeerCapabilityKind::ReadThread],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
                 let req: RemoteWatchRegisterParams = match parse_strict_rpc_params(params) {
                     Ok(v) => v,
                     Err(reply) => return *reply,
                 };
-                let (meta, _ws) = match self.authorize_shared_thread(
+                let (meta, _ws) = match self.authorize_peer_thread(
+                    &grant,
                     &req.target_thread_id,
                     req.shared_workspace_id.as_deref(),
                     now,
@@ -1304,14 +1538,81 @@ impl CoreWorker {
                     Ok(v) => v,
                     Err(reply) => return *reply,
                 };
+                let norm_fp = match normalize_sha256_hex(&ctx.caller_fp) {
+                    Ok(fp) => fp,
+                    Err(_) => {
+                        return PeerRpcControlReply::err(
+                            403,
+                            "permission_denied",
+                            "invalid caller certificate fingerprint",
+                        );
+                    }
+                };
+                let peer_ok = self
+                    .db
+                    .get_paired_peer(caller_host_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|p| !p.revoked && constant_time_eq_ascii(&p.cert_sha256, &norm_fp));
+                if !peer_ok {
+                    return PeerRpcControlReply::err(
+                        403,
+                        "permission_denied",
+                        "caller peer trust is revoked or fingerprint-mismatched",
+                    );
+                }
+                let has_outbound_watch = list_watches(
+                    &self.db,
+                    &WatchListFilter {
+                        target_thread_id: Some(cb.target_thread_id.clone()),
+                        include_terminal: false,
+                        limit: Some(20),
+                        ..Default::default()
+                    },
+                )
+                .ok()
+                .is_some_and(|ws| {
+                    ws.iter()
+                        .any(|w| w.target_host_id.as_deref() == Some(caller_host_id))
+                });
+                let has_outbound_del = list_delegations(
+                    &self.db,
+                    &DelegationListFilter {
+                        parent_thread_id: None,
+                        child_thread_id: Some(cb.target_thread_id.clone()),
+                        phase: Some(DelegationPhase::Accepted),
+                        limit: Some(20),
+                    },
+                )
+                .ok()
+                .is_some_and(|dels| {
+                    dels.iter()
+                        .any(|d| d.target_host_id.as_deref() == Some(caller_host_id))
+                });
+                if !has_outbound_watch
+                    && !has_outbound_del
+                    && let Err(reply) =
+                        self.authorize_peer_request(ctx, &[PeerCapabilityKind::Watch], now)
+                {
+                    return *reply;
+                }
                 self.handle_incoming_watch_terminal_callback(caller_host_id, cb, now)
             }
             METHOD_THREAD_TRANSCRIPT_SNAPSHOT => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::ReadThread],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
                 let req: ThreadTranscriptSnapshotParams = match parse_strict_rpc_params(params) {
                     Ok(v) => v,
                     Err(reply) => return *reply,
                 };
-                let (meta, _ws) = match self.authorize_shared_thread(
+                let (meta, _ws) = match self.authorize_peer_thread(
+                    &grant,
                     &req.thread_id,
                     req.shared_workspace_id.as_deref(),
                     now,
@@ -1342,11 +1643,20 @@ impl CoreWorker {
                 }
             }
             METHOD_AUTHORIZE_THREAD_VIEW => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::ReadThread],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
                 let req: SubscribeThreadViewParams = match parse_strict_rpc_params(params) {
                     Ok(v) => v,
                     Err(reply) => return *reply,
                 };
-                let (meta, ws) = match self.authorize_shared_thread(
+                let (meta, ws) = match self.authorize_peer_thread(
+                    &grant,
                     &req.thread_id,
                     req.shared_workspace_id.as_deref(),
                     now,
@@ -1389,6 +1699,10 @@ impl CoreWorker {
                 }
             }
             METHOD_RESOLVE_INTERACTION => {
+                let grant = match self.authorize_peer_request(ctx, &[], now) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
                 let req: RemoteResolveInteractionParams = match parse_strict_rpc_params(params) {
                     Ok(v) => v,
                     Err(reply) => return *reply,
@@ -1404,7 +1718,8 @@ impl CoreWorker {
                             );
                         }
                     };
-                let (meta, _ws) = match self.authorize_shared_thread(
+                let (meta, _ws) = match self.authorize_peer_thread(
+                    &grant,
                     &req.thread_id,
                     req.shared_workspace_id.as_deref(),
                     now,
@@ -1418,16 +1733,27 @@ impl CoreWorker {
                         return PeerRpcControlReply::err(
                             404,
                             "not_found",
-                            format!(
-                                "interaction '{interaction_id}' not found in thread '{}'",
-                                meta.id
-                            ),
+                            "resource not found",
                         );
                     }
                     Err(err) => {
                         return PeerRpcControlReply::err(500, "store_error", err.to_string());
                     }
                 };
+                let required_cap = match &card.payload {
+                    InteractionPayload::Approval(_) => PeerCapabilityKind::ResolveApproval,
+                    InteractionPayload::Question(_) => PeerCapabilityKind::AnswerQuestion,
+                };
+                if !grant.has_capability(required_cap) {
+                    return PeerRpcControlReply::err(
+                        403,
+                        "permission_denied",
+                        format!(
+                            "caller peer grant lacks required capability '{}'",
+                            required_cap.code()
+                        ),
+                    );
+                }
                 if card.is_resolved() {
                     return PeerRpcControlReply::ok(
                         serde_json::to_value(RemoteResolveInteractionResponse {

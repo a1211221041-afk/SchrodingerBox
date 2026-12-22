@@ -317,9 +317,44 @@ struct RelayHostFixture {
     handle: CoreHandle,
     db_path: PathBuf,
     host_id: String,
+    shared_ws_id: String,
     shared_project_id: String,
     exec_count: Arc<AtomicUsize>,
     prompts: Arc<Mutex<Vec<String>>>,
+}
+
+fn grant_full_relay_test_access(handle: &CoreHandle, peer_id: &str, shared_ws_ids: &[&str]) {
+    handle.try_send(UiCommand::ListPeerGrants).unwrap();
+    let existing_version = recv_matching(handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PeerGrantsLoaded { grants } => Some(
+            grants
+                .into_iter()
+                .find(|g| g.peer_id == peer_id)
+                .map_or(0, |g| g.version),
+        ),
+        _ => None,
+    });
+    let mut allowed_models = std::collections::BTreeMap::new();
+    allowed_models.insert(HarnessKind::Codex, vec!["gpt-6".into(), "gpt-5.4".into()]);
+    allowed_models.insert(HarnessKind::Pi, vec!["gpt-6".into(), "gpt-5.4".into()]);
+    allowed_models.insert(HarnessKind::Agy, vec!["gpt-6".into(), "gpt-5.4".into()]);
+    handle
+        .try_send(UiCommand::UpdatePeerGrant {
+            peer_id: peer_id.to_string(),
+            expected_version: existing_version,
+            draft: workbench_core::peer::PeerGrantDraft {
+                allowed_workspace_ids: shared_ws_ids.iter().map(|s| (*s).to_string()).collect(),
+                allowed_harnesses: vec![HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy],
+                allowed_models,
+                capabilities: workbench_core::peer::PeerCapabilities::full_for_tests(),
+                expires_at_ms: None,
+            },
+        })
+        .unwrap();
+    recv_matching(handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PeerGrantUpdated { grant } if grant.peer_id == peer_id => Some(()),
+        _ => None,
+    });
 }
 
 fn spawn_relay_only_host(
@@ -385,6 +420,7 @@ fn spawn_relay_only_host(
         handle,
         db_path,
         host_id,
+        shared_ws_id: shared_ws_id.to_string(),
         shared_project_id: shared_proj.id,
         exec_count,
         prompts,
@@ -446,6 +482,9 @@ fn mutually_pair_via_relay_codes(a: &RelayHostFixture, b: &RelayHostFixture, exp
         CoreEvent::PeerPaired { peer, .. } if peer.host_id == b.host_id => Some(peer),
         _ => None,
     });
+
+    grant_full_relay_test_access(&a.handle, &b.host_id, &[a.shared_ws_id.as_str()]);
+    grant_full_relay_test_access(&b.handle, &a.host_id, &[b.shared_ws_id.as_str()]);
 }
 
 fn create_local_thread(handle: &CoreHandle, workspace_id: &str, title: &str) -> String {
@@ -454,7 +493,7 @@ fn create_local_thread(handle: &CoreHandle, workspace_id: &str, title: &str) -> 
             workspace_id: workspace_id.to_string(),
             title: title.to_string(),
             harness: HarnessKind::Codex,
-            model_id: None,
+            model_id: Some("gpt-6".into()),
             thinking_level: None,
             native_session_id: None,
         })
@@ -1942,6 +1981,7 @@ fn dual_symmetric_nat_relay_only_full_bidirectional_closure_and_direct_fallback(
         CoreEvent::PeerPaired { peer, .. } if peer.host_id == host_b.host_id => Some(peer),
         _ => None,
     });
+    grant_full_relay_test_access(&host_b.handle, &host_c.host_id, &[host_b.shared_ws_id.as_str()]);
 
     host_c
         .handle

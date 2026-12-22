@@ -9,8 +9,13 @@
 //! - `event_journal` for incremental event persistence
 //! - `drafts` keyed by thread ID (or empty string `""` for the centered empty-state composer)
 
+pub mod peer_grants;
 pub mod schema;
 pub mod search;
+
+pub use peer_grants::{
+    CreatePeerInviteParams, PeerInviteRecord, PeerInviteStatus, RedeemPeerInviteParams,
+};
 
 use search::{escape_like_pattern, insert_transcript_fts_with_stmt, sync_transcript_fts_row};
 
@@ -880,6 +885,9 @@ impl WorkbenchDb {
         let _ = tx.execute(
             "UPDATE delegation_requests SET workspace_id = ?1 WHERE workspace_id = ?2",
             params![UNCATEGORIZED_WORKSPACE_ID, trimmed],
+        )?;
+        let _ = peer_grants::invalidate_peer_grant_workspaces_for_project_in_conn(
+            &tx, trimmed, now_ms,
         )?;
         tx.execute("DELETE FROM projects WHERE id = ?1", params![trimmed])?;
         tx.commit()?;
@@ -5088,6 +5096,11 @@ impl WorkbenchDb {
                 && explicit.trim() != existing.shared_workspace_id
             {
                 let validated = validate_shared_workspace_id(explicit)?;
+                let _ = peer_grants::invalidate_peer_grant_workspaces_for_shared_id_in_conn(
+                    &self.conn,
+                    &existing.shared_workspace_id,
+                    now_ms,
+                )?;
                 self.conn.execute(
                     "UPDATE shared_workspaces
                      SET shared_workspace_id = ?1, enabled = ?2, updated_at_ms = ?3
@@ -5095,6 +5108,13 @@ impl WorkbenchDb {
                     params![validated, i64::from(enabled), now_ms, project_id],
                 )?;
             } else {
+                if !enabled {
+                    let _ = peer_grants::invalidate_peer_grant_workspaces_for_shared_id_in_conn(
+                        &self.conn,
+                        &existing.shared_workspace_id,
+                        now_ms,
+                    )?;
+                }
                 self.conn.execute(
                     "UPDATE shared_workspaces
                      SET enabled = ?1, updated_at_ms = ?2
@@ -5206,6 +5226,13 @@ impl WorkbenchDb {
         enabled: bool,
         now_ms: i64,
     ) -> Result<bool, StoreError> {
+        if !enabled {
+            let _ = peer_grants::invalidate_peer_grant_workspaces_for_shared_id_in_conn(
+                &self.conn,
+                shared_workspace_id,
+                now_ms,
+            )?;
+        }
         let changed = self.conn.execute(
             "UPDATE shared_workspaces
              SET enabled = ?1, updated_at_ms = ?2

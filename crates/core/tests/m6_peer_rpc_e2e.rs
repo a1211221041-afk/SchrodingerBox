@@ -19,6 +19,7 @@
 //!    cache eviction on switch/close + `Lagged` and disconnect/reconnect `item_seq` snapshot resync
 //!    with zero duplicates and strict ascending order.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -38,9 +39,9 @@ use workbench_core::delegation::{DelegationPhase, NativeAcceptanceEvidence};
 use workbench_core::harness::codex::CodexClient;
 use workbench_core::model::{HarnessKind, TranscriptItem};
 use workbench_core::peer::{
-    PeerRpcClient, RemoteDelegateReconcileParams, RemoteDelegateStartParams, RemoteResyncReason,
-    RemoteThreadViewUpdate, accept_and_serve_stream, canonical_remote_delegate_payload_hash,
-    is_strictly_ascending_unique,
+    PeerCapabilities, PeerGrantDraft, PeerRpcClient, RemoteDelegateReconcileParams,
+    RemoteDelegateStartParams, RemoteResyncReason, RemoteThreadViewUpdate, accept_and_serve_stream,
+    canonical_remote_delegate_payload_hash, is_strictly_ascending_unique,
 };
 use workbench_core::watch::{WatchListFilter, WatchState};
 
@@ -257,10 +258,53 @@ struct HostFixture {
     handle: CoreHandle,
     host_id: String,
     listen_addr: SocketAddr,
+    shared_ws_id: String,
     shared_project_id: String,
     private_project_id: String,
     exec_count: Arc<AtomicUsize>,
     prompts: Arc<Mutex<Vec<String>>>,
+}
+
+fn grant_full_test_access(handle: &CoreHandle, peer_id: &str, shared_ws_ids: &[&str]) {
+    handle.try_send(UiCommand::ListPeerGrants).unwrap();
+    let existing_version = recv_matching(handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PeerGrantsLoaded { grants } => Some(
+            grants
+                .into_iter()
+                .find(|g| g.peer_id == peer_id)
+                .map_or(0, |g| g.version),
+        ),
+        _ => None,
+    });
+    let mut allowed_models = BTreeMap::new();
+    allowed_models.insert(
+        HarnessKind::Codex,
+        vec![
+            "gpt-6".into(),
+            "gpt-5.4".into(),
+            "gpt-5.3-codex".into(),
+            "gpt-5.2-codex".into(),
+        ],
+    );
+    allowed_models.insert(HarnessKind::Pi, vec!["gpt-6".into(), "gpt-5.4".into()]);
+    allowed_models.insert(HarnessKind::Agy, vec!["gpt-6".into(), "gpt-5.4".into()]);
+    handle
+        .try_send(UiCommand::UpdatePeerGrant {
+            peer_id: peer_id.to_string(),
+            expected_version: existing_version,
+            draft: PeerGrantDraft {
+                allowed_workspace_ids: shared_ws_ids.iter().map(|s| (*s).to_string()).collect(),
+                allowed_harnesses: vec![HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy],
+                allowed_models,
+                capabilities: PeerCapabilities::full_for_tests(),
+                expires_at_ms: None,
+            },
+        })
+        .unwrap();
+    recv_matching(handle, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PeerGrantUpdated { grant } if grant.peer_id == peer_id => Some(()),
+        _ => None,
+    });
 }
 
 fn spawn_host_fixture(
@@ -334,6 +378,7 @@ fn spawn_host_fixture(
         handle,
         host_id,
         listen_addr,
+        shared_ws_id: shared_ws_id.to_string(),
         shared_project_id: shared_proj.id,
         private_project_id: private_proj.id,
         exec_count,
@@ -395,6 +440,9 @@ fn mutually_pair_with_endpoints(
         CoreEvent::PeerPaired { peer, .. } if peer.host_id == b.host_id => Some(peer),
         _ => None,
     });
+
+    grant_full_test_access(&a.handle, &b.host_id, &[a.shared_ws_id.as_str()]);
+    grant_full_test_access(&b.handle, &a.host_id, &[b.shared_ws_id.as_str()]);
 }
 
 fn create_local_thread(handle: &CoreHandle, workspace_id: &str, title: &str) -> String {
@@ -403,7 +451,7 @@ fn create_local_thread(handle: &CoreHandle, workspace_id: &str, title: &str) -> 
             workspace_id: workspace_id.to_string(),
             title: title.to_string(),
             harness: HarnessKind::Codex,
-            model_id: None,
+            model_id: Some("gpt-6".into()),
             thinking_level: None,
             native_session_id: None,
         })
@@ -691,16 +739,16 @@ fn unauthorized_workspace_and_privilege_escalation_rejected_with_403_and_zero_di
         .await
         .expect("connect A -> B");
 
-        // 1. Reading thread in unshared workspace is strictly 403.
+        // 1. Reading thread in unshared workspace is strictly hidden (`404 not_found`, zero existence leak).
         let read_err = client
             .call_raw(
                 "read_thread",
                 json!({ "thread_id": private_tid_b, "view": "result" }),
             )
             .await
-            .expect_err("reading private thread must be 403");
-        assert_eq!(read_err.status_code, 403);
-        assert_eq!(read_err.code, "workspace_not_shared");
+            .expect_err("reading private thread must be rejected");
+        assert_eq!(read_err.status_code, 404);
+        assert_eq!(read_err.code, "not_found");
 
         // 2. Listing threads only exposes enabled shared workspaces (never private project).
         let listed = client
@@ -753,12 +801,6 @@ fn unauthorized_workspace_and_privilege_escalation_rejected_with_403_and_zero_di
                 "harness": "Codex",
                 "prompt": "hi"
             }),
-            json!({
-                "request_id": "evil-unshared-ws",
-                "shared_workspace_id": "sws-not-enabled",
-                "harness": "Codex",
-                "prompt": "hi"
-            }),
         ];
         for payload in evil_payloads {
             let err = client
@@ -767,6 +809,20 @@ fn unauthorized_workspace_and_privilege_escalation_rejected_with_403_and_zero_di
                 .expect_err(&format!("evil payload must be rejected: {payload}"));
             assert_eq!(err.status_code, 403, "expected 403 for {payload}, got {err}");
         }
+        let unshared_ws_err = client
+            .call_raw(
+                "delegate_start",
+                json!({
+                    "request_id": "evil-unshared-ws",
+                    "shared_workspace_id": "sws-not-enabled",
+                    "harness": "Codex",
+                    "prompt": "hi"
+                }),
+            )
+            .await
+            .expect_err("unshared workspace delegate_start must be rejected");
+        assert_eq!(unshared_ws_err.status_code, 404);
+        assert_eq!(unshared_ws_err.code, "not_found");
         assert_eq!(
             host_b.exec_count.load(Ordering::SeqCst),
             0,
@@ -1774,6 +1830,7 @@ fn codex_dynamic_tools_and_workbench_cli_transparent_cross_host_routing() {
         CoreEvent::PeerPaired { peer, .. } if peer.host_id == host_b.host_id => Some(()),
         _ => None,
     });
+    grant_full_test_access(&host_b.handle, &host_a_id, &[host_b.shared_ws_id.as_str()]);
 
     // Open local project + thread on Host A.
     handle_a
@@ -2177,6 +2234,7 @@ fn v3_06_remote_resolve_interaction_e2e_sync_idempotency_and_zero_pending() {
     recv_matching(&host_b, Duration::from_secs(5), |ev| {
         matches!(ev, CoreEvent::SharedWorkspaceUpdated { .. }).then_some(())
     });
+    grant_full_test_access(&host_b, &host_a_id, &["sws-v306"]);
 
     host_b
         .try_send(UiCommand::SubmitPrompt {
@@ -2184,7 +2242,7 @@ fn v3_06_remote_resolve_interaction_e2e_sync_idempotency_and_zero_pending() {
             thread_id: None,
             content: "执行远端交互验收流程".into(),
             harness: HarnessKind::Codex,
-            model_id: None,
+            model_id: Some("gpt-6".into()),
             thinking_level: None,
             origin: SubmitOrigin::user(None, 1),
             references: Vec::new(),
@@ -2536,7 +2594,7 @@ fn v3_06_remote_resolve_interaction_e2e_sync_idempotency_and_zero_pending() {
             thread_id: Some(remote_tid.clone()),
             content: "触发拒绝审批测试".into(),
             harness: HarnessKind::Codex,
-            model_id: None,
+            model_id: Some("gpt-6".into()),
             thinking_level: None,
             origin: SubmitOrigin::user(Some(&remote_tid), 2),
             references: Vec::new(),
@@ -2702,7 +2760,7 @@ fn v3_06_resolve_interaction_security_boundary_forbids_ai_cli_and_unshared_works
             workspace_id: host_b.shared_project_id.clone(),
             title: "共享线程参数边界测试".into(),
             harness: HarnessKind::Codex,
-            model_id: None,
+            model_id: Some("gpt-6".into()),
             thinking_level: None,
             native_session_id: None,
         })
@@ -2726,7 +2784,7 @@ fn v3_06_resolve_interaction_security_boundary_forbids_ai_cli_and_unshared_works
         .await
         .expect("mTLS connect A -> B");
 
-        // (a) Unshared workspace thread -> 403 workspace_not_shared.
+        // (a) Unshared workspace thread -> 404 not_found (prevents existence oracle leak).
         let unshared_err = client
             .resolve_interaction(&RemoteResolveInteractionParams {
                 shared_workspace_id: None,
@@ -2738,9 +2796,9 @@ fn v3_06_resolve_interaction_security_boundary_forbids_ai_cli_and_unshared_works
                 },
             })
             .await
-            .expect_err("unshared workspace thread MUST be rejected with 403");
-        assert_eq!(unshared_err.status_code, 403);
-        assert_eq!(unshared_err.code, "workspace_not_shared");
+            .expect_err("unshared workspace thread MUST be rejected");
+        assert_eq!(unshared_err.status_code, 404);
+        assert_eq!(unshared_err.code, "not_found");
 
         // (b) Unknown extra field -> 400 unknown_field (`#[serde(deny_unknown_fields)]`).
         let unknown_err = client
