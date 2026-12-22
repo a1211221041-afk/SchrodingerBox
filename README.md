@@ -4,6 +4,8 @@
 
 <h1>薛定谔的魔盒 · SchrodingerBox</h1>
 
+<p><strong>打开魔盒之前，所有 Agent 已在并行演进。</strong></p>
+
 <p>原生 Rust + GPUI 开放式多 Harness 桌面平台。<br>在一个工作区里并行驱动不同 Coding Agent，统一委派、审批与结果回收。</p>
 
 <p>
@@ -27,6 +29,10 @@
 </p>
 
 </div>
+
+<p align="center">
+  <img src="./docs/assets/hero-showcase.png" alt="SchrodingerBox 多引擎并行委派树、一体式磁吸输入坞与跨主机协同桌面界面预览" width="100%">
+</p>
 
 ---
 

@@ -4,6 +4,8 @@
 
 <h1>SchrodingerBox · 薛定谔的魔盒</h1>
 
+<p><strong>One native cockpit for every coding agent, running in parallel.</strong></p>
+
 <p>An open, native Rust &amp; GPUI platform for coding agent harnesses.<br>Run different agents side by side in one workspace with unified delegation, approvals, and result collection.</p>
 
 <p>
@@ -27,6 +29,10 @@
 </p>
 
 </div>
+
+<p align="center">
+  <img src="./docs/assets/hero-showcase.png" alt="SchrodingerBox desktop preview showing multi-harness parallel delegation tree, unified composer dock, and cross-host collaboration" width="100%">
+</p>
 
 ---
 
