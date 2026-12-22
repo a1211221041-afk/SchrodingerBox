@@ -523,13 +523,7 @@ impl CoreWorker {
         submitted_at: Option<Instant>,
         now: i64,
     ) -> Result<AgyEnsureOutcome, HarnessError> {
-        self.ensure_agy_client_for_thread_with_launch_hint(
-            local_tid,
-            workspace_id,
-            submitted_at,
-            false,
-            now,
-        )
+        self.ensure_agy_client_for_thread_inner(local_tid, workspace_id, submitted_at, None, now)
     }
 
     pub(super) fn ensure_agy_client_for_thread_with_launch_hint(
@@ -538,6 +532,48 @@ impl CoreWorker {
         workspace_id: &str,
         submitted_at: Option<Instant>,
         force_skip_permissions: bool,
+        now: i64,
+    ) -> Result<AgyEnsureOutcome, HarnessError> {
+        self.ensure_agy_client_for_thread_inner(
+            local_tid,
+            workspace_id,
+            submitted_at,
+            Some(force_skip_permissions),
+            now,
+        )
+    }
+
+    fn shutdown_agy_client_for_permission_restart(&mut self, local_tid: &str) {
+        self.session_credentials
+            .revoke_for_thread(local_tid, Some(HarnessKind::Agy));
+        self.agy_session_ids.remove(local_tid);
+        self.agy_aborted_prompt_ids.remove(local_tid);
+        self.agy_background_trackers.remove(local_tid);
+        self.agy_inflight_tools_by_wire_id.remove(local_tid);
+        self.agy_wake_observers.remove(local_tid);
+        self.agy_last_emitted_bg_status.remove(local_tid);
+        self.agy_last_activity_at.remove(local_tid);
+        self.agy_auto_reclaim_blocked_kinds.remove(local_tid);
+        self.agy_config_options.remove(local_tid);
+        self.agy_available_models.remove(local_tid);
+        self.agy_prompt_image_support.remove(local_tid);
+        self.agy_current_modes.remove(local_tid);
+        self.agy_lifecycles.remove(local_tid);
+        if let Some(mut client) = self.agy_clients.remove(local_tid) {
+            self.clear_agy_bili_spawn_fingerprint(local_tid);
+            let _ = client.cancel_all_pending_server_requests();
+            // Do NOT send `session/close` here: we immediately cold-resume the preserved
+            // `native_session_id` via `session/load` on the restarted process.
+            let _ = client.shutdown(Duration::from_secs(2));
+        }
+    }
+
+    fn ensure_agy_client_for_thread_inner(
+        &mut self,
+        local_tid: &str,
+        workspace_id: &str,
+        submitted_at: Option<Instant>,
+        skip_permissions_override: Option<bool>,
         now: i64,
     ) -> Result<AgyEnsureOutcome, HarnessError> {
         if self
@@ -549,21 +585,8 @@ impl CoreWorker {
                 "agy 空闲回收正在进行中，等待旧进程完全退出后再操作",
             ));
         }
-        if self.agy_clients.contains_key(local_tid)
-            && let Some(sid) = self.agy_session_ids.get(local_tid).cloned()
-        {
-            self.touch_agy_activity(local_tid);
-            return Ok(AgyEnsureOutcome {
-                session_id: sid,
-                cold_resumed: false,
-                resume_latency_ms: None,
-            });
-        }
-        let Some(ref factory) = self.agy_factory else {
-            return Err(HarnessError::new("agy ACP 适配器未启用"));
-        };
         let saved_meta = self.db.get_thread_metadata(local_tid, now).ok().flatten();
-        let saved_native_session_id = saved_meta
+        let mut saved_native_session_id = saved_meta
             .as_ref()
             .and_then(|m| m.native_session_id.clone())
             .map(|s| s.trim().to_string())
@@ -576,6 +599,62 @@ impl CoreWorker {
         let saved_is_skip_permissions = saved_mode
             .as_deref()
             .is_some_and(AgyModeOption::is_dangerously_skip_permissions_mode_id);
+        let require_skip_permissions =
+            skip_permissions_override.unwrap_or(saved_is_skip_permissions);
+
+        if let (Some(existing_client), Some(sid)) = (
+            self.agy_clients.get(local_tid),
+            self.agy_session_ids.get(local_tid).cloned(),
+        ) {
+            let launched_with_skip = existing_client.launched_with_skip_permissions();
+            if launched_with_skip == require_skip_permissions {
+                self.touch_agy_activity(local_tid);
+                return Ok(AgyEnsureOutcome {
+                    session_id: sid,
+                    cold_resumed: false,
+                    resume_latency_ms: None,
+                });
+            }
+            // Never kill an active turn or pending user interaction mid-flight; once the thread
+            // is idle, the next prompt or mode ensure will restart the client with the new flag.
+            let has_active_foreground = self.active_agy_turns.contains_key(local_tid)
+                || self
+                    .pending_agy_interactions
+                    .values()
+                    .any(|p| p.local_thread_id == local_tid);
+            if has_active_foreground {
+                self.touch_agy_activity(local_tid);
+                return Ok(AgyEnsureOutcome {
+                    session_id: sid,
+                    cold_resumed: false,
+                    resume_latency_ms: None,
+                });
+            }
+            if self.agy_factory.is_none() {
+                return Err(HarnessError::new("agy ACP 适配器未启用"));
+            }
+            if saved_native_session_id.is_none() {
+                let _ = self
+                    .db
+                    .update_thread_native_session(local_tid, Some(&sid), now);
+                saved_native_session_id = Some(sid.clone());
+            }
+            self.shutdown_agy_client_for_permission_restart(local_tid);
+            let _ = self.db.append_journal_event(
+                Some(local_tid),
+                "agy.session.permission_restart",
+                &serde_json::json!({
+                    "native_session_id": saved_native_session_id.as_deref().unwrap_or(sid.as_str()),
+                    "previous_skip_permissions": launched_with_skip,
+                    "require_skip_permissions": require_skip_permissions,
+                })
+                .to_string(),
+                now,
+            );
+        }
+        let Some(ref factory) = self.agy_factory else {
+            return Err(HarnessError::new("agy ACP 适配器未启用"));
+        };
 
         let cwd_str = self
             .db
@@ -595,7 +674,7 @@ impl CoreWorker {
             local_thread_id: local_tid.to_string(),
             cwd: Some(PathBuf::from(&cwd_str)),
             env: session_env,
-            require_skip_permissions: force_skip_permissions || saved_is_skip_permissions,
+            require_skip_permissions,
         };
         let mut client = match factory(&req) {
             Ok(client) => client,
@@ -763,11 +842,36 @@ impl CoreWorker {
             .and_then(|m| m.current_mode_id.as_deref())
             .map(AgyModeOption::normalize_mode_id)
             .filter(|s| !s.is_empty());
+        if let Some(ref mode) = reported_mode {
+            client.set_acp_reported_mode(Some(mode));
+        }
         let reported_is_default_or_none = reported_mode
             .as_deref()
             .is_none_or(|m| m.eq_ignore_ascii_case(crate::model::AGY_MODE_DEFAULT));
 
-        if let Some(ref persisted_mode) = saved_mode {
+        if let Some(explicit_skip) = skip_permissions_override {
+            // Caller (`SetAgySessionMode`) is explicitly transitioning the session mode right
+            // after this ensure returns; never re-apply stale persisted mode over the transition.
+            if explicit_skip {
+                // Switching INTO skip-permissions: if `session/load` carried over a non-default
+                // ACP mode (such as `plan`), reset ACP back to `default` so full-access works cleanly.
+                let acp_is_plan = client
+                    .acp_reported_mode()
+                    .as_deref()
+                    .map(AgyModeOption::normalize_mode_id)
+                    .is_some_and(|m| m.eq_ignore_ascii_case(crate::model::AGY_MODE_PLAN));
+                if (!reported_is_default_or_none || acp_is_plan)
+                    && !reported_mode
+                        .as_deref()
+                        .is_some_and(AgyModeOption::is_dangerously_skip_permissions_mode_id)
+                {
+                    let _ = client.session_set_mode(&sid, crate::model::AGY_MODE_DEFAULT);
+                }
+            } else if let Some(confirmed) = reported_mode {
+                self.agy_current_modes
+                    .insert(local_tid.to_string(), confirmed);
+            }
+        } else if let Some(ref persisted_mode) = saved_mode {
             if AgyModeOption::is_dangerously_skip_permissions_mode_id(persisted_mode) {
                 // Case A (WO-026): persisted local `--dangerously-skip-permissions` mode.
                 // Never downgrade back to `"default"` when `session/load` / `session/new` reports default.
@@ -1775,6 +1879,38 @@ impl CoreWorker {
         self.persist_agy_tool_card(local_tid, record, now);
     }
 
+    pub(super) fn should_auto_answer_agy_permission(&self, local_tid: &str) -> bool {
+        let Some(client) = self.agy_clients.get(local_tid) else {
+            return false;
+        };
+        if !client.launched_with_skip_permissions() {
+            return false;
+        }
+        let persisted_is_skip = self
+            .db
+            .get_thread_permission_mode(local_tid)
+            .ok()
+            .flatten()
+            .map(|m| AgyModeOption::normalize_mode_id(&m))
+            .is_some_and(|m| AgyModeOption::is_dangerously_skip_permissions_mode_id(&m));
+        if !persisted_is_skip {
+            return false;
+        }
+        let acp_is_plan = client
+            .acp_reported_mode()
+            .as_deref()
+            .map(AgyModeOption::normalize_mode_id)
+            .is_some_and(|m| m.eq_ignore_ascii_case(crate::model::AGY_MODE_PLAN));
+        if acp_is_plan {
+            return false;
+        }
+        let memory_is_plan = self
+            .agy_current_modes
+            .get(local_tid)
+            .is_some_and(|m| m.eq_ignore_ascii_case(crate::model::AGY_MODE_PLAN));
+        !memory_is_plan
+    }
+
     pub(super) fn handle_agy_event(&mut self, local_tid: String, event: AgyEvent) {
         let now = unix_epoch_ms();
         match event {
@@ -2274,6 +2410,14 @@ impl CoreWorker {
                 }
                 AgySessionUpdate::ConfigUpdate { config_options } => {
                     if !config_options.is_empty() {
+                        if let Some(mode_opt) = config_options
+                            .iter()
+                            .find(|opt| opt.category.as_deref() == Some("mode") || opt.id == "mode")
+                            && !mode_opt.current_value.trim().is_empty()
+                            && let Some(client) = self.agy_clients.get(&local_tid)
+                        {
+                            client.set_acp_reported_mode(Some(&mode_opt.current_value));
+                        }
                         let avail = self
                             .agy_available_models
                             .get(&local_tid)
@@ -2294,6 +2438,9 @@ impl CoreWorker {
                 AgySessionUpdate::ModeUpdate { current_mode_id } => {
                     let normalized = AgyModeOption::normalize_mode_id(&current_mode_id);
                     if !normalized.is_empty() {
+                        if let Some(client) = self.agy_clients.get(&local_tid) {
+                            client.set_acp_reported_mode(Some(&normalized));
+                        }
                         let active_is_skip = self
                             .agy_current_modes
                             .get(&local_tid)
@@ -2457,6 +2604,33 @@ impl CoreWorker {
                         &local_tid,
                         "worktree-policy-blocked",
                         reason,
+                        now,
+                    );
+                    return;
+                }
+                if self.should_auto_answer_agy_permission(&local_tid)
+                    && let Some(option_id) = req.select_auto_allow_option_id()
+                {
+                    let option_id_owned = option_id.to_string();
+                    if let Some(client) = self.agy_clients.get(&local_tid) {
+                        let _ = client.reply_server_request(
+                            &req.request_key,
+                            AgyPermissionRequest::selected_response(&option_id_owned),
+                        );
+                    }
+                    self.touch_agy_activity(&local_tid);
+                    if self.active_agy_turns.contains_key(&local_tid) {
+                        self.record_child_turn_activity(&local_tid);
+                    }
+                    let _ = self.db.append_journal_event(
+                        Some(&local_tid),
+                        "agy.permission.auto_approved",
+                        &serde_json::json!({
+                            "tool_name": req.tool_name,
+                            "option_id": option_id_owned,
+                            "command": req.command,
+                        })
+                        .to_string(),
                         now,
                     );
                     return;
