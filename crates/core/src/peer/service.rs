@@ -26,20 +26,21 @@ use super::rpc::{
     AuthorizedThreadViewSnapshot, ListRemoteThreadsParams, ListRemoteThreadsResponse,
     ListSharedWorkspacesResponse, METHOD_AUTHORIZE_THREAD_VIEW, METHOD_CREATE_THREAD,
     METHOD_DELEGATE_RECONCILE, METHOD_DELEGATE_START, METHOD_DELEGATE_STATUS,
-    METHOD_GET_CAPABILITIES, METHOD_LIST_SHARED_WORKSPACES, METHOD_LIST_THREADS,
-    METHOD_READ_THREAD, METHOD_RESOLVE_INTERACTION, METHOD_SUBSCRIBE_THREAD_VIEW,
-    METHOD_THREAD_CANCEL, METHOD_THREAD_SEND, METHOD_THREAD_TRANSCRIPT_SNAPSHOT,
-    METHOD_UNSUBSCRIBE_THREAD_VIEW, METHOD_UPDATE_THREAD_CONFIG, METHOD_WATCH_REGISTER,
-    METHOD_WATCH_TERMINAL_CALLBACK, PeerPushEvent, PeerRpcError, PeerRpcFrame,
-    ReadRemoteThreadParams, RemoteCapabilitiesResponse, RemoteCreateThreadParams,
+    METHOD_GET_CAPABILITIES, METHOD_LIST_CHANGES, METHOD_LIST_DIR, METHOD_LIST_SHARED_WORKSPACES,
+    METHOD_LIST_THREADS, METHOD_READ_FILE, METHOD_READ_THREAD, METHOD_RESOLVE_INTERACTION,
+    METHOD_SUBSCRIBE_THREAD_VIEW, METHOD_THREAD_CANCEL, METHOD_THREAD_SEND,
+    METHOD_THREAD_TRANSCRIPT_SNAPSHOT, METHOD_UNSUBSCRIBE_THREAD_VIEW, METHOD_UPDATE_THREAD_CONFIG,
+    METHOD_WATCH_REGISTER, METHOD_WATCH_TERMINAL_CALLBACK, PeerPushEvent, PeerRpcError,
+    PeerRpcFrame, ReadRemoteThreadParams, RemoteCapabilitiesResponse, RemoteCreateThreadParams,
     RemoteCreateThreadResponse, RemoteDelegateReconcileParams, RemoteDelegateReconcileResponse,
     RemoteDelegateStartParams, RemoteDelegateStartResponse, RemoteDelegateStatusParams,
-    RemoteGetCapabilitiesParams, RemoteResolveInteractionParams, RemoteResolveInteractionResponse,
-    RemoteThreadCancelParams, RemoteThreadSendParams, RemoteThreadViewUpdate,
-    RemoteUpdateThreadConfigParams, RemoteUpdateThreadConfigResponse, RemoteWatchRegisterParams,
-    RemoteWatchRegisterResponse, SubscribeThreadViewParams, SubscribeThreadViewResponse,
-    ThreadTranscriptSnapshotParams, UnsubscribeThreadViewParams, WatchTerminalCallbackParams,
-    read_rpc_frame, write_rpc_frame,
+    RemoteGetCapabilitiesParams, RemoteListChangesParams, RemoteListChangesResponse,
+    RemoteListDirParams, RemoteListDirResponse, RemoteReadFileParams, RemoteReadFileResponse,
+    RemoteResolveInteractionParams, RemoteResolveInteractionResponse, RemoteThreadCancelParams,
+    RemoteThreadSendParams, RemoteThreadViewUpdate, RemoteUpdateThreadConfigParams,
+    RemoteUpdateThreadConfigResponse, RemoteWatchRegisterParams, RemoteWatchRegisterResponse,
+    SubscribeThreadViewParams, SubscribeThreadViewResponse, ThreadTranscriptSnapshotParams,
+    UnsubscribeThreadViewParams, WatchTerminalCallbackParams, read_rpc_frame, write_rpc_frame,
 };
 use super::tailnet::bind_peer_tcp_listener;
 use super::view_stream::{RemoteDeltaCoalescer, matches_remote_thread_view_filter};
@@ -1280,5 +1281,29 @@ impl PeerRpcClient {
         params: &RemoteResolveInteractionParams,
     ) -> Result<RemoteResolveInteractionResponse, PeerRpcError> {
         self.call_typed(METHOD_RESOLVE_INTERACTION, params).await
+    }
+
+    /// Read-only scoped workspace directory listing RPC (`WO-119C-2`).
+    pub async fn list_dir(
+        &self,
+        params: &RemoteListDirParams,
+    ) -> Result<RemoteListDirResponse, PeerRpcError> {
+        self.call_typed(METHOD_LIST_DIR, params).await
+    }
+
+    /// Read-only bounded workspace file preview RPC (`WO-119C-2`).
+    pub async fn read_file(
+        &self,
+        params: &RemoteReadFileParams,
+    ) -> Result<RemoteReadFileResponse, PeerRpcError> {
+        self.call_typed(METHOD_READ_FILE, params).await
+    }
+
+    /// Read-only confirmed thread change summary & diff preview RPC (`WO-119C-2`).
+    pub async fn list_changes(
+        &self,
+        params: &RemoteListChangesParams,
+    ) -> Result<RemoteListChangesResponse, PeerRpcError> {
+        self.call_typed(METHOD_LIST_CHANGES, params).await
     }
 }

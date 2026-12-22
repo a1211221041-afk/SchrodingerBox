@@ -2474,6 +2474,11 @@ pub fn render_composer_card(
                                         let full_tip = ann.compact_quote(140);
                                         let is_btw_conclusion =
                                             ann.target_item_id == crate::right_panel::BTW_CONCLUSION_TARGET_ID;
+                                        let ref_icon_path = if is_btw_conclusion {
+                                            IconName::Sparkles.path()
+                                        } else {
+                                            IconName::ArrowUpRight.path()
+                                        };
                                         let source_tag = if is_btw_conclusion {
                                             "旁白结论".to_string()
                                         } else {
@@ -2541,18 +2546,14 @@ pub fn render_composer_card(
                                                     .gap(px(5.))
                                                     .child(
                                                         svg()
-                                                            .path(if is_btw_conclusion {
-                                                                IconName::Sparkles.path()
-                                                            } else {
-                                                                IconName::ArrowUpRight.path()
-                                                            })
+                                                            .path(ref_icon_path)
                                                             .size(px(12.))
-                                                            .flex_shrink_0()
                                                             .text_color(if is_btw_conclusion {
                                                                 theme.aside_accent()
                                                             } else {
                                                                 theme.text_muted
-                                                            }),
+                                                            })
+                                                            .flex_shrink_0(),
                                                     )
                                                     .child(
                                                         div()

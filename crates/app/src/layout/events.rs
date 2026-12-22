@@ -1271,6 +1271,9 @@ impl WorkbenchShell {
                         );
                     }
                 }
+                if revoked {
+                    self.right_files.clear_remote_for_host(&host_id);
+                }
                 self.store.set_paired_peers(peers);
                 self.peer_modal_feedback = Some(PeerModalFeedback::Success(if revoked {
                     format!("已吊销远程主机 {host_id} 的 mTLS 信任")
@@ -1283,6 +1286,7 @@ impl WorkbenchShell {
                 if self.remote_stream_batcher.matches_host(&host_id) {
                     self.clear_remote_stream_batch();
                 }
+                self.right_files.clear_remote_for_host(&host_id);
                 let was_viewing = self
                     .store
                     .active_remote_thread
@@ -1553,6 +1557,8 @@ impl WorkbenchShell {
                         shared_workspace_id: Some(opened_sw_id),
                     });
                 }
+                self.right_files.panel.remote_changes_denied = None;
+                self.request_remote_thread_changes_if_eligible();
                 self.mark_thread_viewed_on_switch(&opened_key, cx);
                 self.on_session_tab_opened_key(&opened_key, cx);
                 self.composer_menu = None;
@@ -1914,7 +1920,32 @@ impl WorkbenchShell {
                 true
             }
             CoreEvent::RemoteCapabilitiesLoaded(caps) => {
+                let host_id = caps.host_id.clone();
+                let sw_opt = caps.shared_workspace_id.clone();
+                let allow_files = caps.capabilities.allow_read_files;
                 self.store.apply_remote_capabilities_loaded(caps);
+                let matches_active_remote_files = self
+                    .right_files
+                    .remote_files
+                    .scope
+                    .as_ref()
+                    .is_some_and(|(h, sw)| {
+                        h == &host_id
+                            && sw_opt
+                                .as_deref()
+                                .is_none_or(|csw| csw.is_empty() || csw == sw)
+                    });
+                if matches_active_remote_files {
+                    if !allow_files {
+                        self.right_files.remote_files.permission_denied = true;
+                        self.right_files.remote_files.dir_error =
+                            Some(crate::right_panel::files::REMOTE_FILES_PERMISSION_DENIED_MESSAGE.to_string());
+                        self.right_files.remote_files.loaded_dirs.clear();
+                        self.right_files.clear_remote_preview();
+                    } else if self.inspector_page == crate::right_panel::InspectorPage::Library {
+                        self.ensure_remote_files_root_loaded(cx);
+                    }
+                }
                 true
             }
             CoreEvent::RemoteThreadConfigUpdated {
@@ -1930,6 +1961,58 @@ impl WorkbenchShell {
                     thinking_level,
                 );
                 true
+            }
+            CoreEvent::RemoteWorkspaceDirLoaded {
+                host_id,
+                shared_workspace_id,
+                relative_path,
+                entries,
+            } => self.right_files.remote_files.apply_dir_loaded(
+                &host_id,
+                &shared_workspace_id,
+                relative_path,
+                entries,
+            ),
+            CoreEvent::RemoteWorkspaceFileLoaded {
+                host_id,
+                shared_workspace_id,
+                relative_path,
+                content,
+                total_bytes,
+                truncated,
+                is_binary,
+            } => self.right_files.apply_remote_file_preview(
+                &host_id,
+                &shared_workspace_id,
+                relative_path,
+                content,
+                total_bytes,
+                truncated,
+                is_binary,
+                cx,
+            ),
+            CoreEvent::RemoteThreadChangesLoaded {
+                host_id,
+                thread_id,
+                changes,
+            } => {
+                if self
+                    .right_files
+                    .panel
+                    .remote_changes_denied
+                    .as_ref()
+                    .is_some_and(|(h, t)| h == &host_id && t == &thread_id)
+                {
+                    self.right_files.panel.remote_changes_denied = None;
+                }
+                let applied = self
+                    .store
+                    .apply_remote_thread_changes_loaded(&host_id, &thread_id, changes);
+                if applied {
+                    self.right_files.panel.changes_revision =
+                        self.right_files.panel.changes_revision.saturating_add(1);
+                }
+                applied
             }
             CoreEvent::RemoteDelegationsReconciled { .. } => true,
             CoreEvent::ThreadForked {
@@ -2273,6 +2356,29 @@ impl WorkbenchShell {
                         cx,
                     );
                 }
+                if let Some((host_id, sw_id)) =
+                    parse_remote_op_pair(&operation, "LoadRemoteWorkspaceDir(")
+                {
+                    let _ = self
+                        .right_files
+                        .remote_files
+                        .apply_dir_error(&host_id, &sw_id, &message);
+                }
+                if let Some((host_id, sw_id)) =
+                    parse_remote_op_pair(&operation, "ReadRemoteWorkspaceFile(")
+                    && self
+                        .right_files
+                        .remote_files
+                        .apply_file_error(&host_id, &sw_id, &message)
+                {
+                    self.right_files.remote_preview = None;
+                }
+                if let Some((host_id, tid)) =
+                    parse_remote_op_pair(&operation, "LoadRemoteThreadChanges(")
+                    && crate::right_panel::files::is_permission_denied_message(&message)
+                {
+                    self.right_files.panel.remote_changes_denied = Some((host_id, tid));
+                }
                 if operation == "LoadTranscriptUntilSeq" || operation == "SelectThreadAtSeq" {
                     self.pending_prompt_anchor_jump = None;
                 }
@@ -2418,14 +2524,26 @@ impl WorkbenchShell {
                 if self.remote_stream_batcher.matches_host(&peer_id) {
                     self.clear_remote_stream_batch();
                 }
+                let cleared_files = self.right_files.clear_remote_for_host(&peer_id);
                 if let Some(existing) = self.peer_grants.iter_mut().find(|g| g.peer_id == peer_id) {
                     existing.revoked_at_ms = Some(workbench_core::store::unix_epoch_ms());
                 }
-                false
+                cleared_files
             }
             CoreEvent::PermissionedPairingCodeGenerated { .. }
             | CoreEvent::PeerInviteCancelled { .. }
             | CoreEvent::ShutdownComplete => false,
         }
     }
+}
+
+fn parse_remote_op_pair(operation: &str, prefix: &str) -> Option<(String, String)> {
+    let inner = operation.strip_prefix(prefix)?.strip_suffix(')')?;
+    let (left, right) = inner.split_once('/')?;
+    let left = left.trim();
+    let right = right.trim();
+    if left.is_empty() || right.is_empty() {
+        return None;
+    }
+    Some((left.to_string(), right.to_string()))
 }

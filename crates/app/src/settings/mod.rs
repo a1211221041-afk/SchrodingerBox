@@ -36,7 +36,7 @@ pub use state::{
     SettingsSection, SettingsSnapshot, filter_core_event_for_settings,
     load_project_default_harnesses, persist_project_default_harnesses, plan_dual_window_close,
     plan_settings_open, settings_nav_indicator_y, should_run_any_pairing_countdown,
-    should_run_pairing_countdown, workspace_harness_prefs_path_for_db,
+    workspace_harness_prefs_path_for_db,
 };
 
 use crate::theme::{

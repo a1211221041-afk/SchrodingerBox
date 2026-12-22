@@ -93,11 +93,14 @@ impl WorkbenchShell {
         if page == InspectorPage::Context {
             self.maybe_refresh_bili_on_demand(false, cx);
         }
-        if page == InspectorPage::Changes
-            && self.right_files.panel.change_source == ChangeSource::Git
-            && self.git_dir() != self.right_files.panel.dir
-        {
-            self.refresh_git(self.right_files.panel.row.clone(), cx);
+        if page == InspectorPage::Changes {
+            if self.store.active_remote_thread.is_some() {
+                self.request_remote_thread_changes_if_eligible();
+            } else if self.right_files.panel.change_source == ChangeSource::Git
+                && self.git_dir() != self.right_files.panel.dir
+            {
+                self.refresh_git(self.right_files.panel.row.clone(), cx);
+            }
         }
         cx.notify();
     }

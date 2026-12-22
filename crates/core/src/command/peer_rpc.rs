@@ -2131,12 +2131,189 @@ impl CoreWorker {
                     .unwrap_or_else(|_| serde_json::json!({})),
                 )
             }
+            METHOD_LIST_DIR => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::ReadFiles],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
+                let req: RemoteListDirParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let workspace = match self.authorize_peer_workspace(&grant, &req.shared_workspace_id)
+                {
+                    Ok(ws) => ws,
+                    Err(reply) => return *reply,
+                };
+                let limit = req.limit.unwrap_or(200).clamp(1, 500);
+                let rel = req.relative_path.as_deref().unwrap_or("");
+                match crate::peer::list_scoped_dir_entries(
+                    std::path::Path::new(&workspace.local_path),
+                    rel,
+                    limit,
+                ) {
+                    Ok(listing) => {
+                        let entries: Vec<RemoteDirEntry> = listing
+                            .entries
+                            .into_iter()
+                            .map(|e| RemoteDirEntry {
+                                name: e.name,
+                                relative_path: e.relative_path,
+                                is_dir: e.is_dir,
+                                size_bytes: e.size_bytes,
+                            })
+                            .collect();
+                        PeerRpcControlReply::ok(
+                            serde_json::to_value(RemoteListDirResponse {
+                                host_id: local_host_id,
+                                shared_workspace_id: workspace.shared_workspace_id,
+                                relative_path: listing.relative_path,
+                                entries,
+                                truncated: listing.truncated,
+                            })
+                            .unwrap_or_else(|_| serde_json::json!({})),
+                        )
+                    }
+                    Err(err) => scoped_fs_error_reply(err),
+                }
+            }
+            METHOD_READ_FILE => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::ReadFiles],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
+                let req: RemoteReadFileParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let workspace = match self.authorize_peer_workspace(&grant, &req.shared_workspace_id)
+                {
+                    Ok(ws) => ws,
+                    Err(reply) => return *reply,
+                };
+                let max_bytes = req.max_bytes.unwrap_or(256 * 1024).clamp(1, 512 * 1024);
+                match crate::peer::read_scoped_file_bounded(
+                    std::path::Path::new(&workspace.local_path),
+                    &req.relative_path,
+                    max_bytes,
+                ) {
+                    Ok(read) => {
+                        let (content, is_binary) =
+                            decode_scoped_file_preview(&read.relative_path, &read.bytes);
+                        PeerRpcControlReply::ok(
+                            serde_json::to_value(RemoteReadFileResponse {
+                                host_id: local_host_id,
+                                shared_workspace_id: workspace.shared_workspace_id,
+                                relative_path: read.relative_path,
+                                content,
+                                total_bytes: read.total_bytes,
+                                truncated: if is_binary { false } else { read.truncated },
+                                is_binary,
+                            })
+                            .unwrap_or_else(|_| serde_json::json!({})),
+                        )
+                    }
+                    Err(err) => scoped_fs_error_reply(err),
+                }
+            }
+            METHOD_LIST_CHANGES => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::ReadDiff],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
+                let req: RemoteListChangesParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let (meta, workspace) = match self.authorize_peer_thread(
+                    &grant,
+                    &req.thread_id,
+                    req.shared_workspace_id.as_deref(),
+                    now,
+                ) {
+                    Ok(pair) => pair,
+                    Err(reply) => return *reply,
+                };
+                let confirmed_files = match self.collect_persisted_confirmed_changes(&meta.id) {
+                    Ok(files) => files,
+                    Err(err) => {
+                        return PeerRpcControlReply::err(500, "store_error", err.to_string());
+                    }
+                };
+                let changes: Vec<RemoteChangeSummary> = confirmed_files
+                    .iter()
+                    .filter_map(|f| sanitize_remote_change_summary(&workspace.local_path, f))
+                    .collect();
+                PeerRpcControlReply::ok(
+                    serde_json::to_value(RemoteListChangesResponse {
+                        host_id: local_host_id,
+                        shared_workspace_id: workspace.shared_workspace_id,
+                        thread_id: meta.id,
+                        changes,
+                    })
+                    .unwrap_or_else(|_| serde_json::json!({})),
+                )
+            }
             other => PeerRpcControlReply::err(
                 404,
                 "unknown_method",
                 format!("unsupported Peer RPC method '{other}'"),
             ),
         }
+    }
+
+    fn collect_persisted_confirmed_changes(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<UnifiedDiffFile>, crate::store::StoreError> {
+        let turn_changes = self.db.load_thread_turn_changes(thread_id)?;
+        if !turn_changes.is_empty() {
+            return Ok(turn_changes);
+        }
+        const MAX_CHANGE_SCAN_PAGES: usize = 20;
+        let mut pages: Vec<Vec<ToolCallRecord>> = Vec::new();
+        let mut before_seq: Option<i64> = None;
+        for _ in 0..MAX_CHANGE_SCAN_PAGES {
+            let page = match before_seq {
+                None => self.db.load_transcript_tail(thread_id, 500)?,
+                Some(seq) => self.db.load_transcript_before(thread_id, seq, 500)?,
+            };
+            let tools: Vec<ToolCallRecord> = page
+                .items
+                .into_iter()
+                .filter_map(|entry| match entry.item {
+                    TranscriptItem::ToolCall(rec) => Some(rec),
+                    _ => None,
+                })
+                .collect();
+            pages.push(tools);
+            if !page.has_more {
+                break;
+            }
+            match page.earliest_seq {
+                Some(seq) if before_seq.is_none_or(|prev| seq < prev) => {
+                    before_seq = Some(seq);
+                }
+                _ => break,
+            }
+        }
+        pages.reverse();
+        let all_tools: Vec<ToolCallRecord> = pages.into_iter().flatten().collect();
+        Ok(crate::model::aggregate_confirmed_file_changes(
+            all_tools.iter(),
+        ))
     }
 
     fn find_thread_interaction_card(
@@ -2291,6 +2468,142 @@ impl CoreWorker {
             "target_thread_id": cb.target_thread_id,
         }))
     }
+}
+
+fn scoped_fs_error_reply(err: crate::peer::ScopedFsError) -> PeerRpcControlReply {
+    let status = match &err {
+        crate::peer::ScopedFsError::NotFound => 404,
+        crate::peer::ScopedFsError::PathEscapesRoot
+        | crate::peer::ScopedFsError::SymlinkOrReparseForbidden => 403,
+        crate::peer::ScopedFsError::InvalidPath { .. }
+        | crate::peer::ScopedFsError::NotAFile
+        | crate::peer::ScopedFsError::NotADirectory
+        | crate::peer::ScopedFsError::TooLarge { .. } => 400,
+        crate::peer::ScopedFsError::IoError => 500,
+    };
+    PeerRpcControlReply::err(status, err.error_code(), err.remote_message())
+}
+
+fn decode_scoped_file_preview(relative_path: &str, bytes: &[u8]) -> (String, bool) {
+    if crate::model::files::is_known_binary_extension(std::path::Path::new(relative_path))
+        || crate::model::files::looks_like_binary_bytes(bytes)
+    {
+        return (String::new(), true);
+    }
+    match crate::model::files::decode_bounded_utf8(bytes) {
+        Some(text) => (text, false),
+        None => (String::new(), true),
+    }
+}
+
+fn sanitize_remote_change_path(project_root: &str, raw_path: &str) -> Option<String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let norm_raw = trimmed
+        .strip_prefix(r"\\?\")
+        .unwrap_or(trimmed)
+        .replace('\\', "/");
+    let norm_root = project_root
+        .trim()
+        .strip_prefix(r"\\?\")
+        .unwrap_or(project_root.trim())
+        .replace('\\', "/");
+    let norm_root = norm_root.trim_end_matches('/');
+
+    let candidate = if !norm_root.is_empty() {
+        let root_with_slash = format!("{norm_root}/");
+        if norm_raw.len() > root_with_slash.len()
+            && norm_raw
+                .get(..root_with_slash.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&root_with_slash))
+        {
+            &norm_raw[root_with_slash.len()..]
+        } else {
+            norm_raw.as_str()
+        }
+    } else {
+        norm_raw.as_str()
+    };
+
+    let cleaned = candidate.trim_start_matches("./");
+    if cleaned.is_empty()
+        || cleaned.starts_with('/')
+        || cleaned.contains(':')
+        || cleaned.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in cleaned.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn sanitize_remote_change_summary(
+    project_root: &str,
+    file: &UnifiedDiffFile,
+) -> Option<RemoteChangeSummary> {
+    if !file.confirmed {
+        return None;
+    }
+    let relative_path = sanitize_remote_change_path(project_root, &file.path)?;
+    const MAX_REMOTE_DIFF_PREVIEW_BYTES: usize = 32 * 1024;
+    let diff_preview = if file.hunks.is_empty() {
+        None
+    } else {
+        let mut raw = String::new();
+        for hunk in &file.hunks {
+            if !raw.is_empty() {
+                raw.push('\n');
+            }
+            raw.push_str(&hunk.header);
+            for line in &hunk.lines {
+                raw.push('\n');
+                let prefix = match line.kind {
+                    crate::model::DiffLineKind::Added => '+',
+                    crate::model::DiffLineKind::Removed => '-',
+                    crate::model::DiffLineKind::Context => ' ',
+                };
+                raw.push(prefix);
+                raw.push_str(&line.content);
+            }
+            if raw.len() >= MAX_REMOTE_DIFF_PREVIEW_BYTES {
+                break;
+            }
+        }
+        let norm_root_slash = project_root
+            .trim()
+            .strip_prefix(r"\\?\")
+            .unwrap_or(project_root.trim())
+            .replace('\\', "/");
+        let sanitized = if !project_root.trim().is_empty() {
+            raw.replace(project_root.trim(), "")
+                .replace(norm_root_slash.as_str(), "")
+        } else {
+            raw
+        };
+        let (bounded, _) = truncate_utf8_bytes(&sanitized, MAX_REMOTE_DIFF_PREVIEW_BYTES);
+        (!bounded.trim().is_empty()).then(|| bounded.to_string())
+    };
+    Some(RemoteChangeSummary {
+        relative_path,
+        additions: file.additions,
+        deletions: file.deletions,
+        diff_preview,
+    })
 }
 
 fn parse_strict_rpc_params<T: serde::de::DeserializeOwned>(

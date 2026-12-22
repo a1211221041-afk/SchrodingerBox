@@ -2760,6 +2760,210 @@ impl CachedFilePreview {
     }
 }
 
+/// Message shown in the right-panel Library tab when remote `read_files` grant is denied (`WO-119C-2`).
+pub const REMOTE_FILES_PERMISSION_DENIED_MESSAGE: &str = "当前远端授权未开放文件浏览";
+
+/// Returns `true` when an RPC error message indicates `403 permission_denied` / missing capability.
+pub fn is_permission_denied_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("403")
+        || lower.contains("permission_denied")
+        || lower.contains("allow_read_files")
+        || lower.contains("allow_read_diff")
+}
+
+/// Sanitized metadata for an actively previewed remote read-only file (`WO-119C-2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub struct RemoteFilePreviewMeta {
+    pub host_id: String,
+    pub shared_workspace_id: String,
+    pub relative_path: String,
+    pub content: String,
+    pub total_bytes: u64,
+    pub truncated: bool,
+    pub is_binary: bool,
+}
+
+/// Strictly `(host_id, shared_workspace_id)`-isolated state for remote read-only file browsing
+/// and preview (`WO-119C-2`).
+///
+/// Switching host, switching workspace, returning to local mode, or revoking peer access clears
+/// every cached directory listing and preview immediately so remote data never bleeds across hosts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteFileBrowserState {
+    pub scope: Option<(String, String)>,
+    pub current_dir: String,
+    pub loaded_dirs: BTreeMap<String, Vec<workbench_core::peer::RemoteDirEntry>>,
+    pub loading_dir: Option<String>,
+    pub dir_error: Option<String>,
+    pub permission_denied: bool,
+    pub selected_file_path: Option<String>,
+    pub preview_loading_path: Option<String>,
+    pub preview_error: Option<String>,
+    pub preview_file: Option<RemoteFilePreviewMeta>,
+}
+
+impl RemoteFileBrowserState {
+    /// Clears all directory listings, preview state, and errors immediately.
+    pub fn clear(&mut self) {
+        self.scope = None;
+        self.current_dir.clear();
+        self.loaded_dirs.clear();
+        self.loading_dir = None;
+        self.dir_error = None;
+        self.permission_denied = false;
+        self.clear_preview();
+    }
+
+    /// Clears only the active remote file preview while keeping cached directory listings.
+    pub fn clear_preview(&mut self) {
+        self.selected_file_path = None;
+        self.preview_loading_path = None;
+        self.preview_error = None;
+        self.preview_file = None;
+    }
+
+    /// Synchronizes the active `(host_id, shared_workspace_id)` scope.
+    /// Returns `true` and immediately evicts all cached entries & preview whenever the scope changes.
+    pub fn sync_scope(&mut self, next_scope: Option<(String, String)>) -> bool {
+        let normalized = next_scope.and_then(|(h, sw)| {
+            let h = h.trim().to_string();
+            let sw = sw.trim().to_string();
+            (!h.is_empty() && !sw.is_empty()).then_some((h, sw))
+        });
+        if self.scope == normalized {
+            return false;
+        }
+        self.clear();
+        self.scope = normalized;
+        true
+    }
+
+    /// Evicts all remote file browser state if currently bound to `host_id` (e.g. on revoke/unpair).
+    pub fn clear_if_host(&mut self, host_id: &str) -> bool {
+        if self.scope.as_ref().is_some_and(|(h, _)| h == host_id) {
+            self.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn matches_scope(&self, host_id: &str, shared_workspace_id: &str) -> bool {
+        self.scope
+            .as_ref()
+            .is_some_and(|(h, sw)| h == host_id && sw == shared_workspace_id)
+    }
+
+    pub fn apply_dir_loaded(
+        &mut self,
+        host_id: &str,
+        shared_workspace_id: &str,
+        relative_path: String,
+        entries: Vec<workbench_core::peer::RemoteDirEntry>,
+    ) -> bool {
+        if !self.matches_scope(host_id, shared_workspace_id) {
+            return false;
+        }
+        if self.loading_dir.as_deref() == Some(relative_path.as_str()) {
+            self.loading_dir = None;
+        }
+        self.dir_error = None;
+        self.permission_denied = false;
+        self.current_dir = relative_path.clone();
+        self.loaded_dirs.insert(relative_path, entries);
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_file_loaded(
+        &mut self,
+        host_id: &str,
+        shared_workspace_id: &str,
+        relative_path: String,
+        content: String,
+        total_bytes: u64,
+        truncated: bool,
+        is_binary: bool,
+    ) -> bool {
+        if !self.matches_scope(host_id, shared_workspace_id) {
+            return false;
+        }
+        self.preview_loading_path = None;
+        self.preview_error = None;
+        self.selected_file_path = Some(relative_path.clone());
+        self.preview_file = Some(RemoteFilePreviewMeta {
+            host_id: host_id.to_string(),
+            shared_workspace_id: shared_workspace_id.to_string(),
+            relative_path,
+            content,
+            total_bytes,
+            truncated,
+            is_binary,
+        });
+        true
+    }
+
+    pub fn apply_dir_error(
+        &mut self,
+        host_id: &str,
+        shared_workspace_id: &str,
+        message: &str,
+    ) -> bool {
+        if !self.matches_scope(host_id, shared_workspace_id) {
+            return false;
+        }
+        self.loading_dir = None;
+        if is_permission_denied_message(message) {
+            self.permission_denied = true;
+            self.dir_error = Some(REMOTE_FILES_PERMISSION_DENIED_MESSAGE.to_string());
+            self.loaded_dirs.clear();
+            self.clear_preview();
+        } else {
+            self.dir_error = Some(message.to_string());
+        }
+        true
+    }
+
+    pub fn apply_file_error(
+        &mut self,
+        host_id: &str,
+        shared_workspace_id: &str,
+        message: &str,
+    ) -> bool {
+        if !self.matches_scope(host_id, shared_workspace_id) {
+            return false;
+        }
+        self.preview_loading_path = None;
+        self.preview_file = None;
+        if is_permission_denied_message(message) {
+            self.permission_denied = true;
+            self.preview_error = Some(REMOTE_FILES_PERMISSION_DENIED_MESSAGE.to_string());
+        } else {
+            self.preview_error = Some(message.to_string());
+        }
+        true
+    }
+
+    pub fn parent_dir(&self) -> Option<String> {
+        if self.current_dir.is_empty() {
+            return None;
+        }
+        match self.current_dir.rsplit_once('/') {
+            Some((parent, _)) => Some(parent.to_string()),
+            None => Some(String::new()),
+        }
+    }
+
+    pub fn current_entries(&self) -> &[workbench_core::peer::RemoteDirEntry] {
+        self.loaded_dirs
+            .get(&self.current_dir)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+}
+
 /// Controller state for the right panel owned by [`WorkbenchShell`].
 pub struct RightPanelFilesState {
     pub(crate) panel: super::PanelState,
@@ -2779,6 +2983,8 @@ pub struct RightPanelFilesState {
     pub preview: Option<CachedFilePreview>,
     pub tree_collapsed_for_preview: bool,
     pub pending_reveal_range: Option<(String, Range<usize>)>,
+    pub remote_files: RemoteFileBrowserState,
+    pub remote_preview: Option<CachedFilePreview>,
 }
 
 impl RightPanelFilesState {
@@ -2804,7 +3010,72 @@ impl RightPanelFilesState {
             preview: None,
             tree_collapsed_for_preview: false,
             pending_reveal_range: None,
+            remote_files: RemoteFileBrowserState::default(),
+            remote_preview: None,
         }
+    }
+
+    /// Synchronizes remote file browser scope; immediately drops cached remote entries and
+    /// `TextViewState` preview when switching host, workspace, or returning to local (`WO-119C-2`).
+    pub fn sync_remote_scope(&mut self, next_scope: Option<(String, String)>) -> bool {
+        if self.remote_files.sync_scope(next_scope) {
+            self.remote_preview = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Drops the active remote file preview and its cached `Entity<TextViewState>`.
+    pub fn clear_remote_preview(&mut self) {
+        self.remote_files.clear_preview();
+        self.remote_preview = None;
+    }
+
+    /// Immediately clears remote file browser & preview caches if currently bound to `host_id`.
+    pub fn clear_remote_for_host(&mut self, host_id: &str) -> bool {
+        if self.remote_files.clear_if_host(host_id) {
+            self.remote_preview = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Applies a remote `read_file` response strictly when `(host_id, shared_workspace_id)`
+    /// matches the currently active remote scope.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_remote_file_preview(
+        &mut self,
+        host_id: &str,
+        shared_workspace_id: &str,
+        relative_path: String,
+        content: String,
+        total_bytes: u64,
+        truncated: bool,
+        is_binary: bool,
+        cx: &mut App,
+    ) -> bool {
+        if !self.remote_files.apply_file_loaded(
+            host_id,
+            shared_workspace_id,
+            relative_path.clone(),
+            content.clone(),
+            total_bytes,
+            truncated,
+            is_binary,
+        ) {
+            return false;
+        }
+        let doc = FilePreviewDocument::from_remote_preview(
+            relative_path,
+            content,
+            total_bytes,
+            truncated,
+            is_binary,
+        );
+        self.remote_preview = Some(CachedFilePreview::from_document(doc, cx));
+        true
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -2833,6 +3104,7 @@ impl RightPanelFilesState {
     /// Releases preview `Entity<TextViewState>` cache when switching active thread (`V3-17`).
     pub fn evict_preview_on_thread_switch(&mut self) {
         self.clear_preview();
+        self.clear_remote_preview();
     }
 
     /// Resets directory tree, preview, and thumbnail GPU caches when switching local workspace
@@ -3021,26 +3293,46 @@ pub fn render_library_tab(
         .map(|t| t.id.clone())
         .unwrap_or_else(|| "__draft__".to_string());
 
-    // 1. If a read-only Markdown/code file preview is open (e.g. from clicking a Library file row
-    //    or clicking `[预览]` on a Markdown Artifact), render the full-height preview pane with
-    //    `← 返回` navigation.
-    let has_preview_area = props.files.preview.is_some()
-        || props.files.preview_loading_path.is_some()
-        || props.files.preview_error.is_some();
-    if has_preview_area && !props.is_remote {
-        return div()
-            .id("right-panel-library-preview-wrap")
-            .size_full()
-            .p(px(12.))
-            .flex()
-            .flex_col()
-            .child(render_file_preview_pane(
-                theme,
-                props.files,
-                props.workspace_path,
-                cx,
-            ))
-            .into_any_element();
+    // 1. If a read-only file preview is open (local or remote), render the full-height preview pane
+    //    with `← 返回` navigation.
+    if props.is_remote {
+        let has_remote_preview = props.files.remote_preview.is_some()
+            || props.files.remote_files.preview_loading_path.is_some()
+            || props.files.remote_files.preview_error.is_some();
+        if has_remote_preview {
+            return div()
+                .id("right-panel-remote-library-preview-wrap")
+                .size_full()
+                .p(px(12.))
+                .flex()
+                .flex_col()
+                .child(render_remote_file_preview_pane(
+                    theme,
+                    props.files,
+                    props.remote_host_label,
+                    cx,
+                ))
+                .into_any_element();
+        }
+    } else {
+        let has_preview_area = props.files.preview.is_some()
+            || props.files.preview_loading_path.is_some()
+            || props.files.preview_error.is_some();
+        if has_preview_area {
+            return div()
+                .id("right-panel-library-preview-wrap")
+                .size_full()
+                .p(px(12.))
+                .flex()
+                .flex_col()
+                .child(render_file_preview_pane(
+                    theme,
+                    props.files,
+                    props.workspace_path,
+                    cx,
+                ))
+                .into_any_element();
+        }
     }
 
     let all_assets = collect_session_assets(props.store, props.workspace_path);
@@ -3522,23 +3814,6 @@ pub fn render_library_tab(
         .flex_col()
         .overflow_hidden()
         .child(header_bar)
-        .when(props.is_remote, |col| {
-            let sig = theme.signal(SignalPriority::Pending);
-            col.child(
-                div()
-                    .px(px(14.))
-                    .py(px(6.))
-                    .bg(sig.bg)
-                    .border_b_1()
-                    .border_color(sig.border)
-                    .text_size(theme.fonts.micro_label())
-                    .text_color(sig.ink)
-                    .child(match props.remote_host_label {
-                        Some(host) => format!("远端会话（{host}）· 仅展示会话记录，已禁用本机磁盘读取"),
-                        None => REMOTE_FILE_BROWSE_BLOCKED_MESSAGE.to_string(),
-                    }),
-            )
-        })
         .child(
             div()
                 .id("library-assets-scroll")
@@ -3548,7 +3823,20 @@ pub fn render_library_tab(
                 .track_scroll(&scroll_handle)
                 .px(px(16.))
                 .py(px(12.))
-                .child(body_content),
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .when(props.is_remote, |col| {
+                    col.child(render_remote_file_browser_section(
+                        theme,
+                        props.files,
+                        props.remote_host_label,
+                        cx,
+                    ))
+                })
+                .when(!props.is_remote || !layout.is_empty(), |col| {
+                    col.child(body_content)
+                }),
         )
         .into_any_element()
 }
@@ -4214,11 +4502,15 @@ fn open_library_asset_preview(
         }
         AssetKind::Code | AssetKind::Document | AssetKind::Other => {
             if is_remote {
-                shell_this.show_toast(
-                    ToastTone::Info,
-                    REMOTE_FILE_BROWSE_BLOCKED_MESSAGE,
-                    cx,
-                );
+                if asset.is_workspace_relative() {
+                    shell_this.open_remote_workspace_file_preview(asset.display_path.clone(), cx);
+                } else {
+                    shell_this.show_toast(
+                        ToastTone::Info,
+                        REMOTE_FILE_BROWSE_BLOCKED_MESSAGE,
+                        cx,
+                    );
+                }
                 return;
             }
             if asset.is_workspace_relative() {
@@ -4886,6 +5178,591 @@ fn render_file_preview_pane(
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme.text)
                                     .child("不可预览的二进制文件"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .text_color(theme.text_muted)
+                                    .child(reason.clone()),
+                            )
+                            .into_any_element(),
+                        FilePreviewContent::Markdown { .. } => {
+                            if let Some(ref tv_state) = cached.text_view {
+                                div()
+                                    .w_full()
+                                    .text_size(px(theme.typo.ui_sm_size))
+                                    .line_height(px(theme.typo.ui_sm_line_height))
+                                    .text_color(theme.text)
+                                    .child(
+                                        TextView::new(tv_state)
+                                            .selectable(true)
+                                            .scrollable(false)
+                                            .style(theme.markdown_text_view_style())
+                                            .inline_code_style(theme.inline_code_text_view_style()),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div().into_any_element()
+                            }
+                        }
+                        FilePreviewContent::Code { .. } | FilePreviewContent::PlainText { .. } => {
+                            if let Some(ref tv_state) = cached.text_view {
+                                div()
+                                    .w_full()
+                                    .text_size(px(theme.typo.code_size))
+                                    .line_height(px(theme.typo.code_line_height))
+                                    .text_color(theme.text)
+                                    .child(
+                                        TextView::new(tv_state)
+                                            .selectable(true)
+                                            .scrollable(false)
+                                            .style(theme.code_preview_text_view_style())
+                                            .inline_code_style(theme.inline_code_text_view_style()),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div().into_any_element()
+                            }
+                        }
+                    }
+                } else {
+                    div().into_any_element()
+                }),
+        )
+}
+
+fn render_remote_file_browser_section(
+    theme: &GpuiTheme,
+    files: &RightPanelFilesState,
+    remote_host_label: Option<&str>,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let rf = &files.remote_files;
+    let host_badge = format!("@{} · 远端只读", remote_host_label.unwrap_or("远端主机"));
+    let breadcrumb = if rf.current_dir.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", rf.current_dir)
+    };
+    let parent_dir = rf.parent_dir();
+    let entries = rf.current_entries();
+    let is_loading = rf.loading_dir.is_some();
+
+    let header = div()
+        .px(px(10.))
+        .py(px(8.))
+        .border_b_1()
+        .border_color(theme.line)
+        .bg(theme.panel)
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .px(px(6.))
+                        .h(px(20.))
+                        .rounded(theme.r_chip)
+                        .bg(theme.brand.opacity(0.14))
+                        .border_1()
+                        .border_color(theme.brand.opacity(0.32))
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(theme.fonts.micro_label())
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.brand)
+                                .child(host_badge),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("btn-remote-files-refresh")
+                        .h(px(22.))
+                        .px(px(6.))
+                        .rounded(theme.r_control)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_size(theme.fonts.micro_label())
+                        .text_color(theme.text_muted)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.refresh_remote_workspace_dir(cx);
+                        }))
+                        .child(
+                            svg()
+                                .path(IconName::RotateCcw.path())
+                                .size(px(11.))
+                                .text_color(theme.text_muted),
+                        )
+                        .child("刷新"),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .font(theme.fonts.mono_font.clone())
+                        .text_size(theme.fonts.meta())
+                        .text_color(theme.text_muted)
+                        .truncate()
+                        .child(breadcrumb),
+                )
+                .when_some(parent_dir, |row, parent| {
+                    row.child(
+                        div()
+                            .id("btn-remote-files-parent")
+                            .h(px(22.))
+                            .px(px(7.))
+                            .rounded(theme.r_control)
+                            .bg(theme.inset)
+                            .border_1()
+                            .border_color(theme.line)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
+                            .flex()
+                            .items_center()
+                            .text_size(theme.fonts.micro_label())
+                            .text_color(theme.text)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.load_remote_workspace_dir(parent.clone(), cx);
+                            }))
+                            .child("↑ 上级"),
+                    )
+                }),
+        );
+
+    let body: gpui::AnyElement = if rf.permission_denied {
+        let warn_sig = theme.signal(SignalPriority::Pending);
+        div()
+            .id("remote-files-permission-denied")
+            .p(px(14.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                svg()
+                    .path(IconName::ShieldAlert.path())
+                    .size(px(18.))
+                    .text_color(warn_sig.ink),
+            )
+            .child(
+                div()
+                    .text_size(theme.fonts.ui_sm())
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.text)
+                    .child(REMOTE_FILES_PERMISSION_DENIED_MESSAGE),
+            )
+            .child(
+                div()
+                    .text_size(theme.fonts.meta())
+                    .text_color(theme.text_muted)
+                    .child("当前配对授权未开启文件只读权限，已安全拦截。"),
+            )
+            .into_any_element()
+    } else if let Some(ref err) = rf.dir_error {
+        let err_sig = theme.signal(SignalPriority::Error);
+        div()
+            .id("remote-files-error")
+            .p(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .p(px(8.))
+                    .rounded(theme.r_control)
+                    .bg(err_sig.bg)
+                    .border_1()
+                    .border_color(err_sig.border)
+                    .text_size(theme.fonts.meta())
+                    .text_color(err_sig.ink)
+                    .child(err.clone()),
+            )
+            .into_any_element()
+    } else if is_loading && entries.is_empty() {
+        div()
+            .id("remote-files-loading")
+            .p(px(14.))
+            .text_size(theme.fonts.meta())
+            .text_color(theme.text_muted)
+            .child("正在加载远端授权工作区目录…")
+            .into_any_element()
+    } else if entries.is_empty() {
+        div()
+            .id("remote-files-empty")
+            .p(px(14.))
+            .text_size(theme.fonts.meta())
+            .text_color(theme.text_faint)
+            .child("当前远端目录为空")
+            .into_any_element()
+    } else {
+        div()
+            .id("remote-files-entry-list")
+            .p(px(6.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .children(entries.iter().enumerate().map(|(ix, entry)| {
+                let rel = entry.relative_path.clone();
+                let is_dir = entry.is_dir;
+                let is_selected = rf.selected_file_path.as_deref() == Some(entry.relative_path.as_str());
+                let size_text = entry.size_bytes.map(format_file_size_label);
+                let icon = if is_dir {
+                    IconName::Folder
+                } else {
+                    AssetKind::from_path(&entry.name).icon_name()
+                };
+                div()
+                    .id(("remote-file-entry", ix))
+                    .w_full()
+                    .h(px(30.))
+                    .px(px(8.))
+                    .rounded(theme.r_control)
+                    .bg(if is_selected {
+                        theme.active
+                    } else {
+                        theme.panel.opacity(0.0)
+                    })
+                    .hover(|s| s.bg(theme.hover))
+                    .active(|s| s.bg(theme.active))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if is_dir {
+                            this.load_remote_workspace_dir(rel.clone(), cx);
+                        } else {
+                            this.open_remote_workspace_file_preview(rel.clone(), cx);
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                svg()
+                                    .path(icon.path())
+                                    .size(px(13.))
+                                    .flex_shrink_0()
+                                    .text_color(if is_dir {
+                                        theme.brand
+                                    } else {
+                                        theme.text_muted
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_size(theme.fonts.caption())
+                                    .text_color(theme.text)
+                                    .truncate()
+                                    .child(entry.name.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font(theme.fonts.mono_font.clone())
+                            .font_features(theme.tabular_nums())
+                            .text_size(theme.fonts.micro_label())
+                            .text_color(theme.text_faint)
+                            .child(if is_dir {
+                                "›".to_string()
+                            } else {
+                                size_text.unwrap_or_default()
+                            }),
+                    )
+            }))
+            .into_any_element()
+    };
+
+    div()
+        .id("right-panel-remote-file-browser")
+        .w_full()
+        .rounded(theme.r_shell)
+        .bg(theme.raised)
+        .border_1()
+        .border_color(theme.line)
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(header)
+        .child(body)
+}
+
+fn render_remote_file_preview_pane(
+    theme: &GpuiTheme,
+    files: &RightPanelFilesState,
+    remote_host_label: Option<&str>,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let rf = &files.remote_files;
+    let header_path = files
+        .remote_preview
+        .as_ref()
+        .map(|p| p.doc.relative_path.clone())
+        .or_else(|| rf.preview_loading_path.clone())
+        .or_else(|| rf.selected_file_path.clone())
+        .unwrap_or_else(|| "远端文件预览".to_string());
+    let host_badge = format!("@{} · 远端只读", remote_host_label.unwrap_or("远端主机"));
+    let badge_label = files.remote_preview.as_ref().map(|p| p.doc.badge_label());
+    let size_label = files
+        .remote_preview
+        .as_ref()
+        .map(|p| format_file_size_label(p.doc.total_bytes));
+    let can_mention_rel = files
+        .remote_preview
+        .as_ref()
+        .filter(|p| p.doc.is_workspace_relative)
+        .map(|p| p.doc.relative_path.clone());
+    let is_truncated = files
+        .remote_preview
+        .as_ref()
+        .is_some_and(|p| p.doc.truncated);
+
+    div()
+        .id("right-remote-files-preview-pane")
+        .w_full()
+        .flex_1()
+        .min_h(px(0.))
+        .rounded(theme.r_shell)
+        .bg(theme.raised)
+        .border_1()
+        .border_color(theme.line)
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .px(px(10.))
+                .py(px(7.))
+                .border_b_1()
+                .border_color(theme.line)
+                .bg(theme.panel)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .id("btn-close-remote-file-preview")
+                        .h(px(26.))
+                        .px(px(7.))
+                        .rounded(theme.r_control)
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_remote_file_preview(window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text_muted)
+                                .child("← 返回"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .font(theme.fonts.mono_font.clone())
+                                .text_size(px(theme.typo.caption_size))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .truncate()
+                                .child(header_path),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .px(px(6.))
+                                        .h(px(20.))
+                                        .rounded(theme.r_chip)
+                                        .bg(theme.brand.opacity(0.14))
+                                        .border_1()
+                                        .border_color(theme.brand.opacity(0.32))
+                                        .flex()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_size(theme.fonts.micro_label())
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(theme.brand)
+                                                .child(host_badge),
+                                        ),
+                                )
+                                .when_some(badge_label, |row, label| {
+                                    row.child(
+                                        div()
+                                            .px(px(6.))
+                                            .h(px(20.))
+                                            .rounded(theme.r_chip)
+                                            .bg(theme.inset)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_size(theme.fonts.micro_label())
+                                                    .text_color(theme.text_muted)
+                                                    .child(label),
+                                            ),
+                                    )
+                                })
+                                .when_some(size_label, |row, sz| {
+                                    row.child(
+                                        div()
+                                            .font(theme.fonts.mono_font.clone())
+                                            .text_size(theme.fonts.micro_label())
+                                            .text_color(theme.text_faint)
+                                            .font_features(theme.tabular_nums())
+                                            .child(sz),
+                                    )
+                                }),
+                        ),
+                )
+                .when_some(can_mention_rel, |bar, rel| {
+                    bar.child(
+                        div()
+                            .id("btn-remote-preview-mention-path")
+                            .h(px(26.))
+                            .px(px(7.))
+                            .rounded(theme.r_control)
+                            .bg(theme.panel)
+                            .border_1()
+                            .border_color(theme.line_strong)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
+                            .flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.insert_file_path_mention_to_composer(rel.clone(), window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(theme.fonts.meta())
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .child("@ 引用"),
+                            ),
+                    )
+                }),
+        )
+        .when(is_truncated, |pane| {
+            let sig = theme.signal(SignalPriority::Pending);
+            pane.child(
+                div()
+                    .px(px(10.))
+                    .py(px(5.))
+                    .bg(sig.bg)
+                    .border_b_1()
+                    .border_color(sig.border)
+                    .text_size(px(theme.typo.caption_size))
+                    .text_color(sig.ink)
+                    .font_features(theme.tabular_nums())
+                    .flex_shrink_0()
+                    .child("远端文件超过只读预览上限，已安全截断展示前段内容"),
+            )
+        })
+        .child(
+            div()
+                .id("right-remote-files-preview-scroll")
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
+                .p(px(12.))
+                .overflow_y_scroll()
+                .child(if let Some(ref err) = rf.preview_error {
+                    let err_sig = theme.signal(SignalPriority::Error);
+                    div()
+                        .p(px(10.))
+                        .rounded(theme.r_control)
+                        .bg(err_sig.bg)
+                        .border_1()
+                        .border_color(err_sig.border)
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(err_sig.ink)
+                        .child(err.clone())
+                        .into_any_element()
+                } else if rf.preview_loading_path.is_some() && files.remote_preview.is_none() {
+                    div()
+                        .py(px(18.))
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(theme.text_muted)
+                        .child("正在从远端主机加载只读预览…")
+                        .into_any_element()
+                } else if let Some(ref cached) = files.remote_preview {
+                    match &cached.doc.content {
+                        FilePreviewContent::Binary { reason } => div()
+                            .w_full()
+                            .p(px(14.))
+                            .rounded(theme.r_control)
+                            .bg(theme.inset)
+                            .border_1()
+                            .border_color(theme.line)
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                svg()
+                                    .path(IconName::ShieldAlert.path())
+                                    .size(px(18.))
+                                    .text_color(theme.text_faint),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.typo.ui_sm_size))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .child("不可预览的远端二进制文件"),
                             )
                             .child(
                                 div()

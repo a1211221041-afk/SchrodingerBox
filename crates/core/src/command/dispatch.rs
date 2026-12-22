@@ -2288,6 +2288,38 @@ impl CoreWorker {
                 );
                 Ok(None)
             }
+            UiCommand::LoadRemoteWorkspaceDir {
+                host_id,
+                shared_workspace_id,
+                relative_path,
+            } => {
+                self.dispatch_load_remote_workspace_dir(
+                    &host_id,
+                    &shared_workspace_id,
+                    relative_path,
+                );
+                Ok(None)
+            }
+            UiCommand::ReadRemoteWorkspaceFile {
+                host_id,
+                shared_workspace_id,
+                relative_path,
+            } => {
+                self.dispatch_read_remote_workspace_file(
+                    &host_id,
+                    &shared_workspace_id,
+                    &relative_path,
+                );
+                Ok(None)
+            }
+            UiCommand::LoadRemoteThreadChanges {
+                host_id,
+                thread_id,
+                shared_workspace_id,
+            } => {
+                self.dispatch_load_remote_thread_changes(&host_id, &thread_id, shared_workspace_id);
+                Ok(None)
+            }
             UiCommand::CloseRemoteThread => {
                 self.close_active_remote_thread_view();
                 Ok(None)
