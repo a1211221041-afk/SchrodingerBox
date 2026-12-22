@@ -24,7 +24,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::process::{JobError, ManagedProcessTree, ProcessJob};
 
-/// Environment variable carrying the owning parent PID for child-side exit watchdogs (`M4-05`).
+/// Primary environment variable carrying the owning parent PID for child-side exit watchdogs (`M4-05`).
+pub const ENV_SB_PARENT_PID: &str = "SB_PARENT_PID";
+/// Legacy alias for [`ENV_SB_PARENT_PID`] retained for backwards compatibility.
 pub const ENV_WORKBENCH_PARENT_PID: &str = "WORKBENCH_PARENT_PID";
 
 /// Process lifecycle policy distinguishing default desktop mutual-fate coupling from the
@@ -481,24 +483,47 @@ pub fn spawn_parent_exit_watchdog(
     Ok(())
 }
 
-/// Arms [`spawn_parent_exit_watchdog`] from [`ENV_WORKBENCH_PARENT_PID`] when set to a non-zero
-/// PID (and different from the current PID). Returns `Ok(Some(pid))` if armed.
-pub fn arm_parent_exit_watchdog_from_env(exit_code: i32) -> Result<Option<u32>, LifecycleError> {
-    let Ok(raw) = std::env::var(ENV_WORKBENCH_PARENT_PID) else {
+fn parse_parent_pid_from_env_values(
+    sb_val: Option<&str>,
+    legacy_val: Option<&str>,
+    current_pid: u32,
+) -> Result<Option<u32>, LifecycleError> {
+    let selected = sb_val
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| (ENV_SB_PARENT_PID, s))
+        .or_else(|| {
+            legacy_val
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| (ENV_WORKBENCH_PARENT_PID, s))
+        });
+    let Some((env_name, trimmed)) = selected else {
         return Ok(None);
     };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let pid = trimmed
+        .parse::<u32>()
+        .map_err(|err| LifecycleError::new(format!("invalid {env_name}='{trimmed}': {err}")))?;
+    if pid == 0 || pid == current_pid {
         return Ok(None);
     }
-    let pid = trimmed.parse::<u32>().map_err(|err| {
-        LifecycleError::new(format!(
-            "invalid {ENV_WORKBENCH_PARENT_PID}='{trimmed}': {err}"
-        ))
-    })?;
-    if pid == 0 || pid == std::process::id() {
+    Ok(Some(pid))
+}
+
+/// Arms [`spawn_parent_exit_watchdog`] from [`ENV_SB_PARENT_PID`] (falling back to legacy
+/// [`ENV_WORKBENCH_PARENT_PID`]) when set to a non-zero PID (and different from the current PID).
+/// Returns `Ok(Some(pid))` if armed.
+pub fn arm_parent_exit_watchdog_from_env(exit_code: i32) -> Result<Option<u32>, LifecycleError> {
+    let sb_val = std::env::var(ENV_SB_PARENT_PID).ok();
+    let legacy_val = std::env::var(ENV_WORKBENCH_PARENT_PID).ok();
+    let Some(pid) = parse_parent_pid_from_env_values(
+        sb_val.as_deref(),
+        legacy_val.as_deref(),
+        std::process::id(),
+    )?
+    else {
         return Ok(None);
-    }
+    };
     spawn_parent_exit_watchdog(ParentWatchTarget::Pid(pid), exit_code)?;
     Ok(Some(pid))
 }
@@ -616,7 +641,9 @@ impl BidirectionalProcessLink {
         F: FnOnce() + Send + 'static,
     {
         if mode == LifecycleMode::DesktopCoupled {
-            command.env(ENV_WORKBENCH_PARENT_PID, std::process::id().to_string());
+            let pid = std::process::id().to_string();
+            command.env(ENV_SB_PARENT_PID, &pid);
+            command.env(ENV_WORKBENCH_PARENT_PID, &pid);
         }
         let tree = ManagedProcessTree::spawn(command)?;
 
@@ -1026,5 +1053,40 @@ mod tests {
             policy.decide(CloseRequest::WindowClose),
             CloseDecision::ShutdownAndExit
         );
+    }
+
+    #[test]
+    fn wo_111_parent_pid_env_prefers_sb_and_falls_back_to_workbench() {
+        let current_pid = 9999;
+        assert_eq!(
+            parse_parent_pid_from_env_values(Some("1234"), Some("5678"), current_pid).unwrap(),
+            Some(1234)
+        );
+        assert_eq!(
+            parse_parent_pid_from_env_values(None, Some("5678"), current_pid).unwrap(),
+            Some(5678)
+        );
+        assert_eq!(
+            parse_parent_pid_from_env_values(Some("   "), Some(" 5678 "), current_pid).unwrap(),
+            Some(5678)
+        );
+        assert_eq!(
+            parse_parent_pid_from_env_values(None, None, current_pid).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_parent_pid_from_env_values(Some("0"), Some("5678"), current_pid).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_parent_pid_from_env_values(Some("9999"), Some("5678"), current_pid).unwrap(),
+            None
+        );
+        let sb_err = parse_parent_pid_from_env_values(Some("nope"), Some("5678"), current_pid)
+            .unwrap_err();
+        assert!(sb_err.message.contains(ENV_SB_PARENT_PID));
+        let legacy_err = parse_parent_pid_from_env_values(None, Some("nope"), current_pid)
+            .unwrap_err();
+        assert!(legacy_err.message.contains(ENV_WORKBENCH_PARENT_PID));
     }
 }

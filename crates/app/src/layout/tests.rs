@@ -6564,6 +6564,7 @@ fn wo_064_transcript_links_route_local_and_remote_threads() {
     for url in [
         "thread://thr-xxx",
         "thread://local/thr-xxx",
+        "sb://local/threads/thr-xxx",
         "workbench://local/threads/thr-xxx",
     ] {
         assert_eq!(
@@ -6574,6 +6575,7 @@ fn wo_064_transcript_links_route_local_and_remote_threads() {
     }
     for url in [
         "thread://wb-host/rthr-1",
+        "sb://wb-host/threads/rthr-1",
         "workbench://wb-host/threads/rthr-1",
     ] {
         assert_eq!(
@@ -6602,7 +6604,7 @@ fn wo_064_transcript_links_preserve_external_urls_and_assistant_anchors() {
         parse_transcript_link(anchor, false),
         TranscriptLink::External
     );
-    for url in ["thread://", "workbench://local/threads/"] {
+    for url in ["thread://", "sb://local/threads/", "workbench://local/threads/"] {
         assert_eq!(
             parse_transcript_link(url, false),
             TranscriptLink::InvalidThread

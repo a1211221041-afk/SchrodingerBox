@@ -74,9 +74,9 @@ $resolvedTargetDir = Resolve-RepoPath -PathValue $TargetDir
 $resolvedOutDir = Resolve-RepoPath -PathValue $OutDir
 
 $binaries = @(
-    "workbench.exe",
-    "workbench-cli.exe",
-    "workbench-relay.exe"
+    "sb.exe",
+    "sb-cli.exe",
+    "sb-relay.exe"
 )
 
 foreach ($bin in $binaries) {

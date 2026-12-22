@@ -297,7 +297,7 @@ pub fn format_worktree_forbid_instructions(forbid_dirs: &[String]) -> Option<Str
     }
     let joined = cleaned.join(", ");
     Some(format!(
-        "[WORKTREE POLICY FORBID] Worktree creation is STRICTLY FORBIDDEN for the following directories and all of their subdirectories: [{joined}]. You MUST NOT run `workbench-cli delegate start --worktree` or `git worktree add` (including `git -C ... worktree add`) inside these directories or their subdirectories. If the user asks to create a worktree there, refuse immediately and state that the directory is forbidden by the project's Worktree policy."
+        "[WORKTREE POLICY FORBID] Worktree creation is STRICTLY FORBIDDEN for the following directories and all of their subdirectories: [{joined}]. You MUST NOT run `sb-cli delegate start --worktree` or `git worktree add` (including `git -C ... worktree add`) inside these directories or their subdirectories. If the user asks to create a worktree there, refuse immediately and state that the directory is forbidden by the project's Worktree policy."
     ))
 }
 
@@ -529,8 +529,11 @@ fn collect_git_worktree_add_targets(
         return Vec::new();
     }
 
-    // Also block `workbench-cli delegate start --worktree` invoked via shell.
-    if (cmd_base.contains("workbench-cli") || cmd_base.contains("workbench_cli_path"))
+    // Also block `sb-cli delegate start --worktree` (and legacy `workbench-cli`) invoked via shell.
+    if (cmd_base.contains("sb-cli")
+        || cmd_base.contains("sb_cli_path")
+        || cmd_base.contains("workbench-cli")
+        || cmd_base.contains("workbench_cli_path"))
         && statement.windows(2).any(|w| w[0] == "delegate" && w[1] == "start")
         && statement
             .iter()
@@ -626,7 +629,7 @@ fn scan_command_for_forbidden_worktree_targets(
 }
 
 /// Inspects a shell command approval payload and returns an explicit rejection reason when the
-/// command runs `git ... worktree add` (or `workbench-cli delegate start --worktree`) targeting a
+/// command runs `git ... worktree add` (or `sb-cli delegate start --worktree`) targeting a
 /// directory governed by `WorktreePolicy::Forbid` (`WO-061`).
 pub fn detect_forbidden_git_worktree_add_command(
     db: &WorkbenchDb,

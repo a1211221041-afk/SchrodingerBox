@@ -10,7 +10,7 @@ name = "workbench_relay"
 path = "src/lib.rs"
 
 [[bin]]
-name = "workbench-relay"
+name = "sb-relay"
 path = "src/main.rs"
 
 [dependencies]

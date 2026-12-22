@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Ubuntu x86_64: ./scripts/build-ubuntu.sh [--deps-only]
-# Run workbench from the resulting directory under Wayland or X11. A Vulkan
+# Run sb from the resulting directory under Wayland or X11. A Vulkan
 # driver is recommended. Install fonts-noto-cjk for Chinese and fonts-jetbrains-mono for code.
 # The Rust test fixtures also use Node.js. To run Cargo directly with rustup, first
 # export RUSTUP_TOOLCHAIN=1.100.0-x86_64-unknown-linux-gnu in your shell.
@@ -54,7 +54,7 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 cargo build --release --workspace --bins
 mkdir -p -- "$out"
-for binary in workbench workbench-cli workbench-relay; do
+for binary in sb sb-cli sb-relay; do
     install -m 0755 -- "$CARGO_TARGET_DIR/release/$binary" "$out/$binary"
 done
 
@@ -73,11 +73,11 @@ Name=SchrodingerBox
 Name[zh_CN]=薛定谔的魔盒
 GenericName=AI Harness Workbench
 Comment=你永远不知道，你的下一个token会变成什么
-Exec=workbench %U
+Exec=sb %U
 Icon=sb
 Terminal=false
 Categories=Development;Utility;
-StartupWMClass=workbench
+StartupWMClass=sb
 EOF
 
 cat > "$out/install.sh" <<'EOF'
@@ -94,7 +94,7 @@ BIN_DIR="${PREFIX}/bin"
 SHARE_DIR="${PREFIX}/share"
 
 mkdir -p -- "${BIN_DIR}" "${SHARE_DIR}/applications"
-for binary in workbench workbench-cli workbench-relay; do
+for binary in sb sb-cli sb-relay; do
     install -m 0755 -- "${SCRIPT_DIR}/${binary}" "${BIN_DIR}/${binary}"
 done
 
@@ -107,7 +107,7 @@ if [ -f "${SCRIPT_DIR}/sb-icon-512.png" ]; then
     install -m 0644 -- "${SCRIPT_DIR}/sb-icon-512.png" "${SHARE_DIR}/icons/hicolor/512x512/apps/sb.png"
 fi
 
-sed "s|^Exec=.*|Exec=${BIN_DIR}/workbench %U|" "${SCRIPT_DIR}/sb.desktop" \
+sed "s|^Exec=.*|Exec=${BIN_DIR}/sb %U|" "${SCRIPT_DIR}/sb.desktop" \
     > "${SHARE_DIR}/applications/sb.desktop"
 chmod 0644 -- "${SHARE_DIR}/applications/sb.desktop"
 

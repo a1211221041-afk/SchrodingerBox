@@ -78,7 +78,7 @@ fi
 TARGET_DIR="$(resolve_path "$TARGET_DIR")"
 OUT_DIR="$(resolve_path "$OUT_DIR")"
 
-for bin in workbench workbench-cli workbench-relay; do
+for bin in sb sb-cli sb-relay; do
     if [[ ! -f "${TARGET_DIR}/${bin}" ]]; then
         echo "Required binary not found: ${TARGET_DIR}/${bin}" >&2
         exit 1
@@ -102,7 +102,7 @@ mkdir -p -- \
     "${app_dir}/Contents/MacOS" \
     "${app_dir}/Contents/Resources"
 
-for bin in workbench workbench-cli workbench-relay; do
+for bin in sb sb-cli sb-relay; do
     install -m 0755 -- "${TARGET_DIR}/${bin}" "${app_dir}/Contents/MacOS/${bin}"
 done
 
@@ -144,7 +144,7 @@ fi
     <key>CFBundleDisplayName</key>
     <string>${app_name}</string>
     <key>CFBundleExecutable</key>
-    <string>workbench</string>
+    <string>sb</string>
     <key>CFBundleIdentifier</key>
     <string>com.biground.sb.workbench</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -195,7 +195,7 @@ tar_name="sb-macos-${ARCH}-${VERSION}"
 tar_stage="${work_dir}/${tar_name}"
 mkdir -p -- "${tar_stage}"
 
-for bin in workbench workbench-cli workbench-relay; do
+for bin in sb sb-cli sb-relay; do
     install -m 0755 -- "${TARGET_DIR}/${bin}" "${tar_stage}/${bin}"
 done
 if [ -f "${icon_svg}" ]; then

@@ -209,7 +209,7 @@ jobs:
           tar_stage="${work_dir}/${tar_name}"
           mkdir -p "${tar_stage}"
 
-          for bin in workbench workbench-cli workbench-relay; do
+          for bin in sb sb-cli sb-relay; do
             install -m 0755 "target/release/${bin}" "${tar_stage}/${bin}"
           done
 
@@ -228,11 +228,11 @@ jobs:
           Name[zh_CN]=薛定谔的魔盒
           GenericName=AI Harness Workbench
           Comment=你永远不知道，你的下一个token会变成什么
-          Exec=workbench %U
+          Exec=sb %U
           Icon=sb
           Terminal=false
           Categories=Development;Utility;
-          StartupWMClass=workbench
+          StartupWMClass=sb
           EOF
 
           cat > "${tar_stage}/install.sh" <<'EOF'
@@ -251,7 +251,7 @@ jobs:
           fi
 
           mkdir -p "${BIN_DIR}" "${SHARE_DIR}/applications"
-          for bin in workbench workbench-cli workbench-relay; do
+          for bin in sb sb-cli sb-relay; do
             install -m 0755 "${SCRIPT_DIR}/${bin}" "${BIN_DIR}/${bin}"
           done
 
@@ -264,7 +264,7 @@ jobs:
             install -m 0644 "${SCRIPT_DIR}/sb-icon-512.png" "${SHARE_DIR}/icons/hicolor/512x512/apps/sb.png"
           fi
 
-          sed "s|^Exec=.*|Exec=${BIN_DIR}/workbench %U|" "${SCRIPT_DIR}/sb.desktop" \
+          sed "s|^Exec=.*|Exec=${BIN_DIR}/sb %U|" "${SCRIPT_DIR}/sb.desktop" \
             > "${SHARE_DIR}/applications/sb.desktop"
           chmod 0644 "${SHARE_DIR}/applications/sb.desktop"
 
@@ -288,7 +288,7 @@ jobs:
             "${deb_root}/usr/bin" \
             "${deb_root}/usr/share/applications"
 
-          for bin in workbench workbench-cli workbench-relay; do
+          for bin in sb sb-cli sb-relay; do
             install -m 0755 "target/release/${bin}" "${deb_root}/usr/bin/${bin}"
           done
 
@@ -311,11 +311,11 @@ jobs:
           Name[zh_CN]=薛定谔的魔盒
           GenericName=AI Harness Workbench
           Comment=你永远不知道，你的下一个token会变成什么
-          Exec=/usr/bin/workbench %U
+          Exec=/usr/bin/sb %U
           Icon=sb
           Terminal=false
           Categories=Development;Utility;
-          StartupWMClass=workbench
+          StartupWMClass=sb
           EOF
           chmod 0644 "${deb_root}/usr/share/applications/sb.desktop"
 
@@ -331,9 +331,9 @@ jobs:
           Homepage: https://github.com/biground/gpui-harness-workbench
           Depends: libc6, libfontconfig1, libx11-6, libx11-xcb1, libxcb1, libxcb-render0, libxcb-shape0, libxcb-xfixes0, libxcb-xkb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, xdg-utils
           Recommends: mesa-vulkan-drivers, fonts-noto-cjk
-          Description: SchrodingerBox (SB) - GPUI Harness Workbench
+          Description: SchrodingerBox (SB)
            你永远不知道，你的下一个token会变成什么。
-           跨平台多智能体并行工作台（包含 workbench、workbench-cli 与 workbench-relay）。
+           跨平台多智能体并行工作台（包含 sb、sb-cli 与 sb-relay）。
           EOF
           chmod 0755 "${deb_root}/DEBIAN"
           chmod 0644 "${deb_root}/DEBIAN/control"
@@ -433,7 +433,7 @@ jobs:
 
           - **Windows x64**
             - **推荐安装版**：下载并运行 \`sb-windows-x64-${RELEASE_TAG}-setup.exe\`。默认仅为当前用户安装，无需管理员权限，桌面和开始菜单各有一个 SchrodingerBox 入口。
-            - **便携版**：下载 \`sb-windows-x64-${RELEASE_TAG}.zip\`，解压后运行 \`workbench.exe\`。
+            - **便携版**：下载 \`sb-windows-x64-${RELEASE_TAG}.zip\`，解压后运行 \`sb.exe\`。
           - **Ubuntu / Debian x64（推荐 \`.deb\`）**：
             \`\`\`bash
             sudo apt install ./sb_*_amd64.deb

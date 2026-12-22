@@ -17,7 +17,12 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use crate::control::{
+    ENV_SB_CLI_PATH, ENV_SB_CONTROL_PIPE, ENV_SB_SESSION_TOKEN, ENV_WORKBENCH_CLI_PATH,
+    ENV_WORKBENCH_CONTROL_PIPE, ENV_WORKBENCH_SESSION_TOKEN,
+};
 use crate::model::ThinkingLevel;
+use crate::process::{ENV_SB_PARENT_PID, ENV_WORKBENCH_PARENT_PID};
 
 /// Error returned by a local Harness adapter or its JSON-RPC stdio transport.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,20 +84,20 @@ pub const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
 /// (`WO-031`) so inherited external-host control variables never hijack local workbench delegations.
 pub const FOREIGN_HOST_ENV_PREFIX: &str = "CODEXHOST_";
 
-/// Native GPUI Harness Workbench system instructions injected into Pi (`--append-system-prompt`)
+/// Native SchrodingerBox system instructions injected into Pi (`--append-system-prompt`)
 /// and agy ACP (`_meta.antigravity.systemPrompt.append`).
 ///
 /// Kept single-line and free of Windows `cmd.exe` batch metacharacters (`|`, `&`, `<`, `>`, `%`,
 /// `^`, `!`, `"`) so it survives `.cmd`/`.bat` shims (`pi.cmd`) verbatim without truncation.
 pub const WORKBENCH_CLI_SYSTEM_INSTRUCTIONS: &str = concat!(
-    "You are running inside GPUI Harness Workbench. ",
-    "Session control environment variables WORKBENCH_CLI_PATH, WORKBENCH_CONTROL_PIPE, ",
-    "WORKBENCH_SESSION_TOKEN, and WORKBENCH_PARENT_PID are already configured for this session. ",
+    "You are running inside SchrodingerBox. ",
+    "Session control environment variables SB_CLI_PATH, SB_CONTROL_PIPE, ",
+    "SB_SESSION_TOKEN, and SB_PARENT_PID are already configured for this session. ",
     "When the user asks to delegate a task to a sub-agent or child session, or asks to read or message ",
-    "another thread (including thread:// or workbench://local/threads/ URIs), you MUST run the executable ",
-    "at $WORKBENCH_CLI_PATH (in PowerShell use $env:WORKBENCH_CLI_PATH) through your shell tool rather than ",
+    "another thread (including thread:// or sb://local/threads/ URIs), you MUST run the executable ",
+    "at $SB_CLI_PATH (in PowerShell use $env:SB_CLI_PATH) through your shell tool rather than ",
     "any external host CLI. ",
-    "Real workbench-cli subcommands: ",
+    "Real sb-cli subcommands: ",
     "delegate start --prompt TEXT [--harness codex/pi/agy] [--model ID] [--thinking off/low/medium/high/xhigh/max/ultra] [--request-id ID] [--workspace ID] [--host ID] [--watch true] [--watch-timeout-ms MS]; ",
     "thread status [--delegation-id ID] [--request-id ID] [--thread-id ID] [--limit N]; ",
     "thread read --thread-id ID_OR_URI [--view result/messages] [--at-seq SEQ] [--expected-sha256 HEX] [--host ID] [--workspace ID] [--before-seq SEQ] [--after-seq SEQ] [--limit N] [--max-bytes N]; ",
@@ -101,13 +106,32 @@ pub const WORKBENCH_CLI_SYSTEM_INSTRUCTIONS: &str = concat!(
     "thread watches [--thread-id ID] [--notify-thread-id ID] [--state STATE] [--include-terminal] [--limit N]; ",
     "thread cancel [--delegation-id ID] [--request-id ID] [--thread-id ID_OR_URI] [--host ID] [--reason TEXT]. ",
     "Use --format compact for compact JSON or --help for full usage. ",
-    "Keep all WORKBENCH_* environment variables intact, never print WORKBENCH_SESSION_TOKEN, ",
+    "Keep all SB_* and WORKBENCH_* environment variables intact, never print SB_SESSION_TOKEN or WORKBENCH_SESSION_TOKEN, ",
     "and always report the returned child thread_id and delegation_id clearly in your final reply."
 );
 
-/// Returns the native GPUI Harness Workbench system prompt instructions for Pi and agy sessions.
+/// Returns the native SchrodingerBox system prompt instructions for Pi and agy sessions.
 pub const fn workbench_cli_system_instructions() -> &'static str {
     WORKBENCH_CLI_SYSTEM_INSTRUCTIONS
+}
+
+const SESSION_CONTROL_ENV_KEYS: &[&str] = &[
+    ENV_SB_CONTROL_PIPE,
+    ENV_SB_SESSION_TOKEN,
+    ENV_SB_CLI_PATH,
+    ENV_SB_PARENT_PID,
+    ENV_WORKBENCH_CONTROL_PIPE,
+    ENV_WORKBENCH_SESSION_TOKEN,
+    ENV_WORKBENCH_CLI_PATH,
+    ENV_WORKBENCH_PARENT_PID,
+];
+
+fn is_session_control_env_key(key: &OsStr) -> bool {
+    let bytes = key.as_encoded_bytes();
+    SESSION_CONTROL_ENV_KEYS.iter().any(|k| {
+        let kb = k.as_bytes();
+        bytes.len() == kb.len() && bytes.eq_ignore_ascii_case(kb)
+    })
 }
 
 /// Returns `true` when `key` starts with [`FOREIGN_HOST_ENV_PREFIX`] (ASCII case-insensitive).
@@ -118,7 +142,7 @@ pub fn is_foreign_host_env_key(key: &OsStr) -> bool {
 }
 
 /// Removes every inherited `CODEXHOST_*` environment variable (ASCII case-insensitive) from `cmd`
-/// while preserving `WORKBENCH_*` and all other environment variables.
+/// while preserving `SB_*`, `WORKBENCH_*`, and all other environment variables.
 pub fn strip_foreign_host_env(cmd: &mut Command) {
     for (key, _) in std::env::vars_os() {
         if is_foreign_host_env_key(&key) {
@@ -127,13 +151,29 @@ pub fn strip_foreign_host_env(cmd: &mut Command) {
     }
 }
 
+/// Removes inherited `SB_*` and `WORKBENCH_*` session control variables from `cmd` so an outer
+/// host's control pipe or bearer token never leaks into child subprocesses unless explicitly
+/// re-injected via `extra_env`.
+pub fn strip_inherited_session_control_env(cmd: &mut Command) {
+    for key in SESSION_CONTROL_ENV_KEYS {
+        cmd.env_remove(key);
+    }
+    for (key, _) in std::env::vars_os() {
+        if is_session_control_env_key(&key) {
+            cmd.env_remove(&key);
+        }
+    }
+}
+
 /// Applies explicit per-session environment variables onto `cmd` after stripping inherited
-/// `CODEXHOST_*` keys, also refusing to re-introduce any `CODEXHOST_*` entries from `extra_env`.
+/// `CODEXHOST_*` keys and inherited session control credentials (`SB_*` / `WORKBENCH_*`),
+/// also refusing to re-introduce any `CODEXHOST_*` entries from `extra_env`.
 ///
 /// If no explicit proxy is set, use the desktop settings from GNOME, macOS or Windows.
 /// On macOS, also extend the child PATH for CLI scripts that resolve node via /usr/bin/env.
 pub fn apply_sanitized_harness_env(cmd: &mut Command, extra_env: &[(String, String)]) {
     strip_foreign_host_env(cmd);
+    strip_inherited_session_control_env(cmd);
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         if !has_explicit_proxy_env(extra_env) {
@@ -1225,9 +1265,13 @@ mod tests {
             "smuggled CODEXHOST_* in extra_env must never be set on Command"
         );
         for (expected_k, expected_v) in [
+            ("SB_CONTROL_PIPE", r"\\.\pipe\test-ctrl"),
+            ("SB_SESSION_TOKEN", "sb-tok-123"),
+            ("SB_CLI_PATH", r"C:\sb\sb-cli.exe"),
+            ("SB_PARENT_PID", "4242"),
             ("WORKBENCH_CONTROL_PIPE", r"\\.\pipe\test-ctrl"),
-            ("WORKBENCH_SESSION_TOKEN", "wb-tok-123"),
-            ("WORKBENCH_CLI_PATH", r"C:\wb\workbench-cli.exe"),
+            ("WORKBENCH_SESSION_TOKEN", "sb-tok-123"),
+            ("WORKBENCH_CLI_PATH", r"C:\sb\sb-cli.exe"),
             ("WORKBENCH_PARENT_PID", "4242"),
         ] {
             let found = envs
@@ -1248,21 +1292,54 @@ mod tests {
             ("CODEXHOST_CLI_PATH", r"C:\foreign\codexhost.exe"),
             ("codexhost_runtime_token", "foreign-secret"),
             ("CodexHost_Thread_Id", "foreign-thread-1"),
+            ("SB_SESSION_TOKEN", "outer-sb-secret-must-not-leak"),
+            ("WORKBENCH_SESSION_TOKEN", "outer-wb-secret-must-not-leak"),
+            ("SB_HOST_INHERITED", "keep-sb"),
             ("WORKBENCH_HOST_INHERITED", "keep-me"),
         ]);
 
+        // When extra_env is empty, inherited SB_* and WORKBENCH_* session tokens must be stripped
+        // so outer host credentials never leak into child subprocesses.
+        let mut clean_cmd = Command::new("node");
+        apply_sanitized_harness_env(&mut clean_cmd, &[]);
+        for stripped in [
+            "SB_CONTROL_PIPE",
+            "SB_SESSION_TOKEN",
+            "SB_CLI_PATH",
+            "SB_PARENT_PID",
+            "WORKBENCH_CONTROL_PIPE",
+            "WORKBENCH_SESSION_TOKEN",
+            "WORKBENCH_CLI_PATH",
+            "WORKBENCH_PARENT_PID",
+        ] {
+            let found = clean_cmd
+                .get_envs()
+                .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(stripped));
+            assert!(
+                matches!(found, Some((_, None))),
+                "expected inherited '{stripped}' to be removed when not in extra_env, got: {found:?}"
+            );
+        }
+
         let extra_env = vec![
+            (
+                "SB_CONTROL_PIPE".to_string(),
+                r"\\.\pipe\test-ctrl".to_string(),
+            ),
+            ("SB_SESSION_TOKEN".to_string(), "sb-tok-123".to_string()),
+            ("SB_CLI_PATH".to_string(), r"C:\sb\sb-cli.exe".to_string()),
+            ("SB_PARENT_PID".to_string(), "4242".to_string()),
             (
                 "WORKBENCH_CONTROL_PIPE".to_string(),
                 r"\\.\pipe\test-ctrl".to_string(),
             ),
             (
                 "WORKBENCH_SESSION_TOKEN".to_string(),
-                "wb-tok-123".to_string(),
+                "sb-tok-123".to_string(),
             ),
             (
                 "WORKBENCH_CLI_PATH".to_string(),
-                r"C:\wb\workbench-cli.exe".to_string(),
+                r"C:\sb\sb-cli.exe".to_string(),
             ),
             ("WORKBENCH_PARENT_PID".to_string(), "4242".to_string()),
             (
@@ -1311,6 +1388,22 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(
+            child_env.get("SB_CONTROL_PIPE").and_then(Value::as_str),
+            Some(r"\\.\pipe\test-ctrl")
+        );
+        assert_eq!(
+            child_env.get("SB_SESSION_TOKEN").and_then(Value::as_str),
+            Some("sb-tok-123")
+        );
+        assert_eq!(
+            child_env.get("SB_CLI_PATH").and_then(Value::as_str),
+            Some(r"C:\sb\sb-cli.exe")
+        );
+        assert_eq!(
+            child_env.get("SB_PARENT_PID").and_then(Value::as_str),
+            Some("4242")
+        );
+        assert_eq!(
             child_env
                 .get("WORKBENCH_CONTROL_PIPE")
                 .and_then(Value::as_str),
@@ -1320,17 +1413,21 @@ mod tests {
             child_env
                 .get("WORKBENCH_SESSION_TOKEN")
                 .and_then(Value::as_str),
-            Some("wb-tok-123")
+            Some("sb-tok-123")
         );
         assert_eq!(
             child_env.get("WORKBENCH_CLI_PATH").and_then(Value::as_str),
-            Some(r"C:\wb\workbench-cli.exe")
+            Some(r"C:\sb\sb-cli.exe")
         );
         assert_eq!(
             child_env
                 .get("WORKBENCH_PARENT_PID")
                 .and_then(Value::as_str),
             Some("4242")
+        );
+        assert_eq!(
+            child_env.get("SB_HOST_INHERITED").and_then(Value::as_str),
+            Some("keep-sb")
         );
         assert_eq!(
             child_env
@@ -1354,14 +1451,23 @@ mod tests {
                 "native workbench instructions must avoid cmd.exe metacharacter {forbidden:?}"
             );
         }
+        assert!(
+            !prompt.contains("GPUI Harness Workbench"),
+            "native instructions must use SchrodingerBox instead of GPUI Harness Workbench"
+        );
+        assert!(
+            !prompt.contains("workbench-cli"),
+            "native instructions must use sb-cli instead of workbench-cli"
+        );
         for required in [
-            "GPUI Harness Workbench",
-            "WORKBENCH_CLI_PATH",
-            "WORKBENCH_CONTROL_PIPE",
-            "WORKBENCH_SESSION_TOKEN",
-            "WORKBENCH_PARENT_PID",
+            "SchrodingerBox",
+            "SB_CLI_PATH",
+            "SB_CONTROL_PIPE",
+            "SB_SESSION_TOKEN",
+            "SB_PARENT_PID",
+            "Real sb-cli subcommands:",
             "thread://",
-            "workbench://local/threads/",
+            "sb://local/threads/",
             "delegate start --prompt",
             "thread status",
             "thread read --thread-id",

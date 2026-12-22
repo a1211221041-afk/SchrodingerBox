@@ -57,6 +57,7 @@ fn session_status_send_and_cancel_resolve_local_thread_uris() {
     };
     for uri in [
         format!("thread://{id}"),
+        format!("sb://local/threads/{id}"),
         format!("workbench://local/threads/{id}"),
     ] {
         let status = call(SessionControlCommand::ThreadStatus, &uri);

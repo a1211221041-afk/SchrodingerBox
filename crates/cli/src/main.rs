@@ -10,9 +10,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-const ENV_CONTROL_PIPE: &str = "WORKBENCH_CONTROL_PIPE";
-const ENV_SESSION_TOKEN: &str = "WORKBENCH_SESSION_TOKEN";
-const ENV_PARENT_PID: &str = "WORKBENCH_PARENT_PID";
+const ENV_CONTROL_PIPE: &str = "SB_CONTROL_PIPE";
+const ENV_SESSION_TOKEN: &str = "SB_SESSION_TOKEN";
+const ENV_PARENT_PID: &str = "SB_PARENT_PID";
+
+const LEGACY_ENV_CONTROL_PIPE: &str = "WORKBENCH_CONTROL_PIPE";
+const LEGACY_ENV_SESSION_TOKEN: &str = "WORKBENCH_SESSION_TOKEN";
+const LEGACY_ENV_PARENT_PID: &str = "WORKBENCH_PARENT_PID";
 
 const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 5_000;
 const EXIT_OK: u8 = 0;
@@ -104,7 +108,7 @@ fn main() -> ExitCode {
     match run(&raw_args) {
         Ok(code) => ExitCode::from(code),
         Err(err) => {
-            eprintln!("workbench-cli error: {err}");
+            eprintln!("sb-cli error: {err}");
             ExitCode::from(err.exit_code)
         }
     }
@@ -119,7 +123,7 @@ fn run(raw_args: &[String]) -> Result<u8, CliError> {
             Ok(EXIT_OK)
         }
         CliAction::Version => {
-            println!("workbench-cli {}", env!("CARGO_PKG_VERSION"));
+            println!("sb-cli {}", env!("CARGO_PKG_VERSION"));
             Ok(EXIT_OK)
         }
         CliAction::Command {
@@ -138,7 +142,7 @@ fn run(raw_args: &[String]) -> Result<u8, CliError> {
 
             let pipe_name = parsed
                 .pipe
-                .or_else(|| non_empty_env(ENV_CONTROL_PIPE))
+                .or_else(|| non_empty_env_with_fallback(ENV_CONTROL_PIPE, LEGACY_ENV_CONTROL_PIPE))
                 .ok_or_else(|| {
                     CliError::usage(format!(
                         "missing control pipe name (pass --pipe or set {ENV_CONTROL_PIPE})"
@@ -146,7 +150,9 @@ fn run(raw_args: &[String]) -> Result<u8, CliError> {
                 })?;
             let token = parsed
                 .token
-                .or_else(|| non_empty_env(ENV_SESSION_TOKEN))
+                .or_else(|| {
+                    non_empty_env_with_fallback(ENV_SESSION_TOKEN, LEGACY_ENV_SESSION_TOKEN)
+                })
                 .unwrap_or_default();
 
             let req = PipeRequestFrame {
@@ -214,15 +220,24 @@ fn emit_response(resp: &PipeResponseFrame, format: OutputFormat) -> Result<(), C
     Ok(())
 }
 
-fn non_empty_env(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+fn resolve_env_value(primary: Option<&str>, fallback: Option<&str>) -> Option<String> {
+    let clean = |v: Option<&str>| {
+        v.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    clean(primary).or_else(|| clean(fallback))
+}
+
+fn non_empty_env_with_fallback(primary: &str, fallback: &str) -> Option<String> {
+    let primary_val = std::env::var(primary).ok();
+    let fallback_val = std::env::var(fallback).ok();
+    resolve_env_value(primary_val.as_deref(), fallback_val.as_deref())
 }
 
 fn env_parent_pid() -> Option<u32> {
-    non_empty_env(ENV_PARENT_PID).and_then(|s| s.parse::<u32>().ok())
+    non_empty_env_with_fallback(ENV_PARENT_PID, LEGACY_ENV_PARENT_PID)
+        .and_then(|s| s.parse::<u32>().ok())
 }
 
 fn generate_default_request_id() -> String {
@@ -836,14 +851,14 @@ fn next_flag_value(raw_args: &[String], idx: &mut usize, flag: &str) -> Result<S
 fn print_usage() {
     println!(
         concat!(
-            "workbench-cli — local control CLI for 薛定谔的魔盒 (SB · GPUI Harness Workbench)\n\n",
+            "sb-cli — local control CLI for 薛定谔的魔盒 (SchrodingerBox / SB)\n\n",
             "USAGE:\n",
-            "  workbench-cli [GLOBAL OPTIONS] <SUBCOMMAND> [OPTIONS]\n\n",
+            "  sb-cli [GLOBAL OPTIONS] <SUBCOMMAND> [OPTIONS]\n\n",
             "GLOBAL OPTIONS:\n",
-            "  --pipe <name>            Named Pipe or Unix socket path (default: $WORKBENCH_CONTROL_PIPE)\n",
-            "  --token <hex>            Session bearer token (default: $WORKBENCH_SESSION_TOKEN)\n",
+            "  --pipe <name>            Named Pipe or Unix socket path (default: $SB_CONTROL_PIPE)\n",
+            "  --token <hex>            Session bearer token (default: $SB_SESSION_TOKEN)\n",
             "  --format <json|compact>  Output format (default: json)\n",
-            "  --watch-parent-pid <pid> Exit immediately if parent PID terminates (default: $WORKBENCH_PARENT_PID)\n",
+            "  --watch-parent-pid <pid> Exit immediately if parent PID terminates (default: $SB_PARENT_PID)\n",
             "  --timeout-ms <ms>        Pipe connect timeout in ms (default: 5000)\n",
             "  -h, --help               Show this help\n",
             "  -V, --version            Show version\n\n",
@@ -1427,13 +1442,24 @@ mod tests {
         let instructions = workbench_core::harness::workbench_cli_system_instructions();
         assert!(
             !instructions.to_ascii_lowercase().contains("codexhost"),
-            "workbench instructions must never reference CodexHost"
+            "sb-cli instructions must never reference CodexHost"
         );
-        assert!(instructions.contains("$WORKBENCH_CLI_PATH"));
-        assert!(instructions.contains("$env:WORKBENCH_CLI_PATH"));
+        assert!(
+            !instructions.contains("GPUI Harness Workbench"),
+            "sb-cli instructions must use SchrodingerBox branding"
+        );
+        assert!(
+            !instructions.contains("workbench-cli"),
+            "sb-cli instructions must reference sb-cli rather than workbench-cli"
+        );
+        assert!(instructions.contains("SchrodingerBox"));
+        assert!(instructions.contains("$SB_CLI_PATH"));
+        assert!(instructions.contains("$env:SB_CLI_PATH"));
+        assert!(instructions.contains("sb://local/threads/"));
+        assert!(instructions.contains("Real sb-cli subcommands:"));
 
         // Verify every documented subcommand and flag in the instructions parses cleanly
-        // against the real `workbench-cli` parser.
+        // against the real `sb-cli` parser.
         let cases: &[(&[&str], &str)] = &[
             (
                 &[
@@ -1478,7 +1504,7 @@ mod tests {
                     "thread",
                     "read",
                     "--thread-id",
-                    "workbench://local/threads/thr-1",
+                    "sb://local/threads/thr-1",
                     "--view",
                     "result",
                     "--host",
@@ -1493,6 +1519,17 @@ mod tests {
                     "10",
                     "--max-bytes",
                     "4096",
+                ],
+                "thread_read",
+            ),
+            (
+                &[
+                    "thread",
+                    "read",
+                    "--thread-id",
+                    "workbench://local/threads/thr-1",
+                    "--view",
+                    "result",
                 ],
                 "thread_read",
             ),
@@ -1789,5 +1826,23 @@ mod tests {
             .expect_err(&format!("unsafe --base={bad_ref} must fail"));
             assert_eq!(base_err.exit_code, EXIT_USAGE);
         }
+    }
+
+    #[test]
+    fn wo_111_sb_env_primary_and_legacy_workbench_fallback() {
+        assert_eq!(
+            resolve_env_value(Some("sb-pipe"), Some("legacy-pipe")).as_deref(),
+            Some("sb-pipe")
+        );
+        assert_eq!(
+            resolve_env_value(Some("  "), Some("legacy-pipe")).as_deref(),
+            Some("legacy-pipe")
+        );
+        assert_eq!(
+            resolve_env_value(None, Some(" legacy-tok ")).as_deref(),
+            Some("legacy-tok")
+        );
+        assert_eq!(resolve_env_value(None, Some("   ")), None);
+        assert_eq!(resolve_env_value(None, None), None);
     }
 }

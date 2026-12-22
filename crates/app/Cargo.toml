@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "workbench"
+name = "sb"
 path = "src/main.rs"
 
 [dependencies]

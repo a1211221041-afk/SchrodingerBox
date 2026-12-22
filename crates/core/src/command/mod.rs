@@ -20,7 +20,8 @@ use flume::{Receiver, Selector, Sender, TrySendError};
 
 use crate::control::{
     CodexToolCallBinding, ControlCall, ControlClient, ControlError, ControlOneshotSender,
-    ControlRequest, ControlResponse, DEFAULT_CONTROL_CHANNEL_CAPACITY, ENV_WORKBENCH_CLI_PATH,
+    ControlRequest, ControlResponse, DEFAULT_CONTROL_CHANNEL_CAPACITY, ENV_SB_CLI_PATH,
+    ENV_SB_CONTROL_PIPE, ENV_SB_SESSION_TOKEN, ENV_WORKBENCH_CLI_PATH,
     ENV_WORKBENCH_CONTROL_PIPE, ENV_WORKBENCH_SESSION_TOKEN, EventSubscription,
     EventSubscriptionRegistry, NamedPipeControlServer, PeerRpcControlReply, PendingTurnLaunch,
     PendingTurnLaunchGuard, SessionControlCommand, SessionCredentialRegistry, SessionToolReply,
@@ -128,7 +129,7 @@ use crate::peer::rpc::{
     AuthorizedThreadViewSnapshot, METHOD_AUTHORIZE_THREAD_VIEW,
     canonical_remote_delegate_payload_hash_with_worktree,
 };
-use crate::process::{ENV_WORKBENCH_PARENT_PID, ProcessTreeSampler};
+use crate::process::{ENV_SB_PARENT_PID, ENV_WORKBENCH_PARENT_PID, ProcessTreeSampler};
 use crate::store::{
     InteractionResolveAction, StoreError, WorkbenchDb, truncate_utf8_bytes, unix_epoch_ms,
 };

@@ -1,4 +1,4 @@
-//! End-to-end integration tests for `M4-04` (`workbench-cli.exe` + Windows Named Pipe control
+//! End-to-end integration tests for `M4-04` (`sb-cli.exe` + Windows Named Pipe control
 //! bridge + Pi/agy credential injection & revocation) and `M4-05` (real-process bidirectional
 //! `TerminateProcess` mutual-fate probes with zero surviving PIDs).
 
@@ -15,20 +15,21 @@ use workbench_core::command::{
     EventSeqGuard, PiClientFactory, PiSessionLaunchRequest, UiCommand,
 };
 use workbench_core::control::{
-    ENV_WORKBENCH_CLI_PATH, ENV_WORKBENCH_CONTROL_PIPE, ENV_WORKBENCH_SESSION_TOKEN,
-    PipeControlRequest, SessionControlCommand, send_pipe_control_request,
+    ENV_SB_CLI_PATH, ENV_SB_CONTROL_PIPE, ENV_SB_SESSION_TOKEN, ENV_WORKBENCH_CLI_PATH,
+    ENV_WORKBENCH_CONTROL_PIPE, ENV_WORKBENCH_SESSION_TOKEN, PipeControlRequest,
+    SessionControlCommand, send_pipe_control_request,
 };
 use workbench_core::harness::agy::AgyClient;
 use workbench_core::harness::pi::PiClient;
 use workbench_core::model::{HarnessKind, TranscriptItem};
 use workbench_core::process::{
-    BidirectionalProcessLink, ENV_WORKBENCH_PARENT_PID, LifecycleMode, ManagedProcessTree,
-    ParentWatchTarget, arm_parent_exit_watchdog_from_env, is_process_alive,
+    BidirectionalProcessLink, ENV_SB_PARENT_PID, ENV_WORKBENCH_PARENT_PID, LifecycleMode,
+    ManagedProcessTree, ParentWatchTarget, arm_parent_exit_watchdog_from_env, is_process_alive,
     spawn_parent_exit_watchdog, terminate_process_by_pid, wait_pids_exited,
 };
 use workbench_core::store::WorkbenchDb;
 
-const CLI_BIN: &str = env!("CARGO_BIN_EXE_workbench-cli");
+const CLI_BIN: &str = env!("CARGO_BIN_EXE_sb-cli");
 
 fn temp_test_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -49,17 +50,20 @@ fn run_cli(
 ) -> (i32, Value, String) {
     let output = Command::new(CLI_BIN)
         .args(args)
-        .env(ENV_WORKBENCH_CONTROL_PIPE, pipe_name)
-        .env(ENV_WORKBENCH_SESSION_TOKEN, token)
+        .env(ENV_SB_CONTROL_PIPE, pipe_name)
+        .env(ENV_SB_SESSION_TOKEN, token)
+        .env_remove(ENV_SB_PARENT_PID)
+        .env_remove(ENV_WORKBENCH_CONTROL_PIPE)
+        .env_remove(ENV_WORKBENCH_SESSION_TOKEN)
         .env_remove(ENV_WORKBENCH_PARENT_PID)
         .output()
-        .expect("spawn workbench-cli.exe");
+        .expect("spawn sb-cli.exe");
     let code = output.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let parsed: Value = serde_json::from_str(&stdout).unwrap_or_else(|err| {
         panic!(
-            "workbench-cli stdout was not valid JSON (exit={code}): {err}\nstdout={stdout}\nstderr={stderr}"
+            "sb-cli stdout was not valid JSON (exit={code}): {err}\nstdout={stdout}\nstderr={stderr}"
         )
     });
     (code, parsed, stderr)
@@ -68,7 +72,7 @@ fn run_cli(
 #[cfg(windows)]
 #[test]
 fn m4_04_workbench_cli_binary_is_lightweight_console_subsystem() {
-    let bytes = std::fs::read(CLI_BIN).expect("read compiled workbench-cli.exe");
+    let bytes = std::fs::read(CLI_BIN).expect("read compiled sb-cli.exe");
     assert!(bytes.len() >= 0x100 && &bytes[0..2] == b"MZ", "valid PE MZ header");
     let pe_offset = u32::from_le_bytes(bytes[0x3c..0x40].try_into().unwrap()) as usize;
     assert_eq!(&bytes[pe_offset..pe_offset + 4], b"PE\0\0", "valid PE signature");
@@ -83,7 +87,7 @@ fn m4_04_workbench_cli_binary_is_lightweight_console_subsystem() {
         u16::from_le_bytes(bytes[opt_header + 68..opt_header + 70].try_into().unwrap());
     assert_eq!(
         subsystem, 3,
-        "workbench-cli.exe must be IMAGE_SUBSYSTEM_WINDOWS_CUI (3=console), got {subsystem}"
+        "sb-cli.exe must be IMAGE_SUBSYSTEM_WINDOWS_CUI (3=console), got {subsystem}"
     );
 }
 
@@ -672,6 +676,29 @@ fn m4_04_pi_and_agy_launch_injects_session_env_and_revokes_on_reclaim_or_exit() 
     let pi_env = pi_captured_env.lock().unwrap().clone();
     let agy_env = agy_captured_env.lock().unwrap().clone();
 
+    let self_pid_str = std::process::id().to_string();
+    assert_eq!(
+        find_env(&pi_env, ENV_SB_CONTROL_PIPE).as_deref(),
+        Some(expected_pipe.as_str())
+    );
+    assert_eq!(
+        find_env(&agy_env, ENV_SB_CONTROL_PIPE).as_deref(),
+        Some(expected_pipe.as_str())
+    );
+    assert_eq!(
+        find_env(&pi_env, ENV_SB_PARENT_PID).as_deref(),
+        Some(self_pid_str.as_str())
+    );
+    assert_eq!(
+        find_env(&agy_env, ENV_SB_PARENT_PID).as_deref(),
+        Some(self_pid_str.as_str())
+    );
+    assert!(
+        find_env(&pi_env, ENV_SB_CLI_PATH).is_some(),
+        "SB_CLI_PATH should resolve sb-cli.exe"
+    );
+
+    // Backwards-compatible legacy WORKBENCH_* vars are also dual-written with matching values.
     assert_eq!(
         find_env(&pi_env, ENV_WORKBENCH_CONTROL_PIPE).as_deref(),
         Some(expected_pipe.as_str())
@@ -682,24 +709,32 @@ fn m4_04_pi_and_agy_launch_injects_session_env_and_revokes_on_reclaim_or_exit() 
     );
     assert_eq!(
         find_env(&pi_env, ENV_WORKBENCH_PARENT_PID).as_deref(),
-        Some(std::process::id().to_string().as_str())
+        Some(self_pid_str.as_str())
     );
     assert_eq!(
         find_env(&agy_env, ENV_WORKBENCH_PARENT_PID).as_deref(),
-        Some(std::process::id().to_string().as_str())
+        Some(self_pid_str.as_str())
     );
-    assert!(
-        find_env(&pi_env, ENV_WORKBENCH_CLI_PATH).is_some(),
-        "WORKBENCH_CLI_PATH should resolve workbench-cli.exe"
+    assert_eq!(
+        find_env(&pi_env, ENV_WORKBENCH_CLI_PATH),
+        find_env(&pi_env, ENV_SB_CLI_PATH)
     );
 
-    let pi_token = find_env(&pi_env, ENV_WORKBENCH_SESSION_TOKEN).expect("pi token injected");
-    let agy_token = find_env(&agy_env, ENV_WORKBENCH_SESSION_TOKEN).expect("agy token injected");
+    let pi_token = find_env(&pi_env, ENV_SB_SESSION_TOKEN).expect("pi SB token injected");
+    let agy_token = find_env(&agy_env, ENV_SB_SESSION_TOKEN).expect("agy SB token injected");
+    assert_eq!(
+        find_env(&pi_env, ENV_WORKBENCH_SESSION_TOKEN).as_deref(),
+        Some(pi_token.as_str())
+    );
+    assert_eq!(
+        find_env(&agy_env, ENV_WORKBENCH_SESSION_TOKEN).as_deref(),
+        Some(agy_token.as_str())
+    );
     assert_eq!(pi_token.len(), 64);
     assert_eq!(agy_token.len(), 64);
     assert_ne!(pi_token, agy_token);
 
-    // Both injected tokens work through the real `workbench-cli.exe`.
+    // Both injected tokens work through the real `sb-cli.exe` via SB_* env vars.
     let (code, pi_del, _) = run_cli(
         &expected_pipe,
         &pi_token,
@@ -714,6 +749,40 @@ fn m4_04_pi_and_agy_launch_injects_session_env_and_revokes_on_reclaim_or_exit() 
     );
     assert_eq!(code, 0, "pi injected token works: {pi_del}");
     assert_eq!(pi_del["caller_principal"], json!(format!("pi:{pi_tid}")));
+
+    // Legacy WORKBENCH_* fallback also works when SB_* env vars are absent.
+    let legacy_out = Command::new(CLI_BIN)
+        .args(["thread", "status", "--limit", "5"])
+        .env_remove(ENV_SB_CONTROL_PIPE)
+        .env_remove(ENV_SB_SESSION_TOKEN)
+        .env_remove(ENV_SB_PARENT_PID)
+        .env(ENV_WORKBENCH_CONTROL_PIPE, &expected_pipe)
+        .env(ENV_WORKBENCH_SESSION_TOKEN, &pi_token)
+        .env_remove(ENV_WORKBENCH_PARENT_PID)
+        .output()
+        .expect("spawn sb-cli with legacy WORKBENCH_* fallback");
+    assert!(
+        legacy_out.status.success(),
+        "sb-cli legacy WORKBENCH_* fallback must succeed: {}",
+        String::from_utf8_lossy(&legacy_out.stderr)
+    );
+
+    // Primary SB_* takes precedence over stale/invalid legacy WORKBENCH_* values.
+    let precedence_out = Command::new(CLI_BIN)
+        .args(["thread", "status", "--limit", "5"])
+        .env(ENV_SB_CONTROL_PIPE, &expected_pipe)
+        .env(ENV_SB_SESSION_TOKEN, &pi_token)
+        .env_remove(ENV_SB_PARENT_PID)
+        .env(ENV_WORKBENCH_CONTROL_PIPE, r"\\.\pipe\invalid-legacy-pipe")
+        .env(ENV_WORKBENCH_SESSION_TOKEN, "0000")
+        .env_remove(ENV_WORKBENCH_PARENT_PID)
+        .output()
+        .expect("spawn sb-cli with SB_* precedence");
+    assert!(
+        precedence_out.status.success(),
+        "sb-cli SB_* must override legacy WORKBENCH_*: {}",
+        String::from_utf8_lossy(&precedence_out.stderr)
+    );
 
     let (code, agy_del, _) = run_cli(
         &expected_pipe,
@@ -840,7 +909,8 @@ fn m4_05_real_process_helper_entry() {
             comp_cmd
                 .args(["--exact", "m4_05_real_process_helper_entry", "--nocapture"])
                 .env("WORKBENCH_M405_HELPER_ROLE", "companion_watch_parent")
-                .env(ENV_WORKBENCH_PARENT_PID, std::process::id().to_string())
+                .env(ENV_SB_PARENT_PID, std::process::id().to_string())
+                .env_remove(ENV_WORKBENCH_PARENT_PID)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());

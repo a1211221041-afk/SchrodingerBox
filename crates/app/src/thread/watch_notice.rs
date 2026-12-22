@@ -66,12 +66,12 @@ impl WatchNoticeOutcome {
 pub struct WatchNoticeEntry {
     /// Human-readable child thread title from `- [{label}](...)`.
     pub label: String,
-    /// Canonical URI (`thread://thr-...`, `thread://<host>/<id>`, `workbench://...`).
+    /// Canonical URI (`thread://thr-...`, `thread://<host>/<id>`, `sb://...`, `workbench://...`).
     #[allow(dead_code)]
     pub uri: String,
-    /// Local `thread_id` extracted from `thread://<id>` / `thread://local/<id>` / `workbench://local/threads/<id>`.
+    /// Local `thread_id` extracted from `thread://<id>` / `thread://local/<id>` / `sb://local/threads/<id>` / `workbench://local/threads/<id>`.
     pub target_thread_id: Option<String>,
-    /// Remote `(host_id, thread_id)` extracted from cross-host `thread://<host>/<id>` or `workbench://<host>/threads/<id>`.
+    /// Remote `(host_id, thread_id)` extracted from cross-host `thread://<host>/<id>`, `sb://<host>/threads/<id>`, or `workbench://<host>/threads/<id>`.
     pub remote_target: Option<(String, String)>,
     /// Parsed outcome for this watched child thread.
     pub outcome: WatchNoticeOutcome,
@@ -372,7 +372,10 @@ pub(crate) fn parse_notice_uri_target(uri: &str) -> (Option<String>, Option<(Str
         return (Some(rest.to_string()), None);
     }
 
-    if let Some(rest) = trimmed.strip_prefix("workbench://") {
+    if let Some(rest) = trimmed
+        .strip_prefix("sb://")
+        .or_else(|| trimmed.strip_prefix("workbench://"))
+    {
         let rest = rest.trim().trim_matches('/');
         if let Some((host, after_threads)) = rest.split_once("/threads/") {
             let host = host.trim();
@@ -1533,7 +1536,7 @@ fn render_watch_branch_row(
 mod tests {
     use super::{WatchNoticeOutcome, WatchWakeNotice, parse_watch_wake_notice};
 
-    const HEADER: &str = "[workbench thread watch] Watched child thread(s) reached terminal state. Read each thread's result via `thread_read` (pass `at_seq`/`cursor_seq` to pin the settled `result_cursor_seq`) or `workbench-cli thread read --thread-id <uri> --view result --at-seq <seq>` before continuing:";
+    const HEADER: &str = "[workbench thread watch] Watched child thread(s) reached terminal state. Read each thread's result via `thread_read` (pass `at_seq`/`cursor_seq` to pin the settled `result_cursor_seq`) or `sb-cli thread read --thread-id <uri> --view result --at-seq <seq>` before continuing:";
 
     #[test]
     fn wo081_stall_check_extracts_single_title_and_uri() {
@@ -1933,7 +1936,7 @@ mod tests {
         assert_eq!(single.entries[0].reason, None);
 
         // 2. Multi-entry mixed outcomes (succeeded / failed / timed_out / needs_input / cancelled / completed),
-        //    with/without result_cursor_seq, with failure reasons, and cross-host workbench:// URI.
+        //    with/without result_cursor_seq, with failure reasons, and cross-host sb:// + legacy workbench:// URIs.
         let multi_raw = format!(
             "{HEADER}\n\
              - [侧栏代码审查](thread://thr-171): succeeded (result_cursor_seq=101)\n\
@@ -1941,10 +1944,12 @@ mod tests {
              - [窄屏布局验收](thread://thr-173): needs_input (result_cursor_seq=54)\n\
              - [暗色主题比对](thread://thr-174): timed_out. 等待截图超过 5 分钟\n\
              - [旧版兼容检查](thread://thr-175): cancelled (result_cursor_seq=32)\n\
-             - [远端编译验证](workbench://wb-office-01/threads/rthr-42): completed"
+             - [远端编译验证](workbench://wb-office-01/threads/rthr-42): completed\n\
+             - [新版本地验证](sb://local/threads/thr-176): succeeded\n\
+             - [新版远端验证](sb://wb-office-02/threads/rthr-43): completed"
         );
         let multi = parse_watch_wake_notice(&multi_raw).expect("multi wake notice must parse");
-        assert_eq!(multi.entries.len(), 6);
+        assert_eq!(multi.entries.len(), 8);
 
         assert_eq!(multi.entries[0].outcome, WatchNoticeOutcome::Succeeded);
         assert_eq!(multi.entries[0].result_cursor_seq, Some(101));
@@ -1984,6 +1989,17 @@ mod tests {
         );
         assert_eq!(multi.entries[5].outcome, WatchNoticeOutcome::Completed);
         assert_eq!(multi.entries[5].result_cursor_seq, None);
+
+        assert_eq!(multi.entries[6].uri, "sb://local/threads/thr-176");
+        assert_eq!(multi.entries[6].target_thread_id.as_deref(), Some("thr-176"));
+        assert_eq!(multi.entries[6].remote_target, None);
+
+        assert_eq!(multi.entries[7].uri, "sb://wb-office-02/threads/rthr-43");
+        assert_eq!(multi.entries[7].target_thread_id, None);
+        assert_eq!(
+            multi.entries[7].remote_target,
+            Some(("wb-office-02".to_string(), "rthr-43".to_string()))
+        );
 
         // 3. Ordinary user message -> None
         assert_eq!(

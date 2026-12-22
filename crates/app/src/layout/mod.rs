@@ -518,7 +518,10 @@ enum TranscriptLink<'a> {
 
 fn parse_transcript_link(url: &str, allow_anchor_links: bool) -> TranscriptLink<'_> {
     let url = url.trim();
-    if url.starts_with("thread://") || url.starts_with("workbench://") {
+    if url.starts_with("thread://")
+        || url.starts_with("sb://")
+        || url.starts_with("workbench://")
+    {
         return match crate::thread::watch_notice::parse_notice_uri_target(url) {
             (Some(id), _) => TranscriptLink::Local(id),
             (_, Some((host, id))) => TranscriptLink::Remote(host, id),

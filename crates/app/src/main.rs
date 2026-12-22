@@ -1229,7 +1229,7 @@ fn main() {
     config.theme = effective_theme;
 
     // M4-05: In default DesktopCoupled mode, obey any explicit `--watch-parent-pid` or
-    // `WORKBENCH_PARENT_PID` kernel-handle coupling so killing a supervising parent exits immediately.
+    // `SB_PARENT_PID` / `WORKBENCH_PARENT_PID` kernel-handle coupling so killing a supervising parent exits immediately.
     if config.lifecycle_mode == LifecycleMode::DesktopCoupled {
         if let Some(parent_pid) = config.watch_parent_pid {
             let _ = spawn_parent_exit_watchdog(ParentWatchTarget::Pid(parent_pid), 1);

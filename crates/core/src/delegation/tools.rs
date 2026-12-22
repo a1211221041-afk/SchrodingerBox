@@ -50,7 +50,8 @@ pub struct ParsedThreadTarget {
 /// - `<thread_id>` -> local
 /// - `thread://<thread_id>` -> local
 /// - `thread://<host_id>/<thread_id>` -> remote (or local when `host_id == "local"`)
-/// - `workbench://local/threads/<thread_id>` -> local legacy chip URI
+/// - `sb://local/threads/<thread_id>` / `sb://<host_id>/threads/<thread_id>` -> primary chip URI
+/// - `workbench://local/threads/<thread_id>` / `workbench://<host_id>/threads/<thread_id>` -> legacy chip URI
 pub fn parse_thread_reference_target(raw: &str) -> Result<ParsedThreadTarget, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -78,18 +79,29 @@ pub fn parse_thread_reference_target(raw: &str) -> Result<ParsedThreadTarget, St
             host_id: None,
         });
     }
-    if let Some(rest) = trimmed.strip_prefix("workbench://") {
-        if let Some(tid) = rest.strip_prefix("local/threads/") {
-            let tid = tid.trim().trim_matches('/');
-            if tid.is_empty() || tid.contains('/') {
-                return Err(format!("invalid workbench thread URI '{trimmed}'"));
+    if let Some((scheme, rest)) = trimmed
+        .strip_prefix("sb://")
+        .map(|rest| ("sb", rest))
+        .or_else(|| {
+            trimmed
+                .strip_prefix("workbench://")
+                .map(|rest| ("workbench", rest))
+        })
+    {
+        let rest = rest.trim().trim_matches('/');
+        if let Some((host, after_threads)) = rest.split_once("/threads/") {
+            let host = host.trim();
+            let tid = after_threads.trim().trim_matches('/');
+            if host.is_empty() || tid.is_empty() || tid.contains('/') {
+                return Err(format!("invalid {scheme} thread URI '{trimmed}'"));
             }
+            let host_id = (!host.eq_ignore_ascii_case("local")).then(|| host.to_string());
             return Ok(ParsedThreadTarget {
                 thread_id: tid.to_string(),
-                host_id: None,
+                host_id,
             });
         }
-        return Err(format!("unsupported workbench URI '{trimmed}'"));
+        return Err(format!("unsupported {scheme} URI '{trimmed}'"));
     }
     if trimmed.contains("://") {
         return Err(format!("unsupported thread URI scheme in '{trimmed}'"));
@@ -134,7 +146,7 @@ pub fn resolve_thread_target_with_optional_host(
 /// - Returns `user_text` unchanged when `references` is empty.
 /// - Appends ONLY deduplicated short labels, canonical URIs (`thread://<id>` or
 ///   `thread://<host>/<id>`), and concise on-demand read instructions (`thread_read` for Codex,
-///   `workbench-cli thread read` for Pi/agy).
+///   `sb-cli thread read` for Pi/agy).
 /// - NEVER inlines referenced transcript history and NEVER fabricates turn counts.
 pub fn format_prompt_with_thread_references(
     user_text: &str,
@@ -189,11 +201,11 @@ pub fn format_prompt_with_thread_references(
         block.push('\n');
     }
     block.push_str(
-        "Read on demand via `thread_read` (Codex) or `workbench-cli thread read --thread-id <uri> --view result|messages` (Pi/agy).",
+        "Read on demand via `thread_read` (Codex) or `sb-cli thread read --thread-id <uri> --view result|messages` (Pi/agy).",
     );
     if has_pinned {
         block.push_str(
-            "\nFor pinned messages, read the exact item via `thread_read(thread_id=\"<uri>\", at_seq=<seq>)` (Codex) or `workbench-cli thread read --thread-id <uri> --at-seq <seq>` (Pi/agy).",
+            "\nFor pinned messages, read the exact item via `thread_read(thread_id=\"<uri>\", at_seq=<seq>)` (Codex) or `sb-cli thread read --thread-id <uri> --at-seq <seq>` (Pi/agy).",
         );
     }
 
@@ -1231,4 +1243,62 @@ fn invalid_arg_error(caller: &VerifiedToolCaller, message: &str) -> CodexDynamic
         "message": message,
         "caller_thread_id": caller.thread_id,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wo_111_thread_uri_parser_supports_sb_and_legacy_workbench_schemes() {
+        assert_eq!(
+            ThreadReference::local_uri("thr-111"),
+            "sb://local/threads/thr-111"
+        );
+
+        for uri in [
+            "thr-111",
+            "thread://thr-111",
+            "thread://local/thr-111",
+            "sb://local/threads/thr-111",
+            "workbench://local/threads/thr-111",
+        ] {
+            let parsed = parse_thread_reference_target(uri)
+                .unwrap_or_else(|err| panic!("expected local URI '{uri}' to parse: {err}"));
+            assert_eq!(parsed.thread_id, "thr-111", "{uri}");
+            assert_eq!(parsed.host_id, None, "{uri}");
+        }
+
+        for uri in [
+            "thread://office-pc/rthr-42",
+            "sb://office-pc/threads/rthr-42",
+            "workbench://office-pc/threads/rthr-42",
+        ] {
+            let parsed = parse_thread_reference_target(uri)
+                .unwrap_or_else(|err| panic!("expected remote URI '{uri}' to parse: {err}"));
+            assert_eq!(parsed.thread_id, "rthr-42", "{uri}");
+            assert_eq!(parsed.host_id.as_deref(), Some("office-pc"), "{uri}");
+        }
+
+        for bad in [
+            "",
+            "thread://",
+            "sb://local/threads/",
+            "workbench://local/threads/",
+            "sb://local/threads/a/b",
+            "workbench://local/threads/a/b",
+            "sb://unknown/foo",
+            "http://example.com/threads/thr-1",
+        ] {
+            assert!(
+                parse_thread_reference_target(bad).is_err(),
+                "expected invalid URI '{bad}' to be rejected"
+            );
+        }
+
+        let reference = ThreadReference::local("thr-111", "参考会话", HarnessKind::Pi);
+        let formatted = format_prompt_with_thread_references("继续", &[reference]);
+        assert!(formatted.contains("sb-cli thread read"));
+        assert!(!formatted.contains("workbench-cli"));
+    }
 }

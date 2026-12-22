@@ -1179,6 +1179,7 @@ mod tests {
             "mcp-server.exe",
             "localmcp.exe",
             "everything-mcp",
+            "sb.exe",
             "workbench.exe",
             "",
         ] {

@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-    Reproducible M7-02 Release memory benchmark for standalone `workbench-relay.exe`.
+    Reproducible M7-02 Release memory benchmark for standalone `sb-relay.exe`.
 .DESCRIPTION
-    1. Builds Release `workbench-relay.exe` and the `relay_loadgen` WSS stress example.
+    1. Builds Release `sb-relay.exe` and the `relay_loadgen` WSS stress example.
     2. Generates a temporary self-signed Ed25519 TLS certificate/key for real WSS termination.
-    3. Launches the real Release `workbench-relay.exe` with TLS enabled and samples Windows
+    3. Launches the real Release `sb-relay.exe` with TLS enabled and samples Windows
        `WorkingSetSize` and `PrivateUsage` (Private Bytes) via Win32 `GetProcessMemoryInfo` at:
          - cold idle
          - every 150 ms during concurrent WSS load (default: 16 slots x 2 tunnels = 32 active
@@ -29,7 +29,7 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 if ([string]::IsNullOrWhiteSpace($BinaryPath)) {
-    $BinaryPath = Join-Path $repoRoot "target\release\workbench-relay.exe"
+    $BinaryPath = Join-Path $repoRoot "target\release\sb-relay.exe"
 }
 if ([string]::IsNullOrWhiteSpace($OutPath)) {
     $OutPath = Join-Path $repoRoot ".workorders\028\relay-memory-bench.json"
@@ -38,10 +38,10 @@ if ([string]::IsNullOrWhiteSpace($OutPath)) {
 $loadgenPath = Join-Path $repoRoot "target\release\examples\relay_loadgen.exe"
 
 if ($Rebuild -or -not (Test-Path -LiteralPath $BinaryPath) -or -not (Test-Path -LiteralPath $loadgenPath)) {
-    Write-Host "[bench-relay-memory] Building Release workbench-relay and relay_loadgen..."
+    Write-Host "[bench-relay-memory] Building Release sb-relay and relay_loadgen..."
     Push-Location $repoRoot
     try {
-        cargo build --release -p workbench-relay --bin workbench-relay --example relay_loadgen
+        cargo build --release -p workbench-relay --bin sb-relay --example relay_loadgen
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build --release -p workbench-relay failed with exit code $LASTEXITCODE"
         }
@@ -138,10 +138,10 @@ try {
     while (-not (Test-Path -LiteralPath $readyFile)) {
         if ($relayProc.HasExited) {
             $errText = if (Test-Path -LiteralPath $stderrFile) { Get-Content -LiteralPath $stderrFile -Raw } else { "" }
-            throw "workbench-relay.exe exited early with code $($relayProc.ExitCode): $errText"
+            throw "sb-relay.exe exited early with code $($relayProc.ExitCode): $errText"
         }
         if ([DateTime]::UtcNow -gt $waitDeadline) {
-            throw "Timed out waiting for workbench-relay.exe ready file"
+            throw "Timed out waiting for sb-relay.exe ready file"
         }
         Start-Sleep -Milliseconds 50
     }
@@ -169,7 +169,7 @@ try {
 
     while (-not $loadProc.HasExited) {
         if ($relayProc.HasExited) {
-            throw "workbench-relay.exe crashed during load with exit code $($relayProc.ExitCode)"
+            throw "sb-relay.exe crashed during load with exit code $($relayProc.ExitCode)"
         }
         $s = Get-MemorySample -Process $relayProc
         if ($s.private_bytes -gt $peakPrivateBytes) { $peakPrivateBytes = $s.private_bytes }
