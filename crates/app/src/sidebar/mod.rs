@@ -19,8 +19,8 @@ use gpui_kit_assets::IconName;
 use workbench_core::delegation::DelegationPhase;
 use workbench_core::model::{
     HarnessKind, PeerConnectionStatus, PeerTransportKind, PendingInteractionKind,
-    SearchHighlightSpan, ThreadReference, ThreadRunState, ThreadSummary, TurnMetrics,
-    WorkbenchStore, WorkspaceProject,
+    SearchHighlightSpan, SidebarFilter, ThreadReference, ThreadRunState, ThreadSummary,
+    TurnMetrics, WorkbenchStore, WorkspaceProject,
 };
 use workbench_core::peer::RemoteThreadSummary;
 use workbench_core::theme::{SignalPriority, ThemeMode};
@@ -254,46 +254,154 @@ pub struct SidebarWorkspaceGroup<'a> {
     pub threads: Vec<&'a ThreadSummary>,
 }
 
-/// Collects permanent workspace groups for the left sidebar tree (`V4-17`).
+/// Returns `true` when a local thread is directly active (pending approval/question or running,
+/// including reawakened delegated children and active `agy` background listeners) for the
+/// sidebar "仅筛选活跃会话" filter (`WO-106`).
+pub fn is_local_thread_active_for_filter(thread: &ThreadSummary, store: &WorkbenchStore) -> bool {
+    matches!(
+        classify_local_thread_activity(thread, store, &BTreeMap::new()),
+        Some(ActiveSessionBadge::PendingApproval | ActiveSessionBadge::Running)
+    )
+}
+
+/// Returns `true` when a remote thread is directly active (pending approval/question or running,
+/// including active delegation phases) for the sidebar "仅筛选活跃会话" filter (`WO-106`).
+pub fn is_remote_thread_active_for_filter(remote: &RemoteThreadSummary) -> bool {
+    matches!(
+        classify_remote_thread_activity(remote, &BTreeMap::new()),
+        Some(ActiveSessionBadge::PendingApproval | ActiveSessionBadge::Running)
+    )
+}
+
+/// Retains threads that are directly active (and match search directly or via an ancestor)
+/// together with every ancestor along their `parent_thread_id` chain up to the root (`WO-106`).
+///
+/// Cycle-safe against malformed `parent_thread_id` links and preserves original slice order.
+fn retain_active_threads_with_ancestors<'a, T, IdFn, ParentFn, ActiveFn, SearchFn>(
+    threads: &[&'a T],
+    id_of: IdFn,
+    parent_of: ParentFn,
+    is_active: ActiveFn,
+    matches_search: SearchFn,
+) -> Vec<&'a T>
+where
+    IdFn: Fn(&'a T) -> &'a str,
+    ParentFn: Fn(&'a T) -> Option<&'a str>,
+    ActiveFn: Fn(&'a T) -> bool,
+    SearchFn: Fn(&'a T) -> bool,
+{
+    if threads.is_empty() {
+        return Vec::new();
+    }
+    let by_id: BTreeMap<&'a str, &'a T> = threads.iter().map(|&t| (id_of(t), t)).collect();
+    let mut keep_ids: BTreeSet<&'a str> = BTreeSet::new();
+
+    for &thread in threads {
+        if !is_active(thread) {
+            continue;
+        }
+        let mut chain: Vec<&'a str> = Vec::new();
+        let mut visited: BTreeSet<&'a str> = BTreeSet::new();
+        let mut chain_matches_search = false;
+        let mut cursor = Some(thread);
+        while let Some(node) = cursor {
+            let nid = id_of(node);
+            if !visited.insert(nid) {
+                break;
+            }
+            if matches_search(node) {
+                chain_matches_search = true;
+            }
+            chain.push(nid);
+            cursor = parent_of(node)
+                .map(str::trim)
+                .filter(|pid| !pid.is_empty() && *pid != nid)
+                .and_then(|pid| by_id.get(pid).copied());
+        }
+        if chain_matches_search {
+            keep_ids.extend(chain);
+        }
+    }
+
+    threads
+        .iter()
+        .copied()
+        .filter(|&t| keep_ids.contains(id_of(t)))
+        .collect()
+}
+
+/// Collects permanent workspace groups for the left sidebar tree (`V4-17`, `WO-106`).
 ///
 /// Unlike `WorkbenchStore::filtered_workspace_groups`, this preserves 0-thread empty projects
 /// whenever no active filter hides them (including SQLite persistence mode where
-/// `sqlite_search_result_ids` is `Some(...)` even for empty search queries), and also matches
-/// workspace name/path when searching locally without `inbox_only`.
+/// `sqlite_search_result_ids` is `Some(...)` even for empty search queries), matches
+/// workspace name/path when searching locally without `inbox_only`, and when `inbox_only`
+/// ("仅筛选活跃会话") is active retains running/pending sessions together with their full
+/// ancestor chain up to the root.
 pub fn sidebar_workspace_groups<'a>(store: &'a WorkbenchStore) -> Vec<SidebarWorkspaceGroup<'a>> {
     let query = store.filter.search_query.trim().to_lowercase();
     let has_query = !query.is_empty();
-    let inbox_only = store.filter.inbox_only;
+    let active_only = store.filter.inbox_only;
     let matched_set: Option<BTreeSet<&str>> = store
         .sqlite_search_result_ids
         .as_ref()
         .map(|ids| ids.iter().map(String::as_str).collect());
+    let search_only_filter = SidebarFilter {
+        search_query: store.filter.search_query.clone(),
+        inbox_only: false,
+    };
 
     store
         .workspaces
         .iter()
         .filter_map(|workspace| {
-            let threads: Vec<&ThreadSummary> = match (store.sqlite_search_result_ids.as_ref(), matched_set.as_ref()) {
-                (Some(matched_ids), Some(set)) => matched_ids
-                    .iter()
-                    .filter_map(|id| store.threads.iter().find(|t| t.id == *id))
-                    .filter(|t| {
-                        t.workspace_id == workspace.id
-                            && set.contains(t.id.as_str())
-                            && (!inbox_only || t.has_pending_interactions())
-                    })
-                    .collect(),
-                _ => store
+            let threads: Vec<&ThreadSummary> = if active_only {
+                let ws_threads: Vec<&ThreadSummary> = store
                     .threads
                     .iter()
-                    .filter(|t| t.workspace_id == workspace.id && store.filter.matches_thread(t))
-                    .collect(),
+                    .filter(|t| t.workspace_id == workspace.id)
+                    .collect();
+                let ws_matches_query = has_query
+                    && (workspace.name.to_lowercase().contains(&query)
+                        || workspace.path.to_lowercase().contains(&query));
+                retain_active_threads_with_ancestors(
+                    &ws_threads,
+                    |t| t.id.as_str(),
+                    |t| t.parent_thread_id.as_deref(),
+                    |t| is_local_thread_active_for_filter(t, store),
+                    |t| {
+                        !has_query
+                            || ws_matches_query
+                            || matched_set
+                                .as_ref()
+                                .is_some_and(|set| set.contains(t.id.as_str()))
+                            || search_only_filter.matches_thread(t)
+                    },
+                )
+            } else {
+                match (store.sqlite_search_result_ids.as_ref(), matched_set.as_ref()) {
+                    (Some(matched_ids), Some(set)) => matched_ids
+                        .iter()
+                        .filter_map(|id| store.threads.iter().find(|t| t.id == *id))
+                        .filter(|t| {
+                            t.workspace_id == workspace.id && set.contains(t.id.as_str())
+                        })
+                        .collect(),
+                    _ => store
+                        .threads
+                        .iter()
+                        .filter(|t| {
+                            t.workspace_id == workspace.id
+                                && search_only_filter.matches_thread(t)
+                        })
+                        .collect(),
+                }
             };
             let workspace_matches = has_query
-                && !inbox_only
+                && !active_only
                 && (workspace.name.to_lowercase().contains(&query)
                     || workspace.path.to_lowercase().contains(&query));
-            if (!has_query && !inbox_only) || !threads.is_empty() || workspace_matches {
+            if (!has_query && !active_only) || !threads.is_empty() || workspace_matches {
                 Some(SidebarWorkspaceGroup { workspace, threads })
             } else {
                 None
@@ -3110,15 +3218,54 @@ pub fn build_sidebar_projection_with_unread<'a>(
             if hidden_workspaces.contains(&group.workspace.id) {
                 continue;
             }
-            let total_thread_count = group.threads.len();
-            let unread_thread_keys: Vec<String> = group
-                .threads
+            let group_threads: Vec<&ThreadSummary> =
+                if store.filter.inbox_only && !detached_threads.is_empty() {
+                    retain_active_threads_with_ancestors(
+                        &group.threads,
+                        |t| t.id.as_str(),
+                        |t| {
+                            if detached_threads.contains(&local_thread_pref_key(&t.id)) {
+                                None
+                            } else {
+                                t.parent_thread_id.as_deref()
+                            }
+                        },
+                        |t| is_local_thread_active_for_filter(t, store),
+                        |_| true,
+                    )
+                } else {
+                    group.threads
+                };
+            if store.filter.inbox_only && group_threads.is_empty() {
+                continue;
+            }
+            let (pinned_subset, mut normal_subset) =
+                partition_local_pinned_threads(&group_threads, pinned_threads, detached_threads);
+            if store.filter.inbox_only && !pinned_subset.is_empty() {
+                normal_subset = retain_active_threads_with_ancestors(
+                    &normal_subset,
+                    |t| t.id.as_str(),
+                    |t| {
+                        if detached_threads.contains(&local_thread_pref_key(&t.id)) {
+                            None
+                        } else {
+                            t.parent_thread_id.as_deref()
+                        }
+                    },
+                    |t| is_local_thread_active_for_filter(t, store),
+                    |_| true,
+                );
+            }
+            let total_thread_count = pinned_subset.len() + normal_subset.len();
+            if store.filter.inbox_only && total_thread_count == 0 {
+                continue;
+            }
+            let unread_thread_keys: Vec<String> = pinned_subset
                 .iter()
+                .chain(normal_subset.iter())
                 .map(|t| local_thread_pref_key(&t.id))
                 .filter(|k| unread_threads.contains_key(k))
                 .collect();
-            let (pinned_subset, normal_subset) =
-                partition_local_pinned_threads(&group.threads, pinned_threads, detached_threads);
             let pinned_thread_count = pinned_subset.len();
 
             for entry in build_local_workspace_family_entries(
@@ -3176,72 +3323,88 @@ pub fn build_sidebar_projection_with_unread<'a>(
             })
             .unwrap_or_default();
 
-        let mut loaded_threads: Vec<&'a RemoteThreadSummary> = host_state
-            .map(|hs| {
-                let base = filter_remote_threads(&hs.threads, &store.filter.search_query);
-                if search_needle.is_empty() {
-                    base.into_iter()
-                        .filter(|t| !store.filter.inbox_only || t.pending_interaction_count > 0)
-                        .collect()
-                } else {
-                    let base_ids: BTreeSet<&str> =
-                        base.iter().map(|t| t.thread_id.as_str()).collect();
-                    hs.threads
-                        .iter()
-                        .filter(|t| {
-                            (!store.filter.inbox_only || t.pending_interaction_count > 0)
-                                && (base_ids.contains(t.thread_id.as_str())
-                                    || ws_names.get(t.shared_workspace_id.as_str()).is_some_and(
-                                        |name| name.to_lowercase().contains(&search_needle),
-                                    )
-                                    || host_display_name.to_lowercase().contains(&search_needle))
-                        })
-                        .collect()
-                }
-            })
+        // Collect all candidate remote threads on this peer (loaded threads + currently active
+        // remote thread if not already in `hs.threads`) before filtering so active-session
+        // ancestor retention matches local workspaces identically (`WO-106`).
+        let mut all_host_threads: Vec<&'a RemoteThreadSummary> = host_state
+            .map(|hs| hs.threads.iter().collect())
             .unwrap_or_default();
-
-        // Always keep the currently opened remote thread visible inside its shared workspace.
         if let Some(active_remote) = store.active_remote_thread.as_ref()
             && active_remote.host_id == peer.host_id
-            && !loaded_threads
+            && !all_host_threads
                 .iter()
                 .any(|t| t.thread_id == active_remote.summary.thread_id)
         {
-            let matches_inbox =
-                !store.filter.inbox_only || active_remote.summary.pending_interaction_count > 0;
-            let matches_search = search_needle.is_empty()
-                || active_remote
-                    .summary
-                    .title
-                    .to_lowercase()
-                    .contains(&search_needle)
-                || active_remote
-                    .summary
-                    .shared_workspace_id
-                    .to_lowercase()
-                    .contains(&search_needle)
-                || ws_names
-                    .get(active_remote.summary.shared_workspace_id.as_str())
-                    .is_some_and(|name| name.to_lowercase().contains(&search_needle))
-                || host_display_name.to_lowercase().contains(&search_needle);
-            if matches_inbox && matches_search {
-                loaded_threads.push(&active_remote.summary);
-            }
+            all_host_threads.push(&active_remote.summary);
         }
 
-        let loaded_ids: BTreeSet<&str> = loaded_threads
-            .iter()
-            .map(|t| t.thread_id.as_str())
-            .collect();
-
-        // Group loaded remote threads by `shared_workspace_id`.
-        let mut threads_by_ws: BTreeMap<&'a str, Vec<&'a RemoteThreadSummary>> = BTreeMap::new();
-        for &rt in &loaded_threads {
-            threads_by_ws
+        let mut all_by_ws: BTreeMap<&'a str, Vec<&'a RemoteThreadSummary>> = BTreeMap::new();
+        for &rt in &all_host_threads {
+            all_by_ws
                 .entry(rt.shared_workspace_id.as_str())
                 .or_default()
                 .push(rt);
+        }
+
+        let matched_base_ids: BTreeSet<&'a str> = if search_needle.is_empty() {
+            BTreeSet::new()
+        } else {
+            host_state
+                .map(|hs| {
+                    filter_remote_threads(&hs.threads, &store.filter.search_query)
+                        .into_iter()
+                        .map(|t| t.thread_id.as_str())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let host_matches_search = !search_needle.is_empty()
+            && host_display_name.to_lowercase().contains(&search_needle);
+        let remote_matches_search = |t: &RemoteThreadSummary| -> bool {
+            search_needle.is_empty()
+                || host_matches_search
+                || matched_base_ids.contains(t.thread_id.as_str())
+                || t.title.to_lowercase().contains(&search_needle)
+                || t.shared_workspace_id
+                    .to_lowercase()
+                    .contains(&search_needle)
+                || t.thread_id.to_lowercase().contains(&search_needle)
+                || ws_names
+                    .get(t.shared_workspace_id.as_str())
+                    .is_some_and(|name| name.to_lowercase().contains(&search_needle))
+        };
+
+        let mut threads_by_ws: BTreeMap<&'a str, Vec<&'a RemoteThreadSummary>> = BTreeMap::new();
+        let mut loaded_ids: BTreeSet<&'a str> = BTreeSet::new();
+        for (ws_id, ws_all) in all_by_ws {
+            let filtered: Vec<&'a RemoteThreadSummary> = if store.filter.inbox_only {
+                retain_active_threads_with_ancestors(
+                    &ws_all,
+                    |t| t.thread_id.as_str(),
+                    |t| {
+                        if detached_threads
+                            .contains(&remote_thread_pref_key(&peer.host_id, &t.thread_id))
+                        {
+                            None
+                        } else {
+                            t.parent_thread_id.as_deref()
+                        }
+                    },
+                    |t| is_remote_thread_active_for_filter(t),
+                    |t| remote_matches_search(t),
+                )
+            } else {
+                ws_all
+                    .into_iter()
+                    .filter(|&t| remote_matches_search(t))
+                    .collect()
+            };
+            if !filtered.is_empty() {
+                for &rt in &filtered {
+                    loaded_ids.insert(rt.thread_id.as_str());
+                }
+                threads_by_ws.insert(ws_id, filtered);
+            }
         }
 
         // Collect synced unloaded remote pending interactions grouped by `shared_workspace_id`.
@@ -3336,7 +3499,6 @@ pub fn build_sidebar_projection_with_unread<'a>(
                 .cloned()
                 .unwrap_or_default();
             let ws_pending = pending_by_ws.remove(&sw_id).unwrap_or_default();
-            let total_thread_count = ws_threads.len() + ws_pending.len();
             let workspace_name = ws_names
                 .get(sw_id.as_str())
                 .map(|name| name.trim())
@@ -3344,12 +3506,31 @@ pub fn build_sidebar_projection_with_unread<'a>(
                 .map(str::to_string)
                 .unwrap_or_else(|| sw_id.clone());
 
-            let (pinned_subset, normal_subset) = partition_remote_pinned_threads(
+            let (pinned_subset, mut normal_subset) = partition_remote_pinned_threads(
                 &ws_threads,
                 &peer.host_id,
                 pinned_threads,
                 detached_threads,
             );
+            if store.filter.inbox_only && !pinned_subset.is_empty() {
+                normal_subset = retain_active_threads_with_ancestors(
+                    &normal_subset,
+                    |t| t.thread_id.as_str(),
+                    |t| {
+                        if detached_threads
+                            .contains(&remote_thread_pref_key(&peer.host_id, &t.thread_id))
+                        {
+                            None
+                        } else {
+                            t.parent_thread_id.as_deref()
+                        }
+                    },
+                    |t| is_remote_thread_active_for_filter(t),
+                    |_| true,
+                );
+            }
+            let total_thread_count =
+                pinned_subset.len() + normal_subset.len() + ws_pending.len();
             let mut pinned_thread_count = pinned_subset.len();
 
             let sw_ref: &'a str = ws_threads
@@ -3404,14 +3585,16 @@ pub fn build_sidebar_projection_with_unread<'a>(
                     .then_with(|| a.thread_id.cmp(&b.thread_id))
             });
 
-            let latest_activity_ms = ws_threads
+            let latest_activity_ms = pinned_subset
                 .iter()
+                .chain(normal_subset.iter())
                 .map(|t| t.updated_at_ms)
                 .chain(normal_pending.iter().map(|p| p.updated_at_ms))
                 .max()
                 .unwrap_or(0);
-            let unread_thread_keys: Vec<String> = ws_threads
+            let unread_thread_keys: Vec<String> = pinned_subset
                 .iter()
+                .chain(normal_subset.iter())
                 .map(|t| remote_thread_pref_key(&peer.host_id, &t.thread_id))
                 .filter(|k| unread_threads.contains_key(k))
                 .collect();
@@ -3821,7 +4004,7 @@ pub(crate) fn render_pending_panel(
                         .child(if store.filter.inbox_only {
                             "显示全部会话"
                         } else {
-                            "侧栏只显示待处理"
+                            "侧栏仅显示活跃会话"
                         }),
                 )
                 .child(
@@ -4049,36 +4232,141 @@ pub fn render_sidebar(
                             theme,
                         )),
                 )
-                // Row 2: Lightweight utility bar — Add Workspace, Manual Path, Filter, Pending
+                // Row 2 (WO-106): Search bar (in-place input when active), Add Workspace icon, Active-only filter
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(5.))
-                        .child(crate::theme::with_neutral_focus(
+                        .child(if filter_active {
+                            let has_text = !props.store.filter.search_query.trim().is_empty();
                             div()
-                                .id("btn-sidebar-add-workspace")
+                                .id("sidebar-inline-filter-bar")
                                 .flex_1()
                                 .min_w(px(0.))
                                 .h(px(28.))
                                 .px(px(8.))
                                 .rounded(px(7.))
-                                .bg(theme.subtle_fill())
+                                .bg(theme.inset)
                                 .border_1()
-                                .border_color(theme.line)
+                                .border_color(theme.brand)
                                 .flex()
                                 .items_center()
-                                .gap(px(6.))
-                                .cursor_pointer()
-                                .text_size(theme.fonts.meta())
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.text_muted)
-                                .hover(|s| s.bg(theme.ghost_hover()).text_color(theme.text))
-                                .active(|s| s.bg(theme.active))
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("添加本地工作区目录（添加后立即显示在下方工作区列表）")
+                                .gap(px(5.))
+                                .child(
+                                    svg()
+                                        .path(IconName::Search.path())
+                                        .size(px(13.5))
+                                        .flex_shrink_0()
+                                        .text_color(theme.brand),
+                                )
+                                .child(
+                                    div().flex_1().min_w(px(0.)).child(
+                                        Input::new(props.search_input)
+                                            .appearance(false)
+                                            .bordered(false)
+                                            .text_size(theme.fonts.meta()),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-sidebar-filter-clear-query")
+                                        .size(px(18.))
+                                        .flex_shrink_0()
+                                        .rounded(theme.r_chip)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.hover))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(if has_text {
+                                                "清空搜索关键词"
+                                            } else {
+                                                "关闭搜索"
+                                            })
+                                            .build(window, cx)
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if has_text {
+                                                this.clear_sidebar_search(window, cx);
+                                            } else {
+                                                this.close_sidebar_filter(window, cx);
+                                            }
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(IconName::X.path())
+                                                .size(px(12.))
+                                                .text_color(theme.text_muted),
+                                        ),
+                                )
+                                .into_any_element()
+                        } else {
+                            crate::theme::with_neutral_focus(
+                                div()
+                                    .id("btn-sidebar-search")
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .h(px(28.))
+                                    .px(px(8.))
+                                    .rounded(px(7.))
+                                    .bg(theme.subtle_fill())
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .cursor_pointer()
+                                    .text_size(theme.fonts.meta())
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text_muted)
+                                    .hover(|s| s.bg(theme.ghost_hover()).text_color(theme.text))
+                                    .active(|s| s.bg(theme.active))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new(crate::shortcut_label(
+                                            "搜索当前侧栏会话（全局搜索请用 Ctrl+K）",
+                                        ))
                                         .build(window, cx)
-                                })
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_sidebar_filter(window, cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(IconName::Search.path())
+                                            .size(px(13.5))
+                                            .text_color(theme.text_muted)
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .child("搜索会话…"),
+                                    ),
+                                &focus.handle("btn-sidebar-search", cx),
+                                theme,
+                            )
+                            .into_any_element()
+                        })
+                        .child(crate::theme::with_neutral_focus(
+                            div()
+                                .id("btn-sidebar-add-workspace")
+                                .size(px(28.))
+                                .flex_shrink_0()
+                                .rounded(px(7.))
+                                .border_1()
+                                .border_color(theme.line)
+                                .bg(theme.subtle_fill())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.ghost_hover()))
+                                .active(|s| s.bg(theme.active))
+                                .tooltip(|window, cx| Tooltip::new("添加工作区").build(window, cx))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.prompt_open_local_workspace(window, cx);
                                 }))
@@ -4086,62 +4374,9 @@ pub fn render_sidebar(
                                     svg()
                                         .path(IconName::FolderPlus.path())
                                         .size(px(13.5))
-                                        .text_color(theme.text_muted)
-                                        .flex_shrink_0(),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .truncate()
-                                        .child("添加工作区"),
+                                        .text_color(theme.text_muted),
                                 ),
                             &focus.handle("btn-sidebar-add-workspace", cx),
-                            theme,
-                        ))
-                        .child(crate::theme::with_neutral_focus(
-                            div()
-                                .id("btn-sidebar-search")
-                                .size(px(28.))
-                                .flex_shrink_0()
-                                .rounded(px(7.))
-                                .border_1()
-                                .border_color(if filter_active {
-                                    theme.brand
-                                } else {
-                                    theme.line
-                                })
-                                .bg(if filter_active {
-                                    theme.accent_soft
-                                } else {
-                                    theme.subtle_fill()
-                                })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.ghost_hover()))
-                                .active(|s| s.bg(theme.active))
-                                .tooltip(|window, cx| {
-                                    Tooltip::new(crate::shortcut_label(
-                                        "筛选当前侧栏会话（全局搜索请用 Ctrl+K）",
-                                    ))
-                                    .build(window, cx)
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_sidebar_filter(window, cx)
-                                }))
-                                .child(
-                                    svg()
-                                        .path(IconName::Search.path())
-                                        .size(px(13.5))
-                                        .text_color(if filter_active {
-                                            theme.brand
-                                        } else {
-                                            theme.text_muted
-                                        }),
-                                ),
-                            &focus.handle("btn-sidebar-search", cx),
                             theme,
                         ))
                         .child(crate::theme::with_neutral_focus(
@@ -4169,9 +4404,9 @@ pub fn render_sidebar(
                                 .active(|s| s.bg(theme.active))
                                 .tooltip(move |window, cx| {
                                     Tooltip::new(if inbox_active {
-                                        "当前仅显示待处理会话（点击恢复全部）"
+                                        "当前仅显示活跃会话（点击恢复全部）"
                                     } else {
-                                        "仅筛选待审批 / 待回答会话"
+                                        "仅筛选活跃会话"
                                     })
                                     .build(window, cx)
                                 })
@@ -4203,119 +4438,6 @@ pub fn render_sidebar(
                 props.host_filter,
                 cx,
             ))
-        })
-        // B1: Inline tree filter box (32 DIP) + All / Pending toggle, isolated from Ctrl+K palette.
-        .when(props.filter_open || !props.store.filter.search_query.trim().is_empty(), |col| {
-            let has_text = !props.store.filter.search_query.trim().is_empty();
-            let inbox = props.store.filter.inbox_only;
-            col.child(
-                div()
-                    .id("sidebar-inline-filter-bar")
-                    .mb(px(8.))
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.))
-                    .child(
-                        div()
-                            .h(px(32.))
-                            .px(px(8.))
-                            .rounded(theme.r_control)
-                            .bg(theme.inset)
-                            .border_1()
-                            .border_color(theme.line_strong)
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                svg()
-                                    .path(IconName::Search.path())
-                                    .size(px(13.))
-                                    .flex_shrink_0()
-                                    .text_color(theme.text_muted),
-                            )
-                            .child(
-                                div().flex_1().min_w(px(0.)).child(
-                                    Input::new(props.search_input)
-                                        .appearance(false)
-                                        .bordered(false)
-                                        .text_size(theme.fonts.caption()),
-                                ),
-                            )
-                            .when(has_text, |bar| {
-                                bar.child(
-                                    div()
-                                        .id("btn-sidebar-filter-clear-query")
-                                        .size(px(20.))
-                                        .rounded(theme.r_chip)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(theme.hover))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.clear_sidebar_filters(window, cx);
-                                        }))
-                                        .child(
-                                            svg()
-                                                .path(IconName::X.path())
-                                                .size(px(12.))
-                                                .text_color(theme.text_muted),
-                                        ),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .id("btn-sidebar-filter-all")
-                                    .flex_1()
-                                    .h(px(24.))
-                                    .rounded(theme.r_chip)
-                                    .bg(if !inbox { theme.raised } else { theme.inset })
-                                    .border_1()
-                                    .border_color(if !inbox { theme.line_strong } else { theme.line })
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(theme.fonts.meta())
-                                    .text_color(if !inbox { theme.text } else { theme.text_muted })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if this.store().filter.inbox_only {
-                                            this.toggle_sidebar_inbox_filter(cx);
-                                        }
-                                    }))
-                                    .child("全部"),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-sidebar-filter-pending")
-                                    .flex_1()
-                                    .h(px(24.))
-                                    .rounded(theme.r_chip)
-                                    .bg(if inbox { theme.raised } else { theme.inset })
-                                    .border_1()
-                                    .border_color(if inbox { theme.caution } else { theme.line })
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(theme.fonts.meta())
-                                    .text_color(if inbox { theme.text } else { theme.text_muted })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if !this.store().filter.inbox_only {
-                                            this.toggle_sidebar_inbox_filter(cx);
-                                        }
-                                    }))
-                                    .child("待处理"),
-                            ),
-                    ),
-            )
         })
         .child(
             div()
@@ -5296,7 +5418,7 @@ fn render_threads_body(
                     .cursor_pointer()
                     .hover(|s| s.text_color(theme.text))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_inbox_filter(cx)))
-                    .child("仅待处理 · 显示全部会话"),
+                    .child("仅活跃会话 · 显示全部会话"),
             )
         })
         .when(show_empty_notice, |inner| {
@@ -9799,9 +9921,9 @@ fn render_empty_filter_notice(
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     let hint = if store.filter.inbox_only && !store.filter.search_query.trim().is_empty() {
-        "收件箱中没有匹配该关键词的待处理会话"
+        "没有匹配该关键词的活跃会话"
     } else if store.filter.inbox_only {
-        "当前没有待审批或待提问会话"
+        "当前没有活跃会话（运行中或待审批）"
     } else if !store.filter.is_active() {
         "暂无可见工作区，点击下方添加本地目录即可开始"
     } else {
@@ -14117,5 +14239,439 @@ mod tests {
         ));
         assert!(!remote_child_src.contains("harness_icon.svg_bytes()"));
         assert!(!remote_child_src.contains("engine_color"));
+    }
+
+    #[test]
+    fn wo_106_active_filter_retains_running_pending_and_ancestor_chains_locally() {
+        use workbench_core::model::{
+            PendingInteractionKind, PendingInteractionRef, SequencedTranscriptItem, SubmitOrigin,
+            TranscriptItem,
+        };
+
+        let mut store = WorkbenchStore::empty_state();
+        let ws1 = WorkspaceProject::from_local_path("ws-1", r"D:\wo-106\alpha");
+        let ws2 = WorkspaceProject::from_local_path("ws-2", r"D:\wo-106\idle-only");
+        store.workspaces = vec![ws1, ws2];
+        store.active_workspace_id = "ws-1".into();
+
+        // 1. Standalone running root -> kept.
+        let mut root_running = make_thread("root-running", None, None);
+        root_running.workspace_id = "ws-1".into();
+        root_running.state = ThreadRunState::Running {
+            action_summary: "执行构建中".into(),
+        };
+        root_running.updated_at_ms = 9_000;
+
+        // 2. Standalone idle/completed root -> filtered out.
+        let mut root_completed = make_thread("root-completed", None, None);
+        root_completed.workspace_id = "ws-1".into();
+        root_completed.state = ThreadRunState::Completed;
+        root_completed.updated_at_ms = 8_000;
+
+        // 3. Idle root -> idle mid child -> running grandchild (+ idle sibling branch).
+        //    Root, mid child, and running grandchild must all be retained; idle sibling filtered out.
+        let mut root_with_active_gc = make_thread("root-anc", None, None);
+        root_with_active_gc.workspace_id = "ws-1".into();
+        root_with_active_gc.state = ThreadRunState::Completed;
+        root_with_active_gc.updated_at_ms = 7_000;
+
+        let mut mid_idle = make_thread("mid-idle", Some("root-anc"), Some(DelegationPhase::Succeeded));
+        mid_idle.workspace_id = "ws-1".into();
+        mid_idle.state = ThreadRunState::Completed;
+        mid_idle.updated_at_ms = 7_100;
+
+        let mut gc_running = make_thread("gc-running", Some("mid-idle"), Some(DelegationPhase::Accepted));
+        gc_running.workspace_id = "ws-1".into();
+        gc_running.state = ThreadRunState::Running {
+            action_summary: "孙会话跑测".into(),
+        };
+        gc_running.updated_at_ms = 7_200;
+
+        let mut sib_idle = make_thread("sib-idle", Some("root-anc"), Some(DelegationPhase::Succeeded));
+        sib_idle.workspace_id = "ws-1".into();
+        sib_idle.state = ThreadRunState::Completed;
+        sib_idle.updated_at_ms = 7_050;
+
+        // 4. Idle root -> pending approval child -> both retained.
+        let mut root_with_pending_child = make_thread("root-pend-anc", None, None);
+        root_with_pending_child.workspace_id = "ws-1".into();
+        root_with_pending_child.state = ThreadRunState::Idle;
+        root_with_pending_child.updated_at_ms = 6_000;
+
+        let mut child_pending = make_thread(
+            "child-pending",
+            Some("root-pend-anc"),
+            Some(DelegationPhase::Accepted),
+        );
+        child_pending.workspace_id = "ws-1".into();
+        child_pending.state = ThreadRunState::NeedsAttention;
+        child_pending.pending_interactions.push(PendingInteractionRef {
+            id: "pi-106".into(),
+            kind: PendingInteractionKind::Approval,
+            summary: "等待审批".into(),
+        });
+        child_pending.updated_at_ms = 6_100;
+
+        // 5. Idle root -> reawakened settled child (WO-094) -> both retained.
+        let mut root_reawaken = make_thread("root-reawaken", None, None);
+        root_reawaken.workspace_id = "ws-1".into();
+        root_reawaken.state = ThreadRunState::Completed;
+        root_reawaken.updated_at_ms = 5_000;
+
+        let mut child_reawaken = make_thread(
+            "child-reawaken",
+            Some("root-reawaken"),
+            Some(DelegationPhase::Succeeded),
+        );
+        child_reawaken.workspace_id = "ws-1".into();
+        child_reawaken.state = ThreadRunState::Completed;
+        child_reawaken.updated_at_ms = 5_100;
+
+        // 6. Workspace 2 with only completed thread -> hidden under active filter.
+        let mut ws2_done = make_thread("ws2-done", None, None);
+        ws2_done.workspace_id = "ws-2".into();
+        ws2_done.state = ThreadRunState::Completed;
+        ws2_done.updated_at_ms = 4_000;
+
+        store.threads = vec![
+            root_running,
+            root_completed,
+            root_with_active_gc,
+            mid_idle,
+            gc_running,
+            sib_idle,
+            root_with_pending_child,
+            child_pending,
+            root_reawaken,
+            child_reawaken.clone(),
+            ws2_done,
+        ];
+
+        // Reawaken `child-reawaken` via live follow-up prompt so it becomes active Running.
+        let mut woken = child_reawaken;
+        woken.state = ThreadRunState::Running {
+            action_summary: "重新唤醒执行中".into(),
+        };
+        woken.updated_at_ms = 9_500;
+        store.apply_prompt_submitted(
+            woken,
+            SequencedTranscriptItem {
+                item_seq: 3,
+                item: TranscriptItem::user("u-106", "继续处理", "刚刚"),
+            },
+            false,
+            &SubmitOrigin::user(Some("child-reawaken"), 0),
+        );
+
+        store.filter.inbox_only = true;
+
+        // In-memory mode: ws-2 hidden; ws-1 retains running root + all 3 active-descendant chains,
+        // excluding `root-completed` and `sib-idle`.
+        let groups = sidebar_workspace_groups(&store);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].workspace.id, "ws-1");
+        let kept_ids: BTreeSet<&str> = groups[0].threads.iter().map(|t| t.id.as_str()).collect();
+        let expected_ids: BTreeSet<&str> = BTreeSet::from([
+            "root-running",
+            "root-anc",
+            "mid-idle",
+            "gc-running",
+            "root-pend-anc",
+            "child-pending",
+            "root-reawaken",
+            "child-reawaken",
+        ]);
+        assert_eq!(kept_ids, expected_ids);
+        assert!(!kept_ids.contains("root-completed"));
+        assert!(!kept_ids.contains("sib-idle"));
+
+        // SQLite persistence mode: even if SQLite's `pending_count > 0` index only returned
+        // `["child-pending"]`, resident running threads and ancestor chains are still retained.
+        store.sqlite_search_result_ids = Some(vec!["child-pending".into()]);
+        let sqlite_groups = sidebar_workspace_groups(&store);
+        assert_eq!(sqlite_groups.len(), 1);
+        let sqlite_kept: BTreeSet<&str> = sqlite_groups[0]
+            .threads
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(sqlite_kept, expected_ids);
+
+        // Full sidebar projection builds proper parent-child families under ws-1.
+        let empty = BTreeSet::new();
+        let mut unread = BTreeMap::new();
+        unread.insert(local_thread_pref_key("root-completed"), TurnOutcome::Done);
+        let proj = build_sidebar_projection_with_unread(
+            &store,
+            &empty,
+            &SidebarHostFilter::Local,
+            &empty,
+            &empty,
+            &empty,
+            &unread,
+        );
+        assert_eq!(proj.workspaces.len(), 1);
+        match &proj.workspaces[0] {
+            SidebarWorkspaceSection::Local(ws) => {
+                let family_roots: BTreeSet<&str> = ws
+                    .families
+                    .iter()
+                    .map(|f| f.family.root.thread.id.as_str())
+                    .collect();
+                assert_eq!(
+                    family_roots,
+                    BTreeSet::from([
+                        "root-running",
+                        "root-anc",
+                        "root-pend-anc",
+                        "root-reawaken",
+                    ])
+                );
+                let anc_family = ws
+                    .families
+                    .iter()
+                    .find(|f| f.family.root.thread.id == "root-anc")
+                    .expect("root-anc family retained");
+                let desc_ids: Vec<&str> = anc_family
+                    .family
+                    .descendants
+                    .iter()
+                    .map(|d| d.thread.id.as_str())
+                    .collect();
+                assert_eq!(desc_ids, vec!["mid-idle", "gc-running"]);
+            }
+            other => panic!("expected local workspace section, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wo_106_remote_active_filter_matches_local_semantics_with_ancestor_linkage() {
+        use workbench_core::model::RemoteHostSidebarState;
+        use workbench_core::peer::{PairedPeerRecord, RemoteSharedWorkspaceInfo};
+
+        let make_remote = |id: &str,
+                           parent: Option<&str>,
+                           state: ThreadRunState,
+                           phase: Option<DelegationPhase>,
+                           pending_count: usize,
+                           updated_at_ms: i64| RemoteThreadSummary {
+            host_id: "ubuntu-lab".into(),
+            shared_workspace_id: "sws-core".into(),
+            thread_id: id.into(),
+            title: format!("Remote {id}"),
+            harness: HarnessKind::Codex,
+            state,
+            updated_label: "刚刚".into(),
+            updated_at_ms,
+            total_transcript_items: 4,
+            parent_thread_id: parent.map(str::to_string),
+            delegation_request_id: parent.map(|_| format!("req-{id}")),
+            delegation_phase: phase,
+            pending_interaction_count: pending_count,
+        };
+
+        let mut store = WorkbenchStore::empty_state();
+        store.paired_peers = vec![PairedPeerRecord {
+            host_id: "ubuntu-lab".into(),
+            display_name: "Ubuntu-Lab".into(),
+            cert_sha256: "c".repeat(64),
+            endpoints: vec!["100.64.0.22:7443".into()],
+            relay_url: None,
+            paired_at_ms: 1_000,
+            revoked: false,
+            updated_at_ms: 1_000,
+        }];
+        store.remote_host_states.insert(
+            "ubuntu-lab".into(),
+            RemoteHostSidebarState {
+                status: PeerConnectionStatus::Online,
+                active_transport: Some(PeerTransportKind::Direct),
+                shared_workspaces: vec![
+                    RemoteSharedWorkspaceInfo {
+                        shared_workspace_id: "sws-core".into(),
+                        name: "Core Repo".into(),
+                    },
+                    RemoteSharedWorkspaceInfo {
+                        shared_workspace_id: "sws-idle".into(),
+                        name: "Idle Repo".into(),
+                    },
+                ],
+                threads: vec![
+                    make_remote(
+                        "r-running-root",
+                        None,
+                        ThreadRunState::Running {
+                            action_summary: "远端运行中".into(),
+                        },
+                        None,
+                        0,
+                        9_000,
+                    ),
+                    make_remote(
+                        "r-completed-root",
+                        None,
+                        ThreadRunState::Completed,
+                        None,
+                        0,
+                        8_500,
+                    ),
+                    make_remote("r-anc-root", None, ThreadRunState::Idle, None, 0, 7_000),
+                    make_remote(
+                        "r-anc-mid",
+                        Some("r-anc-root"),
+                        ThreadRunState::Completed,
+                        Some(DelegationPhase::Succeeded),
+                        0,
+                        7_100,
+                    ),
+                    make_remote(
+                        "r-anc-gc-run",
+                        Some("r-anc-mid"),
+                        ThreadRunState::Running {
+                            action_summary: "远端孙会话运行中".into(),
+                        },
+                        Some(DelegationPhase::Accepted),
+                        0,
+                        7_200,
+                    ),
+                    make_remote(
+                        "r-anc-sib-done",
+                        Some("r-anc-root"),
+                        ThreadRunState::Completed,
+                        Some(DelegationPhase::Succeeded),
+                        0,
+                        7_050,
+                    ),
+                    make_remote(
+                        "r-pend-root",
+                        None,
+                        ThreadRunState::Completed,
+                        None,
+                        0,
+                        6_000,
+                    ),
+                    make_remote(
+                        "r-pend-child",
+                        Some("r-pend-root"),
+                        ThreadRunState::NeedsAttention,
+                        Some(DelegationPhase::Accepted),
+                        1,
+                        6_100,
+                    ),
+                ],
+                ..Default::default()
+            },
+        );
+
+        store.filter.inbox_only = true;
+        let empty = BTreeSet::new();
+        let proj = build_sidebar_projection(
+            &store,
+            &empty,
+            &SidebarHostFilter::Remote("ubuntu-lab".into()),
+            &empty,
+            &empty,
+            &empty,
+        );
+
+        // `sws-idle` (0 active threads) is hidden; `sws-core` retains running root + both active
+        // descendant ancestor chains, filtering out `r-completed-root` and `r-anc-sib-done`.
+        assert_eq!(proj.workspaces.len(), 1);
+        match &proj.workspaces[0] {
+            SidebarWorkspaceSection::Remote(ws) => {
+                assert_eq!(ws.shared_workspace_id, "sws-core");
+                let roots: BTreeSet<&str> = ws
+                    .families
+                    .iter()
+                    .map(|f| f.family.root.remote.thread_id.as_str())
+                    .collect();
+                assert_eq!(
+                    roots,
+                    BTreeSet::from(["r-running-root", "r-anc-root", "r-pend-root"])
+                );
+                let anc = ws
+                    .families
+                    .iter()
+                    .find(|f| f.family.root.remote.thread_id == "r-anc-root")
+                    .expect("remote ancestor root retained");
+                let anc_desc: Vec<&str> = anc
+                    .family
+                    .descendants
+                    .iter()
+                    .map(|d| d.remote.thread_id.as_str())
+                    .collect();
+                assert_eq!(anc_desc, vec!["r-anc-mid", "r-anc-gc-run"]);
+
+                let pend = ws
+                    .families
+                    .iter()
+                    .find(|f| f.family.root.remote.thread_id == "r-pend-root")
+                    .expect("remote pending ancestor root retained");
+                let pend_desc: Vec<&str> = pend
+                    .family
+                    .descendants
+                    .iter()
+                    .map(|d| d.remote.thread_id.as_str())
+                    .collect();
+                assert_eq!(pend_desc, vec!["r-pend-child"]);
+            }
+            other => panic!("expected remote workspace section, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wo_106_toolbar_swaps_search_bar_and_add_workspace_and_updates_active_filter_tooltip() {
+        let src = include_str!("mod.rs").replace("\r\n", "\n");
+        let (prod_src, _) = src
+            .split_once("\nmod tests {")
+            .expect("sidebar/mod.rs must contain top-level `mod tests {`");
+
+        let row2_start = prod_src
+            .find("// Row 2 (WO-106):")
+            .expect("Row 2 (WO-106) toolbar must exist");
+        let row2_end = prod_src[row2_start..]
+            .find("// WO-015: Top host switcher tab bar")
+            .map(|off| row2_start + off)
+            .expect("host switcher follows Row 2 toolbar");
+        let row2_src = &prod_src[row2_start..row2_end];
+
+        // 1. Order: Search bar (in-place `sidebar-inline-filter-bar` + `btn-sidebar-search`)
+        //    comes before Add Workspace icon button (`btn-sidebar-add-workspace`), which comes
+        //    before Active Sessions filter (`btn-sidebar-pending-toggle`).
+        let search_pos = row2_src
+            .find("\"btn-sidebar-search\"")
+            .expect("btn-sidebar-search present");
+        let inline_pos = row2_src
+            .find("\"sidebar-inline-filter-bar\"")
+            .expect("sidebar-inline-filter-bar present in-place");
+        let add_ws_pos = row2_src
+            .find("\"btn-sidebar-add-workspace\"")
+            .expect("btn-sidebar-add-workspace present");
+        let filter_pos = row2_src
+            .find("\"btn-sidebar-pending-toggle\"")
+            .expect("btn-sidebar-pending-toggle present");
+
+        assert!(inline_pos < add_ws_pos);
+        assert!(search_pos < add_ws_pos);
+        assert!(add_ws_pos < filter_pos);
+
+        // 2. Search bar has `IconName::Search` + placeholder copy `"搜索会话…"` and in-place input/clear.
+        assert!(row2_src.contains("IconName::Search.path()"));
+        assert!(row2_src.contains("\"搜索会话…\""));
+        assert!(row2_src.contains("Input::new(props.search_input)"));
+        assert!(row2_src.contains("\"btn-sidebar-filter-clear-query\""));
+
+        // 3. Add Workspace button is a compact 28x28 icon button with `IconName::FolderPlus` and tooltip `"添加工作区"`.
+        let add_ws_block = &row2_src[add_ws_pos..filter_pos];
+        assert!(add_ws_block.contains(".size(px(28.))"));
+        assert!(add_ws_block.contains("IconName::FolderPlus.path()"));
+        assert!(add_ws_block.contains("Tooltip::new(\"添加工作区\")"));
+        assert!(!add_ws_block.contains(".child(\"添加工作区\")"));
+
+        // 4. Filter button tooltip upgraded to "仅筛选活跃会话" (no legacy pending-only tooltip).
+        let filter_block = &row2_src[filter_pos..];
+        assert!(filter_block.contains("\"仅筛选活跃会话\""));
+        assert!(filter_block.contains("\"当前仅显示活跃会话（点击恢复全部）\""));
+        assert!(!prod_src.contains("仅筛选待审批 / 待回答会话"));
     }
 }
