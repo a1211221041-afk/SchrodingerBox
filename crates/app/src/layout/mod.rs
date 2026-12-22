@@ -1290,6 +1290,7 @@ pub struct WorkbenchShell {
     toast_undo_tab_pending: bool,
     seen_codex_config_warnings: BTreeSet<String>,
     codex_rate_limits: Option<CodexRateLimitsSnapshot>,
+    peer_grants: Vec<workbench_core::peer::PeerPermissionGrant>,
     quota_snap_played: bool,
     quota_snap_started_at: Option<Instant>,
     quota_backcalc_cache: BTreeMap<String, crate::composer::usage_bar::QuotaWindowUsageSample>,
@@ -2335,6 +2336,7 @@ impl WorkbenchShell {
             toast_undo_tab_pending: false,
             seen_codex_config_warnings: BTreeSet::new(),
             codex_rate_limits: None,
+            peer_grants: Vec::new(),
             quota_snap_played: false,
             quota_snap_started_at: None,
             quota_backcalc_cache: BTreeMap::new(),
@@ -2982,6 +2984,7 @@ impl WorkbenchShell {
             crate::theme::current_theme_mode(cx),
         );
         snap.codex_rate_limits = self.codex_rate_limits.clone();
+        snap.peer_grants = self.peer_grants.clone();
         snap
     }
 

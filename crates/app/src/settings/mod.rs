@@ -22,6 +22,7 @@ use workbench_core::model::{
     HarnessKind, PeerConnectionStatus, SlashPromptTemplate, ThinkingLevel, WorkspaceProject,
     WorktreePolicy, parse_slash_template_markdown,
 };
+use workbench_core::peer::grant::PeerCapabilityKind;
 use workbench_core::peer::{IssuedPairingCode, SharedWorkspaceRecord};
 use workbench_core::process::{
     discover_agy_binary_detailed, discover_codex_binary_detailed, discover_pi_binary_detailed,
@@ -34,8 +35,8 @@ pub use state::{
     DraftFieldGuard, DualWindowCloseTarget, SettingsEvent, SettingsGroup, SettingsOpenAction,
     SettingsSection, SettingsSnapshot, filter_core_event_for_settings,
     load_project_default_harnesses, persist_project_default_harnesses, plan_dual_window_close,
-    plan_settings_open, settings_nav_indicator_y, should_run_pairing_countdown,
-    workspace_harness_prefs_path_for_db,
+    plan_settings_open, settings_nav_indicator_y, should_run_any_pairing_countdown,
+    should_run_pairing_countdown, workspace_harness_prefs_path_for_db,
 };
 
 use crate::theme::{
@@ -278,6 +279,15 @@ pub struct SettingsWindow {
     issued_pairing_code: Option<IssuedPairingCode>,
     generate_pairing_expanded: bool,
     consume_pairing_expanded: bool,
+    pairing_grant_draft: pages::peers::PeerGrantDraftState,
+    permissioned_invite_invalidated_notice: bool,
+    grant_manual_model_inputs: BTreeMap<HarnessKind, Entity<InputState>>,
+    editing_grant_peer_id: Option<String>,
+    editing_grant_expected_version: i64,
+    editing_grant_draft: pages::peers::PeerGrantDraftState,
+    editing_grant_error: Option<String>,
+    editing_grant_needs_version_resync: bool,
+    edit_grant_manual_model_inputs: BTreeMap<HarnessKind, Entity<InputState>>,
     pairing_countdown_task: Option<Task<()>>,
     pending_unpair_confirmation: Option<(String, String)>,
     pending_delete_template_confirmation: Option<String>,
@@ -357,9 +367,25 @@ impl SettingsWindow {
         });
         let pairing_code_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("粘贴对端 wbpair1:... 配对码")
+                .placeholder("粘贴对端 wbpair2:... 或 wbpair1:... 配对码")
                 .clean_on_escape()
         });
+        let mut grant_manual_model_inputs = BTreeMap::new();
+        let mut edit_grant_manual_model_inputs = BTreeMap::new();
+        for harness in pages::peers::GRANT_HARNESS_ORDER {
+            let gen_input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(format!("手动录入 {} 模型 ID（回车添加）", harness.label()))
+                    .clean_on_escape()
+            });
+            let edit_input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(format!("手动录入 {} 模型 ID（回车添加）", harness.label()))
+                    .clean_on_escape()
+            });
+            grant_manual_model_inputs.insert(harness, gen_input);
+            edit_grant_manual_model_inputs.insert(harness, edit_input);
+        }
         let relay_url_input = cx.new(|cx| {
             let mut state = InputState::new(window, cx)
                 .placeholder("wss://relay.example.com（出站 443，留空关闭）")
@@ -444,7 +470,7 @@ impl SettingsWindow {
                 .submit_on_enter(false)
         });
 
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.subscribe_in(
                 &workspace_path_input,
                 window,
@@ -574,6 +600,34 @@ impl SettingsWindow {
                 this.force_stop_monitor_live_on_release(cx);
             }),
         ];
+        for harness in pages::peers::GRANT_HARNESS_ORDER {
+            if let Some(input) = grant_manual_model_inputs.get(&harness) {
+                subscriptions.push(cx.subscribe_in(
+                    input,
+                    window,
+                    move |this, state, event: &InputEvent, window, cx| {
+                        if let InputEvent::PressEnter { .. } = event
+                            && !state.read(cx).is_composing()
+                        {
+                            this.add_manual_model_to_pairing_draft(harness, window, cx);
+                        }
+                    },
+                ));
+            }
+            if let Some(input) = edit_grant_manual_model_inputs.get(&harness) {
+                subscriptions.push(cx.subscribe_in(
+                    input,
+                    window,
+                    move |this, state, event: &InputEvent, window, cx| {
+                        if let InputEvent::PressEnter { .. } = event
+                            && !state.read(cx).is_composing()
+                        {
+                            this.add_manual_model_to_editing_grant(harness, window, cx);
+                        }
+                    },
+                ));
+            }
+        }
 
         window.on_window_should_close(cx, |_window, cx| {
             crate::layout::set_monitor_live_gate(false, cx);
@@ -616,7 +670,16 @@ impl SettingsWindow {
             selected_workspace_id: initial_selected_ws,
             issued_pairing_code: None,
             generate_pairing_expanded: false,
-            consume_pairing_expanded: false,
+            consume_pairing_expanded: true,
+            pairing_grant_draft: pages::peers::PeerGrantDraftState::default(),
+            permissioned_invite_invalidated_notice: false,
+            grant_manual_model_inputs,
+            editing_grant_peer_id: None,
+            editing_grant_expected_version: 0,
+            editing_grant_draft: pages::peers::PeerGrantDraftState::default(),
+            editing_grant_error: None,
+            editing_grant_needs_version_resync: false,
+            edit_grant_manual_model_inputs,
             pairing_countdown_task: None,
             pending_unpair_confirmation: None,
             pending_delete_template_confirmation: None,
@@ -643,10 +706,14 @@ impl SettingsWindow {
             let agy = me.snapshot.agy_quota.clone();
             let codex = me.snapshot.codex_rate_limits.clone();
             me.usage.refresh(agy, codex, cx);
+            let _ = crate::dispatch_settings_command(UiCommand::ListPeerGrants, cx);
         } else if initial_section == SettingsSection::Peers {
             me.refresh_peers_section_data(cx);
         } else if initial_section == SettingsSection::Archived {
             me.refresh_archived_threads(cx);
+            let _ = crate::dispatch_settings_command(UiCommand::ListPeerGrants, cx);
+        } else {
+            let _ = crate::dispatch_settings_command(UiCommand::ListPeerGrants, cx);
         }
         me
     }
@@ -775,6 +842,41 @@ impl SettingsWindow {
         self.consume_pairing_expanded
     }
 
+    pub fn pairing_grant_draft(&self) -> &pages::peers::PeerGrantDraftState {
+        &self.pairing_grant_draft
+    }
+
+    pub fn permissioned_invite_invalidated_notice(&self) -> bool {
+        self.permissioned_invite_invalidated_notice
+    }
+
+    pub fn grant_manual_model_input(&self, harness: HarnessKind) -> Option<&Entity<InputState>> {
+        self.grant_manual_model_inputs.get(&harness)
+    }
+
+    pub fn editing_grant_peer_id(&self) -> Option<&str> {
+        self.editing_grant_peer_id.as_deref()
+    }
+
+    pub fn editing_grant_expected_version(&self) -> i64 {
+        self.editing_grant_expected_version
+    }
+
+    pub fn editing_grant_draft(&self) -> &pages::peers::PeerGrantDraftState {
+        &self.editing_grant_draft
+    }
+
+    pub fn editing_grant_error(&self) -> Option<&str> {
+        self.editing_grant_error.as_deref()
+    }
+
+    pub fn edit_grant_manual_model_input(
+        &self,
+        harness: HarnessKind,
+    ) -> Option<&Entity<InputState>> {
+        self.edit_grant_manual_model_inputs.get(&harness)
+    }
+
     pub fn copied_key(&self) -> Option<&str> {
         self.copied_key.as_deref()
     }
@@ -824,6 +926,9 @@ impl SettingsWindow {
         }
         if section != SettingsSection::Peers {
             self.pending_unpair_confirmation = None;
+            self.editing_grant_peer_id = None;
+            self.editing_grant_error = None;
+            self.editing_grant_needs_version_resync = false;
         }
         if section != SettingsSection::Engines {
             self.pending_delete_template_confirmation = None;
@@ -894,10 +999,47 @@ impl SettingsWindow {
             self.issued_pairing_code = Some(issued);
             self.generate_pairing_expanded = true;
             self.sync_pairing_countdown_task(cx);
+        } else if outcome.generated_permissioned_invite.is_some() {
+            self.permissioned_invite_invalidated_notice = false;
+            self.sync_pairing_countdown_task(cx);
+        } else if outcome.cancelled_invite_id.is_some() {
+            self.sync_pairing_countdown_task(cx);
         } else if is_snapshot_replace {
             self.sync_pairing_countdown_task(cx);
             if self.active_section == SettingsSection::Peers && !self.tailnet_probed_once {
                 self.probe_tailnet_status(cx);
+            }
+        }
+        if let Some(updated_grant) = outcome.updated_peer_grant
+            && self.editing_grant_peer_id.as_deref() == Some(updated_grant.peer_id.as_str())
+        {
+            self.editing_grant_peer_id = None;
+            self.editing_grant_error = None;
+            self.editing_grant_needs_version_resync = false;
+        }
+        if let Some(revoked_id) = outcome.revoked_peer_grant_id
+            && self.editing_grant_peer_id.as_deref() == Some(revoked_id.as_str())
+        {
+            self.editing_grant_peer_id = None;
+            self.editing_grant_error = None;
+            self.editing_grant_needs_version_resync = false;
+        }
+        if outcome.peer_grant_version_conflict {
+            self.editing_grant_error = outcome.failed_update_peer_grant_error;
+            self.editing_grant_needs_version_resync = true;
+            let _ = crate::dispatch_settings_command(UiCommand::ListPeerGrants, cx);
+        } else if let Some(err) = outcome.failed_update_peer_grant_error {
+            self.editing_grant_error = Some(err);
+        }
+        if outcome.peer_grants_loaded && self.editing_grant_needs_version_resync {
+            self.editing_grant_needs_version_resync = false;
+            if let Some(ref peer_id) = self.editing_grant_peer_id {
+                if let Some(fresh) = self.snapshot.peer_grant_for(peer_id).cloned() {
+                    self.editing_grant_expected_version = fresh.version;
+                    self.editing_grant_draft = pages::peers::PeerGrantDraftState::from_grant(&fresh);
+                } else {
+                    self.editing_grant_expected_version = 0;
+                }
             }
         }
         if let Some((is_error, msg)) = outcome.feedback {
@@ -922,10 +1064,11 @@ impl SettingsWindow {
     }
 
     fn sync_pairing_countdown_task(&mut self, cx: &mut Context<Self>) {
-        if !should_run_pairing_countdown(
+        if !should_run_any_pairing_countdown(
             self.active_section,
             self.generate_pairing_expanded,
             self.issued_pairing_code.as_ref(),
+            self.snapshot.generated_permissioned_invite.as_ref(),
             unix_epoch_ms(),
         ) {
             self.pairing_countdown_task = None;
@@ -939,10 +1082,11 @@ impl SettingsWindow {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let keep_going = weak
                     .update(cx, |this, cx| {
-                        let active = should_run_pairing_countdown(
+                        let active = should_run_any_pairing_countdown(
                             this.active_section,
                             this.generate_pairing_expanded,
                             this.issued_pairing_code.as_ref(),
+                            this.snapshot.generated_permissioned_invite.as_ref(),
                             unix_epoch_ms(),
                         );
                         cx.notify();
@@ -975,6 +1119,7 @@ impl SettingsWindow {
             },
             cx,
         );
+        let _ = crate::dispatch_settings_command(UiCommand::ListPeerGrants, cx);
         self.probe_tailnet_status(cx);
     }
 
@@ -1423,6 +1568,312 @@ impl SettingsWindow {
 
     pub fn toggle_consume_pairing_expanded(&mut self, cx: &mut Context<Self>) {
         self.consume_pairing_expanded = !self.consume_pairing_expanded;
+        cx.notify();
+    }
+
+    fn invalidate_active_permissioned_invite_if_any(&mut self, cx: &mut Context<Self>) {
+        if let Some(inv) = self.snapshot.generated_permissioned_invite.take() {
+            let _ = crate::dispatch_settings_command(
+                UiCommand::CancelPeerInvite {
+                    invite_id: inv.invite_id,
+                },
+                cx,
+            );
+            self.permissioned_invite_invalidated_notice = true;
+            self.sync_pairing_countdown_task(cx);
+        }
+    }
+
+    pub fn toggle_pairing_grant_workspace(
+        &mut self,
+        shared_workspace_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.pairing_grant_draft
+            .toggle_workspace(&shared_workspace_id);
+        self.invalidate_active_permissioned_invite_if_any(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_pairing_grant_harness(&mut self, harness: HarnessKind, cx: &mut Context<Self>) {
+        let catalog = self.snapshot.models_for_harness(harness);
+        self.pairing_grant_draft.toggle_harness(harness, &catalog);
+        self.invalidate_active_permissioned_invite_if_any(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_pairing_grant_model(
+        &mut self,
+        harness: HarnessKind,
+        model_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.pairing_grant_draft.toggle_model(harness, &model_id);
+        self.invalidate_active_permissioned_invite_if_any(cx);
+        cx.notify();
+    }
+
+    pub fn add_manual_model_to_pairing_draft(
+        &mut self,
+        harness: HarnessKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input) = self.grant_manual_model_inputs.get(&harness).cloned() else {
+            return;
+        };
+        let raw = input.read(cx).value().to_string();
+        match self.pairing_grant_draft.add_manual_model(harness, &raw) {
+            Ok(()) => {
+                input.update(cx, |st, cx| st.set_value("", window, cx));
+                self.invalidate_active_permissioned_invite_if_any(cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(crate::theme::ToastTone::Warning, err, cx);
+            }
+        }
+    }
+
+    pub fn apply_pairing_grant_preset(
+        &mut self,
+        preset: pages::peers::PeerGrantPreset,
+        cx: &mut Context<Self>,
+    ) {
+        self.pairing_grant_draft.apply_preset(preset);
+        self.invalidate_active_permissioned_invite_if_any(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_pairing_grant_capability(
+        &mut self,
+        cap: PeerCapabilityKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.pairing_grant_draft.toggle_capability(cap);
+        self.invalidate_active_permissioned_invite_if_any(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_pairing_grant_custom_caps_expanded(&mut self, cx: &mut Context<Self>) {
+        self.pairing_grant_draft.custom_caps_expanded =
+            !self.pairing_grant_draft.custom_caps_expanded;
+        cx.notify();
+    }
+
+    pub fn generate_permissioned_pairing_code(&mut self, cx: &mut Context<Self>) {
+        match self.pairing_grant_draft.validate() {
+            Ok(draft) => {
+                self.permissioned_invite_invalidated_notice = false;
+                if !crate::dispatch_settings_command(
+                    UiCommand::GeneratePermissionedPairingCode {
+                        draft,
+                        ttl_ms: None,
+                    },
+                    cx,
+                ) {
+                    self.feedback = Some((
+                        true,
+                        "回放模式未连接 CoreRuntime，无法生成分权限配对码".to_string(),
+                    ));
+                }
+                self.sync_pairing_countdown_task(cx);
+                cx.notify();
+            }
+            Err(errs) => {
+                self.feedback = Some((true, errs.join("；")));
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn cancel_permissioned_pairing_invite(
+        &mut self,
+        invite_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !crate::dispatch_settings_command(
+            UiCommand::CancelPeerInvite {
+                invite_id: invite_id.clone(),
+            },
+            cx,
+        ) {
+            if self
+                .snapshot
+                .generated_permissioned_invite
+                .as_ref()
+                .is_some_and(|inv| inv.invite_id == invite_id)
+            {
+                self.snapshot.generated_permissioned_invite = None;
+            }
+            self.show_toast(crate::theme::ToastTone::Info, "已取消该分权限配对码", cx);
+        }
+        self.sync_pairing_countdown_task(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_edit_peer_grant(
+        &mut self,
+        peer_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editing_grant_peer_id.as_deref() == Some(peer_id.as_str()) {
+            self.editing_grant_peer_id = None;
+            self.editing_grant_error = None;
+            self.editing_grant_needs_version_resync = false;
+            cx.notify();
+            return;
+        }
+        if let Some(grant) = self.snapshot.peer_grant_for(&peer_id).cloned() {
+            self.editing_grant_expected_version = grant.version;
+            self.editing_grant_draft = pages::peers::PeerGrantDraftState::from_grant(&grant);
+        } else {
+            self.editing_grant_expected_version = 0;
+            self.editing_grant_draft = pages::peers::PeerGrantDraftState::default();
+        }
+        self.editing_grant_peer_id = Some(peer_id);
+        self.editing_grant_error = None;
+        self.editing_grant_needs_version_resync = false;
+        for input in self.edit_grant_manual_model_inputs.values() {
+            input.update(cx, |st, cx| st.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn close_edit_peer_grant(&mut self, cx: &mut Context<Self>) {
+        self.editing_grant_peer_id = None;
+        self.editing_grant_error = None;
+        self.editing_grant_needs_version_resync = false;
+        cx.notify();
+    }
+
+    pub fn toggle_editing_grant_workspace(
+        &mut self,
+        shared_workspace_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.editing_grant_draft
+            .toggle_workspace(&shared_workspace_id);
+        self.editing_grant_error = None;
+        cx.notify();
+    }
+
+    pub fn toggle_editing_grant_harness(&mut self, harness: HarnessKind, cx: &mut Context<Self>) {
+        let catalog = self.snapshot.models_for_harness(harness);
+        self.editing_grant_draft.toggle_harness(harness, &catalog);
+        self.editing_grant_error = None;
+        cx.notify();
+    }
+
+    pub fn toggle_editing_grant_model(
+        &mut self,
+        harness: HarnessKind,
+        model_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.editing_grant_draft.toggle_model(harness, &model_id);
+        self.editing_grant_error = None;
+        cx.notify();
+    }
+
+    pub fn add_manual_model_to_editing_grant(
+        &mut self,
+        harness: HarnessKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input) = self.edit_grant_manual_model_inputs.get(&harness).cloned() else {
+            return;
+        };
+        let raw = input.read(cx).value().to_string();
+        match self.editing_grant_draft.add_manual_model(harness, &raw) {
+            Ok(()) => {
+                input.update(cx, |st, cx| st.set_value("", window, cx));
+                self.editing_grant_error = None;
+                cx.notify();
+            }
+            Err(err) => {
+                self.editing_grant_error = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn apply_editing_grant_preset(
+        &mut self,
+        preset: pages::peers::PeerGrantPreset,
+        cx: &mut Context<Self>,
+    ) {
+        self.editing_grant_draft.apply_preset(preset);
+        self.editing_grant_error = None;
+        cx.notify();
+    }
+
+    pub fn toggle_editing_grant_capability(
+        &mut self,
+        cap: PeerCapabilityKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.editing_grant_draft.toggle_capability(cap);
+        self.editing_grant_error = None;
+        cx.notify();
+    }
+
+    pub fn toggle_editing_grant_custom_caps_expanded(&mut self, cx: &mut Context<Self>) {
+        self.editing_grant_draft.custom_caps_expanded =
+            !self.editing_grant_draft.custom_caps_expanded;
+        cx.notify();
+    }
+
+    pub fn save_editing_peer_grant(&mut self, cx: &mut Context<Self>) {
+        let Some(peer_id) = self.editing_grant_peer_id.clone() else {
+            return;
+        };
+        match self.editing_grant_draft.validate() {
+            Ok(draft) => {
+                self.editing_grant_error = None;
+                if !crate::dispatch_settings_command(
+                    UiCommand::UpdatePeerGrant {
+                        peer_id,
+                        expected_version: self.editing_grant_expected_version,
+                        draft,
+                    },
+                    cx,
+                ) {
+                    self.editing_grant_error =
+                        Some("回放模式未连接 CoreRuntime，无法保存节点授权".to_string());
+                }
+                cx.notify();
+            }
+            Err(errs) => {
+                self.editing_grant_error = Some(errs.join("；"));
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn revoke_peer_grant(&mut self, peer_id: String, cx: &mut Context<Self>) {
+        if !crate::dispatch_settings_command(
+            UiCommand::RevokePeerGrant {
+                peer_id: peer_id.clone(),
+            },
+            cx,
+        ) {
+            if let Some(existing) = self
+                .snapshot
+                .peer_grants
+                .iter_mut()
+                .find(|g| g.peer_id == peer_id)
+            {
+                existing.revoked_at_ms = Some(unix_epoch_ms());
+            }
+            self.show_toast(
+                crate::theme::ToastTone::Info,
+                format!("已撤销节点 {peer_id} 的入站授权（已保留 mTLS 信任）"),
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -2207,14 +2658,49 @@ impl SettingsWindow {
         if code.is_empty() {
             return;
         }
-        if crate::dispatch_settings_command(UiCommand::ConsumePairingCode { code }, cx) {
-            self.pairing_code_input
-                .update(cx, |input, cx| input.set_value("", window, cx));
-        } else {
-            self.feedback = Some((
-                true,
-                "回放模式未连接 CoreRuntime，无法消费配对码".to_string(),
-            ));
+        match pages::peers::parse_pairing_code_preview(&code, unix_epoch_ms()) {
+            pages::peers::PairingCodePreview::Empty => return,
+            pages::peers::PairingCodePreview::Invalid { message } => {
+                self.feedback = Some((true, message));
+                cx.notify();
+                return;
+            }
+            pages::peers::PairingCodePreview::ValidV1 { expired: true, .. }
+            | pages::peers::PairingCodePreview::ValidV2 { expired: true, .. } => {
+                self.feedback = Some((true, "该配对码已过期，请向对端主机重新获取".to_string()));
+                cx.notify();
+                return;
+            }
+            pages::peers::PairingCodePreview::ValidV1 { .. } => {
+                if crate::dispatch_settings_command(UiCommand::ConsumePairingCode { code }, cx) {
+                    self.pairing_code_input
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                } else {
+                    self.feedback = Some((
+                        true,
+                        "回放模式未连接 CoreRuntime，无法消费配对码".to_string(),
+                    ));
+                }
+            }
+            pages::peers::PairingCodePreview::ValidV2 {
+                display_name,
+                host_id,
+                fingerprint_prefix_12,
+                workspace_count,
+                harness_count,
+                model_count,
+                capability_summary,
+                ..
+            } => {
+                self.feedback = None;
+                self.show_toast(
+                    crate::theme::ToastTone::Info,
+                    format!(
+                        "已本地核验「{display_name}」（{host_id} · 指纹 {fingerprint_prefix_12}…）分权限凭证：{workspace_count} 个工作区 · {harness_count} 个引擎 · {model_count} 个模型 · {capability_summary}。当前消费通道仅支持 wbpair1 自动写库，wbpair2 远端兑换通道接入后可直接完成配对。"
+                    ),
+                    cx,
+                );
+            }
         }
         cx.notify();
     }
@@ -2350,6 +2836,14 @@ impl SettingsWindow {
             || self.tpl_desc_input.read(cx).is_composing()
             || self.tpl_model_input.read(cx).is_composing()
             || self.tpl_body_textarea.read(cx).is_composing()
+            || self
+                .grant_manual_model_inputs
+                .values()
+                .any(|inp| inp.read(cx).is_composing())
+            || self
+                .edit_grant_manual_model_inputs
+                .values()
+                .any(|inp| inp.read(cx).is_composing())
     }
 
     fn slash_template_form_baseline(&self) -> (String, String, Option<HarnessKind>, String, Option<ThinkingLevel>, String) {

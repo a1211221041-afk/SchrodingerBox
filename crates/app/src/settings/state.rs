@@ -9,6 +9,7 @@ use workbench_core::model::{
     ModelOption, PeerConnectionStatus, PeerTransportKind, SlashPromptTemplate, WorkbenchStore,
     WorkspaceProject,
 };
+use workbench_core::peer::grant::{PeerPermissionGrant, decode_pairing_v2_code};
 use workbench_core::peer::{
     HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, SharedWorkspaceRecord,
 };
@@ -428,6 +429,57 @@ pub(crate) fn extract_remote_error_host_id(operation: &str) -> Option<String> {
     None
 }
 
+/// Latest generated `wbpair2:` permissioned pairing invite tracked by Settings (`WO-119A-2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedPermissionedInvite {
+    pub invite_id: String,
+    pub code: String,
+    pub expires_at_ms: i64,
+    pub grant_digest: String,
+    pub summary_text: String,
+}
+
+/// Formats a human-readable non-leaking summary for a `wbpair2:` code without exposing its secret.
+pub fn format_permissioned_invite_summary_from_code(code: &str) -> String {
+    match decode_pairing_v2_code(code) {
+        Ok(payload) => {
+            let cap_label = if payload.summary.capability_tags.is_empty() {
+                "无权限".to_string()
+            } else {
+                payload
+                    .summary
+                    .capability_tags
+                    .iter()
+                    .map(|tag| match tag.as_str() {
+                        "browse" => "浏览",
+                        "execute" => "执行",
+                        "approve" => "审批",
+                        other => other,
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            };
+            format!(
+                "{} 个工作区 · {} 个引擎 · {} 个模型 · 权限：{}",
+                payload.summary.workspace_count,
+                payload.summary.harness_count,
+                payload.summary.model_count,
+                cap_label
+            )
+        }
+        Err(_) => "已生成一次性分权限配对码".to_string(),
+    }
+}
+
+/// Groups a flat model catalog by [`HarnessKind`] for direct lookup in Settings UI (`WO-119A-2`).
+pub fn group_models_by_harness(models: &[ModelOption]) -> BTreeMap<HarnessKind, Vec<ModelOption>> {
+    let mut map: BTreeMap<HarnessKind, Vec<ModelOption>> = BTreeMap::new();
+    for model in models {
+        map.entry(model.harness).or_default().push(model.clone());
+    }
+    map
+}
+
 /// Pure predicate enforcing the zero-idle-repaint rule for the pairing countdown timer (`V4-26`):
 /// only ticks while the user is actively viewing the Peers page, has expanded "生成配对码",
 /// and holds an unexpired code.
@@ -442,6 +494,20 @@ pub fn should_run_pairing_countdown(
         && issued_code.is_some_and(|code| now_ms < code.payload.expires_at_ms)
 }
 
+/// Extended countdown predicate covering both legacy `wbpair1:` and permissioned `wbpair2:`
+/// invites while preserving zero-idle-repaint outside the Peers section (`WO-119A-2`).
+pub fn should_run_any_pairing_countdown(
+    active_section: SettingsSection,
+    generate_expanded: bool,
+    issued_code: Option<&IssuedPairingCode>,
+    permissioned_invite: Option<&GeneratedPermissionedInvite>,
+    now_ms: i64,
+) -> bool {
+    should_run_pairing_countdown(active_section, generate_expanded, issued_code, now_ms)
+        || (active_section == SettingsSection::Peers
+            && permissioned_invite.is_some_and(|inv| now_ms < inv.expires_at_ms))
+}
+
 /// Lightweight initial/synced snapshot displayed by the secondary Settings window (`V4-24`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsSnapshot {
@@ -452,6 +518,8 @@ pub struct SettingsSnapshot {
     pub project_default_harnesses: BTreeMap<String, HarnessKind>,
     pub local_host_identity: Option<HostIdentitySummary>,
     pub paired_peers: Vec<PairedPeerRecord>,
+    pub peer_grants: Vec<PeerPermissionGrant>,
+    pub generated_permissioned_invite: Option<GeneratedPermissionedInvite>,
     pub peer_statuses: BTreeMap<String, PeerHostStatusSnapshot>,
     pub peer_relay_url: Option<String>,
     pub peer_relay_connected: bool,
@@ -461,6 +529,7 @@ pub struct SettingsSnapshot {
     pub slash_templates: Vec<SlashPromptTemplate>,
     pub active_harness: HarnessKind,
     pub available_models: Vec<ModelOption>,
+    pub models_by_harness: BTreeMap<HarnessKind, Vec<ModelOption>>,
     pub memory_readings: MemoryReadings,
     pub process_reclaim: BTreeMap<HarnessKind, ProcessReclaimReport>,
     pub archived_threads: Vec<ArchivedThreadRecord>,
@@ -470,6 +539,8 @@ pub struct SettingsSnapshot {
 
 impl SettingsSnapshot {
     pub fn from_theme(theme_mode: ThemeMode) -> Self {
+        let available_models = ModelOption::default_catalog();
+        let models_by_harness = group_models_by_harness(&available_models);
         Self {
             theme_mode,
             background_host_mode: false,
@@ -478,6 +549,8 @@ impl SettingsSnapshot {
             project_default_harnesses: BTreeMap::new(),
             local_host_identity: None,
             paired_peers: Vec::new(),
+            peer_grants: Vec::new(),
+            generated_permissioned_invite: None,
             peer_statuses: BTreeMap::new(),
             peer_relay_url: None,
             peer_relay_connected: false,
@@ -486,7 +559,8 @@ impl SettingsSnapshot {
             shared_workspaces: Vec::new(),
             slash_templates: Vec::new(),
             active_harness: HarnessKind::Codex,
-            available_models: ModelOption::default_catalog(),
+            available_models,
+            models_by_harness,
             memory_readings: MemoryReadings::unmeasured(),
             process_reclaim: BTreeMap::new(),
             archived_threads: Vec::new(),
@@ -517,6 +591,8 @@ impl SettingsSnapshot {
                 },
             );
         }
+        let available_models = store.available_models.clone();
+        let models_by_harness = group_models_by_harness(&available_models);
         Self {
             theme_mode,
             background_host_mode: store.background_host_mode,
@@ -526,6 +602,8 @@ impl SettingsSnapshot {
             project_default_harnesses: BTreeMap::new(),
             local_host_identity: store.local_host_identity.clone(),
             paired_peers: store.paired_peers.clone(),
+            peer_grants: Vec::new(),
+            generated_permissioned_invite: None,
             peer_statuses,
             peer_relay_url: store.peer_relay_url.clone(),
             peer_relay_connected: store.peer_relay_connected,
@@ -534,7 +612,8 @@ impl SettingsSnapshot {
             shared_workspaces: store.shared_workspaces.clone(),
             slash_templates: store.slash_templates.clone(),
             active_harness: store.active_harness(),
-            available_models: store.available_models.clone(),
+            available_models,
+            models_by_harness,
             memory_readings: store.memory_readings.clone(),
             process_reclaim,
             archived_threads: store.archived_threads.clone(),
@@ -543,12 +622,15 @@ impl SettingsSnapshot {
         }
     }
 
+    pub fn peer_grant_for(&self, peer_id: &str) -> Option<&PeerPermissionGrant> {
+        self.peer_grants.iter().find(|g| g.peer_id == peer_id)
+    }
+
     pub fn models_for_harness(&self, harness: HarnessKind) -> Vec<ModelOption> {
-        self.available_models
-            .iter()
-            .filter(|m| m.harness == harness)
+        self.models_by_harness
+            .get(&harness)
             .cloned()
-            .collect()
+            .unwrap_or_default()
     }
 
     pub fn peer_status_for(&self, peer: &PairedPeerRecord) -> PeerConnectionStatus {
@@ -572,8 +654,16 @@ impl SettingsSnapshot {
     pub fn apply_event(&mut self, event: SettingsEvent) -> SettingsEventApplyResult {
         let mut out = SettingsEventApplyResult::default();
         match event {
-            SettingsEvent::SnapshotReplaced(snapshot) => {
+            SettingsEvent::SnapshotReplaced(mut snapshot) => {
                 let relay = snapshot.peer_relay_url.clone();
+                if snapshot.generated_permissioned_invite.is_none() {
+                    snapshot.generated_permissioned_invite =
+                        self.generated_permissioned_invite.clone();
+                }
+                if snapshot.peer_grants.is_empty() && !self.peer_grants.is_empty() {
+                    snapshot.peer_grants = self.peer_grants.clone();
+                }
+                snapshot.models_by_harness = group_models_by_harness(&snapshot.available_models);
                 *self = *snapshot;
                 out.relay_url_update = Some(relay.unwrap_or_default());
                 out.changed = true;
@@ -613,6 +703,69 @@ impl SettingsSnapshot {
                 out.feedback = Some((
                     false,
                     "已生成一次性配对码（10 分钟有效，单次消费防重放）".to_string(),
+                ));
+                out.changed = true;
+            }
+            SettingsEvent::PermissionedPairingCodeGenerated(invite) => {
+                self.generated_permissioned_invite = Some(invite.clone());
+                out.generated_permissioned_invite = Some(invite);
+                out.feedback = Some((
+                    false,
+                    "已生成分权限配对码（一次性防重放，仅暴露摘要不泄露本地路径）".to_string(),
+                ));
+                out.changed = true;
+            }
+            SettingsEvent::PeerInviteCancelled {
+                invite_id,
+                cancelled,
+            } => {
+                if self
+                    .generated_permissioned_invite
+                    .as_ref()
+                    .is_some_and(|inv| inv.invite_id == invite_id)
+                {
+                    self.generated_permissioned_invite = None;
+                }
+                out.cancelled_invite_id = Some(invite_id);
+                out.feedback = Some((
+                    false,
+                    if cancelled {
+                        "已取消该分权限配对码".to_string()
+                    } else {
+                        "该分权限配对码已失效或已被使用".to_string()
+                    },
+                ));
+                out.changed = true;
+            }
+            SettingsEvent::PeerGrantsLoaded(grants) => {
+                self.peer_grants = grants;
+                out.peer_grants_loaded = true;
+                out.changed = true;
+            }
+            SettingsEvent::PeerGrantUpdated(grant) => {
+                if let Some(existing) = self
+                    .peer_grants
+                    .iter_mut()
+                    .find(|g| g.peer_id == grant.peer_id)
+                {
+                    *existing = grant.clone();
+                } else {
+                    self.peer_grants.push(grant.clone());
+                }
+                let peer_id = grant.peer_id.clone();
+                let version = grant.version;
+                out.updated_peer_grant = Some(grant);
+                out.feedback = Some((false, format!("已保存节点 {peer_id} 的授权权限（v{version}）")));
+                out.changed = true;
+            }
+            SettingsEvent::PeerGrantRevoked { peer_id } => {
+                if let Some(existing) = self.peer_grants.iter_mut().find(|g| g.peer_id == peer_id) {
+                    existing.revoked_at_ms = Some(workbench_core::store::unix_epoch_ms());
+                }
+                out.revoked_peer_grant_id = Some(peer_id.clone());
+                out.feedback = Some((
+                    false,
+                    format!("已撤销节点 {peer_id} 的入站授权（已保留 mTLS 配对信任）"),
                 ));
                 out.changed = true;
             }
@@ -721,6 +874,7 @@ impl SettingsSnapshot {
                     merged.extend(others);
                     if self.available_models != merged {
                         self.available_models = merged;
+                        self.models_by_harness = group_models_by_harness(&self.available_models);
                         out.changed = true;
                     }
                 }
@@ -755,7 +909,19 @@ impl SettingsSnapshot {
             }
             SettingsEvent::OperationError { operation, message } => {
                 out.failed_relay_submit = operation == "SetPeerRelayUrl";
-                out.feedback = Some((true, format!("{operation}: {message}")));
+                if operation == "UpdatePeerGrant" {
+                    let is_conflict = message.contains("version_conflict");
+                    out.peer_grant_version_conflict = is_conflict;
+                    let friendly = if is_conflict {
+                        format!("权限版本冲突（该节点授权已被更新），已自动刷新最新授权：{message}")
+                    } else {
+                        format!("保存节点权限失败：{message}")
+                    };
+                    out.failed_update_peer_grant_error = Some(friendly.clone());
+                    out.feedback = Some((true, friendly));
+                } else {
+                    out.feedback = Some((true, format!("{operation}: {message}")));
+                }
                 out.changed = true;
             }
         }
@@ -768,6 +934,13 @@ pub struct SettingsEventApplyResult {
     pub changed: bool,
     pub relay_url_update: Option<String>,
     pub issued_pairing_code: Option<IssuedPairingCode>,
+    pub generated_permissioned_invite: Option<GeneratedPermissionedInvite>,
+    pub cancelled_invite_id: Option<String>,
+    pub peer_grants_loaded: bool,
+    pub updated_peer_grant: Option<PeerPermissionGrant>,
+    pub revoked_peer_grant_id: Option<String>,
+    pub peer_grant_version_conflict: bool,
+    pub failed_update_peer_grant_error: Option<String>,
     pub failed_relay_submit: bool,
     pub feedback: Option<(bool, String)>,
     pub lock_feedback_keys: Vec<String>,
@@ -790,6 +963,16 @@ pub enum SettingsEvent {
     ProjectDefaultHarnessesUpdated(BTreeMap<String, HarnessKind>),
     LocalHostIdentityLoaded(HostIdentitySummary),
     PairingCodeGenerated(IssuedPairingCode),
+    PermissionedPairingCodeGenerated(GeneratedPermissionedInvite),
+    PeerInviteCancelled {
+        invite_id: String,
+        cancelled: bool,
+    },
+    PeerGrantsLoaded(Vec<PeerPermissionGrant>),
+    PeerGrantUpdated(PeerPermissionGrant),
+    PeerGrantRevoked {
+        peer_id: String,
+    },
     PeerPaired {
         peer_host_id: String,
         peers: Vec<PairedPeerRecord>,
@@ -854,6 +1037,11 @@ pub fn should_forward_core_event(event: &CoreEvent) -> bool {
         | CoreEvent::BackgroundHostModeChanged { .. }
         | CoreEvent::LocalHostIdentityLoaded(_)
         | CoreEvent::PairingCodeGenerated(_)
+        | CoreEvent::PermissionedPairingCodeGenerated { .. }
+        | CoreEvent::PeerInviteCancelled { .. }
+        | CoreEvent::PeerGrantsLoaded { .. }
+        | CoreEvent::PeerGrantUpdated { .. }
+        | CoreEvent::PeerGrantRevoked { .. }
         | CoreEvent::PeerPaired { .. }
         | CoreEvent::PairedPeersLoaded(_)
         | CoreEvent::PairedPeerRevocationUpdated { .. }
@@ -880,6 +1068,11 @@ pub fn should_forward_core_event(event: &CoreEvent) -> bool {
                     | "SetProjectWorktreePolicy"
                     | "SetBackgroundHostMode"
                     | "GeneratePairingCode"
+                    | "GeneratePermissionedPairingCode"
+                    | "CancelPeerInvite"
+                    | "UpdatePeerGrant"
+                    | "RevokePeerGrant"
+                    | "ListPeerGrants"
                     | "ConsumePairingCode"
                     | "SetPairedPeerRevoked"
                     | "RemovePairedPeer"
@@ -946,6 +1139,36 @@ pub fn filter_core_event_for_settings(
         CoreEvent::PairingCodeGenerated(issued) => {
             Some(SettingsEvent::PairingCodeGenerated(issued.clone()))
         }
+        CoreEvent::PermissionedPairingCodeGenerated {
+            invite_id,
+            code,
+            expires_at_ms,
+            grant_digest,
+        } => Some(SettingsEvent::PermissionedPairingCodeGenerated(
+            GeneratedPermissionedInvite {
+                invite_id: invite_id.clone(),
+                code: code.clone(),
+                expires_at_ms: *expires_at_ms,
+                grant_digest: grant_digest.clone(),
+                summary_text: format_permissioned_invite_summary_from_code(code),
+            },
+        )),
+        CoreEvent::PeerInviteCancelled {
+            invite_id,
+            cancelled,
+        } => Some(SettingsEvent::PeerInviteCancelled {
+            invite_id: invite_id.clone(),
+            cancelled: *cancelled,
+        }),
+        CoreEvent::PeerGrantsLoaded { grants } => {
+            Some(SettingsEvent::PeerGrantsLoaded(grants.clone()))
+        }
+        CoreEvent::PeerGrantUpdated { grant } => {
+            Some(SettingsEvent::PeerGrantUpdated(grant.clone()))
+        }
+        CoreEvent::PeerGrantRevoked { peer_id } => Some(SettingsEvent::PeerGrantRevoked {
+            peer_id: peer_id.clone(),
+        }),
         CoreEvent::PeerPaired { peer, peers } => Some(SettingsEvent::PeerPaired {
             peer_host_id: peer.host_id.clone(),
             peers: peers.clone(),
@@ -1894,5 +2117,154 @@ mod tests {
             };
             assert!(should_forward_core_event(&err_ev));
         }
+    }
+
+    #[test]
+    fn wo_119a2_settings_event_filter_forwards_peer_grant_and_permissioned_invite_events() {
+        use workbench_core::peer::grant::{
+            PAIRING_V2_VERSION, PairingV2Payload, PairingV2Summary, PeerCapabilities,
+            PeerGrantDraft, encode_pairing_v2_code, generate_pairing_v2_secret_hex,
+        };
+        use workbench_core::peer::HostIdentity;
+
+        let store = WorkbenchStore::with_demo_data();
+        let mut snap = SettingsSnapshot::from_store(&store, ThemeMode::Dark);
+        assert!(
+            !snap.models_by_harness.is_empty(),
+            "SettingsSnapshot must pre-group models_by_harness"
+        );
+
+        let mut allowed_models = BTreeMap::new();
+        allowed_models.insert(HarnessKind::Codex, vec!["gpt-5.4".into()]);
+        let draft = PeerGrantDraft {
+            allowed_workspace_ids: vec!["sws-alpha".into()],
+            allowed_harnesses: vec![HarnessKind::Codex],
+            allowed_models: allowed_models.clone(),
+            capabilities: PeerCapabilities::read_only(),
+            expires_at_ms: None,
+        };
+        let host = HostIdentity::generate_ephemeral().expect("ephemeral host");
+        let secret = generate_pairing_v2_secret_hex().expect("secret");
+        let v2_code = encode_pairing_v2_code(&PairingV2Payload {
+            version: PAIRING_V2_VERSION,
+            invite_id: "inv-119a2".into(),
+            secret: secret.clone(),
+            issuer_host_id: host.host_id().to_string(),
+            issuer_display_name: "Studio Host".into(),
+            issuer_fp: host.cert_sha256().to_string(),
+            endpoints: vec!["100.64.0.10:41234".into()],
+            relay_url: None,
+            expires_at_ms: 1_900_000_000_000,
+            summary: PairingV2Summary::from_draft(&draft),
+            grant_digest: draft.digest_hex(),
+        })
+        .expect("encode wbpair2");
+
+        // 1. PermissionedPairingCodeGenerated forwards and populates generated_permissioned_invite without leaking secret.
+        let gen_ev = CoreEvent::PermissionedPairingCodeGenerated {
+            invite_id: "inv-119a2".into(),
+            code: v2_code.clone(),
+            expires_at_ms: 1_900_000_000_000,
+            grant_digest: draft.digest_hex(),
+        };
+        assert!(should_forward_core_event(&gen_ev));
+        let mapped_gen = filter_core_event_for_settings(&gen_ev, &store, ThemeMode::Dark)
+            .expect("PermissionedPairingCodeGenerated must forward");
+        let res_gen = snap.apply_event(mapped_gen);
+        assert!(res_gen.changed);
+        let inv = snap
+            .generated_permissioned_invite
+            .as_ref()
+            .expect("invite stored in snapshot");
+        assert_eq!(inv.invite_id, "inv-119a2");
+        assert!(!inv.summary_text.contains(&secret));
+        assert!(inv.summary_text.contains("1 个工作区"));
+
+        // 2. PeerGrantsLoaded forwards and replaces peer_grants.
+        let grant_v1 = PeerPermissionGrant {
+            peer_id: "wb-peer-a".into(),
+            grant_id: "pgr-1".into(),
+            bound_fp: "a".repeat(64),
+            version: 1,
+            source_invite_id: Some("inv-119a2".into()),
+            allowed_workspace_ids: vec!["sws-alpha".into()],
+            allowed_harnesses: vec![HarnessKind::Codex],
+            allowed_models: allowed_models.clone(),
+            capabilities: PeerCapabilities::read_only(),
+            expires_at_ms: None,
+            revoked_at_ms: None,
+            updated_at_ms: 1000,
+        };
+        let loaded_ev = CoreEvent::PeerGrantsLoaded {
+            grants: vec![grant_v1.clone()],
+        };
+        assert!(should_forward_core_event(&loaded_ev));
+        let mapped_loaded = filter_core_event_for_settings(&loaded_ev, &store, ThemeMode::Dark)
+            .expect("PeerGrantsLoaded must forward");
+        let res_loaded = snap.apply_event(mapped_loaded);
+        assert!(res_loaded.changed);
+        assert!(res_loaded.peer_grants_loaded);
+        assert_eq!(snap.peer_grants.len(), 1);
+        assert_eq!(snap.peer_grant_for("wb-peer-a").map(|g| g.version), Some(1));
+
+        // 3. PeerGrantUpdated forwards and updates existing grant in place.
+        let mut grant_v2 = grant_v1.clone();
+        grant_v2.version = 2;
+        grant_v2.capabilities.allow_send = true;
+        let updated_ev = CoreEvent::PeerGrantUpdated {
+            grant: grant_v2.clone(),
+        };
+        assert!(should_forward_core_event(&updated_ev));
+        let mapped_updated = filter_core_event_for_settings(&updated_ev, &store, ThemeMode::Dark)
+            .expect("PeerGrantUpdated must forward");
+        let res_updated = snap.apply_event(mapped_updated);
+        assert!(res_updated.changed);
+        assert_eq!(snap.peer_grant_for("wb-peer-a").map(|g| g.version), Some(2));
+        assert!(
+            snap.peer_grant_for("wb-peer-a")
+                .is_some_and(|g| g.capabilities.allow_send)
+        );
+
+        // 4. PeerGrantRevoked forwards and marks revoked_at_ms.
+        let revoked_ev = CoreEvent::PeerGrantRevoked {
+            peer_id: "wb-peer-a".into(),
+        };
+        assert!(should_forward_core_event(&revoked_ev));
+        let mapped_revoked = filter_core_event_for_settings(&revoked_ev, &store, ThemeMode::Dark)
+            .expect("PeerGrantRevoked must forward");
+        let res_revoked = snap.apply_event(mapped_revoked);
+        assert!(res_revoked.changed);
+        assert_eq!(
+            res_revoked.revoked_peer_grant_id.as_deref(),
+            Some("wb-peer-a")
+        );
+        assert!(
+            snap.peer_grant_for("wb-peer-a")
+                .is_some_and(|g| g.revoked_at_ms.is_some())
+        );
+
+        // 5. UpdatePeerGrant version_conflict error forwards with conflict flag set.
+        let conflict_ev = CoreEvent::Error {
+            operation: "UpdatePeerGrant".into(),
+            message: "version_conflict: expected version 1, actual version 2".into(),
+        };
+        assert!(should_forward_core_event(&conflict_ev));
+        let mapped_conflict = filter_core_event_for_settings(&conflict_ev, &store, ThemeMode::Dark)
+            .expect("UpdatePeerGrant conflict must forward");
+        let res_conflict = snap.apply_event(mapped_conflict);
+        assert!(res_conflict.peer_grant_version_conflict);
+        assert!(res_conflict.failed_update_peer_grant_error.is_some());
+
+        // 6. PeerInviteCancelled clears generated_permissioned_invite.
+        let cancel_ev = CoreEvent::PeerInviteCancelled {
+            invite_id: "inv-119a2".into(),
+            cancelled: true,
+        };
+        assert!(should_forward_core_event(&cancel_ev));
+        let mapped_cancel = filter_core_event_for_settings(&cancel_ev, &store, ThemeMode::Dark)
+            .expect("PeerInviteCancelled must forward");
+        let res_cancel = snap.apply_event(mapped_cancel);
+        assert!(res_cancel.changed);
+        assert!(snap.generated_permissioned_invite.is_none());
     }
 }
