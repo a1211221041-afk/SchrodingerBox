@@ -6800,7 +6800,12 @@ fn render_remote_host_root_row(
             .gap(px(6.))
             .flex_shrink_0()
             .child(chevron_slot)
-            .child(render_harness_icon(theme, harness_icon, 16.0))
+            .child(render_harness_icon_with_offline(
+                theme,
+                harness_icon,
+                16.0,
+                is_offline,
+            ))
             .into_any_element()
     };
 
@@ -7497,11 +7502,20 @@ fn render_tree_status(theme: &GpuiTheme, status: TreeStatus) -> AnyElement {
     }
 }
 
-pub(crate) fn render_harness_icon(
+fn render_harness_icon_with_offline(
     theme: &GpuiTheme,
     icon: SidebarHarnessIcon,
     size_px: f32,
+    offline: bool,
 ) -> AnyElement {
+    if offline {
+        return svg()
+            .data(icon.svg_bytes())
+            .size(px(size_px))
+            .flex_shrink_0()
+            .text_color(theme.text_ghost)
+            .into_any_element();
+    }
     if icon == SidebarHarnessIcon::AgyGemini {
         return img(agy_harness_icon_image())
             .size(px(size_px))
@@ -7515,6 +7529,14 @@ pub(crate) fn render_harness_icon(
         .flex_shrink_0()
         .text_color(icon.color(theme.mode))
         .into_any_element()
+}
+
+pub(crate) fn render_harness_icon(
+    theme: &GpuiTheme,
+    icon: SidebarHarnessIcon,
+    size_px: f32,
+) -> AnyElement {
+    render_harness_icon_with_offline(theme, icon, size_px, false)
 }
 
 pub(crate) fn render_engine_badge(theme: &GpuiTheme, harness: HarnessKind) -> impl IntoElement {
@@ -8665,10 +8687,11 @@ fn render_remote_child_row(
             }
         }))
         .child(chevron_slot)
-        .child(render_harness_icon(
+        .child(render_harness_icon_with_offline(
             theme,
             harness_icon,
             DESCENDANT_ICON_SIZE_PX,
+            is_offline,
         ))
         .when_some(geometry.depth_badge.clone(), |row, badge| {
             row.child(render_descendant_depth_badge(theme, badge, is_offline))
@@ -14054,22 +14077,45 @@ mod tests {
         assert!(claude_svg.contains("M4.709 15.955"));
         assert!(claude_svg.contains("fill-rule=\"nonzero\""));
 
-        // Source guard: `render_harness_icon` uses full-color Antigravity PNG, and child rows
-        // reuse `render_harness_icon` instead of greying out icons via direct `svg_bytes()`.
+        // Source guard: `render_harness_icon_with_offline` renders full-color Antigravity PNG when
+        // online and falls back to monochrome ghost SVG when offline; local/remote child rows both
+        // reuse the shared helpers instead of greying out unselected child icons.
         let src = include_str!("mod.rs").replace("\r\n", "\n");
         let (prod_src, _) = src
             .split_once("\nmod tests {")
             .expect("sidebar/mod.rs must contain top-level `mod tests {`");
+        assert!(prod_src.contains("fn render_harness_icon_with_offline("));
         assert!(prod_src.contains("agy_harness_icon_image()"));
-        assert!(!prod_src.contains("harness_icon.svg_bytes()"));
-        assert_eq!(
-            prod_src
-                .matches(
-                    "render_harness_icon(\n            theme,\n            harness_icon,\n            DESCENDANT_ICON_SIZE_PX,"
-                )
-                .count(),
-            2,
-            "both local and remote descendant rows must render full-color icons via render_harness_icon"
-        );
+        assert!(prod_src.contains(
+            "render_harness_icon_with_offline(\n                theme,\n                harness_icon,\n                16.0,\n                is_offline,"
+        ));
+
+        let local_child_start = prod_src
+            .find("\nfn render_local_child_row(")
+            .expect("render_local_child_row must exist");
+        let local_child_end = prod_src[local_child_start..]
+            .find("\nfn render_descendant_depth_badge(")
+            .map(|off| local_child_start + off)
+            .expect("render_descendant_depth_badge follows render_local_child_row");
+        let local_child_src = &prod_src[local_child_start..local_child_end];
+        assert!(local_child_src.contains(
+            "render_harness_icon(\n            theme,\n            harness_icon,\n            DESCENDANT_ICON_SIZE_PX,"
+        ));
+        assert!(!local_child_src.contains("harness_icon.svg_bytes()"));
+        assert!(!local_child_src.contains("engine_color"));
+
+        let remote_child_start = prod_src
+            .find("\nfn render_remote_child_row(")
+            .expect("render_remote_child_row must exist");
+        let remote_child_end = prod_src[remote_child_start..]
+            .find("\nfn render_remote_pending_row(")
+            .map(|off| remote_child_start + off)
+            .expect("render_remote_pending_row follows render_remote_child_row");
+        let remote_child_src = &prod_src[remote_child_start..remote_child_end];
+        assert!(remote_child_src.contains(
+            "render_harness_icon_with_offline(\n            theme,\n            harness_icon,\n            DESCENDANT_ICON_SIZE_PX,\n            is_offline,"
+        ));
+        assert!(!remote_child_src.contains("harness_icon.svg_bytes()"));
+        assert!(!remote_child_src.contains("engine_color"));
     }
 }
