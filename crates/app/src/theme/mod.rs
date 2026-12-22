@@ -41,6 +41,10 @@ pub const UI_PREFERENCES_FILE: &str = "ui-preferences.conf";
 pub const INLINE_CHECK_DURATION: Duration = Duration::from_millis(1500);
 /// Default non-blocking Toast lifetime (`V4-08`).
 pub const TOAST_DEFAULT_DURATION: Duration = Duration::from_millis(2600);
+/// Default top offset (px) for floating Toast pills in windows without a session tab strip (`WO-110`).
+pub const TOAST_TOP_OFFSET_DEFAULT_PX: f32 = 56.0;
+/// Top offset (px) for floating Toast pills below the main shell topbar and session tab strip (`WO-110`).
+pub const TOAST_TOP_OFFSET_BELOW_TABS_PX: f32 = 92.0;
 /// Minimum hit size (height/width) for destructive or high-risk actions (`V4-08`: >= 28 DIP).
 pub const MIN_DANGEROUS_HIT_SIZE: f32 = 28.0;
 
@@ -3485,6 +3489,29 @@ where
     F: Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static,
     A: Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static,
 {
+    render_toast_overlay_with_action_at_top(
+        theme,
+        item,
+        id_prefix,
+        on_dismiss,
+        on_action,
+        TOAST_TOP_OFFSET_DEFAULT_PX,
+    )
+}
+
+/// Renders the floating Toast pill with an explicit top offset in logical pixels (`WO-110`).
+pub fn render_toast_overlay_with_action_at_top<F, A>(
+    theme: &GpuiTheme,
+    item: &ToastItem,
+    id_prefix: &'static str,
+    on_dismiss: F,
+    on_action: Option<A>,
+    top_offset_px: f32,
+) -> impl IntoElement
+where
+    F: Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static,
+    A: Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static,
+{
     let sig = theme.signal(item.tone.priority());
     let icon_color = if item.tone == ToastTone::Info {
         theme.text_muted
@@ -3501,7 +3528,7 @@ where
     div()
         .id(SharedString::from(format!("{id_prefix}-toast-host")))
         .absolute()
-        .top(px(56.))
+        .top(px(top_offset_px))
         .left_0()
         .right_0()
         .flex()
