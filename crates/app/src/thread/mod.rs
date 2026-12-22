@@ -3442,6 +3442,33 @@ fn render_empty_state(
                                     )
                                     .child("打开本地目录"),
                             )
+                            .child(
+                                div()
+                                    .id("btn-empty-no-workspace")
+                                    .h(px(30.))
+                                    .px(px(12.))
+                                    .rounded(theme.r_control)
+                                    .bg(theme.raised)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.hover).border_color(theme.line_strong))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_size(theme.fonts.caption())
+                                    .text_color(theme.text)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.select_uncategorized_workspace(window, cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(IconName::Inbox.path())
+                                            .size(px(13.))
+                                            .text_color(theme.text_muted),
+                                    )
+                                    .child("不使用工作区"),
+                            )
                             .into_any_element(),
                         QuickStartMode::Ready if !is_short => div()
                             .id("empty-quickstart-ready")
@@ -3547,7 +3574,7 @@ pub fn render_workspace_quick_menu(
     let pulse =
         crate::theme::motion::sample_popover_pulse("popover-pulse-ws-quick", pulse_gen, window, cx);
     const MENU_W: f32 = 256.0;
-    let row_count = store.workspaces.len().clamp(1, 7) + 2;
+    let row_count = store.workspaces.len().clamp(1, 7) + 3;
     let menu_h = 46.0 + row_count as f32 * 34.0;
     let sidebar_offset = if metrics.sidebar_visible && !metrics.sidebar_is_drawer {
         metrics.sidebar_width + metrics.outer_gap
@@ -3730,6 +3757,13 @@ pub fn render_workspace_quick_menu(
                         .children(store.workspaces.iter().map(|ws| {
                             let ws_id = ws.id.clone();
                             let is_selected = ws.id == active_ws_id;
+                            let is_uncategorized =
+                                workbench_core::model::is_uncategorized_workspace_id(&ws.id);
+                            let ws_display_name = if is_uncategorized {
+                                workbench_core::model::UNCATEGORIZED_WORKSPACE_NAME.to_string()
+                            } else {
+                                ws.name.clone()
+                            };
                             div()
                                 .id(SharedString::from(format!("btn-quick-ws-{}", ws.id)))
                                 .h(px(32.))
@@ -3761,7 +3795,9 @@ pub fn render_workspace_quick_menu(
                                         .gap(px(6.))
                                         .child(
                                             svg()
-                                                .path(if is_selected {
+                                                .path(if is_uncategorized {
+                                                    IconName::Inbox.path()
+                                                } else if is_selected {
                                                     IconName::FolderOpen.path()
                                                 } else {
                                                     IconName::Folder.path()
@@ -3785,7 +3821,7 @@ pub fn render_workspace_quick_menu(
                                                 })
                                                 .text_color(theme.text)
                                                 .truncate()
-                                                .child(ws.name.clone()),
+                                                .child(ws_display_name),
                                         ),
                                 )
                                 .child(
@@ -3842,6 +3878,50 @@ pub fn render_workspace_quick_menu(
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme.text)
                                 .child("打开本地目录…"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("btn-quick-ws-uncategorized")
+                        .h(px(30.))
+                        .px(px(8.))
+                        .rounded(theme.r_control)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.select_uncategorized_workspace(window, cx);
+                        }))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    svg()
+                                        .path(IconName::Inbox.path())
+                                        .size(px(13.))
+                                        .text_color(theme.text_muted),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.ui_sm_size))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text)
+                                        .child("不使用工作区"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(theme.text_faint)
+                                .child("归入未分类"),
                         ),
                 )
                 .child(

@@ -261,6 +261,26 @@ pub struct ThreadWorktreeInfo {
     pub base_ref: Option<String>,
 }
 
+/// Built-in default workspace ID used when creating sessions without picking a local folder (`WO-113`).
+pub const UNCATEGORIZED_WORKSPACE_ID: &str = "ws-uncategorized";
+/// Display name for the built-in「未分类」default workspace (`WO-113`).
+pub const UNCATEGORIZED_WORKSPACE_NAME: &str = "未分类";
+
+/// Returns `true` when `id` identifies the built-in「未分类」default workspace (`WO-113`).
+pub fn is_uncategorized_workspace_id(id: &str) -> bool {
+    id == UNCATEGORIZED_WORKSPACE_ID
+}
+
+/// Returns the isolated fallback working directory for the built-in「未分类」workspace (`WO-113`).
+///
+/// Prefers `<home>/.sb/uncategorized` and falls back to `<temp_dir>/sb-uncategorized` so Codex,
+/// Pi, and agy processes always receive a valid `cwd` without touching any user repository.
+pub fn default_uncategorized_workspace_dir() -> std::path::PathBuf {
+    resolve_user_home_dir()
+        .map(|home| home.join(".sb").join("uncategorized"))
+        .unwrap_or_else(|| std::env::temp_dir().join("sb-uncategorized"))
+}
+
 /// A local directory workspace grouping related threads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceProject {
@@ -321,6 +341,20 @@ impl WorkspaceProject {
             last_active_label: "刚刚".to_string(),
             worktree_policy: WorktreePolicy::Allow,
             is_unity_project,
+        }
+    }
+
+    /// Constructs the built-in「未分类」default workspace backed by `path` (`WO-113`).
+    pub fn uncategorized_at(path: &str) -> Self {
+        let normalized = normalize_local_workspace_path(path);
+        Self {
+            id: UNCATEGORIZED_WORKSPACE_ID.to_string(),
+            name: UNCATEGORIZED_WORKSPACE_NAME.to_string(),
+            path: normalized,
+            short_badge: "未".to_string(),
+            last_active_label: "刚刚".to_string(),
+            worktree_policy: WorktreePolicy::Allow,
+            is_unity_project: false,
         }
     }
 }
@@ -7456,6 +7490,28 @@ impl WorkbenchStore {
         self.workspaces.insert(0, project);
         self.active_workspace_id = id.clone();
         Some(id)
+    }
+
+    /// Activates the built-in「未分类」default workspace in memory (offline / test mode),
+    /// inserting it if absent and returning [`UNCATEGORIZED_WORKSPACE_ID`] (`WO-113`).
+    pub fn open_uncategorized_workspace(&mut self) -> String {
+        if let Some(pos) = self
+            .workspaces
+            .iter()
+            .position(|w| is_uncategorized_workspace_id(&w.id))
+        {
+            let mut existing = self.workspaces.remove(pos);
+            existing.name = UNCATEGORIZED_WORKSPACE_NAME.to_string();
+            existing.last_active_label = "刚刚".to_string();
+            existing.is_unity_project = false;
+            self.workspaces.insert(0, existing);
+        } else {
+            let dir = default_uncategorized_workspace_dir();
+            let project = WorkspaceProject::uncategorized_at(&dir.to_string_lossy());
+            self.workspaces.insert(0, project);
+        }
+        self.active_workspace_id = UNCATEGORIZED_WORKSPACE_ID.to_string();
+        UNCATEGORIZED_WORKSPACE_ID.to_string()
     }
 
     pub fn draft_for(&self, thread_id: Option<&str>) -> &str {

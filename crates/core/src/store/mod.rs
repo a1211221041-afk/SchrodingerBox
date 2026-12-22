@@ -33,13 +33,14 @@ use crate::model::{
     PinnedMessageCandidate, SequencedTranscriptItem, SlashPromptTemplate, StopTurnOutcome,
     SubmitOrigin, ThinkingLevel, ThreadForkInfo, ThreadPromptAnchor, ThreadReference,
     ThreadRunState, ThreadSummary, ThreadWorktreeInfo, ToolPayload, ToolStatus, TranscriptItem,
-    TranscriptPage, TurnMetrics, UnifiedDiffFile, WorkspaceProject, WorktreePolicy,
-    attachments_dir_for_db_path, build_prompt_anchors_from_items, compact_pinned_message_preview,
-    decode_draft_attachments_with_files_json, detect_unity_project,
-    encode_draft_attachments_with_files_json, format_fork_thread_title,
-    is_draft_attachments_json_empty, is_user_or_parent_prompt_item,
-    normalize_agy_slash_commands, normalize_slash_command_name, snap_to_char_boundary,
-    validate_image_attachments_batch,
+    TranscriptPage, TurnMetrics, UNCATEGORIZED_WORKSPACE_ID, UNCATEGORIZED_WORKSPACE_NAME,
+    UnifiedDiffFile, WorkspaceProject, WorktreePolicy, attachments_dir_for_db_path,
+    build_prompt_anchors_from_items, compact_pinned_message_preview,
+    decode_draft_attachments_with_files_json, default_uncategorized_workspace_dir,
+    detect_unity_project, encode_draft_attachments_with_files_json, format_fork_thread_title,
+    is_draft_attachments_json_empty, is_uncategorized_workspace_id,
+    is_user_or_parent_prompt_item, normalize_agy_slash_commands, normalize_slash_command_name,
+    snap_to_char_boundary, validate_image_attachments_batch,
 };
 use crate::peer::{
     AuthorizedSharedWorkspace, PairedPeerRecord, SharedWorkspaceRecord, normalize_sha256_hex,
@@ -773,14 +774,20 @@ impl WorkbenchDb {
             .optional()?;
 
         if let Some((id, name, path, short_badge, policy_code)) = existing {
+            let is_uncategorized = is_uncategorized_workspace_id(&id);
+            let display_name = if is_uncategorized {
+                UNCATEGORIZED_WORKSPACE_NAME.to_string()
+            } else {
+                name
+            };
             self.conn.execute(
-                "UPDATE projects SET last_active_at_ms = ?1 WHERE id = ?2",
-                params![now_ms, id],
+                "UPDATE projects SET name = ?1, last_active_at_ms = ?2 WHERE id = ?3",
+                params![display_name, now_ms, id],
             )?;
-            let is_unity_project = detect_unity_project(&path);
+            let is_unity_project = !is_uncategorized && detect_unity_project(&path);
             return Ok(WorkspaceProject {
                 id,
-                name,
+                name: display_name,
                 path,
                 short_badge,
                 last_active_label: "刚刚".to_string(),
@@ -792,6 +799,91 @@ impl WorkbenchDb {
         let id = next_unique_id("ws", now_ms);
         let project = WorkspaceProject::from_local_path(id, &normalized);
         self.upsert_project(&project, now_ms)?;
+        Ok(project)
+    }
+
+    /// Opens or creates the built-in「未分类」default workspace backed by
+    /// [`default_uncategorized_workspace_dir`] (`WO-113`).
+    pub fn open_or_create_uncategorized_project(
+        &self,
+        now_ms: i64,
+    ) -> Result<WorkspaceProject, StoreError> {
+        let dir = default_uncategorized_workspace_dir();
+        self.open_or_create_uncategorized_project_at(&dir, now_ms)
+    }
+
+    /// Opens or creates the built-in「未分类」default workspace at an explicit directory path
+    /// (ensuring the directory exists on disk and upserting fixed ID `ws-uncategorized`
+    /// idempotently without ever inserting duplicate rows) (`WO-113`).
+    pub fn open_or_create_uncategorized_project_at(
+        &self,
+        dir: &Path,
+        now_ms: i64,
+    ) -> Result<WorkspaceProject, StoreError> {
+        std::fs::create_dir_all(dir)?;
+        let normalized = crate::model::normalize_local_workspace_path(&dir.to_string_lossy());
+        if normalized.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "uncategorized workspace path must not be empty".into(),
+            ));
+        }
+
+        let existing: Option<(String, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT path, short_badge, worktree_policy
+                 FROM projects
+                 WHERE id = ?1",
+                params![UNCATEGORIZED_WORKSPACE_ID],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+
+        if let Some((existing_path, short_badge, policy_code)) = existing {
+            let final_path = if existing_path.trim().is_empty() {
+                normalized
+            } else {
+                existing_path
+            };
+            let _ = std::fs::create_dir_all(&final_path);
+            self.conn.execute(
+                "UPDATE projects
+                 SET name = ?1, path = ?2, last_active_at_ms = ?3
+                 WHERE id = ?4",
+                params![
+                    UNCATEGORIZED_WORKSPACE_NAME,
+                    final_path,
+                    now_ms,
+                    UNCATEGORIZED_WORKSPACE_ID,
+                ],
+            )?;
+            return Ok(WorkspaceProject {
+                id: UNCATEGORIZED_WORKSPACE_ID.to_string(),
+                name: UNCATEGORIZED_WORKSPACE_NAME.to_string(),
+                path: final_path,
+                short_badge,
+                last_active_label: "刚刚".to_string(),
+                worktree_policy: WorktreePolicy::from_code(&policy_code).unwrap_or_default(),
+                is_unity_project: false,
+            });
+        }
+
+        let project = WorkspaceProject::uncategorized_at(&normalized);
+        self.conn.execute(
+            "INSERT INTO projects (id, name, path, short_badge, last_active_at_ms, worktree_policy)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                last_active_at_ms = excluded.last_active_at_ms",
+            params![
+                project.id,
+                project.name,
+                project.path,
+                project.short_badge,
+                now_ms,
+                project.worktree_policy.code(),
+            ],
+        )?;
         Ok(project)
     }
 
@@ -829,13 +921,21 @@ impl WorkbenchDb {
                  WHERE id = ?1",
                 params![project_id],
                 |row| {
+                    let id: String = row.get(0)?;
+                    let raw_name: String = row.get(1)?;
                     let path: String = row.get(2)?;
                     let last_active_at_ms: i64 = row.get(4)?;
                     let policy_code: String = row.get(5)?;
-                    let is_unity_project = detect_unity_project(&path);
+                    let is_uncategorized = is_uncategorized_workspace_id(&id);
+                    let name = if is_uncategorized {
+                        UNCATEGORIZED_WORKSPACE_NAME.to_string()
+                    } else {
+                        raw_name
+                    };
+                    let is_unity_project = !is_uncategorized && detect_unity_project(&path);
                     Ok(WorkspaceProject {
-                        id: row.get(0)?,
-                        name: row.get(1)?,
+                        id,
+                        name,
                         path,
                         short_badge: row.get(3)?,
                         last_active_label: format_relative_time_label(last_active_at_ms, now_ms),
@@ -1001,13 +1101,21 @@ impl WorkbenchDb {
              ORDER BY last_active_at_ms DESC, id ASC",
         )?;
         let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let raw_name: String = row.get(1)?;
             let path: String = row.get(2)?;
             let last_active_at_ms: i64 = row.get(4)?;
             let policy_code: String = row.get(5)?;
-            let is_unity_project = detect_unity_project(&path);
+            let is_uncategorized = is_uncategorized_workspace_id(&id);
+            let name = if is_uncategorized {
+                UNCATEGORIZED_WORKSPACE_NAME.to_string()
+            } else {
+                raw_name
+            };
+            let is_unity_project = !is_uncategorized && detect_unity_project(&path);
             Ok(WorkspaceProject {
-                id: row.get(0)?,
-                name: row.get(1)?,
+                id,
+                name,
                 path,
                 short_badge: row.get(3)?,
                 last_active_label: format_relative_time_label(last_active_at_ms, now_ms),
@@ -10697,5 +10805,106 @@ mod tests {
         );
         // Pre-1601 epoch_ms must degrade cleanly to None without overflow.
         assert!(calendar_parts_for_epoch_ms(-20_000_000_000_000).is_none());
+    }
+
+    #[test]
+    fn wo_113_uncategorized_project_is_idempotent_and_creates_threads() {
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-wo113-uncategorized-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let t1 = 1_797_800_000_000_i64;
+        let t2 = t1 + 60_000;
+
+        let first = db
+            .open_or_create_uncategorized_project_at(&dir, t1)
+            .expect("first open_or_create_uncategorized_project_at");
+        assert!(dir.is_dir(), "uncategorized directory must be created on disk");
+        assert_eq!(first.id, UNCATEGORIZED_WORKSPACE_ID);
+        assert_eq!(first.name, UNCATEGORIZED_WORKSPACE_NAME);
+        assert!(is_uncategorized_workspace_id(&first.id));
+        assert!(!first.is_unity_project);
+
+        // Calling again must be strictly idempotent without inserting duplicate project rows.
+        let second = db
+            .open_or_create_uncategorized_project_at(&dir, t2)
+            .expect("second open_or_create_uncategorized_project_at");
+        assert_eq!(second.id, UNCATEGORIZED_WORKSPACE_ID);
+        assert_eq!(second.name, UNCATEGORIZED_WORKSPACE_NAME);
+        assert_eq!(second.path, first.path);
+        assert!(!second.is_unity_project);
+
+        let projects = db.list_projects(t2).unwrap();
+        let uncat_rows: Vec<&WorkspaceProject> = projects
+            .iter()
+            .filter(|p| is_uncategorized_workspace_id(&p.id))
+            .collect();
+        assert_eq!(uncat_rows.len(), 1);
+        assert_eq!(uncat_rows[0].name, "未分类");
+
+        // Even if the raw SQLite name column were stale, `list_projects` and `get_project`
+        // must always surface the canonical display name "未分类".
+        db.conn()
+            .execute(
+                "UPDATE projects SET name = 'stale-name' WHERE id = ?1",
+                params![UNCATEGORIZED_WORKSPACE_ID],
+            )
+            .unwrap();
+        let listed_after = db.list_projects(t2).unwrap();
+        assert_eq!(
+            listed_after
+                .iter()
+                .find(|p| p.id == UNCATEGORIZED_WORKSPACE_ID)
+                .unwrap()
+                .name,
+            "未分类"
+        );
+        assert_eq!(
+            db.get_project(UNCATEGORIZED_WORKSPACE_ID, t2)
+                .unwrap()
+                .unwrap()
+                .name,
+            "未分类"
+        );
+
+        // Threads created under `ws-uncategorized` associate and count cleanly.
+        let thr1 = db
+            .create_thread(
+                UNCATEGORIZED_WORKSPACE_ID,
+                "未分类测试会话 1",
+                HarnessKind::Codex,
+                None,
+                None,
+                None,
+                t2 + 1000,
+            )
+            .unwrap();
+        let thr2 = db
+            .create_thread(
+                UNCATEGORIZED_WORKSPACE_ID,
+                "未分类测试会话 2",
+                HarnessKind::Agy,
+                None,
+                None,
+                None,
+                t2 + 2000,
+            )
+            .unwrap();
+        assert_eq!(thr1.workspace_id, UNCATEGORIZED_WORKSPACE_ID);
+        assert_eq!(thr2.workspace_id, UNCATEGORIZED_WORKSPACE_ID);
+
+        let counts = db.count_active_threads_by_workspace().unwrap();
+        let ws_counts = counts
+            .get(UNCATEGORIZED_WORKSPACE_ID)
+            .copied()
+            .expect("counts entry for ws-uncategorized");
+        assert_eq!(ws_counts.total_threads, 2);
+        assert_eq!(ws_counts.root_threads, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

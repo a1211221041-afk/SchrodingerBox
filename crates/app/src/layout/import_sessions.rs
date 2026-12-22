@@ -264,6 +264,7 @@ impl WorkbenchShell {
         self.cold_start_ignition.interrupt();
         self.capture_overlay_restore_focus(window, cx);
         self.new_thread_menu_open = false;
+        self.add_workspace_menu_open = false;
         self.workspace_quick_menu = None;
         self.header_more_menu_open = false;
         self.workspace_context_menu = None;

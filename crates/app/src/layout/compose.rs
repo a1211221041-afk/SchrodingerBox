@@ -1562,6 +1562,7 @@ impl WorkbenchShell {
         self.mention_menu_manual_open = false;
         self.workspace_quick_menu = None;
         self.header_more_menu_open = false;
+        self.add_workspace_menu_open = false;
         self.composer_menu = if self.composer_menu == Some(menu) {
             None
         } else {
@@ -1582,6 +1583,7 @@ impl WorkbenchShell {
         self.mention_menu_manual_open = false;
         self.workspace_quick_menu = None;
         self.header_more_menu_open = false;
+        self.add_workspace_menu_open = false;
         let is_agy_local = self.store.active_harness() == HarnessKind::Agy
             && self.store.active_remote_thread.is_none();
         let is_codex_local_with_quota = self.store.active_harness() == HarnessKind::Codex

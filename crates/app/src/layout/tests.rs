@@ -3439,7 +3439,7 @@ fn v4_07_main_window_esc_layering_and_ime_guard() {
     assert_eq!(
         decide_main_window_esc_action(
             true, true, true, true, true, true, true, true, true, true, true, true, true, true,
-            true, true, true
+            true, true, true, true
         ),
         MainWindowEscAction::PassThroughIme
     );
@@ -3447,31 +3447,39 @@ fn v4_07_main_window_esc_layering_and_ime_guard() {
     assert_eq!(
         decide_main_window_esc_action(
             false, true, true, true, true, true, true, true, true, true, true, true, true, true,
-            true, true, true
+            true, true, true, true
         ),
         MainWindowEscAction::CloseCommandPalette
     );
     // Mention / slash popups beat dangerous confirmation & modal.
     assert_eq!(
         decide_main_window_esc_action(
-            false, false, true, true, false, false, false, false, false, false, true, true, false,
-            false, false, true, true
+            false, false, true, true, false, false, false, false, false, false, false, true, true,
+            false, false, false, true, true
         ),
         MainWindowEscAction::DismissMentionMenu
+    );
+    // Add-workspace menu closes cleanly on Esc before context menus / confirms.
+    assert_eq!(
+        decide_main_window_esc_action(
+            false, false, false, false, false, false, false, true, true, true, true, true, true,
+            false, false, false, true, true
+        ),
+        MainWindowEscAction::DismissAddWorkspaceMenu
     );
     // Dangerous confirmation beats closing Slash template manager modal.
     assert_eq!(
         decide_main_window_esc_action(
-            false, false, false, false, false, false, false, false, false, false, true, true,
-            false, false, false, true, true
+            false, false, false, false, false, false, false, false, false, false, false, true,
+            true, false, false, false, true, true
         ),
         MainWindowEscAction::CancelDangerousConfirm
     );
     // Modal closes before drawer / toast / text selection.
     assert_eq!(
         decide_main_window_esc_action(
-            false, false, false, false, false, false, false, false, false, false, false, true,
-            false, false, true, true, true
+            false, false, false, false, false, false, false, false, false, false, false, false,
+            true, false, false, true, true, true
         ),
         MainWindowEscAction::CloseSlashTemplateModal
     );
@@ -3479,28 +3487,28 @@ fn v4_07_main_window_esc_layering_and_ime_guard() {
     assert_eq!(
         decide_main_window_esc_action(
             false, false, false, false, false, false, false, false, false, false, false, false,
-            false, false, true, true, true
+            false, false, false, true, true, true
         ),
         MainWindowEscAction::CloseResponsiveDrawer
     );
     assert_eq!(
         decide_main_window_esc_action(
             false, false, false, false, false, false, false, false, false, false, false, false,
-            false, false, false, true, true
+            false, false, false, false, true, true
         ),
         MainWindowEscAction::DismissToast
     );
     assert_eq!(
         decide_main_window_esc_action(
             false, false, false, false, false, false, false, false, false, false, false, false,
-            false, false, false, false, true
+            false, false, false, false, false, true
         ),
         MainWindowEscAction::ClearTextSelection
     );
     assert_eq!(
         decide_main_window_esc_action(
             false, false, false, false, false, false, false, false, false, false, false, false,
-            false, false, false, false, false
+            false, false, false, false, false, false
         ),
         MainWindowEscAction::None
     );
@@ -5236,7 +5244,7 @@ fn wo_005_f1_shortcut_guards_cover_rename_archive_monitor_and_editors() {
     assert_eq!(
         decide_main_window_esc_action(
             false, false, false, false, false, false, false, false, false, false, false, false,
-            false, false, false, false, false
+            false, false, false, false, false, false
         ),
         MainWindowEscAction::None
     );
@@ -5244,7 +5252,7 @@ fn wo_005_f1_shortcut_guards_cover_rename_archive_monitor_and_editors() {
     assert_eq!(
         decide_main_window_esc_action(
             true, true, true, true, true, true, true, true, true, true, true, true, true, true,
-            true, true, true
+            true, true, true, true
         ),
         MainWindowEscAction::PassThroughIme
     );

@@ -941,11 +941,31 @@ impl WorkbenchShell {
     pub fn toggle_new_thread_menu(&mut self, cx: &mut Context<Self>) {
         self.workspace_quick_menu = None;
         self.header_more_menu_open = false;
+        self.add_workspace_menu_open = false;
         self.composer_menu = None;
         self.thread_context_menu = None;
         self.workspace_context_menu = None;
         self.new_thread_menu_open = !self.new_thread_menu_open;
         cx.notify();
+    }
+
+    pub fn toggle_add_workspace_menu(&mut self, cx: &mut Context<Self>) {
+        self.cold_start_ignition.interrupt();
+        self.workspace_quick_menu = None;
+        self.header_more_menu_open = false;
+        self.new_thread_menu_open = false;
+        self.composer_menu = None;
+        self.thread_context_menu = None;
+        self.workspace_context_menu = None;
+        self.add_workspace_menu_open = !self.add_workspace_menu_open;
+        cx.notify();
+    }
+
+    pub fn dismiss_add_workspace_menu(&mut self, cx: &mut Context<Self>) {
+        if self.add_workspace_menu_open {
+            self.add_workspace_menu_open = false;
+            cx.notify();
+        }
     }
 
     /// Expands or collapses delegated child rows beneath `parent_thread_id` (`M4-07`).
@@ -969,6 +989,7 @@ impl WorkbenchShell {
     ) {
         self.composer_menu = None;
         self.new_thread_menu_open = false;
+        self.add_workspace_menu_open = false;
         self.workspace_context_menu = None;
         let has_parent_thread = if reference.is_remote() {
             reference
@@ -2044,6 +2065,7 @@ impl WorkbenchShell {
 
     pub fn toggle_new_thread_harness_menu(&mut self, cx: &mut Context<Self>) {
         self.composer_menu = None;
+        self.add_workspace_menu_open = false;
         self.thread_context_menu = None;
         self.workspace_context_menu = None;
         self.new_thread_menu_open = !self.new_thread_menu_open;
@@ -2189,6 +2211,7 @@ impl WorkbenchShell {
         self.composer_menu = None;
         self.thread_context_menu = None;
         self.new_thread_menu_open = false;
+        self.add_workspace_menu_open = false;
         self.workspace_context_menu = Some(WorkspaceContextMenuState {
             workspace_id,
             workspace_name,
@@ -2548,6 +2571,7 @@ impl WorkbenchShell {
         self.cold_start_ignition.interrupt();
         self.composer_menu = None;
         self.new_thread_menu_open = false;
+        self.add_workspace_menu_open = false;
         self.workspace_context_menu = None;
         self.thread_context_menu = None;
         self.flush_pending_draft_save();
@@ -2601,6 +2625,7 @@ impl WorkbenchShell {
         self.cold_start_ignition.interrupt();
         self.composer_menu = None;
         self.new_thread_menu_open = false;
+        self.add_workspace_menu_open = false;
         self.workspace_context_menu = None;
         self.thread_context_menu = None;
         self.flush_pending_draft_save();
@@ -3020,6 +3045,7 @@ impl WorkbenchShell {
     pub fn select_workspace(&mut self, workspace_id: String, cx: &mut Context<Self>) {
         self.cold_start_ignition.interrupt();
         self.new_thread_menu_open = false;
+        self.add_workspace_menu_open = false;
         self.workspace_context_menu = None;
         let prev_ws_id = self.store.active_workspace_id.clone();
         let workspace_path = self
@@ -3054,14 +3080,90 @@ impl WorkbenchShell {
             if !self.is_one_shot_automation {
                 self.ensure_slash_sources_loaded(cx);
             }
-            if self.core_handle.is_some()
-                && let Some(path) = workspace_path
-            {
-                // Persist `last_active_at_ms` in SQLite so the switched project stays pinned on top.
-                self.dispatch_core_command(UiCommand::OpenWorkspace { path });
+            if self.core_handle.is_some() {
+                if workbench_core::model::is_uncategorized_workspace_id(&workspace_id) {
+                    self.dispatch_core_command(UiCommand::OpenUncategorizedWorkspace);
+                } else if let Some(path) = workspace_path {
+                    // Persist `last_active_at_ms` in SQLite so the switched project stays pinned on top.
+                    self.dispatch_core_command(UiCommand::OpenWorkspace { path });
+                }
             }
             cx.notify();
         }
+    }
+
+    /// Activates the built-in「未分类」default workspace and enters the empty-state new-session
+    /// composer so the next message starts a session inside「未分类」(`WO-113`).
+    pub fn select_uncategorized_workspace(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cold_start_ignition.interrupt();
+        self.add_workspace_menu_open = false;
+        self.new_thread_menu_open = false;
+        self.workspace_quick_menu = None;
+        self.header_more_menu_open = false;
+        self.composer_menu = None;
+        self.thread_context_menu = None;
+        self.workspace_context_menu = None;
+        self.flush_pending_draft_save();
+
+        let was_viewing_thread = self.store.active_thread_id.is_some()
+            || self.store.active_remote_thread.is_some()
+            || self.store.viewing_archived_thread.is_some();
+        if was_viewing_thread {
+            if self.store.active_remote_thread.is_some() && self.core_handle.is_some() {
+                self.dispatch_core_command(UiCommand::CloseRemoteThread);
+            }
+            self.store.start_new_thread(None);
+            self.draft_tab_open = true;
+            crate::remember_active_thread_id(cx, None);
+            self.question_inputs.clear();
+            self.question_textareas.clear();
+            self.reset_transcript_for_thread_switch(None, window, cx);
+            self.layout
+                .close_drawer_if_narrow(f32::from(window.viewport_size().width));
+            self.layout.set_sidebar_nav(self.store.nav_tab);
+        }
+
+        if self.core_handle.is_some() {
+            if was_viewing_thread {
+                let harness = self.resolved_default_harness_for(
+                    workbench_core::model::UNCATEGORIZED_WORKSPACE_ID,
+                    cx,
+                );
+                self.enter_new_session_harness(harness, true, cx);
+                self.sync_composer_from_store_draft(window, cx);
+            }
+            self.dispatch_core_command(UiCommand::OpenUncategorizedWorkspace);
+            self.composer_textarea
+                .update(cx, |textarea, cx| textarea.focus(window, cx));
+            cx.notify();
+            return;
+        }
+
+        let prev_ws_id = self.store.active_workspace_id.clone();
+        let ws_id = self.store.open_uncategorized_workspace();
+        self.unhide_workspace_in_sidebar(&ws_id, cx);
+        let draft_swapped = self.empty_drafts.switch_empty_workspace(
+            &mut self.store,
+            &mut self.confirmed_slash_commands,
+            &prev_ws_id,
+            &ws_id,
+        );
+        if draft_swapped || was_viewing_thread {
+            self.sync_composer_from_store_draft(window, cx);
+        }
+        let harness = self.resolved_default_harness_for(&ws_id, cx);
+        self.enter_new_session_harness(harness, was_viewing_thread, cx);
+        self.sync_right_files_workspace_state(cx);
+        if !self.is_one_shot_automation {
+            self.ensure_slash_sources_loaded(cx);
+        }
+        self.composer_textarea
+            .update(cx, |textarea, cx| textarea.focus(window, cx));
+        cx.notify();
     }
 
     pub fn set_project_worktree_policy(
@@ -3341,6 +3443,7 @@ impl WorkbenchShell {
         self.header_more_menu_open = false;
         self.workspace_quick_menu = None;
         self.new_thread_menu_open = false;
+        self.add_workspace_menu_open = false;
         self.workspace_context_menu = None;
         self.thread_context_menu = None;
         self.annotation_popover = None;

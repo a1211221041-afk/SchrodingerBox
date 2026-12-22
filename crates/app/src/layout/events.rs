@@ -216,8 +216,25 @@ impl WorkbenchShell {
             }
             CoreEvent::WorkspaceOpened { project, projects } => {
                 let opened_ws_id = project.id.clone();
+                let prev_ws_id = self.store.active_workspace_id.clone();
+                let is_empty_state = self.store.active_thread_id.is_none()
+                    && self.store.active_remote_thread.is_none();
                 self.store.apply_workspace_opened(project, projects);
                 self.unhide_workspace_in_sidebar(&opened_ws_id, cx);
+                if is_empty_state && prev_ws_id != opened_ws_id {
+                    if self.empty_drafts.switch_empty_workspace(
+                        &mut self.store,
+                        &mut self.confirmed_slash_commands,
+                        &prev_ws_id,
+                        &opened_ws_id,
+                    ) {
+                        let payload = self.store.draft_payload_for(None);
+                        self.dispatch_core_command(UiCommand::SaveDraft { payload });
+                        self.sync_composer_from_store_draft(window, cx);
+                    }
+                    let harness = self.resolved_default_harness_for(&opened_ws_id, cx);
+                    self.enter_new_session_harness(harness, false, cx);
+                }
                 self.mention_pinned_loaded_key = None;
                 self.sync_right_files_workspace_state(cx);
                 if !self.is_one_shot_automation {

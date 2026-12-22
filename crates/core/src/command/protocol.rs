@@ -329,6 +329,8 @@ pub enum UiCommand {
     OpenWorkspace {
         path: String,
     },
+    /// Opens or creates the built-in「未分类」default workspace (`WO-113`).
+    OpenUncategorizedWorkspace,
     /// Updates a local project's `worktree_policy` (`allow` / `prefer` / `forbid`) in SQLite (`V3-07`).
     SetProjectWorktreePolicy {
         project_id: String,
@@ -768,6 +770,7 @@ impl UiCommand {
             Self::LoadInitialState { .. } => "LoadInitialState",
             Self::HydratePinnedThreads { .. } => "HydratePinnedThreads",
             Self::OpenWorkspace { .. } => "OpenWorkspace",
+            Self::OpenUncategorizedWorkspace => "OpenUncategorizedWorkspace",
             Self::SetProjectWorktreePolicy { .. } => "SetProjectWorktreePolicy",
             Self::CreateThread { .. } => "CreateThread",
             Self::SelectThread { .. } => "SelectThread",

@@ -1471,6 +1471,14 @@ impl CoreWorker {
                     Ok(Some(CoreEvent::WorkspaceOpened { project, projects }))
                 })
                 .map_err(|e| e.to_string()),
+            UiCommand::OpenUncategorizedWorkspace => self
+                .db
+                .open_or_create_uncategorized_project(now)
+                .and_then(|project| {
+                    let projects = self.db.list_projects(now)?;
+                    Ok(Some(CoreEvent::WorkspaceOpened { project, projects }))
+                })
+                .map_err(|e| e.to_string()),
             UiCommand::SetProjectWorktreePolicy { project_id, policy } => self
                 .db
                 .set_project_worktree_policy(&project_id, policy, now)
