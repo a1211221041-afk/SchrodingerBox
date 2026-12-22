@@ -1,88 +1,140 @@
 <div align="center">
 
-**简体中文** | [English](./README.en.md) | [更新日志](./CHANGELOG.md)
+<img src="./crates/app/assets/sb-icon-512.png" width="88" height="88" alt="SchrodingerBox">
 
-<img src="./crates/app/assets/sb-icon-512.png" width="96" height="96" alt="薛定谔的魔盒">
+<h1>薛定谔的魔盒 · SchrodingerBox</h1>
 
-<h1>薛定谔的魔盒 · SchrodingerBox（SB）</h1>
+<p>原生 Rust + GPUI 开放式多 Harness 桌面平台。<br>在一个工作区里并行驱动不同 Coding Agent，统一委派、审批与结果回收。</p>
 
-原生 Rust + GPUI 桌面应用，在同一工作区运行和调度不同的编程智能体。
+<p>
+  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.1.5"><img alt="Latest Release · v0.1.5" src="https://img.shields.io/badge/Release-v0.1.5-0D9488?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.5/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/tree/v0.1.5/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.5/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.5/Cargo.toml"><img alt="License · MIT" src="https://img.shields.io/badge/License-MIT-0F766E?style=flat-square"></a>
+</p>
 
-<a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.1.5"><img alt="Latest Release · v0.1.5" src="https://img.shields.io/badge/Latest_Release-v0.1.5-0D9488?style=flat-square"></a>
-<a href="https://github.com/biground/SchrodingerBox/blob/v0.1.5/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
-<a href="https://github.com/biground/SchrodingerBox/tree/v0.1.5/third_party/gpui-pre"><img alt="GPUI · gpui-pre 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
-<a href="https://github.com/biground/SchrodingerBox/blob/v0.1.5/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
-<a href="https://github.com/biground/SchrodingerBox/blob/v0.1.5/Cargo.toml"><img alt="License · MIT" src="https://img.shields.io/badge/License-MIT-0F766E?style=flat-square"></a>
+<p>
+  <strong>简体中文</strong> · <a href="./README.en.md">English</a> · <a href="./CHANGELOG.md">更新日志</a>
+</p>
 
-[安装](#安装) · [核心特性](#核心特性) · [架构](#架构) · [从源码构建](#从源码构建) · [路线图](#路线图)
+<p>
+  <a href="#核心能力">核心能力</a> ·
+  <a href="#架构">架构</a> ·
+  <a href="#安装">安装</a> ·
+  <a href="#从源码构建">从源码构建</a> ·
+  <a href="#路线图">路线图</a>
+</p>
 
 </div>
 
-SchrodingerBox 是一个开放式多 Harness 平台。首批内置适配器支持 [Codex](./crates/core/src/harness/codex.rs)、[Antigravity（`agy`）](./crates/core/src/harness/agy.rs) 和 [Pi](./crates/core/src/harness/pi.rs)。每个会话可以选择不同的 Harness，共用一套委派、审批和结果回报机制。
+---
 
-## 安装
+SchrodingerBox（`sb`）不绑定单一模型或厂商 CLI，而是通过统一的 Harness 适配层将不同的 Coding Agent 纳入同一工作区。每条会话可独立选择引擎，共享同一套会话树、子会话委派、人工审批与本地索引机制。
 
-| 平台 | [v0.1.5 下载](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.5) | 安装方式 |
-| --- | --- | --- |
-| Windows x64 | [安装程序](https://github.com/biground/SchrodingerBox/releases/download/v0.1.5/sb-windows-x64-v0.1.5-setup.exe) · [便携包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.5/sb-windows-x64-v0.1.5.zip) | 运行安装程序，或完整解压便携包。 |
-| Ubuntu / Debian x64 | [Debian 包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.5/sb_0.1.5_amd64.deb) | `sudo apt install ./sb_0.1.5_amd64.deb` |
-| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.5/sb-linux-x64-v0.1.5.tar.gz) | 进入解压目录，运行 `./install.sh`。 |
-| macOS · Apple Silicon | [从源码构建](#从源码构建) | 需要 Xcode 和命令行工具。 |
+| Harness | 接入协议 | 适配器 | 状态 |
+| --- | --- | --- | --- |
+| **Codex** | `app-server` | [`codex.rs`](./crates/core/src/harness/codex.rs) | 首批内置 |
+| **Antigravity**（`agy`） | `ACP` | [`agy.rs`](./crates/core/src/harness/agy.rs) | 首批内置 |
+| **Pi** | `RPC` | [`pi.rs`](./crates/core/src/harness/pi.rs) | 首批内置 |
+| **更多主流 Harness** | 开放适配层 | [`crates/core/src/harness`](./crates/core/src/harness) | 持续接入中（见[路线图](#路线图)） |
 
-可用 [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.1.5/SHA256SUMS.txt) 校验下载文件。
+## 核心能力
 
-首次使用前，在本机安装并登录 `codex`、`agy` 或 `pi`。打开 SchrodingerBox，点击「添加工作区」选择项目目录，再从「新建会话」旁的菜单选择引擎。
-
-## 核心特性
-
-- **并行委派**　子会话可以继续委派任务。会话树保留父子关系，Git 工作树可隔离并行改动。注册 [Watch](./crates/core/src/watch) 后，子会话结束时会唤醒父会话。
-- **统一输入坞**　选择模型、编辑排队消息，或向运行中的任务补充指令。拖入另一条会话即可引用其内容。
-- **本地搜索与用量统计**　SQLite FTS5 全文索引覆盖用户消息和助手最终回复。用量账本按时间段统计 Token 与估算费用，可导出 CSV。
-- **后台巡检**　看门狗发现会话停滞后，可调用模型复核。等待人工审批的会话不计入超时。
-- **多主机协同**　配对主机可以双向委派任务，访问范围限于明确共享的工作区。优先通过 Tailscale 直连，必要时经加密中继转发。
-- **应用内更新**　启动时可自动检查新版本，下载时按发布清单核对 SHA-256。
+- **并行委派与会话树** — 子会话可继续向下派发任务，侧栏完整呈现父子委派层级，并配合 Git worktree 隔离并发改动。注册持久化 [Watch](./crates/core/src/watch) 后，子会话结束时会自动唤醒父会话汇总结果。
+- **统一输入坞** — 在同一输入区切换模型、编辑排队消息，或直接向运行中的任务追加纠偏指令；拖入其他会话即可跨会话引用上下文。
+- **本地检索与用量账本** — 内置 SQLite FTS5 全文索引，覆盖用户消息与助手最终回复；本地用量账本按时间窗口汇总 Token 与估算费用，支持导出 CSV。
+- **后台看门狗巡检** — 自动发现长时间停滞的会话，并可调用模型二次复核；正在等待人工审批的会话不会计入超时。
+- **跨主机双向协同** — 已配对主机间可双向委派任务，访问范围严格限定在显式共享的工作区内；优先经 Tailscale + mTLS 直连，网络受限时自动回落至端到端加密中继。
+- **安全的应用内更新** — 启动时可自动检查新版本，下载安装包后强制对照发布清单校验 SHA-256。
 
 ## 架构
 
-[GPUI 桌面端](./crates/app)与[核心运行时](./crates/core)在同一进程内运行。[Harness 适配层](./crates/core/src/harness)把各引擎的原生协议映射到统一的会话命令和事件。接入新引擎时，可以复用现有的会话树、输入坞和审批界面。
+[GPUI 桌面端](./crates/app)与[核心运行时](./crates/core)运行在同一原生进程中。[Harness 适配层](./crates/core/src/harness)将各引擎的原生协议映射为统一的会话命令与事件流，接入新 Harness 时可直接复用现有的会话树、输入坞与审批界面。
 
 ```mermaid
 flowchart LR
-    UI["sb · GPUI"] <-->|UiCommand / CoreEvent| Core["CoreRuntime"]
-    CLI["sb-cli"] <--> Core
-    Core <--> A["Harness adapters"]
-    A <-->|app-server| Codex["Codex"]
-    A <-->|ACP| Agy["Antigravity"]
-    A <-->|RPC| Pi["Pi"]
-    Core <--> DB[("SQLite")]
-    Core <-->|Tailscale · mTLS| Peer["Peer"]
-    Core <-->|WSS| Relay["sb-relay"]
+    subgraph Local["本地进程"]
+        UI["sb · GPUI"] <-->|"UiCommand / CoreEvent"| Core["CoreRuntime"]
+    end
+
+    CLI["sb-cli"] <-->|"本地控制管道"| Core
+    Core <--> DB[("SQLite · FTS5")]
+
+    subgraph Adapters["Harness 适配层"]
+        A["统一适配层"]
+        A <-->|"app-server"| Codex["Codex"]
+        A <-->|"ACP"| Agy["Antigravity"]
+        A <-->|"RPC"| Pi["Pi"]
+        A -.-> More["更多 Harness"]
+    end
+    Core <--> A
+
+    subgraph Mesh["多主机协同"]
+        Peer["对端主机"]
+        Relay["sb-relay"]
+    end
+    Core <-->|"Tailscale · mTLS 1.3"| Peer
+    Core <-->|"WSS 加密帧"| Relay
     Relay <--> Peer
-    classDef runtime fill:#0f766e,stroke:#14b8a6,color:#fff
-    class Core runtime
+
+    classDef core fill:#0f766e,stroke:#14b8a6,color:#ffffff,stroke-width:2px
+    classDef future stroke-dasharray: 4 4
+    class Core core
+    class More future
 ```
 
-托管会话通过 [`sb-cli`](./crates/cli) 调用本地控制接口。[`sb-relay`](./crates/relay) 是可独立部署的中继，只转发加密帧。主机之间使用 TLS 1.3 双向认证。
+托管会话通过 [`sb-cli`](./crates/cli) 访问本地控制接口，完成子会话委派、状态读取与 Watch 注册。[`sb-relay`](./crates/relay) 是可独立部署的轻量中继，只转发加密帧；主机间通信全程采用 TLS 1.3 双向认证（mTLS）。
+
+## 安装
+
+| 平台 | [v0.1.5 预构建包](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.5) | 安装方式 |
+| --- | --- | --- |
+| Windows x64 | [安装程序](https://github.com/biground/SchrodingerBox/releases/download/v0.1.5/sb-windows-x64-v0.1.5-setup.exe) · [便携包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.5/sb-windows-x64-v0.1.5.zip) | 运行安装程序，或完整解压便携包。 |
+| Ubuntu / Debian x64 | [Debian 包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.5/sb_0.1.5_amd64.deb) | `sudo apt install ./sb_0.1.5_amd64.deb` |
+| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.5/sb-linux-x64-v0.1.5.tar.gz) | 解压后在目录内运行 `./install.sh`。 |
+| macOS · Apple Silicon | [从源码构建](#从源码构建) | 需要 Xcode 及命令行工具。 |
+
+下载后可用 [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.1.5/SHA256SUMS.txt) 校验文件完整性。
+
+### 快速开始
+
+1. 在本机安装并登录至少一个受支持的引擎 CLI（`codex`、`agy` 或 `pi`）。
+2. 启动 SchrodingerBox，点击「添加工作区」选择本地项目目录。
+3. 在「新建会话」旁的菜单中选择目标 Harness，即可开始并行协作。
 
 ## 从源码构建
 
-安装 Git 和 rustup。[工具链](./rust-toolchain.toml)固定为 Rust 1.100.0。Windows 需要 MSVC C++ 构建工具和 Windows SDK。Ubuntu 可在仓库根目录用 [`bash scripts/build-ubuntu.sh --deps-only`](./scripts/build-ubuntu.sh) 检查依赖。
+构建环境需提前安装 Git 与 rustup，[工具链配置](./rust-toolchain.toml)固定为 Rust `1.100.0`。Windows 需安装 MSVC C++ 生成工具与 Windows SDK；Ubuntu 可在仓库根目录执行 [`bash scripts/build-ubuntu.sh --deps-only`](./scripts/build-ubuntu.sh) 检查系统依赖。
 
 ```sh
 git clone https://github.com/biground/SchrodingerBox.git
 cd SchrodingerBox
+
+# 仅构建桌面端（Rust crate 名为 workbench-app）
 cargo build --release -p workbench-app
+
+# 同时构建桌面端、CLI 与中继（产物位于 target/release/）
+cargo build --release --workspace --bins --locked
 ```
 
-要同时构建桌面端、CLI 和中继，运行 `cargo build --release --workspace --bins --locked`。产物位于 `target/release/`。macOS 可在全量构建后运行 [`bash scripts/package-macos.sh --arch arm64`](./scripts/package-macos.sh) 生成应用包。
+macOS 在完成全量构建后，可运行 [`bash scripts/package-macos.sh --arch arm64`](./scripts/package-macos.sh) 生成 `.app` 应用包。
 
-新版命令为 `sb`、`sb-cli` 和 `sb-relay`，Windows 对应 `sb.exe`、`sb-cli.exe` 和 `sb-relay.exe`。会话控制使用 `SB_CLI_PATH`、`SB_CONTROL_PIPE`、`SB_SESSION_TOKEN` 和 `SB_PARENT_PID`。这些命名变更尚未包含在 v0.1.5 发布包中。
+### 命令与环境变量
+
+- **可执行文件**：`sb`、`sb-cli`、`sb-relay`（Windows 对应 `sb.exe`、`sb-cli.exe`、`sb-relay.exe`）
+- **会话控制变量**：`SB_CLI_PATH`、`SB_CONTROL_PIPE`、`SB_SESSION_TOKEN`、`SB_PARENT_PID`
+
+> 注：`v0.1.5` 预构建包发布早于此次命令与环境变量更名，上述命名适用于当前源码构建及后续版本。
 
 ## 路线图
 
-计划继续接入更多 Coding Agent Harness，候选包括 Claude Code、Gemini CLI、OpenCode、Cursor 和 Aider。
+- **多 Harness 生态** — 在 Codex、Antigravity 与 Pi 之外，计划陆续接入更多主流 Coding Agent Harness，候选包括 Claude Code、Gemini CLI、OpenCode、Cursor 与 Aider。
+- **Diff 审查与提交** — 在内置 Diff 视图中直接完成代码审阅与 Git 提交。
+- **批量并行监听** — 提供 `watch-all`，统一追踪并汇总一组并行子任务。
+- **跨 Harness 上下文交接** — 在不同引擎间无损传递最高 16 KiB 的结构化上下文。
+- **原生通知与轻控通道** — 接入系统原生通知与轻量 IM 控制通道。
 
-- 在 Diff 视图中完成代码审查和 Git 提交。
-- 用 `watch-all` 跟踪一组并行任务。
-- 在不同 Harness 间无损交接最多 16 KiB 的上下文。
-- 接入系统原生通知和轻量 IM 控制通道。
+---
+
+详细版本记录见 [CHANGELOG.md](./CHANGELOG.md)。本项目基于 [MIT License](./Cargo.toml) 开源。
