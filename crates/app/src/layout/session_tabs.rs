@@ -978,12 +978,20 @@ pub fn build_session_tab_models(
     models.into_iter().map(|(_, m)| m).collect()
 }
 
+/// Returns whether the tab strip should show the rightmost "open right panel" button (`WO-100`).
+/// Shown only when the right panel is collapsed so it stays symmetric with the panel header's
+/// `PanelRightClose` button without duplicating it.
+pub const fn should_show_tab_strip_open_right_panel_button(right_panel_open: bool) -> bool {
+    !right_panel_open
+}
+
 /// Renders the 36 DIP (+ 1px border) top active session tab strip mounted at the top of the paper sheet.
 pub fn render_session_tab_strip(
     theme: &GpuiTheme,
     tabs: &[SessionTabModel],
     active_menu: Option<&SessionTabMenuState>,
     tabs_scroll: &ScrollHandle,
+    right_panel_open: bool,
     cx: &mut Context<WorkbenchShell>,
 ) -> AnyElement {
     let tab_count = tabs.len();
@@ -1125,6 +1133,36 @@ pub fn render_session_tab_strip(
                         .size(px(14.))
                         .text_color(theme.text_muted),
                 ),
+        )
+        .when(
+            should_show_tab_strip_open_right_panel_button(right_panel_open),
+            |bar| {
+                bar.child(
+                    div()
+                        .id("btn-session-tabs-open-right-panel")
+                        .size(px(28.))
+                        .rounded(theme.r_control)
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
+                        .tooltip(|window, cx| {
+                            Tooltip::new("展开右侧栏（文件库 / 上下文）").build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_right_panel(window, cx);
+                        }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            svg()
+                                .path(IconName::PanelRightOpen.path())
+                                .size(px(14.))
+                                .text_color(theme.text_muted),
+                        ),
+                )
+            },
         )
         .into_any_element()
 }
@@ -2748,5 +2786,11 @@ mod tests {
         assert!(mod_src.contains("startup_hydrate_local_thread_ids()"));
         assert!(events_src.contains("if !self.pending_session_tab_reconcile_after_hydrate"));
         assert!(events_src.contains("CoreEvent::PinnedThreadsHydrated"));
+    }
+
+    #[test]
+    fn wo_100_tab_strip_open_right_panel_button_matches_panel_collapsed_state() {
+        assert!(should_show_tab_strip_open_right_panel_button(false));
+        assert!(!should_show_tab_strip_open_right_panel_button(true));
     }
 }
