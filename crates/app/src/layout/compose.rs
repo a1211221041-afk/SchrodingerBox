@@ -990,12 +990,20 @@ impl WorkbenchShell {
     }
 
     /// Closes `ComposerPopupMenu::Usage(UsagePopoverKind::Quota)` if the active session no longer
-    /// supports `agy` account quota (e.g. switched to Codex/Pi or a remote thread).
+    /// supports account quota display (e.g. switched to Pi, a remote thread, or Codex without a
+    /// rate-limit snapshot yet).
     pub(super) fn close_unsupported_usage_quota_popover_if_needed(&mut self) -> bool {
-        let supports_agy_quota =
-            self.store.active_harness() == HarnessKind::Agy && self.store.active_remote_thread.is_none();
+        let supports_quota = self.store.active_remote_thread.is_none()
+            && match self.store.active_harness() {
+                HarnessKind::Agy => true,
+                HarnessKind::Codex => self
+                    .codex_rate_limits
+                    .as_ref()
+                    .is_some_and(|snap| !snap.is_empty()),
+                HarnessKind::Pi => false,
+            };
         if self.composer_menu == Some(ComposerPopupMenu::Usage(UsagePopoverKind::Quota))
-            && !supports_agy_quota
+            && !supports_quota
         {
             self.composer_menu = None;
             true
@@ -1574,19 +1582,26 @@ impl WorkbenchShell {
         self.mention_menu_manual_open = false;
         self.workspace_quick_menu = None;
         self.header_more_menu_open = false;
-        let supports_agy_quota = self.store.active_harness() == HarnessKind::Agy
+        let is_agy_local = self.store.active_harness() == HarnessKind::Agy
             && self.store.active_remote_thread.is_none();
+        let is_codex_local_with_quota = self.store.active_harness() == HarnessKind::Codex
+            && self.store.active_remote_thread.is_none()
+            && self
+                .codex_rate_limits
+                .as_ref()
+                .is_some_and(|snap| !snap.is_empty());
+        let supports_quota = is_agy_local || is_codex_local_with_quota;
         let next = crate::composer::usage_bar::next_menu_after_usage_trigger(
             self.composer_menu,
             kind,
-            supports_agy_quota,
+            supports_quota,
         );
         if next.is_some() && next != self.composer_menu {
             self.composer_menu_gen = self.composer_menu_gen.saturating_add(1);
         }
         self.composer_menu = next;
         if self.composer_menu == Some(ComposerPopupMenu::Usage(UsagePopoverKind::Quota))
-            && supports_agy_quota
+            && is_agy_local
             && self.store.agy_quota.is_none()
             && !self.store.agy_quota_refreshing
         {
@@ -1662,47 +1677,90 @@ impl WorkbenchShell {
         cx.notify();
     }
 
-    /// Requests switching the active local `agy` thread's ACP execution mode (`V3-09`).
+    /// Requests switching the active local `agy` ACP execution mode (`V3-09`) or Codex 3-tier
+    /// permission mode (`WO-088` / `WO-091`).
     ///
     /// Security & truthfulness boundaries:
-    /// - Strictly ignored on remote threads and non-`Agy` harnesses (`Codex` / `Pi`).
+    /// - Strictly ignored on remote threads and `Pi`.
     /// - On an existing local `agy` thread, sends `UiCommand::SetAgySessionMode` and waits for
     ///   authoritative `CoreEvent::SessionModeUpdated` (never fabricates optimistic confirmation).
-    /// - On an unconfirmed new-thread draft, only allows safe non-`auto` modes (rejects `auto`).
+    /// - On an unconfirmed new `agy` draft, only allows safe non-`auto` modes (rejects `auto`).
+    /// - On an existing local `Codex` thread, sends `UiCommand::SetThreadPermissionMode` (persisted
+    ///   in SQLite and effective on the next `turn/start`).
+    /// - On a new `Codex` draft, writes `codex_new_thread_permission_pref` and marks the draft pick
+    ///   so it is staged via `UiCommand::StageNewCodexThreadPermission` before `SubmitPrompt*`.
     pub fn select_agy_session_mode(&mut self, mode_id: String, cx: &mut Context<Self>) {
         self.composer_menu = None;
-        if self.store.active_remote_thread.is_some()
-            || self.store.active_harness() != HarnessKind::Agy
-        {
+        if self.store.active_remote_thread.is_some() {
             cx.notify();
             return;
         }
-        let normalized = workbench_core::model::AgyModeOption::normalize_mode_id(&mode_id);
-        if normalized.is_empty() {
-            cx.notify();
-            return;
-        }
-        if let Some(thread_id) = self
-            .store
-            .active_thread_id
-            .clone()
-            .filter(|tid| !WorkbenchStore::is_optimistic_thread_id(tid))
-        {
-            if self.core_handle.is_some() {
-                self.pending_agy_mode_switch = Some((thread_id.clone(), normalized.clone()));
-                self.dispatch_core_command(UiCommand::SetAgySessionMode {
-                    thread_id,
-                    mode_id: normalized,
-                });
-            } else {
-                self.store
-                    .apply_session_mode_updated(&thread_id, normalized);
+        match self.store.active_harness() {
+            HarnessKind::Agy => {
+                let normalized = workbench_core::model::AgyModeOption::normalize_mode_id(&mode_id);
+                if normalized.is_empty() {
+                    cx.notify();
+                    return;
+                }
+                if let Some(thread_id) = self
+                    .store
+                    .active_thread_id
+                    .clone()
+                    .filter(|tid| !WorkbenchStore::is_optimistic_thread_id(tid))
+                {
+                    if self.core_handle.is_some() {
+                        self.pending_agy_mode_switch =
+                            Some((thread_id.clone(), normalized.clone()));
+                        self.dispatch_core_command(UiCommand::SetAgySessionMode {
+                            thread_id,
+                            mode_id: normalized,
+                        });
+                    } else {
+                        self.store
+                            .apply_session_mode_updated(&thread_id, normalized);
+                    }
+                } else if let Err(msg) = self.store.set_agy_new_thread_mode_pref(&normalized) {
+                    self.last_core_error = Some(msg.to_string());
+                } else if self.is_new_session_draft() {
+                    self.model_sync
+                        .mark_user_picked_mode_in_draft(HarnessKind::Agy, normalized);
+                }
             }
-        } else if let Err(msg) = self.store.set_agy_new_thread_mode_pref(&normalized) {
-            self.last_core_error = Some(msg.to_string());
-        } else if self.is_new_session_draft() {
-            self.model_sync
-                .mark_user_picked_mode_in_draft(HarnessKind::Agy, normalized);
+            HarnessKind::Codex => {
+                let Some(normalized) =
+                    workbench_core::model::normalize_codex_permission_mode(&mode_id)
+                else {
+                    cx.notify();
+                    return;
+                };
+                if let Some(thread_id) = self
+                    .store
+                    .active_thread_id
+                    .clone()
+                    .filter(|tid| !WorkbenchStore::is_optimistic_thread_id(tid))
+                {
+                    if self.core_handle.is_some() {
+                        self.pending_agy_mode_switch =
+                            Some((thread_id.clone(), normalized.clone()));
+                        self.dispatch_core_command(UiCommand::SetThreadPermissionMode {
+                            thread_id,
+                            mode_id: normalized,
+                        });
+                    } else {
+                        self.store
+                            .apply_session_mode_updated(&thread_id, normalized);
+                    }
+                } else if let Err(msg) = self
+                    .store
+                    .set_codex_new_thread_permission_pref(Some(&normalized))
+                {
+                    self.last_core_error = Some(msg.to_string());
+                } else if self.is_new_session_draft() {
+                    self.model_sync
+                        .mark_user_picked_mode_in_draft(HarnessKind::Codex, normalized);
+                }
+            }
+            HarnessKind::Pi => {}
         }
         cx.notify();
     }
@@ -2157,6 +2215,15 @@ impl WorkbenchShell {
                     .update(cx, |textarea, cx| textarea.set_value("", window, cx));
 
                 let origin_scope = contextual_error_scope_for(None, &workspace_id);
+                if harness == HarnessKind::Codex
+                    && let Some(ref mode_id) = new_session_mode
+                {
+                    let _ = self.try_dispatch_core_command(
+                        UiCommand::StageNewCodexThreadPermission {
+                            mode_id: Some(mode_id.clone()),
+                        },
+                    );
+                }
                 let new_thread_cmd = if images.is_empty() && annotations.is_empty() {
                     UiCommand::SubmitPrompt {
                         workspace_id,
@@ -2335,6 +2402,10 @@ impl WorkbenchShell {
                     && let Some(safe_mode) = self.store.take_safe_agy_new_thread_mode_pref()
                 {
                     self.store.apply_session_mode_updated(&new_tid, safe_mode);
+                } else if new_session_harness == HarnessKind::Codex
+                    && let Some(codex_mode) = self.store.take_codex_new_thread_permission_pref()
+                {
+                    self.store.apply_session_mode_updated(&new_tid, codex_mode);
                 }
                 self.model_sync.clear_all_user_picked_in_draft();
             }

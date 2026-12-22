@@ -18,9 +18,9 @@ use gpui::{
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit_assets::IconName;
 use workbench_core::model::{
-    ApprovalDetail, DiffLineKind, InteractionCard, InteractionPayload, InteractionResolution,
-    QuestionDetail, QuestionOption, QuestionPromptItem, ToolCallRecord, ToolPayload, ToolStatus,
-    TranscriptItem, UnifiedDiffFile, extract_markdown_artifact_path,
+    ApprovalDetail, ApprovalTargetKind, DiffLineKind, InteractionCard, InteractionPayload,
+    InteractionResolution, QuestionDetail, QuestionOption, QuestionPromptItem, ToolCallRecord,
+    ToolPayload, ToolStatus, TranscriptItem, UnifiedDiffFile, extract_markdown_artifact_path,
 };
 use workbench_core::theme::{SignalPriority, ThemeMode, ToolCategory};
 
@@ -3035,6 +3035,25 @@ pub fn render_interaction_card(
         )
 }
 
+/// Returns `true` when an inline approval target supports session-scoped approval
+/// (`acceptForSession` / MCP `_meta.persist = "session"` / permissions `scope = "session"`, `WO-091`).
+pub fn approval_target_supports_session_allow(target: ApprovalTargetKind) -> bool {
+    matches!(
+        target,
+        ApprovalTargetKind::Command
+            | ApprovalTargetKind::FileChange
+            | ApprovalTargetKind::Elicitation
+            | ApprovalTargetKind::Permissions
+    )
+}
+
+/// Encodes the session-scoped approval marker submitted through `WorkbenchShell::resolve_approval`
+/// so core adapters send `acceptForSession` / session persistence without altering single-shot
+/// approve or reject flows (`WO-088` / `WO-091`).
+pub fn session_approval_submission_note() -> String {
+    InteractionResolution::encode_session_approval_note(None)
+}
+
 fn render_approval_body(
     theme: &GpuiTheme,
     thread_id: &str,
@@ -3049,10 +3068,15 @@ fn render_approval_body(
     let press_ink_bg = theme.press_ink_bg();
     let press_danger_bg = theme.press_danger_bg();
     let approve_metallic_shadow = theme.primary_button_metallic_shadow();
+    let show_session_allow = approval_target_supports_session_allow(detail.target);
 
     let approve_shell = shell.clone();
     let approve_thread = thread_id.to_string();
     let approve_id = card.id.clone();
+
+    let approve_session_shell = shell.clone();
+    let approve_session_thread = thread_id.to_string();
+    let approve_session_id = card.id.clone();
 
     let reject_shell = shell;
     let reject_thread = thread_id.to_string();
@@ -3145,6 +3169,7 @@ fn render_approval_body(
                     .pt(px(2.))
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(8.))
                     .child(
@@ -3210,6 +3235,57 @@ fn render_approval_body(
                                     .child(detail.target.confirm_label()),
                             ),
                     )
+                    .when(show_session_allow, |row| {
+                        row.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "btn-approve-session-{}",
+                                    card.id
+                                )))
+                                .min_w(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
+                                .h(px(30.))
+                                .px(px(12.))
+                                .rounded(theme.r_control)
+                                .bg(theme.panel)
+                                .border_1()
+                                .border_color(theme.line_strong)
+                                .cursor_pointer()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(5.))
+                                .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
+                                .on_click(move |_, _window, cx| {
+                                    cx.stop_propagation();
+                                    let session_note = session_approval_submission_note();
+                                    let _ = approve_session_shell.update(cx, |this, cx| {
+                                        this.resolve_approval(
+                                            approve_session_thread.clone(),
+                                            approve_session_id.clone(),
+                                            true,
+                                            Some(session_note),
+                                            cx,
+                                        );
+                                    });
+                                })
+                                .child(
+                                    svg()
+                                        .path(IconName::Check.path())
+                                        .size(px(13.))
+                                        .text_color(theme.text),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.ui_sm_size))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text)
+                                        .whitespace_nowrap()
+                                        .child("本会话始终允许"),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .id(SharedString::from(format!("btn-reject-{}", card.id)))
@@ -4808,5 +4884,47 @@ mod tests {
                 .severity(),
             CardRailSeverity::Error
         );
+    }
+
+    #[test]
+    fn wo_091_approval_session_allow_encoding_and_target_support() {
+        use workbench_core::model::SESSION_APPROVAL_NOTE_MARKER;
+
+        assert!(approval_target_supports_session_allow(
+            ApprovalTargetKind::Command
+        ));
+        assert!(approval_target_supports_session_allow(
+            ApprovalTargetKind::FileChange
+        ));
+        assert!(approval_target_supports_session_allow(
+            ApprovalTargetKind::Elicitation
+        ));
+        assert!(approval_target_supports_session_allow(
+            ApprovalTargetKind::Permissions
+        ));
+        assert!(!approval_target_supports_session_allow(
+            ApprovalTargetKind::Confirm
+        ));
+
+        let encoded = session_approval_submission_note();
+        assert_eq!(encoded, SESSION_APPROVAL_NOTE_MARKER);
+
+        let resolution = InteractionResolution::Approved {
+            note: Some(encoded),
+        };
+        assert!(resolution.is_approved_for_session());
+        assert!(resolution.is_positive());
+        assert_eq!(resolution.display_note(), None);
+        assert_eq!(resolution.badge(), "本会话已批准");
+
+        let card = sample_approval_card("ia-session", Some(resolution));
+        assert_eq!(card.resolution_summary().as_deref(), Some("本会话已批准"));
+
+        let single_card = sample_approval_card(
+            "ia-once",
+            Some(InteractionResolution::Approved { note: None }),
+        );
+        assert!(!single_card.resolution.as_ref().unwrap().is_approved_for_session());
+        assert_eq!(single_card.resolution_summary().as_deref(), Some("已批准"));
     }
 }

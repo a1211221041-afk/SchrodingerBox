@@ -18,8 +18,9 @@ use gpui::{
 use gpui_component::tooltip::Tooltip;
 use workbench_core::model::{
     AgyQuotaSnapshot, BiliHarnessStrategy, BiliRouteState, BiliServiceStatus, BiliSessionOffload,
-    HarnessKind, QuotaBucket, SessionUsageSnapshot, TurnMetrics, format_compact_tokens,
-    format_cost_micros, format_duration_ms, format_permille_percent, format_speed_x10,
+    CodexRateLimitWindow, CodexRateLimitsSnapshot, HarnessKind, QuotaBucket, SessionUsageSnapshot,
+    TurnMetrics, format_compact_tokens, format_cost_micros, format_duration_ms,
+    format_permille_percent, format_speed_x10,
 };
 
 use crate::composer::ComposerPopupMenu;
@@ -81,10 +82,41 @@ pub struct ComposerUsageMetricsState {
     pub offload: Option<ContextOffloadView>,
 }
 
+/// Per-render live Codex account rate-limit snapshot synchronized via `cx.set_global`
+/// from `WorkbenchShell::render` (`WO-091`). Stored as a dedicated GPUI global so existing
+/// `ComposerUsageMetricsState` struct literals stay source-compatible across panels.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ComposerCodexRateLimitsState {
+    pub snapshot: Option<CodexRateLimitsSnapshot>,
+}
+
+impl gpui::Global for ComposerCodexRateLimitsState {}
+
 impl ComposerUsageMetricsState {
     /// Returns whether the active session supports `agy` account quota display & popover.
     pub fn supports_agy_quota(&self) -> bool {
         self.harness == HarnessKind::Agy && !self.is_remote
+    }
+
+    /// Returns whether the active session is a local `Codex` session eligible for Codex rate limits.
+    pub fn supports_codex_quota(&self) -> bool {
+        self.harness == HarnessKind::Codex && !self.is_remote
+    }
+
+    /// Returns whether the active local `Codex` session currently holds a non-empty rate-limit snapshot.
+    pub fn has_codex_quota_data(&self, codex_rate_limits: Option<&CodexRateLimitsSnapshot>) -> bool {
+        self.supports_codex_quota() && codex_rate_limits.is_some_and(|snap| !snap.is_empty())
+    }
+
+    /// Returns whether the quota trigger & popover should be interactive for the active harness.
+    /// - `Agy` (local): always supported (manual refresh + cached buckets)
+    /// - `Codex` (local): supported once a live `CodexRateLimitsSnapshot` is received
+    /// - `Pi` / remote: hidden
+    pub fn supports_quota_popover(
+        &self,
+        codex_rate_limits: Option<&CodexRateLimitsSnapshot>,
+    ) -> bool {
+        self.supports_agy_quota() || self.has_codex_quota_data(codex_rate_limits)
     }
 }
 
@@ -178,9 +210,19 @@ pub fn next_menu_after_usage_popover_mouse_down_out(
 
 /// Header title displayed at the top of each independent usage popover.
 pub const fn usage_popover_title(kind: UsagePopoverKind) -> &'static str {
-    match kind {
-        UsagePopoverKind::Quota => "账户额度（agy）",
-        UsagePopoverKind::Context => "上下文与会话明细",
+    usage_popover_title_for_harness(kind, HarnessKind::Agy)
+}
+
+/// Harness-aware header title displayed at the top of each independent usage popover (`WO-091`).
+pub const fn usage_popover_title_for_harness(
+    kind: UsagePopoverKind,
+    harness: HarnessKind,
+) -> &'static str {
+    match (kind, harness) {
+        (UsagePopoverKind::Quota, HarnessKind::Agy) => "账户额度（agy）",
+        (UsagePopoverKind::Quota, HarnessKind::Codex) => "账户额度（Codex）",
+        (UsagePopoverKind::Quota, HarnessKind::Pi) => "账户额度（Pi）",
+        (UsagePopoverKind::Context, _) => "上下文与会话明细",
     }
 }
 
@@ -273,6 +315,29 @@ fn format_reset_countdown(remaining_secs: i64) -> String {
     }
 }
 
+fn normalize_unix_epoch_secs(raw: i64) -> Option<i64> {
+    if raw <= 0 {
+        return None;
+    }
+    if raw >= 100_000_000_000 {
+        Some(raw.div_euclid(1000))
+    } else {
+        Some(raw)
+    }
+}
+
+fn format_reset_epoch_secs_at(
+    reset_secs: i64,
+    now_utc_secs: i64,
+    fixed_offset_secs: Option<i32>,
+) -> Option<String> {
+    let display_secs = reset_secs + i64::from(fixed_offset_secs.unwrap_or_default());
+    let (month, day, hour, minute) =
+        reset_calendar_parts(display_secs, fixed_offset_secs.is_none())?;
+    let countdown = format_reset_countdown(reset_secs.saturating_sub(now_utc_secs));
+    Some(format!("{month:02}-{day:02} {hour:02}:{minute:02} · {countdown}"))
+}
+
 /// A fixed offset uses UTC calendar fields after shifting only the displayed instant.
 fn format_reset_time_at(
     raw_iso: Option<&str>,
@@ -285,14 +350,57 @@ fn format_reset_time_at(
     let Some(reset_secs) = parse_reset_utc_secs(raw) else {
         return raw.to_string();
     };
-    let display_secs = reset_secs + i64::from(fixed_offset_secs.unwrap_or_default());
-    let Some((month, day, hour, minute)) =
-        reset_calendar_parts(display_secs, fixed_offset_secs.is_none())
-    else {
-        return raw.to_string();
+    format_reset_epoch_secs_at(reset_secs, now_utc_secs, fixed_offset_secs)
+        .unwrap_or_else(|| raw.to_string())
+}
+
+/// Formats a Codex `resetsAt` Unix epoch timestamp in the system local timezone with the shared
+/// WO-084 countdown (`6d5h` / `<1m 即将重置`).
+pub fn format_codex_reset_time_display(resets_at: Option<i64>) -> String {
+    format_codex_reset_time_at(resets_at, workbench_core::store::unix_epoch_ms() / 1000, None)
+}
+
+fn format_codex_reset_time_at(
+    resets_at: Option<i64>,
+    now_utc_secs: i64,
+    fixed_offset_secs: Option<i32>,
+) -> String {
+    let Some(reset_secs) = resets_at.and_then(normalize_unix_epoch_secs) else {
+        return "未知".to_string();
     };
-    let countdown = format_reset_countdown(reset_secs.saturating_sub(now_utc_secs));
-    format!("{month:02}-{day:02} {hour:02}:{minute:02} · {countdown}")
+    format_reset_epoch_secs_at(reset_secs, now_utc_secs, fixed_offset_secs)
+        .unwrap_or_else(|| "未知".to_string())
+}
+
+/// Computes remaining percentage (`0..=100`) for one Codex rate-limit window.
+pub fn codex_window_remaining_percent(window: &CodexRateLimitWindow) -> Option<u8> {
+    window
+        .used_percent
+        .map(|used| 100u8.saturating_sub(used.min(100)))
+}
+
+/// Compact window duration tag shown in the bottom strip (e.g. `5h`, `周`, `24h`, `30m`).
+pub fn codex_window_short_label(mins: Option<u64>, fallback: &'static str) -> String {
+    match mins {
+        Some(10_080) => "周".to_string(),
+        Some(m) if m > 10_080 && m.is_multiple_of(10_080) => format!("{}周", m / 10_080),
+        Some(m) if m >= 1_440 && m.is_multiple_of(1_440) => format!("{}d", m / 1_440),
+        Some(m) if m >= 60 && m.is_multiple_of(60) => format!("{}h", m / 60),
+        Some(m) if m > 0 => format!("{m}m"),
+        _ => fallback.to_string(),
+    }
+}
+
+/// Human-readable window duration heading shown in the Codex quota popover (e.g. `5 小时窗口`, `周窗口`).
+pub fn codex_window_display_label(mins: Option<u64>, fallback: &'static str) -> String {
+    match mins {
+        Some(10_080) => "周窗口".to_string(),
+        Some(m) if m > 10_080 && m.is_multiple_of(10_080) => format!("{} 周窗口", m / 10_080),
+        Some(m) if m >= 1_440 && m.is_multiple_of(1_440) => format!("{} 天窗口", m / 1_440),
+        Some(m) if m >= 60 && m.is_multiple_of(60) => format!("{} 小时窗口", m / 60),
+        Some(m) if m > 0 => format!("{m} 分钟窗口"),
+        _ => fallback.to_string(),
+    }
 }
 
 #[cfg(windows)]
@@ -491,15 +599,27 @@ pub fn offload_strip_item(state: &ComposerUsageMetricsState) -> Option<UsageStri
 }
 
 /// Builds the truthful compact summary items for the session-bottom status bar, separated into
-/// the independent `agy` quota segment and the context/performance/cache/cost segment.
-///
-/// - For `agy` (local), renders all 5 dimensions across 2 triggers: `额度` | `上下文 · 性能 · 缓存 · 费用`.
-/// - For `Codex` / `Pi` (or remote), omits the quota trigger and renders `上下文 · 性能 · 缓存 · 费用`.
-/// - Any unmeasured dimension explicitly renders `—` rather than fabricating zeroes.
+/// the independent harness quota segment (`agy` / `Codex` local; `Pi` & remote hidden) and the
+/// context/performance/cache/cost segment.
 pub fn build_usage_strip_summary(state: &ComposerUsageMetricsState) -> UsageStripSummary {
+    build_usage_strip_summary_with_codex_limits(state, None)
+}
+
+/// Builds the truthful compact summary items for the session-bottom status bar with optional live
+/// Codex rate limits (`WO-091`).
+///
+/// - For `agy` (local), renders `额度` | `上下文 · 性能 · 缓存 · 费用`.
+/// - For `Codex` (local), renders Codex `额度` once a snapshot is received; omits before receipt
+///   so `0%` is never fabricated.
+/// - For `Pi` (or remote), omits the quota trigger and renders `上下文 · 性能 · 缓存 · 费用`.
+/// - Any unmeasured dimension explicitly renders `—` rather than fabricating zeroes.
+pub fn build_usage_strip_summary_with_codex_limits(
+    state: &ComposerUsageMetricsState,
+    codex_rate_limits: Option<&CodexRateLimitsSnapshot>,
+) -> UsageStripSummary {
     let usage = state.usage.as_ref();
 
-    // 1. Quota (agy local)
+    // 1. Quota (dynamically switched by active local Harness: Agy / Codex; Pi & remote hidden)
     let quota_item = if state.supports_agy_quota() {
         let (quota_text, tone) = if let Some(ref snap) = state.agy_quota
             && let Some(bucket) = snap.leading_bucket_for_model(state.model_id.as_deref())
@@ -516,6 +636,41 @@ pub fn build_usage_strip_summary(state: &ComposerUsageMetricsState) -> UsageStri
             ("额度 查询中…".to_string(), UsageMetricTone::Muted)
         } else if state.agy_quota_error.is_some() {
             ("额度 获取失败".to_string(), UsageMetricTone::Caution)
+        } else {
+            ("额度 —".to_string(), UsageMetricTone::Muted)
+        };
+        Some(UsageStripItem {
+            id: "usage-strip-quota",
+            text: quota_text,
+            tone,
+        })
+    } else if state.has_codex_quota_data(codex_rate_limits)
+        && let Some(snap) = codex_rate_limits
+    {
+        let leading = snap
+            .primary
+            .as_ref()
+            .filter(|w| w.used_percent.is_some())
+            .map(|w| (w, "主窗口"))
+            .or_else(|| {
+                snap.secondary
+                    .as_ref()
+                    .filter(|w| w.used_percent.is_some())
+                    .map(|w| (w, "副窗口"))
+            });
+        let (quota_text, tone) = if let Some((win, fallback)) = leading
+            && let Some(used) = win.used_percent
+        {
+            let remaining = 100u8.saturating_sub(used.min(100));
+            let short = codex_window_short_label(win.window_duration_mins, fallback);
+            let tone = if snap.rate_limit_reached_type.is_some() {
+                UsageMetricTone::Danger
+            } else {
+                quota_tone(used)
+            };
+            (format!("额度 {remaining}% ({short})"), tone)
+        } else if snap.rate_limit_reached_type.is_some() {
+            ("额度 已达上限".to_string(), UsageMetricTone::Danger)
         } else {
             ("额度 —".to_string(), UsageMetricTone::Muted)
         };
@@ -688,7 +843,10 @@ pub fn render_usage_metrics_bar(
     host_width: f32,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
-    let summary = build_usage_strip_summary(state);
+    let codex_rate_limits = cx
+        .try_global::<ComposerCodexRateLimitsState>()
+        .and_then(|st| st.snapshot.clone());
+    let summary = build_usage_strip_summary_with_codex_limits(state, codex_rate_limits.as_ref());
     let quota_open = open_popover == Some(UsagePopoverKind::Quota);
     let context_open = open_popover == Some(UsagePopoverKind::Context);
     let show_chevron = host_width >= 380.0;
@@ -1064,8 +1222,93 @@ pub fn render_usage_metrics_popover(
     card
 }
 
-/// Renders the dedicated `agy` account quota popover body (quota cards, refresh button, status,
-/// and error notice — strictly without context/performance/cache/cost details).
+fn render_codex_quota_window_card(
+    theme: &GpuiTheme,
+    role_label: &'static str,
+    window: &CodexRateLimitWindow,
+    is_leading: bool,
+) -> impl IntoElement {
+    let window_label = codex_window_display_label(window.window_duration_mins, role_label);
+    let title = if window_label == role_label {
+        window_label
+    } else {
+        format!("{role_label} · {window_label}")
+    };
+    let (value, fill_ratio, tone) = match (
+        codex_window_remaining_percent(window),
+        window.used_percent,
+    ) {
+        (Some(rem), Some(used)) => (
+            format!("剩余 {rem}%（已用 {}%）", used.min(100)),
+            Some((rem as f32) / 100.0),
+            quota_tone(used),
+        ),
+        _ => ("未知".to_string(), None, UsageMetricTone::Muted),
+    };
+    let reset_text = format!(
+        "重置：{}",
+        format_codex_reset_time_display(window.resets_at)
+    );
+
+    div()
+        .w_full()
+        .p(px(8.))
+        .rounded(theme.r_control)
+        .bg(if is_leading {
+            theme.inset
+        } else {
+            gpui::transparent_black()
+        })
+        .border_1()
+        .border_color(if is_leading {
+            theme.line_strong
+        } else {
+            theme.line
+        })
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .text_size(theme.fonts.caption())
+                        .font_weight(if is_leading {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(theme.text)
+                        .truncate()
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(theme.fonts.caption())
+                        .text_color(tone_color(theme, tone))
+                        .child(value),
+                ),
+        )
+        .when_some(fill_ratio, |card, ratio| {
+            card.child(progress_bar(theme, ratio, tone))
+        })
+        .child(
+            div()
+                .text_size(theme.fonts.meta())
+                .text_color(theme.text_faint)
+                .child(reset_text),
+        )
+}
+
+/// Renders the dedicated account quota popover body dynamically for the active local Harness
+/// (`agy` or `Codex`, strictly without context/performance/cache/cost details).
 fn render_quota_popover_body(
     theme: &GpuiTheme,
     state: &ComposerUsageMetricsState,
@@ -1081,9 +1324,29 @@ fn render_quota_popover_body(
                 .collect()
         })
         .unwrap_or_default();
+    let codex_rate_limits = cx
+        .try_global::<ComposerCodexRateLimitsState>()
+        .and_then(|st| st.snapshot.clone());
     let is_agy_local = state.supports_agy_quota();
+    let is_codex_local = state.supports_codex_quota();
     let refreshing = state.agy_quota_refreshing;
     let quota_error = state.agy_quota_error.clone();
+    let codex_snap = is_codex_local
+        .then_some(codex_rate_limits.as_ref())
+        .flatten();
+    let codex_plan = codex_snap
+        .and_then(|s| s.plan_type.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let codex_reached = codex_snap
+        .and_then(|s| s.rate_limit_reached_type.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let codex_primary = codex_snap.and_then(|s| s.primary.clone());
+    let codex_secondary = codex_snap.and_then(|s| s.secondary.clone());
+    let has_codex_windows = codex_primary.is_some() || codex_secondary.is_some();
 
     div()
         .w_full()
@@ -1105,7 +1368,10 @@ fn render_quota_popover_body(
                         .text_size(theme.fonts.ui_sm())
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.text)
-                        .child(usage_popover_title(UsagePopoverKind::Quota)),
+                        .child(usage_popover_title_for_harness(
+                            UsagePopoverKind::Quota,
+                            state.harness,
+                        )),
                 )
                 .when(is_agy_local, |hdr| {
                     hdr.child(
@@ -1132,9 +1398,23 @@ fn render_quota_popover_body(
                             })
                             .child(if refreshing { "刷新中…" } else { "刷新额度" }),
                     )
+                })
+                .when_some(codex_plan, |hdr, plan| {
+                    hdr.child(
+                        div()
+                            .px(px(8.))
+                            .py(px(2.))
+                            .rounded(theme.r_control)
+                            .bg(theme.inset)
+                            .border_1()
+                            .border_color(theme.line)
+                            .text_size(theme.fonts.meta())
+                            .text_color(theme.text_muted)
+                            .child(format!("方案：{plan}")),
+                    )
                 }),
         )
-        .when(!is_agy_local, |col| {
+        .when(!is_agy_local && !is_codex_local, |col| {
             col.child(
                 div()
                     .text_size(theme.fonts.caption())
@@ -1144,6 +1424,47 @@ fn render_quota_popover_body(
                         state.harness.label()
                     )),
             )
+        })
+        .when(is_codex_local, |col| {
+            col.when_some(codex_reached, |col, reached| {
+                col.child(
+                    div()
+                        .p(px(6.))
+                        .rounded(theme.r_control)
+                        .bg(theme.signal_error.opacity(0.14))
+                        .text_size(theme.fonts.meta())
+                        .text_color(theme.signal_error_ink)
+                        .child(format!("当前已触发额度限制：{reached}")),
+                )
+            })
+            .when(has_codex_windows, |col| {
+                let has_primary = codex_primary.is_some();
+                col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .when_some(codex_primary, |list, win| {
+                            list.child(render_codex_quota_window_card(theme, "主窗口", &win, true))
+                        })
+                        .when_some(codex_secondary, |list, win| {
+                            list.child(render_codex_quota_window_card(
+                                theme,
+                                "副窗口",
+                                &win,
+                                !has_primary,
+                            ))
+                        }),
+                )
+            })
+            .when(!has_codex_windows, |col| {
+                col.child(
+                    div()
+                        .text_size(theme.fonts.caption())
+                        .text_color(theme.text_muted)
+                        .child("尚未收到 Codex 窗口额度快照，发送消息后将自动同步"),
+                )
+            })
         })
         .when(is_agy_local && !ordered_buckets.is_empty(), |col| {
             col.child(
@@ -2190,5 +2511,110 @@ mod tests {
             offload_strip_item(&active_expanded).map(|i| (i.text, i.tone)),
             Some(("卸载 +5%".to_string(), UsageMetricTone::Muted))
         );
+    }
+
+    #[test]
+    fn wo_091_dynamic_quota_switches_by_active_harness_and_formats_codex_windows() {
+        let codex_snap = CodexRateLimitsSnapshot {
+            limit_id: Some("codex".into()),
+            plan_type: Some("pro".into()),
+            rate_limit_reached_type: None,
+            primary: Some(CodexRateLimitWindow {
+                used_percent: Some(64),
+                resets_at: Some(1_798_253_060),
+                window_duration_mins: Some(300),
+            }),
+            secondary: Some(CodexRateLimitWindow {
+                used_percent: Some(22),
+                resets_at: Some(1_798_771_460),
+                window_duration_mins: Some(10_080),
+            }),
+        };
+
+        // 1. Local Codex with snapshot shows Codex primary remaining % & short window label.
+        let codex_state = ComposerUsageMetricsState {
+            harness: HarnessKind::Codex,
+            ..Default::default()
+        };
+        assert!(!codex_state.supports_agy_quota());
+        assert!(codex_state.supports_codex_quota());
+        assert!(codex_state.has_codex_quota_data(Some(&codex_snap)));
+        assert!(codex_state.supports_quota_popover(Some(&codex_snap)));
+        let codex_summary =
+            build_usage_strip_summary_with_codex_limits(&codex_state, Some(&codex_snap));
+        assert_eq!(
+            codex_summary
+                .quota_item
+                .as_ref()
+                .map(|i| (i.text.as_str(), i.tone)),
+            Some(("额度 36% (5h)", UsageMetricTone::Muted))
+        );
+        assert_eq!(
+            usage_popover_title_for_harness(UsagePopoverKind::Quota, HarnessKind::Codex),
+            "账户额度（Codex）"
+        );
+
+        // 2. Local Codex without snapshot omits quota cleanly (never fabricates 0%).
+        let codex_none = ComposerUsageMetricsState {
+            harness: HarnessKind::Codex,
+            ..Default::default()
+        };
+        assert!(!codex_none.has_codex_quota_data(None));
+        assert!(!codex_none.supports_quota_popover(None));
+        assert!(
+            build_usage_strip_summary_with_codex_limits(&codex_none, None)
+                .quota_item
+                .is_none()
+        );
+
+        // 3. Local Pi hides quota strip even if Codex/Agy snapshots exist in memory.
+        let pi_state = ComposerUsageMetricsState {
+            harness: HarnessKind::Pi,
+            ..Default::default()
+        };
+        assert!(!pi_state.supports_agy_quota());
+        assert!(!pi_state.supports_codex_quota());
+        assert!(!pi_state.supports_quota_popover(Some(&codex_snap)));
+        assert!(
+            build_usage_strip_summary_with_codex_limits(&pi_state, Some(&codex_snap))
+                .quota_item
+                .is_none()
+        );
+
+        // 4. Remote Codex hides local Codex quota.
+        let remote_codex = ComposerUsageMetricsState {
+            harness: HarnessKind::Codex,
+            is_remote: true,
+            ..Default::default()
+        };
+        assert!(!remote_codex.supports_quota_popover(Some(&codex_snap)));
+        assert!(
+            build_usage_strip_summary_with_codex_limits(&remote_codex, Some(&codex_snap))
+                .quota_item
+                .is_none()
+        );
+
+        // 5. Codex window helpers & WO-084 local timezone + countdown formatting.
+        assert_eq!(
+            codex_window_remaining_percent(codex_snap.primary.as_ref().unwrap()),
+            Some(36)
+        );
+        assert_eq!(
+            codex_window_remaining_percent(codex_snap.secondary.as_ref().unwrap()),
+            Some(78)
+        );
+        assert_eq!(codex_window_short_label(Some(300), "主窗口"), "5h");
+        assert_eq!(codex_window_short_label(Some(10_080), "副窗口"), "周");
+        assert_eq!(codex_window_display_label(Some(300), "主窗口"), "5 小时窗口");
+        assert_eq!(codex_window_display_label(Some(10_080), "副窗口"), "周窗口");
+        assert_eq!(
+            format_codex_reset_time_at(Some(1_798_253_060), 1_797_716_660, Some(8 * 3600)),
+            "12-26 10:44 · 6d5h"
+        );
+        assert_eq!(
+            format_codex_reset_time_at(Some(1_798_253_060), 1_798_253_020, Some(8 * 3600)),
+            "12-26 10:44 · 即将重置"
+        );
+        assert_eq!(format_codex_reset_time_display(None), "未知");
     }
 }

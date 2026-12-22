@@ -419,7 +419,12 @@ pub(super) fn collect_visible_f6_regions(
 
 impl WorkbenchShell {
     pub(super) fn build_composer_agy_mode_state(&self) -> ComposerAgyModeState {
-        let view = self.store.active_agy_mode_view();
+        let harness = self.store.active_harness();
+        let view = match harness {
+            HarnessKind::Agy => self.store.active_agy_mode_view(),
+            HarnessKind::Codex => self.store.active_codex_permission_view(),
+            HarnessKind::Pi => None,
+        };
         let pending = view.as_ref().and_then(|v| {
             let tid = v.thread_id.as_deref()?;
             self.pending_agy_mode_switch
@@ -427,7 +432,7 @@ impl WorkbenchShell {
                 .filter(|(pt, _)| pt == tid)
                 .map(|(_, mode)| mode.clone())
         });
-        ComposerAgyModeState::from_view(view, pending)
+        ComposerAgyModeState::from_view(harness, view, pending)
     }
 
     pub(super) fn build_composer_usage_metrics_state(
@@ -3447,8 +3452,11 @@ impl Render for WorkbenchShell {
         cx.set_global(self.build_composer_agy_mode_state());
         // Auto-close an invisible `Quota` popover if the active session no longer supports agy quota.
         self.close_unsupported_usage_quota_popover_if_needed();
-        // Synchronize the session-bottom usage/quota/perf/cache/cost snapshot (`WO-007`).
+        // Synchronize the session-bottom usage/quota/perf/cache/cost snapshot (`WO-007`, `WO-091`).
         cx.set_global(self.build_composer_usage_metrics_state());
+        cx.set_global(crate::composer::ComposerCodexRateLimitsState {
+            snapshot: self.codex_rate_limits.clone(),
+        });
         let active_harness = self.store.active_harness();
         cx.set_global(ComposerModelSyncState {
             syncing_harness: self

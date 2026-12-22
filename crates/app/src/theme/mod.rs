@@ -27,8 +27,8 @@ use workbench_core::layout::{
 };
 use workbench_core::model::{
     AGY_MODE_ACCEPT_EDITS, AGY_MODE_DEFAULT, AGY_MODE_PLAN, AgyModeOption, BiliConfig, BiliRunMode,
-    DEFAULT_BILI_EXTERNAL_ENDPOINT, HarnessDefaultConfig, HarnessKind, ThinkingLevel,
-    ThreadReference,
+    CODEX_MODE_AUTO, DEFAULT_BILI_EXTERNAL_ENDPOINT, HarnessDefaultConfig, HarnessKind,
+    ThinkingLevel, ThreadReference, is_codex_full_access_mode, normalize_codex_permission_mode,
 };
 use workbench_core::theme::{
     ArchitecturalRadii, ColorPalette, MIN_CARD_TITLE_DIP, MIN_CODE_DIP, MIN_FONT_SIZE_DIP,
@@ -2007,16 +2007,20 @@ impl GpuiTheme {
         self.category_color(category).opacity(alpha)
     }
 
-    /// Semantic `(background, border, foreground)` capsule colors for `agy` ACP execution modes (`V3-09`, `WO-002`).
-    /// Keeps routine modes neutral grayscale (`V4-06`), reserving amber warning for `auto` and
-    /// red error-signal warning for `--dangerously-skip-permissions`.
+    /// Semantic `(background, border, foreground)` capsule colors for `agy` ACP execution modes
+    /// (`V3-09`, `WO-002`) and Codex 3-tier permission modes (`WO-088` / `WO-091`).
+    /// Keeps routine modes (`default`, `codex-ask`, etc.) neutral grayscale (`V4-06`), reserving
+    /// amber warning for `auto` / `codex-auto` and red error-signal warning for
+    /// `--dangerously-skip-permissions` / `codex-full-access`.
     pub fn agy_mode_badge_colors(&self, mode_id: &str, open: bool) -> (Hsla, Hsla, Hsla) {
         let normalized = mode_id.trim().to_ascii_lowercase();
         let (soft_alpha, border_alpha) = match self.mode {
             ThemeMode::Light => (0.14, 0.45),
             ThemeMode::Dark => (0.18, 0.50),
         };
-        if AgyModeOption::is_dangerously_skip_permissions_mode_id(&normalized) {
+        if AgyModeOption::is_dangerously_skip_permissions_mode_id(&normalized)
+            || is_codex_full_access_mode(&normalized)
+        {
             return (
                 self.signal_error
                     .opacity(if open { soft_alpha + 0.06 } else { soft_alpha }),
@@ -2025,21 +2029,21 @@ impl GpuiTheme {
                 self.signal_error_ink,
             );
         }
-        match normalized.as_str() {
-            "auto" => (
+        if normalized == "auto"
+            || normalize_codex_permission_mode(&normalized).as_deref() == Some(CODEX_MODE_AUTO)
+        {
+            return (
                 self.signal_pending
                     .opacity(if open { soft_alpha + 0.06 } else { soft_alpha }),
                 self.signal_pending
                     .opacity(if open { 0.72 } else { border_alpha }),
                 self.signal_pending_ink,
-            ),
-            _ => {
-                if open {
-                    (self.active, self.line_strong, self.text)
-                } else {
-                    (self.inset, self.line, self.text_muted)
-                }
-            }
+            );
+        }
+        if open {
+            (self.active, self.line_strong, self.text)
+        } else {
+            (self.inset, self.line, self.text_muted)
         }
     }
 

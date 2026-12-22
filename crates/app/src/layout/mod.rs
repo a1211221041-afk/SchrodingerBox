@@ -58,10 +58,11 @@ use workbench_core::lifecycle::{ProcessReclaimReport, ReclaimPhase};
 #[cfg(test)]
 use workbench_core::model::SubmitOrigin;
 use workbench_core::model::{
-    AGY_MODE_DEFAULT, AgyModeOption, ComposerEnterAction, DEFAULT_THREAD_SEARCH_PAGE_SIZE,
-    DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftPayload, HarnessKind, InteractionPayload,
-    SlashPromptTemplate, ThinkingLevel, TranscriptItem, WorkbenchStore,
+    AGY_MODE_DEFAULT, AgyModeOption, CodexRateLimitsSnapshot, ComposerEnterAction,
+    DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftPayload, HarnessKind,
+    InteractionPayload, SlashPromptTemplate, ThinkingLevel, TranscriptItem, WorkbenchStore,
     attachments_dir_for_db_path, decide_composer_enter_action, find_model_option_for_harness,
+    normalize_codex_permission_mode,
 };
 use workbench_core::peer::IssuedPairingCode;
 use workbench_core::process::{
@@ -611,7 +612,12 @@ impl HarnessModelSyncState {
                     self.user_picked_mode_in_draft.insert(harness, normalized);
                 }
             }
-            HarnessKind::Codex | HarnessKind::Pi => {
+            HarnessKind::Codex => {
+                if let Some(normalized) = normalize_codex_permission_mode(trimmed) {
+                    self.user_picked_mode_in_draft.insert(harness, normalized);
+                }
+            }
+            HarnessKind::Pi => {
                 self.user_picked_mode_in_draft
                     .insert(harness, trimmed.to_string());
             }
@@ -778,13 +784,17 @@ pub fn resolve_draft_new_session_mode_for_record(
                 .unwrap_or_else(|| AGY_MODE_DEFAULT.to_string());
             Some(mode)
         }
-        HarnessKind::Codex | HarnessKind::Pi => None,
+        HarnessKind::Codex => store
+            .codex_new_thread_permission_pref
+            .as_deref()
+            .and_then(normalize_codex_permission_mode),
+        HarnessKind::Pi => None,
     }
 }
 
 /// Applies the remembered per-harness last new-session permission/execution mode to `store`
-/// when in new-session draft mode (`WO-017`). Never mutates existing active threads or remote
-/// threads, and never restores `auto` for `agy`.
+/// when in new-session draft mode (`WO-017` / `WO-091`). Never mutates existing active threads
+/// or remote threads, and never restores `auto` for `agy`.
 pub fn apply_new_session_default_mode_to_store(
     store: &mut WorkbenchStore,
     harness: HarnessKind,
@@ -815,7 +825,24 @@ pub fn apply_new_session_default_mode_to_store(
             }
             store.set_agy_new_thread_mode_pref(target).is_ok()
         }
-        HarnessKind::Codex | HarnessKind::Pi => false,
+        HarnessKind::Codex => {
+            let target = prefs
+                .desired_new_session_mode(HarnessKind::Codex)
+                .and_then(normalize_codex_permission_mode);
+            let current = store
+                .codex_new_thread_permission_pref
+                .as_deref()
+                .and_then(normalize_codex_permission_mode);
+            let has_invalid_pref =
+                store.codex_new_thread_permission_pref.is_some() && current.is_none();
+            if !has_invalid_pref && current == target {
+                return false;
+            }
+            store
+                .set_codex_new_thread_permission_pref(target.as_deref())
+                .is_ok()
+        }
+        HarnessKind::Pi => false,
     }
 }
 
@@ -832,7 +859,7 @@ pub fn apply_new_session_defaults_to_store(
     model_changed || thinking_changed || mode_changed
 }
 
-/// Reconciles the new-session permission/execution mode in draft state (`WO-017`).
+/// Reconciles the new-session permission/execution mode in draft state (`WO-017` / `WO-091`).
 /// Preserves any explicit safe mode manually picked by the user in the current draft;
 /// otherwise restores the harness's remembered last new-session mode from `prefs`.
 pub fn reconcile_new_session_mode_in_draft(
@@ -868,7 +895,25 @@ pub fn reconcile_new_session_mode_in_draft(
                     store.set_agy_new_thread_mode_pref(picked).is_ok()
                 }
             }
-            HarnessKind::Codex | HarnessKind::Pi => false,
+            HarnessKind::Codex => {
+                let Some(normalized) = normalize_codex_permission_mode(picked) else {
+                    return false;
+                };
+                let current = store
+                    .codex_new_thread_permission_pref
+                    .as_deref()
+                    .and_then(normalize_codex_permission_mode);
+                let has_invalid_pref =
+                    store.codex_new_thread_permission_pref.is_some() && current.is_none();
+                if !has_invalid_pref && current.as_deref() == Some(normalized.as_str()) {
+                    false
+                } else {
+                    store
+                        .set_codex_new_thread_permission_pref(Some(&normalized))
+                        .is_ok()
+                }
+            }
+            HarnessKind::Pi => false,
         };
     }
     apply_new_session_default_mode_to_store(store, harness, prefs)
@@ -1024,6 +1069,7 @@ pub struct WorkbenchShell {
     toast_timer_task: Option<Task<()>>,
     toast_undo_tab_pending: bool,
     seen_codex_config_warnings: BTreeSet<String>,
+    codex_rate_limits: Option<CodexRateLimitsSnapshot>,
     forking_in_progress: bool,
     session_tab_menu: Option<session_tabs::SessionTabMenuState>,
     all_tabs_search_input: Entity<InputState>,
@@ -2031,6 +2077,7 @@ impl WorkbenchShell {
             toast_timer_task: None,
             toast_undo_tab_pending: false,
             seen_codex_config_warnings: BTreeSet::new(),
+            codex_rate_limits: None,
             forking_in_progress: false,
             session_tab_menu: None,
             all_tabs_search_input,
@@ -2824,6 +2871,34 @@ impl WorkbenchShell {
         reconcile_new_session_mode_in_draft(&mut self.store, &self.model_sync, harness, &prefs)
     }
 
+    /// Opens an interactive system terminal rooted at the active local worktree/workspace
+    /// (falling back to the current process directory) and pre-launches `pi` so the user can
+    /// complete Pi authentication/provider setup directly (`WO-091` / `P-04`).
+    pub fn open_pi_login_terminal(&mut self, cx: &mut Context<Self>) {
+        let preferred_dir = self.active_session_local_path().or_else(|| {
+            self.store
+                .selected_workspace()
+                .map(|ws| ws.path.trim().to_string())
+                .filter(|p| !p.is_empty())
+        });
+        match launch_pi_login_terminal(preferred_dir.as_deref()) {
+            Ok(_) => {
+                self.show_toast(
+                    crate::theme::ToastTone::Success,
+                    "已打开终端并启动 pi，请在终端中完成登录",
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.show_toast(
+                    crate::theme::ToastTone::Error,
+                    format!("打开 Pi 登录终端失败：{err}"),
+                    cx,
+                );
+            }
+        }
+    }
+
     pub(super) fn apply_new_session_defaults(
         &mut self,
         harness: HarnessKind,
@@ -3370,5 +3445,138 @@ impl WorkbenchShell {
 impl Drop for WorkbenchShell {
     fn drop(&mut self) {
         self.flush_pending_draft_sync();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn posix_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+/// Builds platform-ordered terminal launch candidates that open at `dir` and pre-launch `pi`
+/// so the user can sign in / configure a Pi model provider directly (`WO-091` / `P-04`).
+pub(crate) fn pi_login_terminal_command_candidates(
+    dir: &std::path::Path,
+) -> Vec<(&'static str, Vec<std::ffi::OsString>)> {
+    #[cfg(windows)]
+    {
+        vec![
+            (
+                "wt.exe",
+                vec![
+                    "-d".into(),
+                    dir.as_os_str().to_os_string(),
+                    "powershell.exe".into(),
+                    "-NoExit".into(),
+                    "-Command".into(),
+                    "pi".into(),
+                ],
+            ),
+            (
+                "powershell.exe",
+                vec!["-NoExit".into(), "-Command".into(), "pi".into()],
+            ),
+            ("cmd.exe", vec!["/K".into(), "pi".into()]),
+        ]
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let script = "pi; exec \"${SHELL:-sh}\"";
+        vec![
+            (
+                "x-terminal-emulator",
+                vec!["-e".into(), "sh".into(), "-lc".into(), script.into()],
+            ),
+            (
+                "gnome-terminal",
+                vec![
+                    "--working-directory".into(),
+                    dir.as_os_str().to_os_string(),
+                    "--".into(),
+                    "sh".into(),
+                    "-lc".into(),
+                    script.into(),
+                ],
+            ),
+            (
+                "konsole",
+                vec![
+                    "--workdir".into(),
+                    dir.as_os_str().to_os_string(),
+                    "-e".into(),
+                    "sh".into(),
+                    "-lc".into(),
+                    script.into(),
+                ],
+            ),
+            (
+                "xfce4-terminal",
+                vec![
+                    "--working-directory".into(),
+                    dir.as_os_str().to_os_string(),
+                    "-e".into(),
+                    "sh -lc 'pi; exec \"${SHELL:-sh}\"'".into(),
+                ],
+            ),
+        ]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let target = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let sh_dir = posix_single_quote(&target.to_string_lossy());
+        let shell_cmd = format!("cd {sh_dir} && pi");
+        let apple_escaped = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "tell application \"Terminal\"\nactivate\ndo script \"{apple_escaped}\"\nend tell"
+        );
+        vec![("osascript", vec!["-e".into(), script.into()])]
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = dir;
+        Vec::new()
+    }
+}
+
+pub(crate) fn launch_pi_login_terminal(raw_path: Option<&str>) -> Result<&'static str, String> {
+    let dir = match raw_path.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(path) => navigation::resolve_existing_dir(path)
+            .or_else(|_| std::env::current_dir().map_err(|e| e.to_string()))?,
+        None => std::env::current_dir().map_err(|e| e.to_string())?,
+    };
+    let candidates = pi_login_terminal_command_candidates(&dir);
+    let mut last_error: Option<(&'static str, std::io::Error)> = None;
+    for (program, args) in candidates {
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(&args).current_dir(&dir);
+        #[cfg(windows)]
+        if program != "wt.exe" {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+            cmd.creation_flags(CREATE_NEW_CONSOLE);
+        }
+        match cmd.spawn() {
+            Ok(child) => {
+                #[cfg(unix)]
+                {
+                    let mut child = child;
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                }
+                #[cfg(not(unix))]
+                {
+                    drop(child);
+                }
+                return Ok(program);
+            }
+            Err(err) => {
+                last_error = Some((program, err));
+            }
+        }
+    }
+    match last_error {
+        Some((program, err)) => Err(format!("无法启动 {program}：{err}")),
+        None => Err("当前平台暂不支持打开系统终端".to_string()),
     }
 }

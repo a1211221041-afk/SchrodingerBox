@@ -7,7 +7,8 @@ pub mod slash;
 pub mod usage_bar;
 
 pub use usage_bar::{
-    COMPOSER_USAGE_BAR_HEIGHT, ComposerUsageMetricsState, ContextOffloadView, UsagePopoverKind,
+    COMPOSER_USAGE_BAR_HEIGHT, ComposerCodexRateLimitsState, ComposerUsageMetricsState,
+    ContextOffloadView, UsagePopoverKind,
 };
 
 // Borderless Textarea still applies Size::default().input_py() on both edges.
@@ -34,9 +35,10 @@ use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
 use workbench_core::layout::{MAIN_CONTENT_COMPOSER_EXTRA, MAIN_CONTENT_DEFAULT_WIDTH};
 use workbench_core::model::{
-    AgyActiveModeView, AgyModeOption, AgyPlanSnapshot, AgyPlanStepStatus, DraftAnnotation,
-    FilePathAttachment, HarnessKind, ImageAttachment, ModelOption, ThinkingLevel, ThreadReference,
-    TurnMetrics, agy_mode_label, format_compact_tokens,
+    AgyActiveModeView, AgyModeOption, AgyPlanSnapshot, AgyPlanStepStatus, CODEX_MODE_AUTO,
+    DraftAnnotation, FilePathAttachment, HarnessKind, ImageAttachment, ModelOption, ThinkingLevel,
+    ThreadReference, TurnMetrics, agy_mode_label, codex_permission_catalog, format_compact_tokens,
+    is_codex_full_access_mode, normalize_codex_permission_mode,
 };
 
 use crate::layout::WorkbenchShell;
@@ -683,14 +685,15 @@ pub struct ComposerModelSyncState {
 
 impl Global for ComposerModelSyncState {}
 
-/// Render-frame snapshot of the active local `agy` execution mode state (`V3-09`).
+/// Render-frame snapshot of the active local permission / execution mode state (`V3-09`, `WO-091`).
 ///
 /// Populated synchronously in `WorkbenchShell::render` before rendering the thread sheet and read
-/// by [`render_composer_card`]. Strictly hidden (`visible = false`) for remote threads and for
-/// non-`Agy` harnesses (`Codex` / `Pi`).
+/// by [`render_composer_card`]. Visible for local `Agy` and `Codex` sessions; strictly hidden
+/// (`visible = false`) for `Pi` and remote threads.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ComposerAgyModeState {
     pub visible: bool,
+    pub harness: HarnessKind,
     pub current_mode_id: String,
     pub is_confirmed: bool,
     pub allow_auto: bool,
@@ -701,22 +704,33 @@ pub struct ComposerAgyModeState {
 impl Global for ComposerAgyModeState {}
 
 impl ComposerAgyModeState {
-    pub fn from_view(view: Option<AgyActiveModeView>, pending_mode_id: Option<String>) -> Self {
+    pub fn from_view(
+        harness: HarnessKind,
+        view: Option<AgyActiveModeView>,
+        pending_mode_id: Option<String>,
+    ) -> Self {
         match view {
             Some(v) => Self {
                 visible: true,
+                harness,
                 current_mode_id: v.mode_id,
                 is_confirmed: v.is_confirmed,
                 allow_auto: v.allow_auto,
                 pending_mode_id,
                 available_modes: v.available_modes,
             },
-            None => Self::default(),
+            None => Self {
+                harness,
+                ..Self::default()
+            },
         }
     }
 
     /// Returns the human-readable label for the capsule button.
     pub fn current_label(&self) -> &str {
+        if self.harness == HarnessKind::Codex && self.current_mode_id.trim().is_empty() {
+            return "默认";
+        }
         self.available_modes
             .iter()
             .find(|m| m.id.eq_ignore_ascii_case(&self.current_mode_id))
@@ -1166,7 +1180,7 @@ pub fn render_composer_card(
     let agy_mode_state = cx
         .try_global::<ComposerAgyModeState>()
         .cloned()
-        .filter(|st| st.visible && props.active_harness == HarnessKind::Agy);
+        .filter(|st| st.visible && st.harness == props.active_harness);
     let is_empty_placement = props.placement == ComposerPlacement::CenteredEmpty;
     let plus_btn_id = match props.placement {
         ComposerPlacement::CenteredEmpty => "btn-composer-plus-empty",
@@ -1210,9 +1224,12 @@ pub fn render_composer_card(
             turn_metrics: props.turn_metrics.clone(),
             ..Default::default()
         });
+    let codex_rate_limits = cx
+        .try_global::<ComposerCodexRateLimitsState>()
+        .and_then(|st| st.snapshot.clone());
     let active_usage_popover = usage_bar::resolve_active_usage_popover(
         props.open_menu,
-        usage_metrics_state.supports_agy_quota(),
+        usage_metrics_state.supports_quota_popover(codex_rate_limits.as_ref()),
     );
     let popover_viewport = cx
         .try_global::<ComposerPopoverViewportState>()
@@ -1307,7 +1324,10 @@ pub fn render_composer_card(
         .as_ref()
         .map(|state| state.current_mode_id.as_str())
         .or(permission)
-        .is_some_and(AgyModeOption::is_skip_permissions_delegation_mode);
+        .is_some_and(|mode_id| {
+            AgyModeOption::is_skip_permissions_delegation_mode(mode_id)
+                || is_codex_full_access_mode(mode_id)
+        });
     let go_pending_w = if show_go_pending {
         measure_text_width(
             theme,
@@ -4572,14 +4592,37 @@ fn render_agy_mode_popover(
         window,
         cx,
     );
-    let modes = if state.available_modes.is_empty() {
+    let is_codex = state.harness == HarnessKind::Codex;
+    let modes = if is_codex {
+        if state.available_modes.is_empty() {
+            codex_permission_catalog()
+        } else {
+            state.available_modes.clone()
+        }
+    } else if state.available_modes.is_empty() {
         AgyModeOption::default_catalog()
     } else {
         AgyModeOption::ensure_dangerously_skip_permissions(state.available_modes.clone())
     };
-    let current_is_skip_perms =
-        AgyModeOption::is_dangerously_skip_permissions_mode_id(&state.current_mode_id);
-    let status_badge = if state.pending_mode_id.is_some() {
+    let current_is_skip_perms = if is_codex {
+        is_codex_full_access_mode(&state.current_mode_id)
+    } else {
+        AgyModeOption::is_dangerously_skip_permissions_mode_id(&state.current_mode_id)
+    };
+    let header_title = if is_codex {
+        "Codex 权限模式"
+    } else {
+        "agy 执行模式"
+    };
+    let status_badge = if is_codex {
+        if state.pending_mode_id.is_some() {
+            "下一条消息生效…"
+        } else if state.is_confirmed {
+            "已应用（下一条消息生效）"
+        } else {
+            "新会话预设"
+        }
+    } else if state.pending_mode_id.is_some() {
         "等待 ACP 确认…"
     } else if state.is_confirmed {
         if current_is_skip_perms {
@@ -4634,7 +4677,7 @@ fn render_agy_mode_popover(
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme.text_faint)
                         .truncate()
-                        .child("agy 执行模式"),
+                        .child(header_title),
                 )
                 .child(
                     div()
@@ -4661,13 +4704,26 @@ fn render_agy_mode_popover(
                 .flex_col()
                 .gap(px(2.))
                 .children(modes.into_iter().map(|opt| {
-                    let is_selected = opt.id.eq_ignore_ascii_case(&state.current_mode_id)
-                        || (AgyModeOption::is_dangerously_skip_permissions_mode_id(&opt.id)
-                            && current_is_skip_perms);
-                    let is_auto = AgyModeOption::is_auto_mode_id(&opt.id);
-                    let is_skip_perms =
-                        AgyModeOption::is_dangerously_skip_permissions_mode_id(&opt.id);
-                    let disabled = is_auto && !state.allow_auto;
+                    let is_selected = if is_codex {
+                        normalize_codex_permission_mode(&opt.id)
+                            .zip(normalize_codex_permission_mode(&state.current_mode_id))
+                            .is_some_and(|(a, b)| a == b)
+                    } else {
+                        opt.id.eq_ignore_ascii_case(&state.current_mode_id)
+                            || (AgyModeOption::is_dangerously_skip_permissions_mode_id(&opt.id)
+                                && current_is_skip_perms)
+                    };
+                    let is_auto = if is_codex {
+                        normalize_codex_permission_mode(&opt.id).as_deref() == Some(CODEX_MODE_AUTO)
+                    } else {
+                        AgyModeOption::is_auto_mode_id(&opt.id)
+                    };
+                    let is_skip_perms = if is_codex {
+                        is_codex_full_access_mode(&opt.id)
+                    } else {
+                        AgyModeOption::is_dangerously_skip_permissions_mode_id(&opt.id)
+                    };
+                    let disabled = !is_codex && is_auto && !state.allow_auto;
                     let mode_id = opt.id.clone();
                     let label = opt.display_label().to_string();
                     let code_tag = opt.code_tag().to_string();
@@ -5127,26 +5183,89 @@ mod tests {
 
     #[test]
     fn v3_09_composer_agy_mode_capsule_visibility_respects_harness_and_remote_boundary() {
-        use workbench_core::model::{ThreadRunState, TranscriptPage, WorkbenchStore};
+        use workbench_core::model::{
+            CODEX_MODE_ASK, CODEX_MODE_AUTO, CODEX_MODE_FULL_ACCESS, ThreadRunState,
+            TranscriptPage, WorkbenchStore,
+        };
         use workbench_core::peer::RemoteThreadSummary;
 
         let mut store = WorkbenchStore::with_demo_data();
+        let fonts = crate::theme::FontConfig {
+            ui_font: gpui::Font {
+                family: SharedString::from("Segoe UI"),
+                features: gpui::FontFeatures::default(),
+                fallbacks: Some(gpui::FontFallbacks::default()),
+                weight: gpui::FontWeight::NORMAL,
+                style: gpui::FontStyle::Normal,
+            },
+            mono_font: gpui::Font {
+                family: SharedString::from("Consolas"),
+                features: gpui::FontFeatures::default(),
+                fallbacks: Some(gpui::FontFallbacks::default()),
+                weight: gpui::FontWeight::NORMAL,
+                style: gpui::FontStyle::Normal,
+            },
+        };
+        let theme = crate::theme::GpuiTheme::new(workbench_core::theme::ThemeMode::Dark, fonts);
 
-        // 1. Codex thread: agy mode capsule MUST NOT be shown (no fabricated 4 modes).
+        // 1. Local Codex draft: shows 3-tier permission capsule (`codex-ask` / `codex-auto` / `codex-full-access`)
+        //    and NEVER fabricates agy's `--dangerously-skip-permissions` option.
         store.start_new_thread_with_harness(None, HarnessKind::Codex);
-        let codex_state = ComposerAgyModeState::from_view(store.active_agy_mode_view(), None);
-        assert!(!codex_state.visible);
+        assert!(store.active_agy_mode_view().is_none());
+        let codex_state = ComposerAgyModeState::from_view(
+            HarnessKind::Codex,
+            store.active_codex_permission_view(),
+            None,
+        );
+        assert!(codex_state.visible);
+        assert_eq!(codex_state.harness, HarnessKind::Codex);
+        assert_eq!(codex_state.current_label(), "默认");
+        assert!(!codex_state.is_confirmed);
+        assert!(codex_state.allow_auto);
+        let codex_ids: Vec<&str> = codex_state
+            .available_modes
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(
+            codex_ids,
+            vec![CODEX_MODE_ASK, CODEX_MODE_AUTO, CODEX_MODE_FULL_ACCESS]
+        );
+        store
+            .set_codex_new_thread_permission_pref(Some(CODEX_MODE_FULL_ACCESS))
+            .expect("new codex draft must accept codex-full-access");
+        let codex_full = ComposerAgyModeState::from_view(
+            HarnessKind::Codex,
+            store.active_codex_permission_view(),
+            None,
+        );
+        assert_eq!(codex_full.current_mode_id, CODEX_MODE_FULL_ACCESS);
+        assert_eq!(codex_full.current_label(), "完全访问");
+        let (_, _, codex_full_fg) = theme.agy_mode_badge_colors(CODEX_MODE_FULL_ACCESS, false);
+        let (_, _, codex_auto_fg) = theme.agy_mode_badge_colors(CODEX_MODE_AUTO, false);
+        let (_, _, codex_ask_fg) = theme.agy_mode_badge_colors(CODEX_MODE_ASK, false);
+        assert_eq!(codex_full_fg, theme.signal_error_ink);
+        assert_eq!(codex_auto_fg, theme.signal_pending_ink);
+        assert_eq!(codex_ask_fg, theme.text_muted);
 
-        // 2. Pi thread: agy mode capsule MUST NOT be shown.
+        // 2. Pi thread: permission mode capsule MUST stay hidden.
         store.start_new_thread_with_harness(None, HarnessKind::Pi);
-        let pi_state = ComposerAgyModeState::from_view(store.active_agy_mode_view(), None);
+        assert!(store.active_agy_mode_view().is_none());
+        assert!(store.active_codex_permission_view().is_none());
+        let pi_state = ComposerAgyModeState::from_view(HarnessKind::Pi, None, None);
         assert!(!pi_state.visible);
+        assert_eq!(pi_state.harness, HarnessKind::Pi);
 
         // 3. Local Agy unconfirmed new thread: visible, safe default, auto disallowed,
         //    but `--dangerously-skip-permissions` MUST be visible and selectable (`WO-002`).
         store.start_new_thread_with_harness(None, HarnessKind::Agy);
-        let agy_draft_state = ComposerAgyModeState::from_view(store.active_agy_mode_view(), None);
+        let agy_draft_state = ComposerAgyModeState::from_view(
+            HarnessKind::Agy,
+            store.active_agy_mode_view(),
+            None,
+        );
         assert!(agy_draft_state.visible);
+        assert_eq!(agy_draft_state.harness, HarnessKind::Agy);
         assert_eq!(agy_draft_state.current_mode_id, "default");
         assert_eq!(agy_draft_state.current_label(), "Default");
         assert!(!agy_draft_state.is_confirmed);
@@ -5165,29 +5284,16 @@ mod tests {
         store
             .set_agy_new_thread_mode_pref("dangerously-skip-permissions")
             .expect("new agy draft must allow selecting dangerously-skip-permissions");
-        let skip_draft_state = ComposerAgyModeState::from_view(store.active_agy_mode_view(), None);
+        let skip_draft_state = ComposerAgyModeState::from_view(
+            HarnessKind::Agy,
+            store.active_agy_mode_view(),
+            None,
+        );
         assert_eq!(
             skip_draft_state.current_mode_id,
             "dangerously-skip-permissions"
         );
         assert_eq!(skip_draft_state.current_label(), "跳过权限确认");
-        let fonts = crate::theme::FontConfig {
-            ui_font: gpui::Font {
-                family: SharedString::from("Segoe UI"),
-                features: gpui::FontFeatures::default(),
-                fallbacks: Some(gpui::FontFallbacks::default()),
-                weight: gpui::FontWeight::NORMAL,
-                style: gpui::FontStyle::Normal,
-            },
-            mono_font: gpui::Font {
-                family: SharedString::from("Consolas"),
-                features: gpui::FontFeatures::default(),
-                fallbacks: Some(gpui::FontFallbacks::default()),
-                weight: gpui::FontWeight::NORMAL,
-                style: gpui::FontStyle::Normal,
-            },
-        };
-        let theme = crate::theme::GpuiTheme::new(workbench_core::theme::ThemeMode::Dark, fonts);
         let (skip_bg, _, skip_fg) =
             theme.agy_mode_badge_colors(&skip_draft_state.current_mode_id, false);
         let (default_bg, _, default_fg) = theme.agy_mode_badge_colors("default", false);
@@ -5195,7 +5301,7 @@ mod tests {
         assert_ne!(skip_fg, default_fg);
         assert_eq!(skip_fg, theme.signal_error_ink);
 
-        // 4. Remote Agy thread: MUST hide/disable local agy mode switch to prevent remote escalation.
+        // 4. Remote Agy / Codex threads: MUST hide local permission mode capsule to prevent remote escalation.
         let remote_agy = RemoteThreadSummary {
             host_id: "wb-remote-01".into(),
             shared_workspace_id: "sws-alpha".into(),
@@ -5226,11 +5332,16 @@ mod tests {
             77,
         );
         assert_eq!(store.active_harness(), HarnessKind::Agy);
-        let remote_state = ComposerAgyModeState::from_view(store.active_agy_mode_view(), None);
+        let remote_state = ComposerAgyModeState::from_view(
+            HarnessKind::Agy,
+            store.active_agy_mode_view(),
+            None,
+        );
         assert!(
             !remote_state.visible,
             "remote agy thread must hide local agy mode escalation capsule"
         );
+        assert!(store.active_codex_permission_view().is_none());
     }
 
     #[test]
