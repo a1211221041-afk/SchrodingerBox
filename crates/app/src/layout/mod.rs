@@ -60,11 +60,12 @@ use workbench_core::model::SubmitOrigin;
 use workbench_core::model::{
     AGY_MODE_DEFAULT, AgyModeOption, CodexRateLimitsSnapshot, ComposerEnterAction,
     DEFAULT_THREAD_SEARCH_PAGE_SIZE, DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftPayload, HarnessKind,
-    InteractionPayload, SlashPromptTemplate, ThinkingLevel, TranscriptItem, WorkbenchStore,
-    attachments_dir_for_db_path, decide_composer_enter_action, find_model_option_for_harness,
-    normalize_codex_permission_mode,
+    InteractionPayload, MemoryReadings, SlashPromptTemplate, ThinkingLevel, TranscriptItem,
+    WorkbenchStore, attachments_dir_for_db_path, decide_composer_enter_action,
+    find_model_option_for_harness, normalize_codex_permission_mode,
 };
 use workbench_core::peer::IssuedPairingCode;
+use workbench_core::process::memory::{EngineMemoryBreakdown, ProcessBucket};
 use workbench_core::process::{
     ProcessMemorySample, ProcessTreeTelemetry, sample_current_process_memory,
 };
@@ -159,10 +160,14 @@ pub(super) fn finish_fork_error(
 }
 
 /// Bounded ring buffer storing recent main-process private working set samples (in KiB)
-/// for the topbar memory pill and runtime monitor sparkline (`WO-048`).
+/// for the topbar memory pill and runtime monitor sparkline (`WO-048`), plus cumulative
+/// startup-to-now average and strictly main-process peak tracking (`WO-107`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct MemoryHistoryRing {
     samples_kib: Vec<u64>,
+    total_samples_kib: u128,
+    sample_count: u64,
+    peak_kib: Option<u64>,
 }
 
 impl MemoryHistoryRing {
@@ -171,6 +176,9 @@ impl MemoryHistoryRing {
     pub(crate) fn new() -> Self {
         Self {
             samples_kib: Vec::with_capacity(Self::MAX_SAMPLES),
+            total_samples_kib: 0,
+            sample_count: 0,
+            peak_kib: None,
         }
     }
 
@@ -180,10 +188,40 @@ impl MemoryHistoryRing {
             self.samples_kib.drain(0..overflow);
         }
         self.samples_kib.push(kib);
+        self.total_samples_kib = self.total_samples_kib.saturating_add(u128::from(kib));
+        self.sample_count = self.sample_count.saturating_add(1);
+        self.peak_kib = Some(self.peak_kib.map_or(kib, |prev| prev.max(kib)));
     }
 
+    #[cfg(test)]
     pub(crate) fn samples(&self) -> &[u64] {
         &self.samples_kib
+    }
+
+    pub(crate) fn sample_count(&self) -> u64 {
+        self.sample_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_samples_kib(&self) -> u128 {
+        self.total_samples_kib
+    }
+
+    /// Returns the cumulative average main-process private working set (in KiB) across every
+    /// sample collected since startup (not just the bounded 20-point sparkline window).
+    pub(crate) fn average_kib(&self) -> Option<u64> {
+        if self.sample_count == 0 {
+            None
+        } else {
+            let denom = u128::from(self.sample_count);
+            let rounded = self.total_samples_kib.saturating_add(denom / 2) / denom;
+            u64::try_from(rounded).ok()
+        }
+    }
+
+    /// Returns the strictly main-process private working set peak (in KiB) since startup.
+    pub(crate) fn peak_kib(&self) -> Option<u64> {
+        self.peak_kib
     }
 
     #[cfg(test)]
@@ -225,6 +263,170 @@ impl MemoryHistoryRing {
             }
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RuntimeMonitorProcessTone {
+    Success,
+    Pending,
+    Error,
+    Running,
+    Muted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RuntimeMonitorProcessRow {
+    pub name: String,
+    pub pid_text: String,
+    pub status_text: String,
+    pub tone: RuntimeMonitorProcessTone,
+    pub mem_text: String,
+}
+
+pub(super) fn format_runtime_monitor_pid_list(pids: &[u32]) -> String {
+    match pids {
+        [] => "—".to_string(),
+        [single] => single.to_string(),
+        [first, rest @ ..] => format!("{first} (+{})", rest.len()),
+    }
+}
+
+pub(super) fn format_primary_memory_subtitle(
+    app_pid: u32,
+    avg_kib: Option<u64>,
+    peak_kib: Option<u64>,
+) -> String {
+    let avg_label = MemoryHistoryRing::format_compact_mb(avg_kib);
+    let peak_label = MemoryHistoryRing::format_compact_mb(peak_kib);
+    format!("Workbench · PID {app_pid} · 均值 {avg_label} · 峰值 {peak_label}")
+}
+
+/// Builds mutually-exclusive subprocess rows (`codex`, `pi`, `agy`, and optional `child / MCP`)
+/// for the runtime monitor modal (`WO-107`). Engines that are reclaimed or have zero live PIDs
+/// always display `0.0 MB` and `—`, never inheriting another bucket's memory.
+pub(super) fn build_runtime_monitor_process_rows(
+    reclaim_reports: [ProcessReclaimReport; 3],
+    breakdown: Option<&EngineMemoryBreakdown>,
+    telemetry: Option<&ProcessTreeTelemetry>,
+    readings: &MemoryReadings,
+) -> (Vec<RuntimeMonitorProcessRow>, usize) {
+    let mut rows = Vec::with_capacity(4);
+    let mut active_proc_count = 0usize;
+
+    for (harness, rep) in [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy]
+        .into_iter()
+        .zip(reclaim_reports)
+    {
+        let bucket = match harness {
+            HarnessKind::Codex => ProcessBucket::Codex,
+            HarnessKind::Pi => ProcessBucket::Pi,
+            HarnessKind::Agy => ProcessBucket::Agy,
+        };
+        let fully_reclaimed = rep.phase == ReclaimPhase::Reclaimed && !rep.process_running;
+
+        let (pids, mem_kib, is_alive) = if let Some(bd) = breakdown {
+            let bucket_pids = bd.pids_for(bucket);
+            let alive = !bucket_pids.is_empty() && !fully_reclaimed;
+            if alive {
+                (bucket_pids.to_vec(), bd.private_ws_kib_for(bucket), true)
+            } else {
+                (Vec::new(), 0, false)
+            }
+        } else if harness == HarnessKind::Codex {
+            let codex_pid = telemetry.and_then(|t| t.codex_pid);
+            let alive = !fully_reclaimed && (rep.process_running || codex_pid.is_some());
+            let pids = if alive {
+                codex_pid.into_iter().collect()
+            } else {
+                Vec::new()
+            };
+            let kib = if alive {
+                readings.codex_private_ws_kib.unwrap_or(0)
+            } else {
+                0
+            };
+            (pids, kib, alive)
+        } else {
+            let alive = !fully_reclaimed && rep.process_running && rep.alive_child_processes > 0;
+            (Vec::new(), 0, alive)
+        };
+
+        if is_alive {
+            active_proc_count += pids.len().max(1);
+        }
+
+        let pid_text = if !pids.is_empty() {
+            format_runtime_monitor_pid_list(&pids)
+        } else if is_alive && breakdown.is_none() && rep.alive_child_processes > 0 {
+            format!("{} 进程", rep.alive_child_processes)
+        } else {
+            "—".to_string()
+        };
+
+        let (status_text, tone) = match rep.phase {
+            ReclaimPhase::Reclaiming => ("回收中".to_string(), RuntimeMonitorProcessTone::Pending),
+            ReclaimPhase::Blocked => ("受阻/活跃".to_string(), RuntimeMonitorProcessTone::Pending),
+            ReclaimPhase::Failed => ("异常".to_string(), RuntimeMonitorProcessTone::Error),
+            ReclaimPhase::Reclaimed if is_alive => {
+                ("运行中".to_string(), RuntimeMonitorProcessTone::Success)
+            }
+            ReclaimPhase::Reclaimed => ("已回收".to_string(), RuntimeMonitorProcessTone::Success),
+            ReclaimPhase::Idle if is_alive => {
+                ("运行中".to_string(), RuntimeMonitorProcessTone::Success)
+            }
+            ReclaimPhase::Idle => ("空闲待命".to_string(), RuntimeMonitorProcessTone::Muted),
+        };
+
+        let mem_text = MemoryHistoryRing::format_compact_mb(Some(mem_kib));
+        rows.push(RuntimeMonitorProcessRow {
+            name: harness.code().to_string(),
+            pid_text,
+            status_text,
+            tone,
+            mem_text,
+        });
+    }
+
+    if let Some(bd) = breakdown {
+        if !bd.mcp_other_pids.is_empty() {
+            active_proc_count += bd.mcp_other_pids.len();
+            rows.push(RuntimeMonitorProcessRow {
+                name: "child / MCP".to_string(),
+                pid_text: format_runtime_monitor_pid_list(&bd.mcp_other_pids),
+                status_text: "存活".to_string(),
+                tone: RuntimeMonitorProcessTone::Running,
+                mem_text: MemoryHistoryRing::format_compact_mb(Some(
+                    bd.mcp_other_private_ws_kib(),
+                )),
+            });
+        }
+    } else if let Some(tel) = telemetry {
+        let extra_pids: Vec<u32> = tel
+            .alive_child_pids
+            .iter()
+            .copied()
+            .filter(|&pid| Some(pid) != tel.codex_pid)
+            .collect();
+        if !extra_pids.is_empty() {
+            active_proc_count += extra_pids.len();
+            rows.push(RuntimeMonitorProcessRow {
+                name: "child / MCP".to_string(),
+                pid_text: format_runtime_monitor_pid_list(&extra_pids),
+                status_text: "存活".to_string(),
+                tone: RuntimeMonitorProcessTone::Running,
+                mem_text: MemoryHistoryRing::format_compact_mb(Some(
+                    tel.other_children_private_ws_kib(),
+                )),
+            });
+        }
+    }
+
+    let live_badge_count = if breakdown.is_some() {
+        active_proc_count
+    } else {
+        readings.active_harness_processes.max(active_proc_count)
+    };
+    (rows, live_badge_count)
 }
 
 /// Computes a safe, non-panicking summary of local SQLite DB + attachment cache sizes on a background thread.
@@ -1025,6 +1227,7 @@ pub struct WorkbenchShell {
     runtime_monitor_focus: gpui::FocusHandle,
     memory_history: MemoryHistoryRing,
     last_process_tree_telemetry: Option<ProcessTreeTelemetry>,
+    last_memory_breakdown: Option<EngineMemoryBreakdown>,
     runtime_monitor_storage_summary: Option<String>,
     runtime_monitor_storage_task: Option<Task<()>>,
     runtime_monitor_poll_task: Option<Task<()>>,
@@ -2038,6 +2241,7 @@ impl WorkbenchShell {
             runtime_monitor_focus,
             memory_history,
             last_process_tree_telemetry: None,
+            last_memory_breakdown: None,
             runtime_monitor_storage_summary: None,
             runtime_monitor_storage_task: None,
             runtime_monitor_poll_task: None,
@@ -2703,6 +2907,13 @@ impl WorkbenchShell {
 
     pub(super) fn record_memory_telemetry_snapshot(&mut self, telemetry: ProcessTreeTelemetry) {
         self.memory_history.push(telemetry.app_private_ws_kib());
+        if let Some(breakdown) = self
+            .core_handle
+            .as_ref()
+            .and_then(|handle| handle.latest_memory_breakdown())
+        {
+            self.last_memory_breakdown = Some(breakdown);
+        }
         self.last_process_tree_telemetry = Some(telemetry);
     }
 
@@ -3869,6 +4080,164 @@ mod pi_login_terminal_tests {
                 Some("pi".to_string()),
                 "control-char path must fall back strictly to `pi`"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod runtime_monitor_memory_tests {
+    use super::*;
+
+    #[test]
+    fn wo_107_memory_history_ring_tracks_cumulative_startup_average_past_overflow_and_main_peak() {
+        let mut ring = MemoryHistoryRing::new();
+        assert_eq!(ring.sample_count(), 0);
+        assert_eq!(ring.total_samples_kib(), 0);
+        assert_eq!(ring.average_kib(), None);
+        assert_eq!(ring.peak_kib(), None);
+
+        // Push 20 samples of 100 MiB + 5 samples of 200 MiB (overflows MAX_SAMPLES = 20).
+        // Ring window alone holds 15x100 + 5x200 => 125 MiB, whereas true startup cumulative
+        // average across all 25 samples is (20*100 + 5*200) / 25 = 120.0 MiB.
+        for _ in 0..20 {
+            ring.push(100 * 1024);
+        }
+        for _ in 0..5 {
+            ring.push(200 * 1024);
+        }
+        assert_eq!(ring.samples().len(), MemoryHistoryRing::MAX_SAMPLES);
+        assert_eq!(ring.sample_count(), 25);
+        assert_eq!(ring.total_samples_kib(), 3000 * 1024);
+        assert_eq!(ring.average_kib(), Some(120 * 1024));
+        assert_eq!(ring.peak_kib(), Some(200 * 1024));
+
+        // Push a main-process spike (250 MiB), then 25 lower samples (80 MiB) so the spike is
+        // evicted from the 20-point sparkline window; peak must stay 250 MiB and cumulative
+        // average must reflect all 51 samples since startup.
+        ring.push(250 * 1024);
+        for _ in 0..25 {
+            ring.push(80 * 1024);
+        }
+        assert_eq!(ring.samples().len(), MemoryHistoryRing::MAX_SAMPLES);
+        assert_eq!(ring.sample_count(), 51);
+        let expected_total: u128 = (3000 + 250 + 25 * 80) * 1024;
+        assert_eq!(ring.total_samples_kib(), expected_total);
+        assert_eq!(ring.peak_kib(), Some(250 * 1024));
+        let expected_avg = ((expected_total + 25) / 51) as u64;
+        assert_eq!(ring.average_kib(), Some(expected_avg));
+
+        let subtitle = format_primary_memory_subtitle(4242, ring.average_kib(), ring.peak_kib());
+        assert_eq!(
+            subtitle,
+            format!(
+                "Workbench · PID 4242 · 均值 {} · 峰值 250.0 MB",
+                MemoryHistoryRing::format_compact_mb(Some(expected_avg))
+            )
+        );
+    }
+
+    #[test]
+    fn wo_107_runtime_monitor_rows_bucket_engines_exclusively_and_zero_reclaimed_or_idle() {
+        let mib = 1024 * 1024;
+        let breakdown = EngineMemoryBreakdown {
+            app_pid: 4242,
+            app_private_ws_bytes: 87 * mib,
+            app_peak_private_ws_bytes: 92 * mib,
+            codex_private_ws_bytes: 95 * mib,
+            pi_private_ws_bytes: 0,
+            agy_private_ws_bytes: 110 * mib,
+            mcp_other_private_ws_bytes: 30 * mib,
+            codex_pids: vec![100],
+            pi_pids: Vec::new(),
+            agy_pids: vec![300],
+            mcp_other_pids: vec![101, 102],
+            filtered_external_tool_pids: 3,
+            skipped_pids: 0,
+        };
+        // Deliberately populate huge legacy aggregate fields to prove rows never read them.
+        let readings = MemoryReadings {
+            app_private_ws_kib: Some(87 * 1024),
+            codex_private_ws_kib: Some(95 * 1024),
+            other_children_private_ws_kib: Some(1183 * 1024),
+            harness_private_ws_kib: Some(1278 * 1024),
+            tree_current_kib: Some(1365 * 1024),
+            tree_peak_kib: Some(4727 * 1024),
+            active_harness_processes: 9,
+        };
+        let codex_rep = ProcessReclaimReport {
+            process_running: true,
+            alive_child_processes: 1,
+            ..ProcessReclaimReport::default_for_harness(HarnessKind::Codex)
+        };
+        let pi_rep = ProcessReclaimReport {
+            phase: ReclaimPhase::Reclaimed,
+            process_running: false,
+            alive_child_processes: 0,
+            ..ProcessReclaimReport::default_for_harness(HarnessKind::Pi)
+        };
+        let agy_rep = ProcessReclaimReport {
+            process_running: true,
+            alive_child_processes: 1,
+            ..ProcessReclaimReport::default_for_harness(HarnessKind::Agy)
+        };
+
+        let (rows, badge_count) = build_runtime_monitor_process_rows(
+            [codex_rep, pi_rep, agy_rep],
+            Some(&breakdown),
+            None,
+            &readings,
+        );
+        assert_eq!(badge_count, 4);
+        assert_eq!(rows.len(), 4);
+
+        assert_eq!(rows[0].name, "codex");
+        assert_eq!(rows[0].pid_text, "100");
+        assert_eq!(rows[0].status_text, "运行中");
+        assert_eq!(rows[0].mem_text, "95.0 MB");
+
+        assert_eq!(rows[1].name, "pi");
+        assert_eq!(rows[1].pid_text, "—");
+        assert_eq!(rows[1].status_text, "已回收");
+        assert_eq!(rows[1].mem_text, "0.0 MB");
+
+        assert_eq!(rows[2].name, "agy");
+        assert_eq!(rows[2].pid_text, "300");
+        assert_eq!(rows[2].status_text, "运行中");
+        assert_eq!(rows[2].mem_text, "110.0 MB");
+
+        assert_eq!(rows[3].name, "child / MCP");
+        assert_eq!(rows[3].pid_text, "101 (+1)");
+        assert_eq!(rows[3].status_text, "存活");
+        assert_eq!(rows[3].mem_text, "30.0 MB");
+
+        // All engines idle/reclaimed with zero alive PIDs => all report 0.0 MB and no child/MCP row.
+        let idle_breakdown = EngineMemoryBreakdown {
+            app_pid: 4242,
+            app_private_ws_bytes: 87 * mib,
+            app_peak_private_ws_bytes: 92 * mib,
+            ..EngineMemoryBreakdown::default()
+        };
+        let (idle_rows, idle_badge) = build_runtime_monitor_process_rows(
+            [
+                ProcessReclaimReport::default_for_harness(HarnessKind::Codex),
+                ProcessReclaimReport {
+                    phase: ReclaimPhase::Reclaimed,
+                    ..ProcessReclaimReport::default_for_harness(HarnessKind::Pi)
+                },
+                ProcessReclaimReport {
+                    phase: ReclaimPhase::Reclaimed,
+                    ..ProcessReclaimReport::default_for_harness(HarnessKind::Agy)
+                },
+            ],
+            Some(&idle_breakdown),
+            None,
+            &readings,
+        );
+        assert_eq!(idle_badge, 0);
+        assert_eq!(idle_rows.len(), 3);
+        for row in &idle_rows {
+            assert_eq!(row.pid_text, "—");
+            assert_eq!(row.mem_text, "0.0 MB");
         }
     }
 }

@@ -234,6 +234,7 @@ struct SharedChannelState {
     staged_codex_thread_permission: Mutex<Option<String>>,
     codex_rate_limits: Mutex<Option<CodexRateLimitsSnapshot>>,
     codex_deferred_prompts: Mutex<HashMap<String, VecDeque<QueuedCodexPrompt>>>,
+    latest_memory_breakdown: Mutex<Option<crate::process::memory::EngineMemoryBreakdown>>,
 }
 
 impl SharedChannelState {
@@ -332,6 +333,22 @@ impl SharedChannelState {
         if let Ok(mut guard) = self.codex_deferred_prompts.lock() {
             guard.clear();
         }
+    }
+
+    fn set_latest_memory_breakdown(
+        &self,
+        breakdown: crate::process::memory::EngineMemoryBreakdown,
+    ) {
+        if let Ok(mut guard) = self.latest_memory_breakdown.lock() {
+            *guard = Some(breakdown);
+        }
+    }
+
+    fn latest_memory_breakdown(&self) -> Option<crate::process::memory::EngineMemoryBreakdown> {
+        self.latest_memory_breakdown
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 }
 
@@ -480,6 +497,12 @@ impl CoreHandle {
 
     pub fn receiver(&self) -> &CoreEventReceiver {
         &self.receiver
+    }
+
+    /// Returns the most recent mutually-exclusive per-engine memory breakdown sampled by
+    /// `CoreRuntime`, with external build/shell tools filtered out (`WO-107`).
+    pub fn latest_memory_breakdown(&self) -> Option<crate::process::memory::EngineMemoryBreakdown> {
+        self.sender.shared.latest_memory_breakdown()
     }
 
     /// Returns a cloneable [`ControlClient`] backed by dedicated `oneshot` (`flume::bounded(1)`)

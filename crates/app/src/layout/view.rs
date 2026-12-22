@@ -21,7 +21,6 @@ use workbench_core::layout::{
     SIDEBAR_MIN_WIDTH, WindowChromeMode, WindowControlsSlot, effective_main_content_width,
     effective_sidebar_width, main_content_resizable, symmetric_drag_main_content_width,
 };
-use workbench_core::lifecycle::ReclaimPhase;
 use workbench_core::model::{
     FORK_DISK_DISCLAIMER, HarnessKind, PeerConnectionStatus, WorkbenchStore,
 };
@@ -51,7 +50,10 @@ use crate::thread::{
 
 use super::import_sessions::render_import_sessions_modal;
 use super::palette::render_command_palette_modal;
-use super::{MemoryHistoryRing, WorkbenchShell, WorkspaceQuickMenuTarget};
+use super::{
+    MemoryHistoryRing, RuntimeMonitorProcessTone, WorkbenchShell, WorkspaceQuickMenuTarget,
+    build_runtime_monitor_process_rows, format_primary_memory_subtitle,
+};
 
 pub(super) const DRAWER_WIDTH: f32 = 440.;
 const TREE_WIDTH: f32 = 248.;
@@ -2777,9 +2779,17 @@ impl WorkbenchShell {
             .app_private_ws_kib
             .map(|kib| format!("{:.1}", (kib as f64) / 1024.0))
             .unwrap_or_else(|| "—".to_string());
-        let peak_label = MemoryHistoryRing::format_compact_mb(readings.tree_peak_kib);
+        let avg_kib = self
+            .memory_history
+            .average_kib()
+            .or(readings.app_private_ws_kib);
+        let peak_kib = self
+            .memory_history
+            .peak_kib()
+            .or(readings.app_private_ws_kib);
+        let primary_subtitle = format_primary_memory_subtitle(app_pid, avg_kib, peak_kib);
         let sparkline_points = self.memory_history.normalized_points();
-        let sample_count = self.memory_history.samples().len();
+        let sample_count = self.memory_history.sample_count();
 
         let kawase_enabled = BackdropBlur::enabled();
         let kawase_label = dual_kawase_status_label(kawase_enabled);
@@ -2790,86 +2800,35 @@ impl WorkbenchShell {
             .unwrap_or_else(|| "正在统计本地存储…".to_string());
         let (peer_online, peer_label) = summarize_remote_peers(&self.store);
 
-        let mut proc_rows: Vec<(String, String, String, gpui::Hsla, String)> = Vec::new();
-        let mut active_proc_count = 0usize;
-        for harness in [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy] {
-            let rep = self.store.process_reclaim_for(harness);
-            let is_codex = harness == HarnessKind::Codex;
-            let codex_pid = if is_codex {
-                self.last_process_tree_telemetry
-                    .as_ref()
-                    .and_then(|t| t.codex_pid)
-            } else {
-                None
-            };
-            let is_alive = rep.process_running || codex_pid.is_some();
-            if is_alive {
-                active_proc_count += 1;
-            }
-            let pid_text = if let Some(pid) = codex_pid {
-                pid.to_string()
-            } else if rep.alive_child_processes > 0 {
-                format!("{} 进程", rep.alive_child_processes)
-            } else {
-                "—".to_string()
-            };
-            let (status_text, status_color) = match rep.phase {
-                ReclaimPhase::Reclaiming => ("回收中".to_string(), theme.signal_pending),
-                ReclaimPhase::Blocked => ("受阻/活跃".to_string(), theme.signal_pending),
-                ReclaimPhase::Failed => ("异常".to_string(), theme.signal_error),
-                ReclaimPhase::Reclaimed => ("已回收".to_string(), theme.signal_success),
-                ReclaimPhase::Idle if is_alive => ("运行中".to_string(), theme.signal_success),
-                ReclaimPhase::Idle => ("空闲待命".to_string(), theme.text_muted),
-            };
-            let mem_text = if is_codex {
-                readings
-                    .codex_private_ws_kib
-                    .map(|k| MemoryHistoryRing::format_compact_mb(Some(k)))
-                    .unwrap_or_else(|| "0.0 MB".to_string())
-            } else if is_alive {
-                readings
-                    .other_children_private_ws_kib
-                    .map(|k| MemoryHistoryRing::format_compact_mb(Some(k)))
-                    .unwrap_or_else(|| "0.0 MB".to_string())
-            } else {
-                "0.0 MB".to_string()
-            };
-            proc_rows.push((
-                harness.code().to_string(),
-                pid_text,
-                status_text,
-                status_color,
-                mem_text,
-            ));
-        }
-
-        if let Some(ref telemetry) = self.last_process_tree_telemetry {
-            let extra_pids: Vec<u32> = telemetry
-                .alive_child_pids
-                .iter()
-                .copied()
-                .filter(|&pid| Some(pid) != telemetry.codex_pid)
-                .collect();
-            if !extra_pids.is_empty() {
-                active_proc_count += extra_pids.len();
-                let pid_label = if extra_pids.len() == 1 {
-                    extra_pids[0].to_string()
-                } else {
-                    format!("{} (+{})", extra_pids[0], extra_pids.len() - 1)
+        let (raw_proc_rows, live_badge_count) = build_runtime_monitor_process_rows(
+            [
+                self.store.process_reclaim_for(HarnessKind::Codex),
+                self.store.process_reclaim_for(HarnessKind::Pi),
+                self.store.process_reclaim_for(HarnessKind::Agy),
+            ],
+            self.last_memory_breakdown.as_ref(),
+            self.last_process_tree_telemetry.as_ref(),
+            readings,
+        );
+        let proc_rows: Vec<(String, String, String, gpui::Hsla, String)> = raw_proc_rows
+            .into_iter()
+            .map(|row| {
+                let status_color = match row.tone {
+                    RuntimeMonitorProcessTone::Success => theme.signal_success,
+                    RuntimeMonitorProcessTone::Pending => theme.signal_pending,
+                    RuntimeMonitorProcessTone::Error => theme.signal_error,
+                    RuntimeMonitorProcessTone::Running => theme.signal_running,
+                    RuntimeMonitorProcessTone::Muted => theme.text_muted,
                 };
-                proc_rows.push((
-                    "child / MCP".to_string(),
-                    pid_label,
-                    "存活".to_string(),
-                    theme.signal_running,
-                    MemoryHistoryRing::format_compact_mb(Some(
-                        telemetry.other_children_private_ws_kib(),
-                    )),
-                ));
-            }
-        }
-
-        let live_badge_count = readings.active_harness_processes.max(active_proc_count);
+                (
+                    row.name,
+                    row.pid_text,
+                    row.status_text,
+                    status_color,
+                    row.mem_text,
+                )
+            })
+            .collect();
         let max_modal_h = (vh * 0.86).clamp(320.0, 680.0);
 
         let stat_row = |icon: IconName,
@@ -3156,9 +3115,7 @@ impl WorkbenchShell {
                                                             .font_features(theme.tabular_nums())
                                                             .text_size(theme.fonts.meta())
                                                             .text_color(theme.text_faint)
-                                                            .child(format!(
-                                                                "Workbench · PID {app_pid} · 峰值 {peak_label}"
-                                                            )),
+                                                            .child(primary_subtitle),
                                                     ),
                                             ),
                                     )

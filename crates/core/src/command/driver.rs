@@ -4,13 +4,17 @@ use super::*;
 
 impl CoreWorker {
     pub(super) fn sample_and_emit_memory(&mut self) {
-        let mut root_pid: Option<u32> = None;
-        let mut pids: Vec<u32> = Vec::new();
+        use crate::process::memory::{EngineJobGroup, ProcessBucket};
+
+        let mut groups: Vec<EngineJobGroup> = Vec::new();
         if let Some(client) = self.codex_client.as_ref() {
             match client.alive_pids() {
                 Ok(alive) => {
-                    root_pid = client.root_pid();
-                    pids.extend(alive);
+                    groups.push(EngineJobGroup {
+                        engine: ProcessBucket::Codex,
+                        root_pid: client.root_pid(),
+                        job_pids: alive,
+                    });
                 }
                 Err(err) => {
                     self.emit(CoreEvent::Error {
@@ -22,16 +26,13 @@ impl CoreWorker {
             }
         }
         for pi_client in self.pi_clients.values() {
-            if root_pid.is_none() {
-                root_pid = pi_client.root_pid();
-            }
             match pi_client.alive_pids_result() {
                 Ok(alive) => {
-                    for pid in alive {
-                        if !pids.contains(&pid) {
-                            pids.push(pid);
-                        }
-                    }
+                    groups.push(EngineJobGroup {
+                        engine: ProcessBucket::Pi,
+                        root_pid: pi_client.root_pid(),
+                        job_pids: alive,
+                    });
                 }
                 Err(err) => {
                     self.emit(CoreEvent::Error {
@@ -43,16 +44,13 @@ impl CoreWorker {
             }
         }
         for agy_client in self.agy_clients.values() {
-            if root_pid.is_none() {
-                root_pid = agy_client.root_pid();
-            }
             match agy_client.alive_pids() {
                 Ok(alive) => {
-                    for pid in alive {
-                        if !pids.contains(&pid) {
-                            pids.push(pid);
-                        }
-                    }
+                    groups.push(EngineJobGroup {
+                        engine: ProcessBucket::Agy,
+                        root_pid: agy_client.root_pid(),
+                        job_pids: alive,
+                    });
                 }
                 Err(err) => {
                     self.emit(CoreEvent::Error {
@@ -63,8 +61,9 @@ impl CoreWorker {
                 }
             }
         }
-        if let Ok(telemetry) = self.memory_sampler.sample(root_pid, &pids) {
+        if let Ok((telemetry, breakdown)) = self.memory_sampler.sample_engines(&groups) {
             self.last_memory_sample_at = Instant::now();
+            self.shared.set_latest_memory_breakdown(breakdown);
             self.emit(CoreEvent::MemoryTelemetryUpdated(telemetry));
         }
     }
