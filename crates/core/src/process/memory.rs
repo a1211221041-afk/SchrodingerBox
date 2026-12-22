@@ -471,7 +471,8 @@ impl ProcessTreeSampler {
     }
 
     /// Samples `app.exe` and every PID in `job_pids`, attributing `codex_root_pid` separately from
-    /// other managed descendants (e.g. MCP servers) while excluding external build/shell tools.
+    /// other descendants inside the Job Object without external-tool filtering (used by low-level
+    /// Job Object tests; runtime monitor telemetry uses [`Self::sample_engines`]).
     /// Any PID that exits concurrently or refuses `OpenProcess` is safely counted in `skipped_pids`.
     pub fn sample(
         &mut self,
@@ -491,13 +492,6 @@ impl ProcessTreeSampler {
 
         for &pid in job_pids {
             if pid == 0 || pid == app_pid || !visited.insert(pid) {
-                continue;
-            }
-            if Some(pid) != codex_root_pid
-                && query_process_image_name(pid)
-                    .as_deref()
-                    .is_some_and(is_excluded_external_tool_process)
-            {
                 continue;
             }
             seen.push(pid);
