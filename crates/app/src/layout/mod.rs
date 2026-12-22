@@ -2877,7 +2877,7 @@ impl WorkbenchShell {
     pub fn open_pi_login_terminal(&mut self, cx: &mut Context<Self>) {
         let preferred_dir = self.active_session_local_path().or_else(|| {
             self.store
-                .selected_workspace()
+                .active_workspace()
                 .map(|ws| ws.path.trim().to_string())
                 .filter(|p| !p.is_empty())
         });
