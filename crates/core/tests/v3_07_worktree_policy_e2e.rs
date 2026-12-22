@@ -519,7 +519,7 @@ fn v3_07_forbid_policy_hard_rejects_worktree_across_local_cli_codex_and_peer_rpc
     let host_a = CoreRuntime::spawn_file(db_a_path, cfg_a);
     let host_b = CoreRuntime::spawn_file_with_codex_factory(db_b_path.clone(), cfg_b, factory_b);
 
-    let (_, listen_a) = recv_matching(&host_a, Duration::from_secs(5), |ev| match ev {
+    let (host_a_id, listen_a) = recv_matching(&host_a, Duration::from_secs(5), |ev| match ev {
         CoreEvent::PeerServerStarted { host_id, listen_addr } => Some((host_id, listen_addr)),
         _ => None,
     });
@@ -596,6 +596,27 @@ fn v3_07_forbid_policy_hard_rejects_worktree_across_local_cli_codex_and_peer_rpc
     recv_matching(&host_b, Duration::from_secs(5), |ev| {
         matches!(ev, CoreEvent::SharedWorkspaceUpdated { .. }).then_some(())
     });
+
+    {
+        let mut allowed_models = std::collections::BTreeMap::new();
+        allowed_models.insert(HarnessKind::Codex, vec!["gpt-6".into(), "gpt-5.4".into()]);
+        host_b
+            .try_send(UiCommand::UpdatePeerGrant {
+                peer_id: host_a_id.clone(),
+                expected_version: 0,
+                draft: workbench_core::peer::PeerGrantDraft {
+                    allowed_workspace_ids: vec!["sws-unity-forbid".into()],
+                    allowed_harnesses: vec![HarnessKind::Codex],
+                    allowed_models,
+                    capabilities: workbench_core::peer::PeerCapabilities::full_for_tests(),
+                    expires_at_ms: None,
+                },
+            })
+            .unwrap();
+        recv_matching(&host_b, Duration::from_secs(5), |ev| {
+            matches!(ev, CoreEvent::PeerGrantUpdated { .. }).then_some(())
+        });
+    }
 
     // Create a local thread on Host B.
     host_b

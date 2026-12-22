@@ -672,6 +672,9 @@ pub struct ThreadTranscriptSnapshotParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AuthorizedThreadViewSnapshot {
     pub host_id: String,
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_expires_at_ms: Option<i64>,
     pub thread: RemoteThreadSummary,
     pub snapshot: TranscriptPage,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

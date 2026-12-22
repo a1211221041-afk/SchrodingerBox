@@ -1,6 +1,45 @@
 use super::super::*;
 use super::wait_event;
 
+fn grant_peer_test_access(
+    host: &CoreHandle,
+    guard: &mut EventSeqGuard,
+    peer_id: &str,
+    shared_ws_ids: &[&str],
+) {
+    let mut allowed_models = BTreeMap::new();
+    allowed_models.insert(
+        HarnessKind::Codex,
+        vec![
+            "gpt-6".into(),
+            "gpt-5.4".into(),
+            "gpt-5.3-codex".into(),
+            "gpt-5.2-codex".into(),
+        ],
+    );
+    allowed_models.insert(HarnessKind::Pi, vec!["gpt-5.4".into()]);
+    allowed_models.insert(HarnessKind::Agy, vec!["gpt-5.4".into()]);
+    host.try_send(UiCommand::UpdatePeerGrant {
+        peer_id: peer_id.to_string(),
+        expected_version: 0,
+        draft: crate::peer::PeerGrantDraft {
+            allowed_workspace_ids: shared_ws_ids.iter().map(|s| (*s).to_string()).collect(),
+            allowed_harnesses: vec![HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy],
+            allowed_models,
+            capabilities: crate::peer::PeerCapabilities::full_for_tests(),
+            expires_at_ms: None,
+        },
+    })
+    .unwrap();
+    loop {
+        if let CoreEvent::PeerGrantUpdated { grant } = wait_event(host, guard).event
+            && grant.peer_id == peer_id
+        {
+            break;
+        }
+    }
+}
+
 #[test]
 fn m6_06_remove_paired_peer_revokes_mtls_trust_and_closes_active_remote_view() {
     let now = unix_epoch_ms();
@@ -32,7 +71,7 @@ fn m6_06_remove_paired_peer_revokes_mtls_trust_and_closes_active_remote_view() {
             allow_loopback_for_test: true,
         })
         .unwrap();
-    let (_host_a_id, listen_a) = loop {
+    let (host_a_id, listen_a) = loop {
         if let CoreEvent::PeerServerStarted {
             host_id,
             listen_addr,
@@ -142,13 +181,14 @@ fn m6_06_remove_paired_peer_revokes_mtls_trust_and_closes_active_remote_view() {
             break;
         }
     }
+    grant_peer_test_access(&host_b, &mut guard_b, &host_a_id, &["sws-b-remove-test"]);
     host_b
         .try_send(UiCommand::CreateThread {
             workspace_id: project_b.id.clone(),
             title: "B 端共享会话".into(),
             harness: HarnessKind::Codex,
             native_session_id: None,
-            model_id: None,
+            model_id: Some("gpt-5.4".into()),
             thinking_level: None,
         })
         .unwrap();
@@ -278,11 +318,13 @@ fn m6_06_remote_reference_excerpt_reads_online_and_falls_back_to_cached_view_whe
             allow_loopback_for_test: true,
         })
         .unwrap();
-    let listen_a = loop {
-        if let CoreEvent::PeerServerStarted { listen_addr, .. } =
-            wait_event(&host_a, &mut guard_a).event
+    let (host_a_id, listen_a) = loop {
+        if let CoreEvent::PeerServerStarted {
+            host_id,
+            listen_addr,
+        } = wait_event(&host_a, &mut guard_a).event
         {
-            break listen_addr;
+            break (host_id, listen_addr);
         }
     };
     host_b
@@ -380,13 +422,14 @@ fn m6_06_remote_reference_excerpt_reads_online_and_falls_back_to_cached_view_whe
             break;
         }
     }
+    grant_peer_test_access(&host_b, &mut guard_b, &host_a_id, &["sws-b-excerpt"]);
     host_b
         .try_send(UiCommand::CreateThread {
             workspace_id: project_b.id.clone(),
             title: "远端诊断线程".into(),
             harness: HarnessKind::Codex,
             native_session_id: None,
-            model_id: None,
+            model_id: Some("gpt-5.4".into()),
             thinking_level: None,
         })
         .unwrap();
@@ -664,13 +707,14 @@ fn m6_06_send_remote_thread_prompt_rewrites_local_reference_to_cross_host_uri() 
             break;
         }
     }
+    grant_peer_test_access(&host_b, &mut guard_b, &host_a_id, &["sws-b-send"]);
     host_b
         .try_send(UiCommand::CreateThread {
             workspace_id: project_b.id.clone(),
             title: "B 端收件会话".into(),
             harness: HarnessKind::Codex,
             native_session_id: None,
-            model_id: None,
+            model_id: Some("gpt-5.4".into()),
             thinking_level: None,
         })
         .unwrap();
@@ -788,7 +832,7 @@ fn v3_04_and_v3_05_peer_rpc_delegate_model_thinking_conflict_and_pinned_thread_r
             allow_loopback_for_test: true,
         })
         .unwrap();
-    let (_, listen_a) = loop {
+    let (host_a_id, listen_a) = loop {
         if let CoreEvent::PeerServerStarted {
             host_id,
             listen_addr,
@@ -916,6 +960,7 @@ fn v3_04_and_v3_05_peer_rpc_delegate_model_thinking_conflict_and_pinned_thread_r
             break;
         }
     }
+    grant_peer_test_access(&host_b, &mut guard_b, &host_a_id, &["sws-v3-peer"]);
 
     let call_tool = |handle: &CoreHandle,
                      caller_tid: &str,
@@ -1168,7 +1213,7 @@ fn wo_002_remote_list_threads_hydrates_ancestors_across_pagination_and_respects_
             allow_loopback_for_test: true,
         })
         .unwrap();
-    let (_host_a_id, listen_a) = loop {
+    let (host_a_id, listen_a) = loop {
         if let CoreEvent::PeerServerStarted {
             host_id,
             listen_addr,
@@ -1272,6 +1317,7 @@ fn wo_002_remote_list_threads_hydrates_ancestors_across_pagination_and_respects_
             break;
         }
     }
+    grant_peer_test_access(&host_b, &mut guard_b, &host_a_id, &["sws-lineage"]);
 
     // Seed a 3-level hierarchy on Host B where `grandparent` and `parent` are older than
     // the page-1 `limit = 2` cutoff, while `child` is newest, plus an archived parent whose
@@ -1289,7 +1335,7 @@ fn wo_002_remote_list_threads_hydrates_ancestors_across_pagination_and_respects_
                 None,
                 "Grandparent Root Task",
                 HarnessKind::Codex,
-                None,
+                Some("gpt-5.4"),
                 None,
                 &user_origin,
                 base_ts + 1_000,
@@ -1301,7 +1347,7 @@ fn wo_002_remote_list_threads_hydrates_ancestors_across_pagination_and_respects_
                 None,
                 "Parent Subagent Task",
                 HarnessKind::Codex,
-                None,
+                Some("gpt-5.4"),
                 None,
                 &SubmitOrigin::Delegation {
                     request_id: "dlg-parent".into(),
@@ -1316,7 +1362,7 @@ fn wo_002_remote_list_threads_hydrates_ancestors_across_pagination_and_respects_
                 None,
                 "Archived Parent Task",
                 HarnessKind::Codex,
-                None,
+                Some("gpt-5.4"),
                 None,
                 &user_origin,
                 base_ts + 2_500,
@@ -1328,7 +1374,7 @@ fn wo_002_remote_list_threads_hydrates_ancestors_across_pagination_and_respects_
                 None,
                 "Unrelated Filler 1",
                 HarnessKind::Codex,
-                None,
+                Some("gpt-5.4"),
                 None,
                 &user_origin,
                 base_ts + 3_000,
@@ -1340,7 +1386,7 @@ fn wo_002_remote_list_threads_hydrates_ancestors_across_pagination_and_respects_
                 None,
                 "Child Of Archived Parent",
                 HarnessKind::Codex,
-                None,
+                Some("gpt-5.4"),
                 None,
                 &SubmitOrigin::Delegation {
                     request_id: "dlg-orphan".into(),
@@ -1360,7 +1406,7 @@ fn wo_002_remote_list_threads_hydrates_ancestors_across_pagination_and_respects_
                 None,
                 "Grandchild Leaf Task",
                 HarnessKind::Codex,
-                None,
+                Some("gpt-5.4"),
                 None,
                 &SubmitOrigin::Delegation {
                     request_id: "dlg-child".into(),
@@ -1503,7 +1549,7 @@ fn wo_002_remote_refresh_evicts_archived_hydrated_ancestor_and_rejects_view_open
             allow_loopback_for_test: true,
         })
         .unwrap();
-    let (_host_a_id, listen_a) = loop {
+    let (host_a_id, listen_a) = loop {
         if let CoreEvent::PeerServerStarted {
             host_id,
             listen_addr,
@@ -1605,6 +1651,7 @@ fn wo_002_remote_refresh_evicts_archived_hydrated_ancestor_and_rejects_view_open
             break;
         }
     }
+    grant_peer_test_access(&host_b, &mut guard_b, &host_a_id, &["sws-arch-check"]);
 
     // Seed old parent P, 2 fillers, and newest child C so page 1 (limit=2) has `has_more = true`
     // and hydrates P into page 1.
@@ -1621,7 +1668,7 @@ fn wo_002_remote_refresh_evicts_archived_hydrated_ancestor_and_rejects_view_open
                 None,
                 "Old Parent P",
                 HarnessKind::Codex,
-                None,
+                Some("gpt-5.4"),
                 None,
                 &user_origin,
                 base_ts + 1_000,
@@ -1633,7 +1680,7 @@ fn wo_002_remote_refresh_evicts_archived_hydrated_ancestor_and_rejects_view_open
                 None,
                 "Filler 1",
                 HarnessKind::Codex,
-                None,
+                Some("gpt-5.4"),
                 None,
                 &user_origin,
                 base_ts + 2_000,
@@ -1645,7 +1692,7 @@ fn wo_002_remote_refresh_evicts_archived_hydrated_ancestor_and_rejects_view_open
                 None,
                 "Filler 2",
                 HarnessKind::Codex,
-                None,
+                Some("gpt-5.4"),
                 None,
                 &user_origin,
                 base_ts + 3_000,
@@ -1657,7 +1704,7 @@ fn wo_002_remote_refresh_evicts_archived_hydrated_ancestor_and_rejects_view_open
                 None,
                 "Newest Child C",
                 HarnessKind::Codex,
-                None,
+                Some("gpt-5.4"),
                 None,
                 &SubmitOrigin::Delegation {
                     request_id: "dlg-c".into(),
@@ -1759,8 +1806,10 @@ fn wo_002_remote_refresh_evicts_archived_hydrated_ancestor_and_rejects_view_open
                 if operation.contains(&parent_id) =>
             {
                 assert!(
-                    message.contains("thread_archived") || message.contains("archived"),
-                    "expected archive rejection error, got: {message}"
+                    message.contains("not_found")
+                        || message.contains("thread_archived")
+                        || message.contains("archived"),
+                    "expected archive/not_found rejection error, got: {message}"
                 );
                 break;
             }
@@ -1805,7 +1854,7 @@ fn wo014_open_remote_thread_backfills_tail_to_latest_user_prompt() {
             allow_loopback_for_test: true,
         })
         .unwrap();
-    let (_host_a_id, listen_a) = loop {
+    let (host_a_id, listen_a) = loop {
         if let CoreEvent::PeerServerStarted {
             host_id,
             listen_addr,
@@ -1907,6 +1956,7 @@ fn wo014_open_remote_thread_backfills_tail_to_latest_user_prompt() {
             break;
         }
     }
+    grant_peer_test_access(&host_b, &mut guard_b, &host_a_id, &["sws-wo014"]);
 
     // Seed remote thread on Host B: seq 1..=6 older history, seq 7 latest user prompt,
     // seq 8..=59 (52 tool calls), seq 60 final assistant reply.
@@ -1917,7 +1967,7 @@ fn wo014_open_remote_thread_backfills_tail_to_latest_user_prompt() {
                 &ws_shared.id,
                 "远端多工具冷会话",
                 HarnessKind::Codex,
-                None,
+                Some("gpt-5.4"),
                 None,
                 None,
                 now - 10_000,
@@ -2042,11 +2092,13 @@ fn wo_018_r018_load_remote_host_threads_syncs_empty_shared_workspaces_and_preser
             allow_loopback_for_test: true,
         })
         .unwrap();
-    let listen_a = loop {
-        if let CoreEvent::PeerServerStarted { listen_addr, .. } =
-            wait_event(&host_a, &mut guard_a).event
+    let (host_a_id, listen_a) = loop {
+        if let CoreEvent::PeerServerStarted {
+            host_id,
+            listen_addr,
+        } = wait_event(&host_a, &mut guard_a).event
         {
-            break listen_addr;
+            break (host_id, listen_addr);
         }
     };
 
@@ -2174,6 +2226,12 @@ fn wo_018_r018_load_remote_host_threads_syncs_empty_shared_workspaces_and_preser
             break;
         }
     }
+    grant_peer_test_access(
+        &host_b,
+        &mut guard_b,
+        &host_a_id,
+        &["sws-empty-repo", "sws-active-repo"],
+    );
 
     let mut created_ids = Vec::new();
     for title in ["远端最旧会话", "远端中间会话", "远端最新会话"] {
@@ -2183,7 +2241,7 @@ fn wo_018_r018_load_remote_host_threads_syncs_empty_shared_workspaces_and_preser
                 title: title.into(),
                 harness: HarnessKind::Codex,
                 native_session_id: None,
-                model_id: None,
+                model_id: Some("gpt-5.4".into()),
                 thinking_level: None,
             })
             .unwrap();

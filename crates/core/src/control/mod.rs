@@ -150,9 +150,11 @@ pub enum ControlRequest {
         command: SessionControlCommand,
         arguments: Value,
     },
-    /// Authenticated remote Peer RPC request dispatched over mTLS (`M6-04`/`M6-05`).
+    /// Authenticated remote Peer RPC request dispatched over mTLS (`M6-04`/`M6-05`/`WO-119A-1`).
     PeerRpcCall {
         caller_host_id: String,
+        caller_fp: String,
+        conn_id: u64,
         method: String,
         params: Value,
     },

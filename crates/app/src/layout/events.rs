@@ -2209,7 +2209,12 @@ impl WorkbenchShell {
                 }
                 applied
             }
-            CoreEvent::ShutdownComplete => false,
+            CoreEvent::PermissionedPairingCodeGenerated { .. }
+            | CoreEvent::PeerInviteCancelled { .. }
+            | CoreEvent::PeerGrantUpdated { .. }
+            | CoreEvent::PeerGrantRevoked { .. }
+            | CoreEvent::PeerGrantsLoaded { .. }
+            | CoreEvent::ShutdownComplete => false,
         }
     }
 }

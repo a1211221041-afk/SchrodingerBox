@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 
 /// Current SQLite schema migration version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 15;
+pub const CURRENT_SCHEMA_VERSION: i64 = 16;
 
 const MIGRATION_001_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -301,6 +301,54 @@ CREATE INDEX IF NOT EXISTS idx_threads_archived_updated
     ON threads (archived_at_ms, updated_at_ms DESC);
 "#;
 
+const MIGRATION_016_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS peer_invites (
+    invite_id TEXT PRIMARY KEY,
+    secret_hash TEXT NOT NULL,
+    issuer_host_id TEXT NOT NULL,
+    issuer_fp TEXT NOT NULL,
+    grant_snapshot_json TEXT NOT NULL,
+    grant_digest TEXT NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    redeemed_peer_id TEXT,
+    redeemed_fp TEXT,
+    redeemed_at_ms INTEGER,
+    created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_peer_invites_status_expires
+    ON peer_invites (status, expires_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS peer_grants (
+    peer_id TEXT PRIMARY KEY REFERENCES paired_peers(host_id) ON DELETE CASCADE,
+    grant_id TEXT NOT NULL UNIQUE,
+    bound_fp TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    source_invite_id TEXT,
+    capabilities_json TEXT NOT NULL,
+    allowed_harnesses_json TEXT NOT NULL,
+    allowed_models_json TEXT NOT NULL,
+    expires_at_ms INTEGER,
+    revoked_at_ms INTEGER,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_peer_grants_updated
+    ON peer_grants (updated_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS peer_grant_workspaces (
+    grant_id TEXT NOT NULL REFERENCES peer_grants(grant_id) ON DELETE CASCADE,
+    shared_workspace_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    root_identity TEXT NOT NULL,
+    root_version INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (grant_id, shared_workspace_id)
+);
+CREATE INDEX IF NOT EXISTS idx_peer_grant_workspaces_sw
+    ON peer_grant_workspaces (shared_workspace_id);
+CREATE INDEX IF NOT EXISTS idx_peer_grant_workspaces_project
+    ON peer_grant_workspaces (project_id);
+"#;
+
 /// Applies WAL journal mode, foreign-key enforcement, and safe durability pragmas.
 ///
 /// Returns the active SQLite journal mode reported by the engine (`"wal"` for file-backed DBs,
@@ -543,6 +591,17 @@ pub fn migrate(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<i64> {
         )?;
         tx.commit()?;
         current = 15;
+    }
+
+    if current < 16 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_016_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![16_i64, "016_peer_invites_and_grants", now_ms],
+        )?;
+        tx.commit()?;
+        current = 16;
     }
 
     Ok(current)
