@@ -38,7 +38,7 @@ use workbench_core::model::{
     StreamDeltaBatcher, ThreadForkInfo, ThreadPromptAnchor, ThreadReference, ThreadRunState,
     ThreadSummary, ThreadWorktreeInfo, ToolCallRecord, TranscriptItem, WorkbenchStore,
     format_fork_origin_summary, is_child_stall_check_user_message, is_system_watch_wake_message,
-    is_watch_wake_user_message, resolve_assistant_annotation_context, split_trailing_file_paths,
+    is_watch_wake_user_message, split_trailing_file_paths,
 };
 use workbench_core::peer::PairedPeerRecord;
 use workbench_core::theme::{SignalPriority, ThemeMode};
@@ -53,7 +53,10 @@ use crate::composer::{
 };
 use crate::layout::{WorkbenchShell, WorkspaceQuickMenuTarget};
 use crate::theme::{GpuiTheme, WishSlipColors};
-use crate::thread::annotations::{TranscriptTextViewCache, render_anchor_jump_pills};
+use crate::thread::annotations::{
+    TranscriptTextViewCache, partition_quotes_and_noted_annotations, render_anchor_jump_pills,
+    resolve_display_user_message_annotations, resolve_numbered_assistant_annotations,
+};
 use crate::thread::watch_notice::{
     WatchNoticeRenderState, parse_watch_wake_notice, render_watch_wake_notice,
 };
@@ -4596,6 +4599,7 @@ fn render_thread_transcript_body(
                         user_edit_state: UserMessageEditRenderState,
                         user_lifecycle: UserMessageLifecycle,
                         user_msg_expanded: bool,
+                        expanded_ann_quotes: BTreeSet<String>,
                         watch_notice: Option<WatchNoticeRenderState>,
                         next_row_kind: Option<TranscriptRowKind>,
                         is_first: bool,
@@ -4669,11 +4673,10 @@ fn render_thread_transcript_body(
                                     id,
                                     is_streaming: false,
                                     ..
-                                } => resolve_assistant_annotation_context(
+                                } => resolve_numbered_assistant_annotations(
                                     &active_thread.transcript,
                                     id,
-                                )
-                                .to_vec(),
+                                ),
                                 _ => Vec::new(),
                             };
                             let question_input = item
@@ -4732,7 +4735,7 @@ fn render_thread_transcript_body(
                                 }
                                 _ => UserMessageEditRenderState::Hidden,
                             };
-                            let (user_lifecycle, user_msg_expanded) = match item {
+                            let (user_lifecycle, user_msg_expanded, expanded_ann_quotes) = match item {
                                 TranscriptItem::UserMessage { id, .. } => (
                                     resolve_user_message_lifecycle(
                                         &active_thread.id,
@@ -4740,8 +4743,9 @@ fn render_thread_transcript_body(
                                         last_active_user_msg_id.as_deref(),
                                     ),
                                     shell_ref.is_user_message_expanded(id),
+                                    shell_ref.expanded_sent_annotation_quotes_for(id),
                                 ),
-                                _ => (UserMessageLifecycle::Settled, false),
+                                _ => (UserMessageLifecycle::Settled, false, BTreeSet::new()),
                             };
                             let watch_notice = match item {
                                 TranscriptItem::UserMessage { id, content, .. } => {
@@ -4818,6 +4822,7 @@ fn render_thread_transcript_body(
                                 user_edit_state,
                                 user_lifecycle,
                                 user_msg_expanded,
+                                expanded_ann_quotes,
                                 watch_notice,
                                 next_row_kind,
                                 is_first,
@@ -4983,11 +4988,10 @@ fn render_thread_transcript_body(
                                                         id,
                                                         is_streaming: false,
                                                         ..
-                                                    } => resolve_assistant_annotation_context(
+                                                    } => resolve_numbered_assistant_annotations(
                                                         &active_thread.transcript,
                                                         id,
-                                                    )
-                                                    .to_vec(),
+                                                    ),
                                                     _ => Vec::new(),
                                                 };
                                             let question_input = item
@@ -5303,6 +5307,7 @@ fn render_thread_transcript_body(
                         user_edit_state,
                         user_lifecycle,
                         user_msg_expanded,
+                        expanded_ann_quotes,
                         watch_notice,
                         next_row_kind,
                         is_first,
@@ -5319,10 +5324,16 @@ fn render_thread_transcript_body(
                                 TranscriptItem::UserMessage {
                                     id,
                                     content,
+                                    annotations,
                                     images,
                                     ..
                                 } => {
-                                    let (body, _) = split_trailing_file_paths(content);
+                                    let (display_content, _) =
+                                        resolve_display_user_message_annotations(
+                                            content,
+                                            annotations,
+                                        );
+                                    let (body, _) = split_trailing_file_paths(&display_content);
                                     let (tv, thumbs) = shell_entity.update(cx, |this, cx| {
                                         let tv = if !body.trim().is_empty() {
                                             Some(this.ensure_user_message_text_view(
@@ -5399,6 +5410,7 @@ fn render_thread_transcript_body(
                             user_edit_state,
                             user_lifecycle,
                             user_msg_expanded,
+                            &expanded_ann_quotes,
                             watch_notice,
                             approve_sweep,
                             content_width,
@@ -5905,6 +5917,7 @@ fn render_virtual_transcript_row(
     user_edit_state: UserMessageEditRenderState,
     user_lifecycle: UserMessageLifecycle,
     user_msg_expanded: bool,
+    expanded_ann_quotes: &BTreeSet<String>,
     watch_notice: Option<WatchNoticeRenderState>,
     approve_sweep: Option<f32>,
     content_width: f32,
@@ -5966,6 +5979,7 @@ fn render_virtual_transcript_row(
                 user_edit_state,
                 user_lifecycle,
                 user_msg_expanded,
+                expanded_ann_quotes,
                 watch_notice,
                 approve_sweep,
                 shell,
@@ -5998,6 +6012,7 @@ fn render_transcript_item(
     user_edit_state: UserMessageEditRenderState,
     user_lifecycle: UserMessageLifecycle,
     user_msg_expanded: bool,
+    expanded_ann_quotes: &BTreeSet<String>,
     watch_notice: Option<WatchNoticeRenderState>,
     approve_sweep: Option<f32>,
     shell: WeakEntity<WorkbenchShell>,
@@ -6050,6 +6065,7 @@ fn render_transcript_item(
                     user_edit_state,
                     user_lifecycle,
                     user_msg_expanded,
+                    expanded_ann_quotes,
                     shell,
                 )
                 .into_any_element()
@@ -6560,14 +6576,17 @@ fn render_user_message(
     edit_state: UserMessageEditRenderState,
     lifecycle: UserMessageLifecycle,
     user_msg_expanded: bool,
+    expanded_ann_quotes: &BTreeSet<String>,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
     let feedback_key = format!("msg:{item_id}");
     let copied = copied_key == Some(feedback_key.as_str());
     let slip = theme.wish_slip_colors();
-    let (body, trailing_files) = split_trailing_file_paths(content);
+    let (display_content, effective_annotations) =
+        resolve_display_user_message_annotations(content, annotations);
+    let (body, trailing_files) = split_trailing_file_paths(&display_content);
     let has_attachments = !references.is_empty()
-        || !annotations.is_empty()
+        || !effective_annotations.is_empty()
         || !images.is_empty()
         || !trailing_files.is_empty();
 
@@ -6767,7 +6786,7 @@ fn render_user_message(
     let wide = body.contains("```") || !images.is_empty();
     let has_body = text_view_state.is_some();
     let has_chips = !references.is_empty() || !trailing_files.is_empty();
-    let has_evidence = !annotations.is_empty() || !images.is_empty() || has_chips;
+    let has_evidence = !effective_annotations.is_empty() || !images.is_empty() || has_chips;
     let fold_stats = if has_body {
         user_message_fold_stats(body)
     } else {
@@ -6937,12 +6956,13 @@ fn render_user_message(
                             .flex()
                             .flex_col()
                             .gap(px(8.))
-                            .when(!annotations.is_empty(), |stack| {
+                            .when(!effective_annotations.is_empty(), |stack| {
                                 stack.child(render_readonly_user_annotations(
                                     theme,
                                     slip,
                                     item_id,
-                                    annotations,
+                                    &effective_annotations,
+                                    expanded_ann_quotes,
                                     shell.clone(),
                                 ))
                             })
@@ -7464,95 +7484,263 @@ fn render_readonly_user_annotations(
     slip: WishSlipColors,
     item_id: &str,
     annotations: &[DraftAnnotation],
+    expanded_ann_quotes: &BTreeSet<String>,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
+    let (quote_refs, noted_anns) = partition_quotes_and_noted_annotations(annotations);
+    let amber = theme.annotation_amber();
+    let amber_ink = theme.annotation_amber_ink();
+    let amber_soft = theme.annotation_amber_soft();
+    let amber_line = theme.annotation_amber_line();
+
     div()
         .id(SharedString::from(format!("user-msg-anns-{item_id}")))
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(4.))
-        .children(annotations.iter().enumerate().map(|(idx, ann)| {
-            let num = idx + 1;
-            let quote = ann.compact_quote(42);
-            let note = ann.compact_note(72);
+        .gap(px(6.))
+        // 1. Pure excerpt quote references ("添加到会话", no note)
+        .children(quote_refs.into_iter().enumerate().map(|(q_idx, ann)| {
+            let quote = ann.compact_quote(110);
             let ann_clone = ann.clone();
-            let shell = shell.clone();
+            let jump_shell = shell.clone();
+            let can_jump = !ann.target_item_id.starts_with("legacy-");
             div()
                 .id(SharedString::from(format!(
-                    "user-msg-ann-card-{item_id}-{idx}"
+                    "user-msg-quote-ref-{item_id}-{q_idx}"
                 )))
                 .w_full()
-                .rounded(theme.r_control)
-                .cursor_pointer()
-                .hover(|s| s.bg(slip.chip_hover))
-                .active(|s| s.bg(theme.active))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    GlobalState::suppress_text_selection(cx);
-                    cx.stop_propagation();
-                })
-                .on_click(move |_, _, cx| {
-                    cx.stop_propagation();
-                    let _ = shell.update(cx, |this, cx| {
-                        this.jump_to_annotation_target(&ann_clone, cx);
-                    });
+                .pl(px(9.))
+                .pr(px(8.))
+                .py(px(4.))
+                .rounded_r(px(6.))
+                .border_l_2()
+                .border_color(theme.line_strong)
+                .when(can_jump, |row| {
+                    row.cursor_pointer()
+                        .hover(|s| s.bg(slip.chip_hover))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            GlobalState::suppress_text_selection(cx);
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            let _ = jump_shell.update(cx, |this, cx| {
+                                this.jump_to_annotation_target(&ann_clone, cx);
+                            });
+                        })
                 })
                 .flex()
                 .flex_row()
-                .items_stretch()
+                .items_start()
+                .gap(px(8.))
                 .child(
                     div()
-                        .w(px(2.))
-                        .my(px(4.))
-                        .rounded_full()
-                        .bg(theme.brand.opacity(0.35))
-                        .flex_shrink_0(),
+                        .font(theme.fonts.mono_font.clone())
+                        .text_size(theme.fonts.meta())
+                        .text_color(theme.text_faint)
+                        .pt(px(1.))
+                        .flex_shrink_0()
+                        .child("引用"),
                 )
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .px(px(10.))
-                        .py(px(6.))
+                        .text_size(theme.fonts.caption())
+                        .text_color(theme.text_muted)
+                        .line_clamp(2)
+                        .child(quote),
+                )
+        }))
+        // 2. Structured noted annotation cards with 2px amber left border, #n jump badge & collapsible excerpt
+        .children(noted_anns.into_iter().map(|(num, ann)| {
+            let idx = num - 1;
+            let expand_key = format!("{item_id}:{idx}");
+            let is_expanded = expanded_ann_quotes.contains(&expand_key);
+            let can_jump = !ann.target_item_id.starts_with("legacy-");
+            let full_quote = ann.quote.trim().to_string();
+            let compact_quote = ann.compact_quote(76);
+            let show_toggle = full_quote.chars().count() > 42 || full_quote.contains('\n');
+            let note_text = ann.note.trim().to_string();
+            let source_label = workbench_core::model::parse_file_preview_annotation_target(
+                &ann.target_item_id,
+            )
+            .and_then(|p| p.rsplit(['/', '\\']).next())
+            .map(|name| format!("批注 · {name}"))
+            .unwrap_or_else(|| "批注".to_string());
+            let ann_clone = ann.clone();
+            let jump_shell = shell.clone();
+            let toggle_shell = shell.clone();
+
+            div()
+                .id(SharedString::from(format!(
+                    "user-msg-ann-card-{item_id}-{idx}"
+                )))
+                .w_full()
+                .pl(px(10.))
+                .pr(px(10.))
+                .py(px(7.))
+                .rounded_r(px(8.))
+                .border_l_2()
+                .border_color(amber)
+                .bg(gpui::linear_gradient(
+                    90.,
+                    gpui::linear_color_stop(amber.opacity(0.08), 0.),
+                    gpui::linear_color_stop(amber.opacity(0.0), 0.72),
+                ))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                // Card header: clickable #n jump badge + source label + quote expand toggle
+                .child(
+                    div()
+                        .w_full()
                         .flex()
-                        .flex_col()
-                        .gap(px(2.))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.))
                         .child(
                             div()
+                                .id(SharedString::from(format!(
+                                    "btn-user-msg-ann-jump-{item_id}-{idx}"
+                                )))
+                                .h(px(18.))
+                                .px(px(5.))
+                                .rounded(px(4.))
+                                .bg(amber_soft)
+                                .border_1()
+                                .border_color(amber_line)
+                                .when(can_jump, |badge| {
+                                    badge
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(amber.opacity(0.24)))
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("跳回并高亮原消息").build(window, cx)
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            GlobalState::suppress_text_selection(cx);
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            let _ = jump_shell.update(cx, |this, cx| {
+                                                this.jump_to_annotation_target(&ann_clone, cx);
+                                            });
+                                        })
+                                })
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(5.))
-                                .min_w(px(0.))
+                                .gap(px(3.))
+                                .flex_shrink_0()
                                 .child(
                                     div()
+                                        .font(theme.fonts.mono_font.clone())
                                         .font_features(theme.tabular_nums())
-                                        .text_size(px(theme.typo.caption_size))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme.accent_ink)
-                                        .flex_shrink_0()
-                                        .child(format!("#{num}")),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .text_size(px(theme.typo.caption_size))
-                                        .text_color(theme.text_muted)
-                                        .truncate()
-                                        .child(format!("「{quote}」")),
+                                        .text_size(theme.fonts.meta())
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(amber_ink)
+                                        .child(if can_jump {
+                                            format!("#{num} ↗")
+                                        } else {
+                                            format!("#{num}")
+                                        }),
                                 ),
                         )
-                        .when(!note.is_empty(), |card| {
-                            card.child(
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(theme.fonts.meta())
+                                .text_color(theme.text_faint)
+                                .truncate()
+                                .child(source_label),
+                        )
+                        .when(show_toggle, |row| {
+                            let toggle_key = expand_key.clone();
+                            row.child(
                                 div()
-                                    .text_size(px(theme.typo.ui_sm_size))
-                                    .text_color(theme.text)
-                                    .line_clamp(2)
-                                    .child(note),
+                                    .id(SharedString::from(format!(
+                                        "btn-user-msg-ann-toggle-{item_id}-{idx}"
+                                    )))
+                                    .h(px(20.))
+                                    .px(px(5.))
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(slip.chip_hover))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(3.))
+                                    .flex_shrink_0()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        GlobalState::suppress_text_selection(cx);
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = toggle_shell.update(cx, |this, cx| {
+                                            this.toggle_sent_annotation_quote_expanded(
+                                                toggle_key.clone(),
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(theme.fonts.meta())
+                                            .text_color(theme.text_faint)
+                                            .child(if is_expanded {
+                                                "收起摘录"
+                                            } else {
+                                                "展开摘录"
+                                            }),
+                                    )
+                                    .child(
+                                        svg()
+                                            .path(if is_expanded {
+                                                IconName::ChevronUp.path()
+                                            } else {
+                                                IconName::ChevronDown.path()
+                                            })
+                                            .size(px(11.))
+                                            .text_color(theme.text_faint),
+                                    ),
                             )
                         }),
                 )
+                // Collapsible quoted excerpt
+                .when(!compact_quote.is_empty(), |card| {
+                    if is_expanded {
+                        card.child(
+                            div()
+                                .w_full()
+                                .text_size(theme.fonts.caption())
+                                .text_color(theme.text_muted)
+                                .child(full_quote),
+                        )
+                    } else {
+                        card.child(
+                            div()
+                                .w_full()
+                                .text_size(theme.fonts.caption())
+                                .text_color(theme.text_faint)
+                                .truncate()
+                                .child(compact_quote),
+                        )
+                    }
+                })
+                // Clear user annotation note body
+                .when(!note_text.is_empty(), |card| {
+                    card.child(
+                        div()
+                            .w_full()
+                            .text_size(px(theme.typo.ui_sm_size))
+                            .text_color(theme.text)
+                            .child(note_text),
+                    )
+                })
         }))
 }
 

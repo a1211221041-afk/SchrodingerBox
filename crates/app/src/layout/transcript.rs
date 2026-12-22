@@ -9,8 +9,7 @@ use workbench_core::model::{
     DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, HarnessKind, InteractionPayload,
     InteractionResolution, PayloadSliceRange, QuestionPromptAnswer, StreamBatchFlush,
     ThreadRunState, TranscriptItem, WorkbenchStore, find_highlight_spans,
-    is_system_watch_wake_message, parse_file_preview_annotation_target,
-    resolve_assistant_annotation_context, split_search_terms,
+    is_system_watch_wake_message, parse_file_preview_annotation_target, split_search_terms,
 };
 use workbench_core::peer::RemoteInteractionAction;
 
@@ -26,7 +25,10 @@ pub(crate) fn resolve_transcript_tool_item_index(
         .and_then(|thread| thread.find_transcript_item_index(tool_item_id))
 }
 
-use crate::thread::annotations::{AnnotatableSelection, PendingAnnotationPopover};
+use crate::thread::annotations::{
+    AnnotatableSelection, BtwQueueItem, PendingAnnotationPopover,
+    partition_quotes_and_noted_annotations, resolve_numbered_assistant_annotations,
+};
 
 use super::{WorkbenchShell, question_input_key};
 
@@ -451,6 +453,255 @@ impl WorkbenchShell {
             .unwrap_or_default()
     }
 
+    /// Returns the per-thread key isolating the in-memory `/btw` collection queue (`WO-120A`).
+    pub(super) fn active_btw_queue_key(&self) -> String {
+        self.store
+            .active_composer_draft_key()
+            .unwrap_or_else(|| "__draft__".to_string())
+    }
+
+    /// Returns the collected `/btw` queue items for the currently active thread.
+    pub(super) fn active_btw_queue_items(&self) -> &[BtwQueueItem] {
+        let key = self.active_btw_queue_key();
+        self.btw_queues
+            .get(&key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Computes the 1-based `#N` preview index shown in the annotation popover header (`WO-120A`).
+    pub(super) fn annotation_popover_preview_index(
+        &self,
+        popover: &PendingAnnotationPopover,
+    ) -> usize {
+        let active_key = self.store.active_composer_draft_key();
+        let (_, noted) =
+            partition_quotes_and_noted_annotations(self.store.draft_annotations_for(active_key.as_deref()));
+        if let Some(edit_id) = popover.editing_annotation_id.as_deref() {
+            noted
+                .iter()
+                .find_map(|(num, ann)| (ann.id == edit_id).then_some(*num))
+                .unwrap_or(noted.len() + 1)
+        } else {
+            noted.len() + 1
+        }
+    }
+
+    /// Directly appends a finalized text selection as a pure excerpt quote reference (empty note)
+    /// into the composer quote slot without opening the annotation popover (`WO-120A`).
+    pub fn add_selection_quote_to_composer(
+        &mut self,
+        selection: AnnotatableSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer_menu = None;
+        self.thread_context_menu = None;
+        self.annotation_popover = None;
+        let active_key = self.store.active_composer_draft_key();
+        let ann_id = format!("quote-{}", self.next_annotation_seq);
+        self.next_annotation_seq = self.next_annotation_seq.saturating_add(1);
+        let quote_ref = DraftAnnotation::new(
+            ann_id,
+            selection.target_item_id,
+            selection.source_range,
+            selection.quote,
+            "",
+        )
+        .with_extra_ranges(selection.extra_ranges);
+        let payload = self
+            .store
+            .upsert_draft_annotation(active_key.as_deref(), quote_ref);
+        if self.core_handle.is_some() {
+            self.schedule_draft_save(payload, cx);
+        }
+        TextSelection::clear(window, cx);
+        self.show_toast(
+            crate::theme::ToastTone::Info,
+            "已加入输入框引用槽 · 点击芯片可跳回原文",
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Collects the selected excerpt into the current thread's isolated `/btw` sidebar explain
+    /// queue without issuing any network request, opens the right panel `/btw` queue view, and
+    /// displays immediate feedback (`WO-120A`, execution handed off to `WO-120B`).
+    pub fn enqueue_selection_for_btw(
+        &mut self,
+        selection: AnnotatableSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer_menu = None;
+        self.thread_context_menu = None;
+        self.annotation_popover = None;
+
+        let source_label = self
+            .store
+            .active_display_thread()
+            .and_then(|thread| {
+                thread
+                    .transcript
+                    .iter()
+                    .enumerate()
+                    .find_map(|(ix, item)| {
+                        if item.id() != selection.target_item_id {
+                            return None;
+                        }
+                        let role = match item {
+                            TranscriptItem::UserMessage { .. } => "你",
+                            TranscriptItem::AssistantMessage { .. } => "助手",
+                            _ => "消息",
+                        };
+                        Some(format!("{role} · 第 {} 条", ix + 1))
+                    })
+            })
+            .or_else(|| {
+                parse_file_preview_annotation_target(&selection.target_item_id)
+                    .map(|path| format!("文件 · {path}"))
+            })
+            .unwrap_or_else(|| "会话摘录".to_string());
+
+        let key = self.active_btw_queue_key();
+        let queue = self.btw_queues.entry(key).or_default();
+        let duplicate = queue.iter().any(|existing| {
+            existing.target_item_id == selection.target_item_id
+                && existing.source_start == selection.source_range.start
+                && existing.source_end == selection.source_range.end
+                && existing.quote == selection.quote
+        });
+
+        let total = if duplicate {
+            queue.len()
+        } else {
+            let item_id = format!("btw-{}", self.next_btw_seq);
+            self.next_btw_seq = self.next_btw_seq.saturating_add(1);
+            queue.push(BtwQueueItem {
+                id: item_id,
+                target_item_id: selection.target_item_id,
+                source_start: selection.source_range.start,
+                source_end: selection.source_range.end,
+                quote: selection.quote,
+                source_label,
+                extra_ranges: selection.extra_ranges,
+            });
+            queue.len()
+        };
+
+        TextSelection::clear(window, cx);
+        self.open_inspector(
+            crate::right_panel::InspectorPage::Explain,
+            true,
+            Some(window),
+            cx,
+        );
+        let toast_msg = if duplicate {
+            format!("该片段已在侧栏解释队列中（共 {total} 条）· 尚未发送")
+        } else {
+            format!("已加入侧栏解释队列（共 {total} 条）· 尚未发送")
+        };
+        self.show_toast(crate::theme::ToastTone::Info, toast_msg, cx);
+        cx.notify();
+    }
+
+    pub fn remove_btw_queue_item(&mut self, item_id: String, cx: &mut Context<Self>) {
+        let key = self.active_btw_queue_key();
+        if let Some(list) = self.btw_queues.get_mut(&key) {
+            list.retain(|item| item.id != item_id);
+            if list.is_empty() {
+                self.btw_queues.remove(&key);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn clear_btw_queue(&mut self, cx: &mut Context<Self>) {
+        let key = self.active_btw_queue_key();
+        if self.btw_queues.remove(&key).is_some() {
+            self.show_toast(crate::theme::ToastTone::Info, "已清空侧栏解释队列", cx);
+            cx.notify();
+        }
+    }
+
+    pub fn jump_to_btw_queue_item(&mut self, item_id: &str, cx: &mut Context<Self>) {
+        let Some(item) = self
+            .active_btw_queue_items()
+            .iter()
+            .find(|it| it.id == item_id)
+            .cloned()
+        else {
+            return;
+        };
+        let jump_ann = item.to_jump_annotation();
+        self.jump_to_annotation_target(&jump_ann, cx);
+    }
+
+    /// Toggles collapsed/expanded state for the composer's pending Annotation Shelf (`WO-120A`).
+    pub fn toggle_annotation_shelf_collapsed(&mut self, cx: &mut Context<Self>) {
+        let key = self.active_btw_queue_key();
+        if !self.annotation_shelf_collapsed.remove(&key) {
+            self.annotation_shelf_collapsed.insert(key);
+        }
+        cx.notify();
+    }
+
+    pub fn is_annotation_shelf_collapsed(&self) -> bool {
+        let key = self.active_btw_queue_key();
+        self.annotation_shelf_collapsed.contains(&key)
+    }
+
+    /// Removes all noted annotations from the active draft while preserving pure quote references.
+    pub fn clear_draft_noted_annotations(&mut self, cx: &mut Context<Self>) {
+        let active_key = self.store.active_composer_draft_key();
+        let noted_ids: Vec<String> = self
+            .store
+            .draft_annotations_for(active_key.as_deref())
+            .iter()
+            .filter(|a| !a.is_quote_only())
+            .map(|a| a.id.clone())
+            .collect();
+        if noted_ids.is_empty() {
+            return;
+        }
+        let mut last_payload = None;
+        for id in noted_ids {
+            if self.transcript.focused_annotation_id.as_deref() == Some(id.as_str()) {
+                self.transcript.focused_annotation_id = None;
+            }
+            if let Some(p) = self.store.remove_draft_annotation(active_key.as_deref(), &id) {
+                last_payload = Some(p);
+            }
+        }
+        if let Some(payload) = last_payload
+            && self.core_handle.is_some()
+        {
+            self.schedule_draft_save(payload, cx);
+        }
+        self.close_empty_tray_menu_if_needed();
+        self.show_toast(crate::theme::ToastTone::Info, "已清空待发批注", cx);
+        cx.notify();
+    }
+
+    pub fn toggle_sent_annotation_quote_expanded(&mut self, key: String, cx: &mut Context<Self>) {
+        if !self.expanded_sent_annotation_quotes.remove(&key) {
+            self.expanded_sent_annotation_quotes.insert(key);
+        }
+        cx.notify();
+    }
+
+    pub fn expanded_sent_annotation_quotes_for(
+        &self,
+        item_id: &str,
+    ) -> std::collections::BTreeSet<String> {
+        let prefix = format!("{item_id}:");
+        self.expanded_sent_annotation_quotes
+            .iter()
+            .filter(|k| k.starts_with(&prefix))
+            .cloned()
+            .collect()
+    }
+
     /// Opens the floating annotation input popover from a finalized-message selection (`V3-11`).
     pub fn open_annotation_popover_from_selection(
         &mut self,
@@ -637,7 +888,7 @@ impl WorkbenchShell {
             return;
         };
         let Some(ann) = self.store.active_display_thread().and_then(|thread| {
-            resolve_assistant_annotation_context(&thread.transcript, assistant_item_id)
+            resolve_numbered_assistant_annotations(&thread.transcript, assistant_item_id)
                 .get(ann_idx)
                 .cloned()
         }) else {
@@ -675,7 +926,7 @@ impl WorkbenchShell {
                     let max_idx = if *is_streaming {
                         0
                     } else {
-                        resolve_assistant_annotation_context(&thread.transcript, id).len()
+                        resolve_numbered_assistant_annotations(&thread.transcript, id).len()
                     };
                     (content.clone(), *is_streaming, max_idx)
                 }
@@ -955,7 +1206,7 @@ impl WorkbenchShell {
                     let max_idx = if *is_streaming {
                         0
                     } else {
-                        resolve_assistant_annotation_context(&thread.transcript, id).len()
+                        resolve_numbered_assistant_annotations(&thread.transcript, id).len()
                     };
                     (id.clone(), content.clone(), *is_streaming, max_idx)
                 }

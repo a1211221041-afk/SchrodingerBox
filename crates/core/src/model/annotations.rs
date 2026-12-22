@@ -99,6 +99,12 @@ impl DraftAnnotation {
     pub fn compact_note(&self, max_chars: usize) -> String {
         compact_single_line(&self.note, max_chars)
     }
+
+    /// Returns `true` when this item is a pure excerpt quote reference added directly to the
+    /// composer ("添加到会话") without an annotation note (`WO-120A`).
+    pub fn is_quote_only(&self) -> bool {
+        self.note.trim().is_empty()
+    }
 }
 
 fn compact_single_line(text: &str, max_chars: usize) -> String {
@@ -131,9 +137,13 @@ pub fn escape_annotation_field(raw: &str) -> String {
     out
 }
 
-/// Packs draft annotations into an escaped, numbered `[#1]`, `[#2]`... block prepended to the
-/// prompt delivered to the Harness (Codex / agy / Pi).
+/// Packs draft annotations and pure excerpt quote references into escaped structured blocks
+/// prepended to the prompt delivered to the Harness (Codex / agy / Pi).
 ///
+/// - Pure excerpt quote references (`ann.is_quote_only()`) are emitted inside
+///   `<referenced_excerpts>` without an empty `<annotation_note>` tag (`WO-120A`).
+/// - Noted annotations (`!ann.is_quote_only()`) are numbered `[#1]`, `[#2]`... inside
+///   `<user_annotations>` so their indices match the composer shelf and sent cards 1:1.
 /// - Returns `user_text` unchanged when `annotations` is empty.
 /// - Never modifies user-stored `TranscriptItem::UserMessage.content` (callers must keep
 ///   persisted content strictly raw so FTS5 and `thread read` remain unpolluted).
@@ -142,35 +152,72 @@ pub fn format_prompt_with_annotations(user_text: &str, annotations: &[DraftAnnot
         return user_text.to_string();
     }
 
-    let mut block = String::from(
-        "[Inline Annotations (escaped quoted excerpts; you may reference [#N] in your reply to link back)]\n<user_annotations>\n",
-    );
-    for (idx, ann) in annotations.iter().enumerate() {
-        let num = idx + 1;
-        let escaped_quote = escape_annotation_field(ann.quote.trim());
-        let escaped_note = escape_annotation_field(ann.note.trim());
-        if let Some(source_path) = super::files::parse_file_preview_annotation_target(&ann.target_item_id) {
-            let escaped_source = escape_annotation_field(source_path);
-            block.push_str(&format!(
-                "<annotation id=\"[#{num}]\" source=\"{escaped_source}\">\n"
-            ));
-        } else {
-            block.push_str(&format!("<annotation id=\"[#{num}]\">\n"));
-        }
-        block.push_str("<quoted_excerpt>\n");
-        block.push_str(&escaped_quote);
-        block.push_str("\n</quoted_excerpt>\n");
-        block.push_str("<annotation_note>\n");
-        block.push_str(&escaped_note);
-        block.push_str("\n</annotation_note>\n");
-        block.push_str("</annotation>\n");
-    }
-    block.push_str("</user_annotations>");
+    let mut sections: Vec<String> = Vec::new();
+    let quote_refs: Vec<&DraftAnnotation> = annotations
+        .iter()
+        .filter(|ann| ann.is_quote_only())
+        .collect();
+    let noted_anns: Vec<&DraftAnnotation> = annotations
+        .iter()
+        .filter(|ann| !ann.is_quote_only())
+        .collect();
 
+    if !quote_refs.is_empty() {
+        let mut ref_block = String::from(
+            "[Referenced Excerpts (escaped quoted context)]\n<referenced_excerpts>\n",
+        );
+        for ann in quote_refs {
+            let escaped_quote = escape_annotation_field(ann.quote.trim());
+            if let Some(source_path) =
+                super::files::parse_file_preview_annotation_target(&ann.target_item_id)
+            {
+                let escaped_source = escape_annotation_field(source_path);
+                ref_block.push_str(&format!("<excerpt source=\"{escaped_source}\">\n"));
+            } else {
+                ref_block.push_str("<excerpt>\n");
+            }
+            ref_block.push_str(&escaped_quote);
+            ref_block.push_str("\n</excerpt>\n");
+        }
+        ref_block.push_str("</referenced_excerpts>");
+        sections.push(ref_block);
+    }
+
+    if !noted_anns.is_empty() {
+        let mut block = String::from(
+            "[Inline Annotations (escaped quoted excerpts; you may reference [#N] in your reply to link back)]\n<user_annotations>\n",
+        );
+        for (idx, ann) in noted_anns.iter().enumerate() {
+            let num = idx + 1;
+            let escaped_quote = escape_annotation_field(ann.quote.trim());
+            let escaped_note = escape_annotation_field(ann.note.trim());
+            if let Some(source_path) =
+                super::files::parse_file_preview_annotation_target(&ann.target_item_id)
+            {
+                let escaped_source = escape_annotation_field(source_path);
+                block.push_str(&format!(
+                    "<annotation id=\"[#{num}]\" source=\"{escaped_source}\">\n"
+                ));
+            } else {
+                block.push_str(&format!("<annotation id=\"[#{num}]\">\n"));
+            }
+            block.push_str("<quoted_excerpt>\n");
+            block.push_str(&escaped_quote);
+            block.push_str("\n</quoted_excerpt>\n");
+            block.push_str("<annotation_note>\n");
+            block.push_str(&escaped_note);
+            block.push_str("\n</annotation_note>\n");
+            block.push_str("</annotation>\n");
+        }
+        block.push_str("</user_annotations>");
+        sections.push(block);
+    }
+
+    let combined = sections.join("\n\n");
     if user_text.trim().is_empty() {
-        block
+        combined
     } else {
-        format!("{block}\n\n{user_text}")
+        format!("{combined}\n\n{user_text}")
     }
 }
 

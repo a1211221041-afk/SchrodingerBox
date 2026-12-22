@@ -12,9 +12,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use super::PeerError;
 use crate::delegation::{DelegationPhase, DelegationRecord, compute_payload_hash};
 use crate::model::{
-    HarnessKind, InteractionResolution, PendingInteractionKind, PendingInteractionRef,
-    SequencedTranscriptItem, ThinkingLevel, ThreadReference, ThreadRunState, ThreadSummary,
-    TranscriptPage, TurnMetrics,
+    DraftAnnotation, HarnessKind, InteractionResolution, PendingInteractionKind,
+    PendingInteractionRef, SequencedTranscriptItem, ThinkingLevel, ThreadReference,
+    ThreadRunState, ThreadSummary, TranscriptPage, TurnMetrics,
 };
 use crate::watch::WatchTerminalOutcome;
 
@@ -559,6 +559,10 @@ pub struct RemoteThreadSendParams {
     pub shared_workspace_id: Option<String>,
     pub thread_id: String,
     pub message: String,
+    /// Structured inline annotations / quote references carried separately from `message`
+    /// so the callee persists clean `UserMessage.content` + structured `annotations` (`WO-120A`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotations: Vec<DraftAnnotation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -739,5 +743,44 @@ mod tests {
         assert_ne!(base, with_model_a);
         assert_ne!(with_model_a, with_model_b);
         assert_ne!(with_model_a, with_thinking_low);
+    }
+
+    #[test]
+    fn wo_120a_remote_send_prompt_preserves_structured_annotations() {
+        let quote_ref = DraftAnnotation::new("q-1", "msg-1", 0..12, "hello world!", "");
+        let ann = DraftAnnotation::new("a-1", "msg-2", 4..16, "retry_policy", "这里需要退避上限");
+        let params = RemoteThreadSendParams {
+            shared_workspace_id: Some("sws-alpha".into()),
+            thread_id: "thr-remote-1".into(),
+            message: "请结合引用与批注修改".into(),
+            annotations: vec![quote_ref.clone(), ann.clone()],
+        };
+
+        let encoded = serde_json::to_string(&params).expect("serialize params with annotations");
+        assert!(encoded.contains("\"annotations\""));
+        let decoded: RemoteThreadSendParams =
+            serde_json::from_str(&encoded).expect("deserialize params with annotations");
+        assert_eq!(decoded, params);
+        assert_eq!(decoded.annotations.len(), 2);
+        assert!(decoded.annotations[0].is_quote_only());
+        assert!(!decoded.annotations[1].is_quote_only());
+
+        // Empty annotations must be omitted on the wire for strict compatibility with older peers.
+        let plain = RemoteThreadSendParams {
+            shared_workspace_id: None,
+            thread_id: "thr-remote-2".into(),
+            message: "普通消息".into(),
+            annotations: Vec::new(),
+        };
+        let plain_json = serde_json::to_string(&plain).expect("serialize plain params");
+        assert!(!plain_json.contains("\"annotations\""));
+
+        // Legacy payload without `annotations` field must still deserialize cleanly.
+        let legacy_json = r#"{"shared_workspace_id":"sws-alpha","thread_id":"thr-legacy","message":"hi"}"#;
+        let legacy_decoded: RemoteThreadSendParams =
+            serde_json::from_str(legacy_json).expect("deserialize legacy params without annotations");
+        assert_eq!(legacy_decoded.thread_id, "thr-legacy");
+        assert_eq!(legacy_decoded.message, "hi");
+        assert!(legacy_decoded.annotations.is_empty());
     }
 }

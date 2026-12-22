@@ -159,9 +159,9 @@ pub(crate) fn requests(store: &WorkbenchStore) -> Vec<Request> {
     result
 }
 
-/// Unified right inspector page (`005` / E1):
+/// Unified right inspector page (`005` / E1, extended for `/btw` in `WO-120A`):
 /// - Permanent 2 tabs: `Library` ("文件库") and `Context` ("上下文").
-/// - Temporary subpages with `‹ 返回` header: `Changes`, `Background`, `Pending`.
+/// - Temporary subpages with `‹ 返回` header: `Changes`, `Background`, `Pending`, `Explain` (`/btw`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InspectorPage {
     #[default]
@@ -170,6 +170,7 @@ pub enum InspectorPage {
     Changes,
     Background,
     Pending,
+    Explain,
 }
 
 impl InspectorPage {
@@ -186,6 +187,7 @@ impl InspectorPage {
             Self::Changes => "改动",
             Self::Background => "后台任务",
             Self::Pending => "待处理",
+            Self::Explain => "侧栏解释 /btw",
         }
     }
 
@@ -193,7 +195,9 @@ impl InspectorPage {
         match self {
             Self::Library => RightPanelTab::Files,
             Self::Changes => RightPanelTab::Changes,
-            Self::Context | Self::Background | Self::Pending => RightPanelTab::Session,
+            Self::Context | Self::Background | Self::Pending | Self::Explain => {
+                RightPanelTab::Session
+            }
         }
     }
 
@@ -298,6 +302,7 @@ pub struct RightPanelRenderProps<'a> {
     pub bili_panel: &'a context_offload::ContextOffloadPanelState,
     pub bili_endpoint_input: &'a gpui::Entity<gpui_component::input::InputState>,
     pub copied_key: Option<&'a str>,
+    pub btw_queue: &'a [crate::thread::annotations::BtwQueueItem],
     pub focus_rings: &'a crate::theme::FocusRingRegistry,
     pub shell: WeakEntity<WorkbenchShell>,
 }
@@ -1431,6 +1436,26 @@ pub fn render_right_panel(
                 ))
                 .child(render_background_page(theme, &props, cx));
         }
+        InspectorPage::Explain => {
+            let subtitle = if props.btw_queue.is_empty() {
+                Some("不污染主会话 · 先收集片段".to_string())
+            } else {
+                Some(format!(
+                    "已收集 {} 条片段 · 尚未发送 · 不污染主会话",
+                    props.btw_queue.len()
+                ))
+            };
+            return panel
+                .child(render_subpage_header(
+                    theme,
+                    InspectorPage::Explain,
+                    props.return_page,
+                    subtitle,
+                    &back_fh,
+                    cx,
+                ))
+                .child(render_btw_explain_queue_page(theme, props.btw_queue, cx));
+        }
         InspectorPage::Library | InspectorPage::Context => {}
     }
 
@@ -1544,6 +1569,238 @@ pub fn render_right_panel(
     }
 
     panel
+}
+
+/// Renders the `/btw` isolated sidebar explain collection queue preview (`WO-120A`).
+/// Collecting items performs zero network requests; full session execution is wired by `WO-120B`.
+fn render_btw_explain_queue_page(
+    theme: &GpuiTheme,
+    items: &[crate::thread::annotations::BtwQueueItem],
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let aside = theme.aside_accent();
+    let aside_soft = theme.aside_soft();
+    let aside_border = theme.aside_border();
+
+    div()
+        .id("right-panel-btw-queue-page")
+        .flex_1()
+        .min_h(px(0.))
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .px(px(14.))
+                .py(px(10.))
+                .border_b_1()
+                .border_color(theme.line)
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(px(5.))
+                                        .bg(aside_soft)
+                                        .border_1()
+                                        .border_color(aside_border)
+                                        .font(theme.fonts.mono_font.clone())
+                                        .text_size(theme.fonts.meta())
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(aside)
+                                        .child("/btw"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme.fonts.caption())
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.text)
+                                        .child(format!("待解释收集队列（{}）", items.len())),
+                                ),
+                        )
+                        .when(!items.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .id("btn-btw-queue-clear")
+                                    .h(px(24.))
+                                    .px(px(8.))
+                                    .rounded(theme.r_chip)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.hover))
+                                    .flex()
+                                    .items_center()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.clear_btw_queue(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(theme.fonts.meta())
+                                            .text_color(theme.text_muted)
+                                            .child("清空"),
+                                    ),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(theme.fonts.meta())
+                        .text_color(theme.text_faint)
+                        .child("收集阶段绝不发送请求；支持跨消息连续收集后统一在独立旁白会话中解释。"),
+                ),
+        )
+        .child(
+            scroll("btw-queue-scroll-list")
+                .when(items.is_empty(), |list| {
+                    list.child(
+                        div()
+                            .mt(px(20.))
+                            .px(px(16.))
+                            .py(px(18.))
+                            .rounded(px(10.))
+                            .bg(theme.bg)
+                            .border_1()
+                            .border_color(aside_border)
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                svg()
+                                    .path(IconName::Sparkles.path())
+                                    .size(px(22.))
+                                    .text_color(aside),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme.fonts.caption())
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .child("解释队列为空"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme.fonts.meta())
+                                    .text_color(theme.text_faint)
+                                    .child("在对话中划词并点击悬浮胶囊的「侧栏解释」(B) 即可加入。"),
+                            ),
+                    )
+                })
+                .children(items.iter().enumerate().map(|(idx, item)| {
+                    let jump_id = item.id.clone();
+                    let remove_id = item.id.clone();
+                    let quote_text = item.quote.clone();
+                    let source_label = item.source_label.clone();
+                    div()
+                        .id(SharedString::from(format!("btw-queue-item-{idx}")))
+                        .w_full()
+                        .p(px(10.))
+                        .rounded(px(10.))
+                        .bg(theme.bg)
+                        .border_1()
+                        .border_color(theme.line_strong)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("btn-btw-jump-{idx}")))
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .cursor_pointer()
+                                        .hover(|s| s.text_color(aside))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.jump_to_btw_queue_item(&jump_id, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .h(px(17.))
+                                                .min_w(px(18.))
+                                                .px(px(4.))
+                                                .rounded(px(4.))
+                                                .bg(aside)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .flex_shrink_0()
+                                                .child(
+                                                    div()
+                                                        .font(theme.fonts.mono_font.clone())
+                                                        .font_features(theme.tabular_nums())
+                                                        .text_size(theme.fonts.meta())
+                                                        .font_weight(gpui::FontWeight::BOLD)
+                                                        .text_color(gpui::Hsla::from(gpui::rgb(
+                                                            0x18181B,
+                                                        )))
+                                                        .child(format!("{}", idx + 1)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(theme.fonts.meta())
+                                                .text_color(theme.text_muted)
+                                                .truncate()
+                                                .child(format!("{source_label} ↗")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("btn-btw-remove-{idx}")))
+                                        .w(px(22.))
+                                        .h(px(22.))
+                                        .rounded(theme.r_chip)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.hover))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.remove_btw_queue_item(remove_id.clone(), cx);
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(IconName::X.path())
+                                                .size(px(12.))
+                                                .text_color(theme.text_faint),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .pl(px(8.))
+                                .border_l_2()
+                                .border_color(aside_border)
+                                .text_size(theme.fonts.caption())
+                                .text_color(theme.text)
+                                .line_clamp(3)
+                                .child(quote_text),
+                        )
+                })),
+        )
 }
 
 fn render_permanent_tab_bar(

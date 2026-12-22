@@ -87,7 +87,7 @@ use navigation::WorkspaceEmptyDraftCache;
 #[cfg(test)]
 use navigation::resolve_new_thread_harness;
 use crate::thread::TranscriptController;
-use crate::thread::annotations::PendingAnnotationPopover;
+use crate::thread::annotations::{BtwQueueItem, PendingAnnotationPopover};
 use crate::window::LaunchConfig;
 
 #[allow(dead_code)]
@@ -1312,6 +1312,14 @@ pub struct WorkbenchShell {
     annotation_input: Entity<InputState>,
     annotation_popover: Option<PendingAnnotationPopover>,
     next_annotation_seq: u64,
+    /// Per-thread in-memory `/btw` sidebar explain collection queue (`WO-120A` / `WO-120B`).
+    /// Strictly zero network requests while collecting; `WO-120B` takes over execution.
+    btw_queues: BTreeMap<String, Vec<BtwQueueItem>>,
+    next_btw_seq: u64,
+    /// Per-thread collapsed state for the redesigned composer Annotation Shelf (`WO-120A`).
+    annotation_shelf_collapsed: BTreeSet<String>,
+    /// Expanded state keys (`{item_id}:{idx}`) for collapsible quoted excerpts in sent user bubbles.
+    expanded_sent_annotation_quotes: BTreeSet<String>,
     composer_menu: Option<ComposerPopupMenu>,
     pending_agy_mode_switch: Option<(String, String)>,
     slash_menu_manual_open: bool,
@@ -2344,6 +2352,10 @@ impl WorkbenchShell {
             annotation_input,
             annotation_popover: None,
             next_annotation_seq: 1,
+            btw_queues: BTreeMap::new(),
+            next_btw_seq: 1,
+            annotation_shelf_collapsed: BTreeSet::new(),
+            expanded_sent_annotation_quotes: BTreeSet::new(),
             composer_menu: None,
             pending_agy_mode_switch: None,
             slash_menu_manual_open: false,
