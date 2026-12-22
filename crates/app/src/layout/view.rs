@@ -3917,6 +3917,7 @@ impl Render for WorkbenchShell {
                     &session_tab_models,
                     session_tab_menu.as_ref(),
                     &self.tabs_scroll,
+                    metrics.right_panel_visible,
                     cx,
                 )
             });
