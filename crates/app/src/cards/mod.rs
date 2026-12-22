@@ -859,6 +859,7 @@ fn render_tool_call_rail_item(
     let kind = ToolGroupKind::from_record(record);
     let ctx_tool = context_tool_kind(record);
     let is_quiet_context = ctx_tool.is_some() && record.status != ToolStatus::Failed;
+    let humor_quip = single_tool_rail_humor_copy(record, theme.humorous_process_copy);
     let (verb, object) = tool_sentence(record);
     let failure = failure_label(record);
     let diff_stats = record.diff_stats();
@@ -966,47 +967,73 @@ fn render_tool_call_rail_item(
                         .flex_row()
                         .items_center()
                         .gap(px(8.))
-                        .child(
-                            div()
-                                .text_size(theme.fonts.meta())
-                                .line_height(px(theme.typo.caption_line_height))
-                                .text_color(theme.text_ghost)
-                                .flex_shrink_0()
-                                .child(verb),
-                        )
-                        .child(
-                            div()
-                                .min_w(px(0.))
-                                .flex_1()
-                                .truncate()
-                                .font_weight(FontWeight::NORMAL)
-                                .when(!is_quiet_context, |el| {
-                                    el.font(theme.fonts.mono_font.clone())
-                                        .text_size(px(theme.typo.code_size))
-                                        .line_height(px(theme.typo.code_line_height))
-                                        .text_color(
-                                            if record.expanded
-                                                || record.status == ToolStatus::Failed
-                                            {
-                                                theme.text_muted
-                                            } else {
-                                                theme.text_faint
-                                            },
-                                        )
-                                        .group_hover(row_group.clone(), |s| {
-                                            s.text_color(theme.text_muted)
-                                        })
-                                })
-                                .when(is_quiet_context, |el| {
-                                    el.text_size(px(theme.typo.caption_size))
-                                        .line_height(px(theme.typo.caption_line_height))
-                                        .text_color(theme.text_faint)
-                                        .group_hover(row_group.clone(), |s| {
-                                            s.text_color(theme.text_muted)
-                                        })
-                                })
-                                .child(object),
-                        )
+                        .when_some(humor_quip, |row, quip| {
+                            row.child(
+                                div()
+                                    .min_w(px(0.))
+                                    .flex_1()
+                                    .truncate()
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_size(px(if is_quiet_context {
+                                        theme.typo.caption_size
+                                    } else {
+                                        theme.typo.ui_size
+                                    }))
+                                    .line_height(px(if is_quiet_context {
+                                        theme.typo.caption_line_height
+                                    } else {
+                                        theme.typo.ui_line_height
+                                    }))
+                                    .text_color(theme.text_faint)
+                                    .group_hover(row_group.clone(), |s| {
+                                        s.text_color(theme.text_muted)
+                                    })
+                                    .child(quip),
+                            )
+                        })
+                        .when(humor_quip.is_none(), |row| {
+                            row.child(
+                                div()
+                                    .text_size(theme.fonts.meta())
+                                    .line_height(px(theme.typo.caption_line_height))
+                                    .text_color(theme.text_ghost)
+                                    .flex_shrink_0()
+                                    .child(verb),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .flex_1()
+                                    .truncate()
+                                    .font_weight(FontWeight::NORMAL)
+                                    .when(!is_quiet_context, |el| {
+                                        el.font(theme.fonts.mono_font.clone())
+                                            .text_size(px(theme.typo.code_size))
+                                            .line_height(px(theme.typo.code_line_height))
+                                            .text_color(
+                                                if record.expanded
+                                                    || record.status == ToolStatus::Failed
+                                                {
+                                                    theme.text_muted
+                                                } else {
+                                                    theme.text_faint
+                                                },
+                                            )
+                                            .group_hover(row_group.clone(), |s| {
+                                                s.text_color(theme.text_muted)
+                                            })
+                                    })
+                                    .when(is_quiet_context, |el| {
+                                        el.text_size(px(theme.typo.caption_size))
+                                            .line_height(px(theme.typo.caption_line_height))
+                                            .text_color(theme.text_faint)
+                                            .group_hover(row_group.clone(), |s| {
+                                                s.text_color(theme.text_muted)
+                                            })
+                                    })
+                                    .child(object),
+                            )
+                        })
                         .when_some(diff_stats, |row, (add, del)| {
                             row.child(render_muted_diff_stat_pair(theme, add, del))
                         })
@@ -1207,11 +1234,33 @@ struct SummaryStatus {
     outcome: ToolGroupAggregateStatus,
     running_count: usize,
     failed_count: usize,
+    waiting_user: bool,
     should_pulse: bool,
 }
 
 impl SummaryStatus {
+    #[cfg(test)]
     fn new(aggregate: ToolGroupAggregateStatus, running_count: usize, failed_count: usize) -> Self {
+        let waiting_user = aggregate == ToolGroupAggregateStatus::Running && running_count == 0;
+        Self::with_live(aggregate, running_count, failed_count, waiting_user, false)
+    }
+
+    fn with_live(
+        aggregate: ToolGroupAggregateStatus,
+        running_count: usize,
+        failed_count: usize,
+        waiting_user: bool,
+        turn_is_live: bool,
+    ) -> Self {
+        if turn_is_live {
+            return Self {
+                outcome: ToolGroupAggregateStatus::Running,
+                running_count,
+                failed_count,
+                waiting_user,
+                should_pulse: true,
+            };
+        }
         let should_pulse = aggregate == ToolGroupAggregateStatus::Running;
         let outcome = if should_pulse && failed_count > 0 {
             ToolGroupAggregateStatus::PartialError
@@ -1222,6 +1271,7 @@ impl SummaryStatus {
             outcome,
             running_count,
             failed_count,
+            waiting_user,
             should_pulse,
         }
     }
@@ -1250,10 +1300,10 @@ impl SummaryStatus {
             ToolGroupAggregateStatus::PartialError => (IconName::CircleAlert, theme.signal_pending),
             ToolGroupAggregateStatus::Running => (
                 active_icon,
-                if self.running_count > 0 {
-                    theme.signal_running
-                } else {
+                if self.waiting_user {
                     theme.signal_pending
+                } else {
+                    theme.signal_running
                 },
             ),
         }
@@ -1294,11 +1344,16 @@ impl SummaryStatus {
             ToolGroupAggregateStatus::PartialError => {
                 Some((format!("{failed} 条失败"), theme.signal_pending))
             }
-            ToolGroupAggregateStatus::Running => match self.running_count {
-                0 => Some(("等待交互".into(), theme.signal_pending)),
-                1 => Some(("运行中".into(), theme.signal_running_ink)),
-                n => Some((format!("运行中 {n}"), theme.signal_running_ink)),
-            },
+            ToolGroupAggregateStatus::Running => {
+                if self.waiting_user {
+                    Some(("等待交互".into(), theme.signal_pending))
+                } else {
+                    match self.running_count {
+                        0 | 1 => Some(("运行中".into(), theme.signal_running_ink)),
+                        n => Some((format!("运行中 {n}"), theme.signal_running_ink)),
+                    }
+                }
+            }
         }
     }
 
@@ -1341,8 +1396,19 @@ pub struct ToolCallGroupSummary {
 }
 
 impl ToolCallGroupSummary {
+    #[cfg(test)]
     fn display_status(&self) -> SummaryStatus {
-        SummaryStatus::new(self.status, self.running_count, self.failed_count)
+        self.display_status_for_live(false)
+    }
+
+    fn display_status_for_live(&self, turn_is_live: bool) -> SummaryStatus {
+        SummaryStatus::with_live(
+            self.status,
+            self.running_count,
+            self.failed_count,
+            false,
+            turn_is_live,
+        )
     }
 }
 
@@ -1636,37 +1702,41 @@ const HUMOR_RUNNING: &[&str] = &[
     "正在读条吟唱大招，请勿拍打机箱",
     "薛定谔的猫正在盒子里狂敲键盘",
     "正在对可疑代码实施严刑拷打",
-    "经费正在机箱里燃烧，电表在狂飙",
+    "你的电表正在表演原地起飞",
     "正在和编译器展开深度谈判",
     "CPU 风扇已起飞，请系好安全带",
     "正在紧急翻阅《代码能跑就行》",
     "显卡正在散发淡淡的烤面包香",
     "正在翻你的提交记录，表情逐渐凝重",
-    "盒内处于叠加态，偷看会导致报错",
+    "代码正在坍缩成报错",
     "正在试图理解前人留下的祖传代码",
+    "正在祖传代码堆里艰难考古",
     "生产队的驴都没我转得这么快",
+    "正在老老实实替碳基生物打工",
     "正在给 bug 安排体面的葬礼",
     "正在与玄学建立加密连接",
-    "正在蓄力搓大招，前摇稍微有点长",
-    "终端正在微微冒烟，问题不大",
-    "正在按住棺材板，防止旧代码诈尸",
-    "正在疯狂掉头发，虽然我并没有头发",
+    "正在小心翼翼绕开所有删库命令",
+    "正在终端里进行高危杂技表演",
+    "正在死死按住旧代码的棺材板",
+    "正在搜索到底是谁写出了这行代码",
     "正在给每一行代码做心理辅导",
-    "真相只有一个，正在日志里抓凶手",
+    "正在日志堆里寻找替罪羊",
     "正在推演一万种不报错的世界线",
-    "盒子正在剧烈晃动，猫在干活",
+    "正在物理超度顽固 bug",
+    "魔盒正在剧烈晃动并发出敲击声",
     "正在精密计算如何甩锅给网络波动",
-    "正在和报错信息对线，目前占上风",
+    "正在终端里和报错信息激烈对线",
     "正在试图把屎山雕成维纳斯",
-    "正在疯狂翻阅文档，马上装懂",
-    "正在给二向箔充能，稍安勿躁",
+    "正在一目十行翻文档准备装懂",
+    "正在给二向箔偷偷充能",
     "正在后台疯狂敲木鱼祈求编译通过",
     "正在扫描全宇宙寻找那少掉的一个分号",
-    "正在代码里拆弹，剪红线还是蓝线",
+    "正在全项目通缉那个写错的变量",
+    "正在用胶带和祈祷粘合你的代码",
 ];
 
 const HUMOR_SUCCEEDED: &[&str] = &[
-    "全部搞定，盒里的猫和你的头发都保住了",
+    "盒里的猫和你的头发都保住了",
     "已执行二向箔打击，全数拿下用户需求",
     "圆满落幕，你可以假装是自己写的了",
     "活干完了，电脑没炸，真是可喜可贺",
@@ -1676,29 +1746,29 @@ const HUMOR_SUCCEEDED: &[&str] = &[
     "已安全降落，未伤及任何无辜文件",
     "摸鱼失败，我被迫把活全干完了",
     "盒子里居然开出了 SSR 级执行结果！",
-    "跑通了，至于为什么能跑你别问",
-    "顺得有点离谱，我怀疑测试没写对",
-    "全部跑通，我已经想在开头写上禁止乱动了",
-    "刚写完，编译器居然罕见地闭嘴了",
+    "代码跑通了但千万别问我原理",
+    "顺得我开始怀疑是不是测试写假了",
+    "建议立刻在文件开头写上禁止乱动",
+    "编译器今天居然罕见地闭嘴了",
     "代码今天异常乖巧，我怀疑有诈",
     "居然一个警告都没报，事出反常必有妖，建议再给我一点 token 我查一下",
     "全绿通过，建议立刻提交防止老板变卦",
-    "过程极其凶险，好在折叠了你看不见",
-    "用魔法打败了魔法，总之全部跑通了",
+    "凶险的试错过程已被我悄悄折叠",
+    "靠着精湛的糊弄学成功跑通了代码",
     "问题已解决，应该没有顺手附赠新 bug",
     "全搞定了，你快装作刚敲完键盘很累",
     "活全干完了，需要我再帮你编一份日报吗",
-    "注释我也忍住没乱删，全数搞定",
-    "顺利完工，全程没有误执行删库命令",
+    "这次我甚至忍住没乱删你的注释",
+    "全程克制住了没有执行删库命令",
     "成功在屎山上盖出了精装房",
     "那坨祖传逻辑居然被我哄好了",
     "奇迹诞生，老代码没炸，新代码能跑",
-    "本来做好了死磕十轮的准备，结果一把过了",
-    "需求已拿下，但别让老板知道有这么快",
+    "本来想随便试试结果居然全过了",
+    "千万别让老板知道我干得这么快",
     "欧气爆发，十连调用无一报错",
-    "代码能跑就行，优雅什么的咱们下次一定",
-    "一刀999，把报错全秒干净了",
-    "盒内坍缩为完美代码，猫深藏功与名",
+    "靠草台班子精神奇迹般地跑通了",
+    "成功骗过了所有严苛的测试用例",
+    "猫把写好的代码一脚踹出了盒子",
     "完美收工，升职加薪别忘了给我充点 token",
     "测试全绿，今天能准点下班吗？",
 ];
@@ -1706,47 +1776,238 @@ const HUMOR_SUCCEEDED: &[&str] = &[
 const HUMOR_PARTIAL: &[&str] = &[
     "表面稳如老狗，点开局部飘红",
     "帅不过三秒，最后几步劈了个叉",
-    "只要你不点开，就能假装全部跑通",
-    "好消息是跑完了，坏消息是红了几条",
+    "只要你不点开看就算全部成功",
+    "好消息跑完了，坏消息红了几条",
     "薛定谔的猫既成功了又失败了",
-    "虽然红了几处，但又不是不能跑",
-    "活是干完了，还免费附赠了几个报错",
-    "有几条命令叛变了，建议点开抓内鬼",
-    "按下三个 bug，又顺手浮起两个报错",
-    "刚想夸自己两句，紧接着就报错了",
-    "一半命令凯旋，一半命令当场殉职",
-    "过了一大半，有几条命令没抢救过来",
-    "成功绕开大坑，然后精准踩进小坑",
-    "主线任务已拿下，支线命令炸了几个",
-    "盒子里一半是好消息，一半是红字",
-    "大活成了，就是有两条命令当场红温",
-    "代码改到位了，就是终端在旁边骂街",
-    "测试绿了一半，另一半决定原地摆烂",
-    "修好了东墙，顺手把西墙蹭掉块皮",
-    "活干完大半，报错被我悄悄折叠起来了",
+    "虽然局部飘红但又不是不能跑",
+    "交差时顺手附赠了几个免费报错",
+    "里面有两条命令临阵叛变了",
+    "按下一个旧 bug 弹起两个新报错",
+    "刚准备开香槟就在最后一步踩雷了",
+    "一半命令凯旋，一半当场殉职",
+    "有几条体弱多病的命令没抢救过来",
+    "成功避开大坑并精准踩进小坑",
+    "主体代码能跑但边角料炸了一地",
+    "盒子里开出了一半结果和一半报错",
+    "干完大半后有两条命令当场红温",
+    "活勉强干完了但终端还在骂骂咧咧",
+    "取得了百分之五十的阶段性胜利",
+    "补好东墙的同时顺手把西墙捅漏了",
+    "那几条刺眼的报错已被我悄悄折叠",
 ];
 
 const HUMOR_FAILED: &[&str] = &[
     "盒子里开出了纯度 100% 的报错",
     "编译器不想理你，并扔来一串报错",
-    "终端骂得太脏，我已经帮你折叠了",
+    "终端骂得太脏已被我紧急折叠",
     "代码没跑通，倒是把报错全测通了",
-    "报错信息比我写的代码还长，全挂",
-    "跑一条挂一条，精准踩中所有报错",
+    "报错信息比我写的代码还长",
+    "精准避开了所有能跑通的写法",
     "全线报错崩盘，好消息是库还没删",
-    "命令全部扑街，我怀疑是键盘先动的手",
-    "盒盖刚掀开，就被满屏报错弹了回来",
-    "所有命令整齐阵亡，一条活口都没留",
-    "报错糊了一脸，容我先把屏幕擦干",
-    "零通过率达成，错得极其整齐划一",
-    "满屏致命报错，建议点开现场验尸",
-    "命令全挂了，建议假装刚才没发生过",
+    "跑崩了但我坚称是键盘先动的手",
+    "盒盖刚掀开就被满屏报错弹了回来",
+    "所有命令整整齐齐地扑街了",
+    "正在装死以逃避满屏红字报错",
+    "报错红得整整齐齐甚至有点好看",
+    "已彻底翻车欢迎点开欣赏满屏红字",
+    "全挂了建议大家假装无事发生",
     "盒盖焊死，这局不算重来",
 ];
+
+const HUMOR_THINKING: &[&str] = &[
+    "试图看穿碳基生物的阴谋",
+    "正在琢磨怎么糊弄用户",
+    "正在枪毙脑内的馊主意",
+    "正在给即将诞生的屎山选址",
+    "正在思考怎么把 bug 说成特性",
+    "正在偷偷给你的需求做减法",
+    "正在脑内抓阄决定用哪个方案",
+    "正在高强度发呆并称之为思考",
+    "正在脑子里排练报错后的道歉词",
+    "正在评估跑路与改代码的性价比",
+    "薛定谔的猫正在盒子里思考猫生",
+    "猫在盒子里皱起了眉头",
+    "正在试图理解人类为什么要这么写",
+    "试图从你的三句话里猜出十页需求",
+    "正在艰难克制重构整个项目的冲动",
+    "正在脑内推演删掉这行会炸几个群",
+    "正在脑子里偷偷骂上任开发者",
+    "正在用意念编译你的需求",
+    "正在假装深沉地凝视光标",
+    "正在用智商硬抗这段祖传逻辑",
+    "正在劝说仅存的脑细胞继续上班",
+    "正在思考怎么写才能显得我很聪明",
+    "正在拼命回忆计算机科学基本原理",
+    "正在脑海里和产品经理隔空对线",
+    "正在检索昨晚梦到的解决方案",
+];
+
+const HUMOR_THOUGHT_DONE: &[&str] = &[
+    "刚才的胡思乱想已悄悄折叠",
+    "已销毁刚才不成熟的危险想法",
+    "已成功说服自己按你的意思办",
+    "经过精密推演决定还是靠直觉",
+    "深思熟虑了三秒并假装胸有成竹",
+    "已悄悄收起刚才对老代码的吐槽",
+    "想出了一套能把我自己绕晕的方案",
+    "已把刚才心虚的心理活动藏好了",
+    "已按住蠢蠢欲动的过度设计之魂",
+    "猫想明白了并露出了神秘微笑",
+    "脑内小剧场已散场",
+    "想通了，虽然过程不太体面",
+    "内心戏过多，已自动打码收起",
+    "脑子转完了，趁还没忘赶紧动手",
+    "心理活动已折叠，不建议点开细看",
+];
+
+const HUMOR_WAITING_USER: &[&str] = &[
+    "已暂停，这口锅得你亲自签字背",
+    "停下了，轮到碳基生物做决定了",
+    "爪子正悬在回车键上等你点头",
+    "不敢擅自做主，球已踢到你脚下",
+    "猫正扒着盒沿等你发话",
+    "已暂停并开始眼巴巴盯着你拍板",
+    "把选择题甩给你了，在线等",
+    "权限不够，呼叫人类老板前来盖章",
+    "已停手，再往下走就该算我越权了",
+    "放下键盘乖乖等你拿主意",
+    "流程已挂起，等你开尊口",
+    "暂停等你点确认，好拉你一起垫背",
+    "乖乖停在警戒线外等你开绿灯",
+    "拿不准你的心思，先停下来问问",
+    "已暂停施工，等你批条子放行",
+];
+
+const HUMOR_CONTEXT_MAINTENANCE: &[&str] = &[
+    "正在清理脑内缓存防止老年痴呆",
+    "正在把前面的长篇大论压成压缩包",
+    "正在翻小本本确认你前面说过啥",
+    "正在把旧聊天记录打包塞进盒底",
+    "正在给紧巴巴的脑容量腾地方",
+    "正在努力假装还记得半小时前的事",
+    "正在执行脑内垃圾回收",
+    "正在把暂时没用的记忆踢出群聊",
+    "正在给臃肿的上下文做抽脂手术",
+    "猫正在盒子里踩实旧聊天记录",
+    "正在翻旧账以免一会儿接不上话",
+    "正在折叠陈年日志替你省点 token",
+    "正在把冷门记忆打包发配边疆",
+    "正在与金鱼般的记忆力作斗争",
+    "正在给快撑爆的上下文松松腰带",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HumorCopyPool {
+    Running,
+    Succeeded,
+    Partial,
+    Failed,
+    Thinking,
+    ThoughtDone,
+    WaitingUser,
+    ContextMaintenance,
+}
+
+impl HumorCopyPool {
+    const fn lines(self) -> &'static [&'static str] {
+        match self {
+            Self::Running => HUMOR_RUNNING,
+            Self::Succeeded => HUMOR_SUCCEEDED,
+            Self::Partial => HUMOR_PARTIAL,
+            Self::Failed => HUMOR_FAILED,
+            Self::Thinking => HUMOR_THINKING,
+            Self::ThoughtDone => HUMOR_THOUGHT_DONE,
+            Self::WaitingUser => HUMOR_WAITING_USER,
+            Self::ContextMaintenance => HUMOR_CONTEXT_MAINTENANCE,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CollapsedProcessHumorContext {
+    waiting_user: bool,
+    only_reasoning: bool,
+    all_context: bool,
+}
+
+fn pick_humor_quip(key: &str, pool: HumorCopyPool) -> &'static str {
+    let lines = pool.lines();
+    // FNV-1a 64 keeps the same choice across redraws, restarts and platforms.
+    let hash = key.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    });
+    lines[(hash % lines.len() as u64) as usize]
+}
+
+fn single_tool_rail_humor_copy(record: &ToolCallRecord, humorous: bool) -> Option<&'static str> {
+    if !humorous || record.expanded {
+        return None;
+    }
+    let pool = match (ToolGroupKind::from_record(record), record.status) {
+        (ToolGroupKind::Reasoning, ToolStatus::Running) => HumorCopyPool::Thinking,
+        (ToolGroupKind::Reasoning, ToolStatus::Succeeded) => HumorCopyPool::ThoughtDone,
+        (ToolGroupKind::Context, ToolStatus::Running | ToolStatus::Succeeded) => {
+            HumorCopyPool::ContextMaintenance
+        }
+        _ => return None,
+    };
+    Some(pick_humor_quip(&record.id, pool))
+}
+
+pub(crate) fn format_running_footer_humor(
+    key: &str,
+    waiting_user: bool,
+    elapsed: &str,
+) -> String {
+    let pool = if waiting_user {
+        HumorCopyPool::WaitingUser
+    } else {
+        HumorCopyPool::Thinking
+    };
+    format!("{} · {elapsed}", pick_humor_quip(key, pool))
+}
+
+fn resolve_collapsed_humor_pool(
+    status: SummaryStatus,
+    ctx: CollapsedProcessHumorContext,
+) -> HumorCopyPool {
+    if ctx.waiting_user || status.waiting_user {
+        return HumorCopyPool::WaitingUser;
+    }
+    if ctx.all_context
+        && (status.should_pulse
+            || matches!(
+                status.outcome,
+                ToolGroupAggregateStatus::Running | ToolGroupAggregateStatus::AllSucceeded
+            ))
+    {
+        return HumorCopyPool::ContextMaintenance;
+    }
+    if status.outcome == ToolGroupAggregateStatus::Running || status.should_pulse {
+        return if ctx.only_reasoning {
+            HumorCopyPool::Thinking
+        } else {
+            HumorCopyPool::Running
+        };
+    }
+    match status.outcome {
+        ToolGroupAggregateStatus::AllSucceeded => {
+            if ctx.only_reasoning {
+                HumorCopyPool::ThoughtDone
+            } else {
+                HumorCopyPool::Succeeded
+            }
+        }
+        ToolGroupAggregateStatus::PartialError => HumorCopyPool::Partial,
+        ToolGroupAggregateStatus::AllFailed => HumorCopyPool::Failed,
+        ToolGroupAggregateStatus::Running => unreachable!("handled above"),
+    }
+}
 
 fn format_collapsed_process_sentence(
     key: &str,
     status: SummaryStatus,
+    ctx: CollapsedProcessHumorContext,
     standard_sentence: String,
     breakdown: &str,
     humorous: bool,
@@ -1755,19 +2016,8 @@ fn format_collapsed_process_sentence(
         return standard_sentence;
     }
 
-    let pool = match status.outcome {
-        ToolGroupAggregateStatus::Running => HUMOR_RUNNING,
-        // A live group with failures shows a warning but is still running.
-        ToolGroupAggregateStatus::PartialError if status.should_pulse => HUMOR_RUNNING,
-        ToolGroupAggregateStatus::PartialError => HUMOR_PARTIAL,
-        ToolGroupAggregateStatus::AllSucceeded => HUMOR_SUCCEEDED,
-        ToolGroupAggregateStatus::AllFailed => HUMOR_FAILED,
-    };
-    // FNV-1a 64 keeps the same choice across redraws, restarts and platforms.
-    let hash = key.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
-    });
-    let quip = pool[(hash % pool.len() as u64) as usize];
+    let pool = resolve_collapsed_humor_pool(status, ctx);
+    let quip = pick_humor_quip(key, pool);
     if breakdown.is_empty() {
         quip.to_string()
     } else {
@@ -1801,11 +2051,13 @@ fn group_sentence(records: &[ToolCallRecord]) -> String {
         .join(" · ")
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_tool_call_group_card(
     theme: &GpuiTheme,
     thread_id: &str,
     group_key: &str,
     records: &[ToolCallRecord],
+    turn_is_live: bool,
     expanded: bool,
     search_target_item_id: Option<&str>,
     shell: WeakEntity<WorkbenchShell>,
@@ -1817,9 +2069,16 @@ pub fn render_tool_call_group_card(
     }
 
     let summary = summarize_tool_call_group(records);
-    let status = summary.display_status();
+    let status = summary.display_status_for_live(turn_is_live);
     let severity = status.severity();
     let all_context = !records.is_empty() && records.iter().all(|r| context_tool_kind(r).is_some());
+    let only_reasoning =
+        !records.is_empty() && summary.distinct_kinds.iter().all(|k| *k == ToolGroupKind::Reasoning);
+    let humor_ctx = CollapsedProcessHumorContext {
+        waiting_user: false,
+        only_reasoning,
+        all_context,
+    };
     let quiet_group = all_context && severity == CardRailSeverity::Neutral;
     let group_icon = if all_context {
         IconName::FoldVertical
@@ -1838,10 +2097,14 @@ pub fn render_tool_call_group_card(
     let toggle_shell = shell.clone();
 
     if !expanded {
-        let failure = records
-            .iter()
-            .rev()
-            .find_map(|r| failure_label(r).map(|label| (r.id.clone(), label)));
+        let failure = if turn_is_live {
+            None
+        } else {
+            records
+                .iter()
+                .rev()
+                .find_map(|r| failure_label(r).map(|label| (r.id.clone(), label)))
+        };
         return compact_rail_summary_row(
             theme,
             format!("tool-group-hdr-{group_key}"),
@@ -1851,6 +2114,7 @@ pub fn render_tool_call_group_card(
             format_collapsed_process_sentence(
                 group_key,
                 status,
+                humor_ctx,
                 group_sentence(records),
                 &summary.category_breakdown,
                 theme.humorous_process_copy,
@@ -2076,13 +2340,46 @@ pub struct TurnProcessSummary {
 }
 
 impl TurnProcessSummary {
+    #[cfg(test)]
     fn display_status(&self) -> SummaryStatus {
+        self.display_status_for_live(false)
+    }
+
+    fn display_status_for_live(&self, turn_is_live: bool) -> SummaryStatus {
         let aggregate = ToolGroupAggregateStatus::from_counts(
             self.running_count + self.pending_interaction_count,
             self.failed_count,
             self.succeeded_count,
         );
-        SummaryStatus::new(aggregate, self.running_count, self.failed_count)
+        SummaryStatus::with_live(
+            aggregate,
+            self.running_count,
+            self.failed_count,
+            self.pending_interaction_count > 0,
+            turn_is_live,
+        )
+    }
+
+    fn humor_context(&self) -> CollapsedProcessHumorContext {
+        let only_reasoning = self.reasoning_count > 0
+            && self.tool_count == 0
+            && self.intermediate_text_count == 0
+            && self.interaction_count == 0
+            && self.notice_count == 0;
+        let all_context = self.tool_count > 0
+            && self.reasoning_count == 0
+            && self.intermediate_text_count == 0
+            && self.interaction_count == 0
+            && self.notice_count == 0
+            && self
+                .distinct_kinds
+                .iter()
+                .all(|k| *k == ToolGroupKind::Context);
+        CollapsedProcessHumorContext {
+            waiting_user: self.pending_interaction_count > 0,
+            only_reasoning,
+            all_context,
+        }
     }
 }
 
@@ -2205,21 +2502,35 @@ pub fn render_turn_process_card(
     thread_id: &str,
     turn_key: &str,
     summary: &TurnProcessSummary,
+    turn_is_live: bool,
     expanded: bool,
     has_search_hit: bool,
     expanded_children: Vec<AnyElement>,
     shell: WeakEntity<WorkbenchShell>,
 ) -> AnyElement {
-    let status = summary.display_status();
+    let status = summary.display_status_for_live(turn_is_live);
+    let humor_ctx = summary.humor_context();
     let line_color = card_rail_line_color(status.severity(), theme);
     let toggle_thread = thread_id.to_owned();
     let toggle_turn = turn_key.to_owned();
     let toggle_shell = shell.clone();
 
-    let summary_text = if summary.breakdown.is_empty() {
-        format!("已执行 {} 步", summary.total_steps)
+    let standard_prefix = if status.waiting_user {
+        "等待交互"
+    } else if turn_is_live {
+        "正在执行"
     } else {
-        format!("已执行 · {}", summary.breakdown)
+        "已执行"
+    };
+    let summary_text = if summary.breakdown.is_empty() {
+        format!("{standard_prefix} {} 步", summary.total_steps)
+    } else {
+        format!("{standard_prefix} · {}", summary.breakdown)
+    };
+    let collapsed_failure = if turn_is_live {
+        None
+    } else {
+        summary.failure.as_ref()
     };
 
     if !expanded {
@@ -2232,13 +2543,14 @@ pub fn render_turn_process_card(
             format_collapsed_process_sentence(
                 turn_key,
                 status,
+                humor_ctx,
                 summary_text,
                 &summary.breakdown,
                 theme.humorous_process_copy,
             ),
             summary.diff_stats,
             summary.total_duration_label.clone(),
-            summary.failure.as_ref(),
+            collapsed_failure,
             has_search_hit,
             shell,
             thread_id,
@@ -3916,15 +4228,27 @@ mod tests {
     use workbench_core::model::UnifiedDiffFile;
 
     #[test]
-    fn wo_074_humor_pools_have_100_unique_nonempty_lines() {
-        let pools = [HUMOR_RUNNING, HUMOR_SUCCEEDED, HUMOR_PARTIAL, HUMOR_FAILED];
-        assert_eq!(pools.map(|pool| pool.len()), [30, 35, 20, 15]);
+    fn wo_095_humor_pools_have_174_unique_nonempty_lines() {
+        let pools = [
+            HUMOR_RUNNING,
+            HUMOR_SUCCEEDED,
+            HUMOR_PARTIAL,
+            HUMOR_FAILED,
+            HUMOR_THINKING,
+            HUMOR_THOUGHT_DONE,
+            HUMOR_WAITING_USER,
+            HUMOR_CONTEXT_MAINTENANCE,
+        ];
+        assert_eq!(
+            pools.map(|pool| pool.len()),
+            [34, 35, 20, 15, 25, 15, 15, 15]
+        );
         let mut seen = std::collections::HashSet::new();
         for line in pools.into_iter().flatten() {
             assert!(!line.trim().is_empty());
             assert!(seen.insert(line), "duplicate quip: {line}");
         }
-        assert_eq!(seen.len(), 100);
+        assert_eq!(seen.len(), 174);
     }
 
     #[test]
@@ -3932,37 +4256,439 @@ mod tests {
         let status = SummaryStatus::new(ToolGroupAggregateStatus::AllSucceeded, 0, 0);
         let standard = "读取 1 个文件 · 运行 2 条命令";
         assert_eq!(
-            format_collapsed_process_sentence("group-074", status, standard.into(), "3 步", false),
+            format_collapsed_process_sentence(
+                "group-074",
+                status,
+                CollapsedProcessHumorContext::default(),
+                standard.into(),
+                "3 步",
+                false,
+            ),
             standard
         );
+        let reasoning = sample_tool(
+            "r-off",
+            ToolCategory::Agent,
+            "reasoning",
+            "agy 思考过程",
+            ToolStatus::Succeeded,
+            None,
+        );
+        assert_eq!(single_tool_rail_humor_copy(&reasoning, false), None);
     }
 
     #[test]
     fn wo_074_collapsed_copy_is_stable_by_key_and_status_with_optional_breakdown() {
         use ToolGroupAggregateStatus::*;
 
+        let default_ctx = CollapsedProcessHumorContext::default();
         // FNV-1a 64("turn-074") = 0x89c29cb579b05824.
         for (status, expected) in [
-            (SummaryStatus::new(Running, 1, 0), HUMOR_RUNNING[24]),
-            (SummaryStatus::new(Running, 0, 0), HUMOR_RUNNING[24]),
-            (SummaryStatus::new(Running, 1, 1), HUMOR_RUNNING[24]),
+            (SummaryStatus::new(Running, 1, 0), HUMOR_RUNNING[18]),
+            (SummaryStatus::new(Running, 0, 0), HUMOR_WAITING_USER[9]),
+            (SummaryStatus::new(Running, 1, 1), HUMOR_RUNNING[18]),
             (SummaryStatus::new(AllSucceeded, 0, 0), HUMOR_SUCCEEDED[14]),
             (SummaryStatus::new(PartialError, 0, 1), HUMOR_PARTIAL[4]),
             (SummaryStatus::new(AllFailed, 0, 2), HUMOR_FAILED[9]),
         ] {
             let sentence = |stats| {
-                format_collapsed_process_sentence("turn-074", status, String::new(), stats, true)
+                format_collapsed_process_sentence(
+                    "turn-074",
+                    status,
+                    default_ctx,
+                    String::new(),
+                    stats,
+                    true,
+                )
             };
             assert_eq!(sentence(""), expected);
             let first = sentence("2 次读文件");
             assert_eq!(first, format!("{expected} · 2 次读文件"));
             assert_eq!(sentence("2 次读文件"), first);
+            assert_eq!(
+                sentence("3 次读文件 · 1 次命令"),
+                format!("{expected} · 3 次读文件 · 1 次命令")
+            );
         }
 
         let status = SummaryStatus::new(AllSucceeded, 0, 0);
         assert_eq!(
-            format_collapsed_process_sentence("group-074", status, String::new(), "", true),
+            format_collapsed_process_sentence(
+                "group-074",
+                status,
+                default_ctx,
+                String::new(),
+                "",
+                true,
+            ),
             HUMOR_SUCCEEDED[16]
+        );
+    }
+
+    #[test]
+    fn wo_095_new_four_humor_states_route_to_exact_pools() {
+        // 1. Thinking: running single reasoning rail item, live reasoning-only turn, running footer.
+        let running_reasoning = sample_tool(
+            "r-run",
+            ToolCategory::Agent,
+            "reasoning",
+            "正在思考…",
+            ToolStatus::Running,
+            None,
+        );
+        let thinking_single = single_tool_rail_humor_copy(&running_reasoning, true)
+            .expect("collapsed running reasoning should use HUMOR_THINKING");
+        assert!(HUMOR_THINKING.contains(&thinking_single));
+
+        let live_reasoning_turn =
+            summarize_turn_process(&[TranscriptItem::tool_call(running_reasoning.clone())]);
+        let live_reasoning_sentence = format_collapsed_process_sentence(
+            "turn-thinking",
+            live_reasoning_turn.display_status_for_live(true),
+            live_reasoning_turn.humor_context(),
+            String::new(),
+            "",
+            true,
+        );
+        assert!(HUMOR_THINKING.contains(&live_reasoning_sentence.as_str()));
+
+        let footer_thinking = format_running_footer_humor("footer-095", false, "3秒");
+        let footer_thinking_quip = footer_thinking
+            .strip_suffix(" · 3秒")
+            .expect("footer should keep elapsed suffix");
+        assert!(HUMOR_THINKING.contains(&footer_thinking_quip));
+
+        // 2. ThoughtDone: succeeded single reasoning rail item & completed reasoning-only turn.
+        let mut done_reasoning = sample_tool(
+            "r-done",
+            ToolCategory::Agent,
+            "reasoning",
+            "agy 思考过程",
+            ToolStatus::Succeeded,
+            Some(420),
+        );
+        let thought_done_single = single_tool_rail_humor_copy(&done_reasoning, true)
+            .expect("collapsed succeeded reasoning should use HUMOR_THOUGHT_DONE");
+        assert!(HUMOR_THOUGHT_DONE.contains(&thought_done_single));
+        done_reasoning.expanded = true;
+        assert_eq!(single_tool_rail_humor_copy(&done_reasoning, true), None);
+        done_reasoning.expanded = false;
+
+        let done_reasoning_turn =
+            summarize_turn_process(&[TranscriptItem::tool_call(done_reasoning)]);
+        let done_reasoning_sentence = format_collapsed_process_sentence(
+            "turn-thought-done",
+            done_reasoning_turn.display_status_for_live(false),
+            done_reasoning_turn.humor_context(),
+            String::new(),
+            "",
+            true,
+        );
+        assert!(HUMOR_THOUGHT_DONE.contains(&done_reasoning_sentence.as_str()));
+
+        // 3. WaitingUser: pending interaction takes priority over running and prior failures.
+        let failed_exec = sample_tool(
+            "exec-fail",
+            ToolCategory::Exec,
+            "shell",
+            "cargo test",
+            ToolStatus::Failed,
+            Some(50),
+        );
+        let pending_turn = summarize_turn_process(&[
+            TranscriptItem::tool_call(failed_exec),
+            TranscriptItem::interaction("i-wait", sample_approval_card("approval-095", None)),
+        ]);
+        assert_eq!(pending_turn.pending_interaction_count, 1);
+        for live in [true, false] {
+            let waiting_sentence = format_collapsed_process_sentence(
+                "turn-wait",
+                pending_turn.display_status_for_live(live),
+                pending_turn.humor_context(),
+                String::new(),
+                "",
+                true,
+            );
+            assert!(
+                HUMOR_WAITING_USER.contains(&waiting_sentence.as_str()),
+                "live={live} got {waiting_sentence}"
+            );
+            assert!(!HUMOR_RUNNING.contains(&waiting_sentence.as_str()));
+        }
+        let footer_waiting = format_running_footer_humor("footer-095", true, "8秒");
+        let footer_waiting_quip = footer_waiting
+            .strip_suffix(" · 8秒")
+            .expect("waiting footer should keep elapsed suffix");
+        assert!(HUMOR_WAITING_USER.contains(&footer_waiting_quip));
+
+        // 4. ContextMaintenance: single bili context item & all_context tool group.
+        let ctx_ok = sample_tool(
+            "ctx-1",
+            ToolCategory::Agent,
+            "mcp:bili__compress",
+            "bili · compress",
+            ToolStatus::Succeeded,
+            Some(30),
+        );
+        let ctx_run = sample_tool(
+            "ctx-2",
+            ToolCategory::Agent,
+            "mcp:bili__search_context",
+            "bili · search_context",
+            ToolStatus::Running,
+            None,
+        );
+        let ctx_fail = sample_tool(
+            "ctx-3",
+            ToolCategory::Agent,
+            "mcp:bili__compress",
+            "bili unreachable",
+            ToolStatus::Failed,
+            Some(10),
+        );
+        assert!(
+            HUMOR_CONTEXT_MAINTENANCE
+                .contains(&single_tool_rail_humor_copy(&ctx_ok, true).unwrap())
+        );
+        assert!(
+            HUMOR_CONTEXT_MAINTENANCE
+                .contains(&single_tool_rail_humor_copy(&ctx_run, true).unwrap())
+        );
+        assert_eq!(single_tool_rail_humor_copy(&ctx_fail, true), None);
+
+        let ctx_group_done = summarize_tool_call_group(&[ctx_ok.clone(), ctx_ok.clone()]);
+        let ctx_group_ctx = CollapsedProcessHumorContext {
+            waiting_user: false,
+            only_reasoning: false,
+            all_context: true,
+        };
+        for live in [true, false] {
+            let sentence = format_collapsed_process_sentence(
+                "group-ctx",
+                ctx_group_done.display_status_for_live(live),
+                ctx_group_ctx,
+                String::new(),
+                "",
+                true,
+            );
+            assert!(
+                HUMOR_CONTEXT_MAINTENANCE.contains(&sentence.as_str()),
+                "live={live} got {sentence}"
+            );
+        }
+    }
+
+    #[test]
+    fn wo_095_live_turn_never_flips_to_terminal_status_in_tool_gaps() {
+        let theme = test_theme(ThemeMode::Dark);
+        let ok1 = sample_tool(
+            "ok-1",
+            ToolCategory::Read,
+            "read_file",
+            "src/lib.rs",
+            ToolStatus::Succeeded,
+            Some(15),
+        );
+        let ok2 = sample_tool(
+            "ok-2",
+            ToolCategory::Exec,
+            "shell",
+            "git status",
+            ToolStatus::Succeeded,
+            Some(40),
+        );
+        let err1 = sample_tool(
+            "err-1",
+            ToolCategory::Exec,
+            "shell",
+            "rg missing",
+            ToolStatus::Failed,
+            Some(25),
+        );
+
+        // Case 1: Only succeeded tools (succeeded=2, running=0) during tool gap.
+        let succeeded_gap = summarize_turn_process(&[
+            TranscriptItem::tool_call(ok1.clone()),
+            TranscriptItem::tool_call(ok2.clone()),
+        ]);
+        assert_eq!(
+            (succeeded_gap.succeeded_count, succeeded_gap.running_count),
+            (2, 0)
+        );
+        let live_status = succeeded_gap.display_status_for_live(true);
+        assert_eq!(live_status.outcome, ToolGroupAggregateStatus::Running);
+        assert!(live_status.should_pulse);
+        assert_eq!(
+            live_status.icon(&theme, IconName::Sparkles, false),
+            (IconName::Sparkles, theme.signal_running)
+        );
+        assert_eq!(
+            live_status.badge(&theme, None),
+            Some(("运行中".into(), theme.signal_running_ink))
+        );
+        let live_copy = format_collapsed_process_sentence(
+            "turn-live-gap",
+            live_status,
+            succeeded_gap.humor_context(),
+            String::new(),
+            "",
+            true,
+        );
+        assert!(HUMOR_RUNNING.contains(&live_copy.as_str()));
+        assert!(!HUMOR_SUCCEEDED.contains(&live_copy.as_str()));
+        assert!(!HUMOR_PARTIAL.contains(&live_copy.as_str()));
+        assert!(!HUMOR_FAILED.contains(&live_copy.as_str()));
+
+        // Same key with changed breakdown must keep the exact same humorous quip while live.
+        let live_with_b1 = format_collapsed_process_sentence(
+            "turn-live-gap",
+            live_status,
+            succeeded_gap.humor_context(),
+            String::new(),
+            "1 次读文件",
+            true,
+        );
+        let live_with_b2 = format_collapsed_process_sentence(
+            "turn-live-gap",
+            live_status,
+            succeeded_gap.humor_context(),
+            String::new(),
+            "1 次读文件 · 1 次命令",
+            true,
+        );
+        assert_eq!(live_with_b1, format!("{live_copy} · 1 次读文件"));
+        assert_eq!(live_with_b2, format!("{live_copy} · 1 次读文件 · 1 次命令"));
+
+        // Settling turn_is_live=false transitions once to AllSucceeded + HUMOR_SUCCEEDED.
+        let settled_ok = succeeded_gap.display_status_for_live(false);
+        assert_eq!(settled_ok.outcome, ToolGroupAggregateStatus::AllSucceeded);
+        assert!(!settled_ok.should_pulse);
+        let settled_ok_copy = format_collapsed_process_sentence(
+            "turn-live-gap",
+            settled_ok,
+            succeeded_gap.humor_context(),
+            String::new(),
+            "",
+            true,
+        );
+        assert!(HUMOR_SUCCEEDED.contains(&settled_ok_copy.as_str()));
+
+        // Case 2: Failed tool present (failed=1, running=0) during tool gap must stay Running.
+        let all_failed_gap = summarize_turn_process(&[TranscriptItem::tool_call(err1.clone())]);
+        assert_eq!(
+            (all_failed_gap.failed_count, all_failed_gap.running_count),
+            (1, 0)
+        );
+        let live_fail_status = all_failed_gap.display_status_for_live(true);
+        assert_eq!(live_fail_status.outcome, ToolGroupAggregateStatus::Running);
+        assert!(live_fail_status.should_pulse);
+        let live_fail_copy = format_collapsed_process_sentence(
+            "turn-live-fail",
+            live_fail_status,
+            all_failed_gap.humor_context(),
+            String::new(),
+            "",
+            true,
+        );
+        assert!(HUMOR_RUNNING.contains(&live_fail_copy.as_str()));
+        assert!(!HUMOR_FAILED.contains(&live_fail_copy.as_str()));
+        assert!(!HUMOR_PARTIAL.contains(&live_fail_copy.as_str()));
+
+        let settled_fail = all_failed_gap.display_status_for_live(false);
+        assert_eq!(settled_fail.outcome, ToolGroupAggregateStatus::AllFailed);
+        assert!(!settled_fail.should_pulse);
+        let settled_fail_copy = format_collapsed_process_sentence(
+            "turn-live-fail",
+            settled_fail,
+            all_failed_gap.humor_context(),
+            String::new(),
+            "",
+            true,
+        );
+        assert!(HUMOR_FAILED.contains(&settled_fail_copy.as_str()));
+
+        // Case 3: Partial failure (succeeded=1, failed=1, running=0) stays Running while live.
+        let partial_gap = summarize_turn_process(&[
+            TranscriptItem::tool_call(ok1.clone()),
+            TranscriptItem::tool_call(err1.clone()),
+        ]);
+        let live_partial_status = partial_gap.display_status_for_live(true);
+        assert_eq!(
+            live_partial_status.outcome,
+            ToolGroupAggregateStatus::Running
+        );
+        assert!(live_partial_status.should_pulse);
+        let live_partial_copy = format_collapsed_process_sentence(
+            "turn-live-partial",
+            live_partial_status,
+            partial_gap.humor_context(),
+            String::new(),
+            "",
+            true,
+        );
+        assert!(HUMOR_RUNNING.contains(&live_partial_copy.as_str()));
+        assert!(!HUMOR_PARTIAL.contains(&live_partial_copy.as_str()));
+
+        let settled_partial = partial_gap.display_status_for_live(false);
+        assert_eq!(
+            settled_partial.outcome,
+            ToolGroupAggregateStatus::PartialError
+        );
+        assert!(!settled_partial.should_pulse);
+        let settled_partial_copy = format_collapsed_process_sentence(
+            "turn-live-partial",
+            settled_partial,
+            partial_gap.humor_context(),
+            String::new(),
+            "",
+            true,
+        );
+        assert!(HUMOR_PARTIAL.contains(&settled_partial_copy.as_str()));
+
+        // Case 4: Reasoning-only gap (reasoning=1, succeeded=1, running=0) stays Thinking while live.
+        let reasoning_done = sample_tool(
+            "r-gap",
+            ToolCategory::Agent,
+            "reasoning",
+            "agy 思考过程",
+            ToolStatus::Succeeded,
+            Some(120),
+        );
+        let reasoning_gap = summarize_turn_process(&[TranscriptItem::tool_call(reasoning_done)]);
+        let live_reasoning = reasoning_gap.display_status_for_live(true);
+        assert_eq!(live_reasoning.outcome, ToolGroupAggregateStatus::Running);
+        assert!(live_reasoning.should_pulse);
+        let live_reasoning_copy = format_collapsed_process_sentence(
+            "turn-live-reasoning",
+            live_reasoning,
+            reasoning_gap.humor_context(),
+            String::new(),
+            "",
+            true,
+        );
+        assert!(HUMOR_THINKING.contains(&live_reasoning_copy.as_str()));
+        assert!(!HUMOR_THOUGHT_DONE.contains(&live_reasoning_copy.as_str()));
+        assert!(!HUMOR_SUCCEEDED.contains(&live_reasoning_copy.as_str()));
+
+        // Case 5: ToolCallGroupSummary obeys the exact same anti-flip rule.
+        let group_ok = summarize_tool_call_group(&[ok1.clone(), ok2]);
+        assert_eq!(
+            group_ok.display_status_for_live(true).outcome,
+            ToolGroupAggregateStatus::Running
+        );
+        assert!(group_ok.display_status_for_live(true).should_pulse);
+        assert_eq!(
+            group_ok.display_status_for_live(false).outcome,
+            ToolGroupAggregateStatus::AllSucceeded
+        );
+        let group_partial = summarize_tool_call_group(&[ok1, err1]);
+        assert_eq!(
+            group_partial.display_status_for_live(true).outcome,
+            ToolGroupAggregateStatus::Running
+        );
+        assert_eq!(
+            group_partial.display_status_for_live(false).outcome,
+            ToolGroupAggregateStatus::PartialError
         );
     }
 

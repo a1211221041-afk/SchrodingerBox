@@ -4255,6 +4255,12 @@ fn render_thread_transcript_body(
     let last_active_user_msg_id: Option<String> =
         resolve_last_active_user_message_id(thread.state.is_running(), &thread.transcript)
             .map(str::to_string);
+    let running_footer_key = format!(
+        "running-footer:{}:{}",
+        thread.id,
+        last_active_user_msg_id.as_deref().unwrap_or("initial")
+    );
+    let running_footer_waiting = thread.has_pending_interactions();
     let completed_label = matches!(thread.state, ThreadRunState::Completed)
         .then(|| format!("回合已完成 · {}", thread.updated_label));
     let show_fork_empty_banner = thread.transcript.is_empty() && active_fork_info.is_some();
@@ -4374,6 +4380,7 @@ fn render_thread_transcript_body(
                     ToolGroup {
                         group_key: String,
                         records: Vec<ToolCallRecord>,
+                        turn_is_live: bool,
                         expanded: bool,
                         search_target_item_id: Option<String>,
                     },
@@ -4416,6 +4423,7 @@ fn render_thread_transcript_body(
                         thread_id: String,
                         group_key: String,
                         records: Vec<ToolCallRecord>,
+                        turn_is_live: bool,
                         expanded: bool,
                         search_target_item_id: Option<String>,
                         next_row_kind: Option<TranscriptRowKind>,
@@ -4427,6 +4435,7 @@ fn render_thread_transcript_body(
                         harness: HarnessKind,
                         turn_key: String,
                         summary: Box<TurnProcessSummary>,
+                        turn_is_live: bool,
                         expanded: bool,
                         has_search_hit: bool,
                         children: Vec<ProcessChildSnapshot>,
@@ -4455,6 +4464,7 @@ fn render_thread_transcript_body(
                         });
                     let is_first = ix == 0;
                     let is_last = ix + 1 == total_rows;
+                    let thread_is_active = is_thread_turn_active(active_thread);
                     // Only inspect the current turn for the tail or a wake row.
                     let current_wake = || active_thread.transcript.iter().rev().find_map(|item| {
                         if let TranscriptItem::UserMessage { id, content, .. } = item {
@@ -4623,6 +4633,7 @@ fn render_thread_transcript_body(
                             }
                         }
                         TranscriptDisplayRow::ToolGroup { group_key, range } => {
+                            let range_end = range.end;
                             let Some(slice) = active_thread.transcript.get(range) else {
                                 return div().into_any_element();
                             };
@@ -4636,6 +4647,11 @@ fn render_thread_transcript_body(
                             if records.is_empty() {
                                 return div().into_any_element();
                             }
+                            let turn_is_live = is_process_range_in_live_turn(
+                                thread_is_active,
+                                &active_thread.transcript,
+                                range_end,
+                            );
                             let expanded =
                                 shell_ref.is_tool_group_expanded(&active_thread.id, &group_key);
                             let search_target_item_id = shell_ref
@@ -4653,6 +4669,7 @@ fn render_thread_transcript_body(
                                 thread_id: active_thread.id.clone(),
                                 group_key,
                                 records,
+                                turn_is_live,
                                 expanded,
                                 search_target_item_id,
                                 next_row_kind,
@@ -4665,12 +4682,18 @@ fn render_thread_transcript_body(
                             range,
                             items,
                         } => {
+                            let range_end = range.end;
                             let Some(slice) = active_thread.transcript.get(range) else {
                                 return div().into_any_element();
                             };
                             if slice.is_empty() {
                                 return div().into_any_element();
                             }
+                            let turn_is_live = is_process_range_in_live_turn(
+                                thread_is_active,
+                                &active_thread.transcript,
+                                range_end,
+                            );
                             let summary = summarize_turn_process(slice);
                             let expanded =
                                 shell_ref.is_turn_process_expanded(&active_thread.id, &turn_key);
@@ -4695,6 +4718,7 @@ fn render_thread_transcript_body(
                                 for sub in items {
                                     match sub {
                                         ProcessDisplayItem::ToolGroup { group_key, range } => {
+                                            let child_range_end = range.end;
                                             let Some(group_slice) =
                                                 active_thread.transcript.get(range)
                                             else {
@@ -4712,6 +4736,11 @@ fn render_thread_transcript_body(
                                             if records.is_empty() {
                                                 continue;
                                             }
+                                            let child_turn_is_live = is_process_range_in_live_turn(
+                                                thread_is_active,
+                                                &active_thread.transcript,
+                                                child_range_end,
+                                            );
                                             let group_expanded = shell_ref
                                                 .is_tool_group_expanded(
                                                     &active_thread.id,
@@ -4725,6 +4754,7 @@ fn render_thread_transcript_body(
                                             children.push(ProcessChildSnapshot::ToolGroup {
                                                 group_key,
                                                 records,
+                                                turn_is_live: child_turn_is_live,
                                                 expanded: group_expanded,
                                                 search_target_item_id,
                                             });
@@ -4776,6 +4806,7 @@ fn render_thread_transcript_body(
                                 harness: active_thread.harness,
                                 turn_key,
                                 summary: Box::new(summary),
+                                turn_is_live,
                                 expanded,
                                 has_search_hit,
                                 children,
@@ -4793,6 +4824,7 @@ fn render_thread_transcript_body(
                         harness,
                         turn_key,
                         summary,
+                        turn_is_live,
                         expanded,
                         has_search_hit,
                         children,
@@ -4807,6 +4839,7 @@ fn render_thread_transcript_body(
                                 ProcessChildSnapshot::ToolGroup {
                                     group_key,
                                     records,
+                                    turn_is_live: child_turn_is_live,
                                     expanded: group_expanded,
                                     search_target_item_id,
                                 } => {
@@ -4815,6 +4848,7 @@ fn render_thread_transcript_body(
                                         &thread_id,
                                         &group_key,
                                         &records,
+                                        child_turn_is_live,
                                         group_expanded,
                                         search_target_item_id.as_deref(),
                                         list_shell.clone(),
@@ -4973,6 +5007,7 @@ fn render_thread_transcript_body(
                                         &thread_id,
                                         &turn_key,
                                         &summary,
+                                        turn_is_live,
                                         expanded,
                                         has_search_hit,
                                         rendered_children,
@@ -4986,6 +5021,7 @@ fn render_thread_transcript_body(
                         thread_id,
                         group_key,
                         records,
+                        turn_is_live,
                         expanded,
                         search_target_item_id,
                         next_row_kind,
@@ -5012,6 +5048,7 @@ fn render_thread_transcript_body(
                                         &thread_id,
                                         &group_key,
                                         &records,
+                                        turn_is_live,
                                         expanded,
                                         search_target_item_id.as_deref(),
                                         list_shell.clone(),
@@ -5177,7 +5214,12 @@ fn render_thread_transcript_body(
                             .w_full()
                             .max_w(px(content_width))
                             .when_some(running_elapsed_secs, |strip, elapsed_secs| {
-                                strip.child(render_running_footer(theme, elapsed_secs))
+                                strip.child(render_running_footer(
+                                    theme,
+                                    elapsed_secs,
+                                    &running_footer_key,
+                                    running_footer_waiting,
+                                ))
                             })
                             .when_some(completed_label.clone(), |strip, label| {
                                 strip.child(render_completed_footer(theme, &label))
@@ -5992,6 +6034,35 @@ enum UserMessageLifecycle {
 const USER_MSG_FOLD_MAX_LINES: usize = 16;
 const USER_MSG_FOLD_MAX_CHARS: usize = 1200;
 const USER_MSG_FOLD_VISIBLE_LINES: usize = 10;
+
+fn is_thread_turn_active(thread: &ThreadSummary) -> bool {
+    let is_agy_bg_listening_only = thread.harness == HarnessKind::Agy
+        && !thread.has_pending_interactions()
+        && thread
+            .state
+            .running_summary()
+            .is_some_and(|s| s.starts_with("后台监听中"));
+    (thread.state.is_running() && !is_agy_bg_listening_only)
+        || thread.state == ThreadRunState::NeedsAttention
+        || thread.has_pending_interactions()
+}
+
+fn is_process_range_in_live_turn(
+    thread_is_running: bool,
+    transcript: &[TranscriptItem],
+    range_end: usize,
+) -> bool {
+    if !thread_is_running {
+        return false;
+    }
+    let tail = transcript.get(range_end..).unwrap_or(&[]);
+    !tail.iter().any(|item| {
+        matches!(
+            item,
+            TranscriptItem::UserMessage { .. } | TranscriptItem::AssistantMessage { .. }
+        )
+    })
+}
 
 fn resolve_last_active_user_message_id(
     is_running: bool,
@@ -7829,7 +7900,18 @@ pub(crate) fn format_running_footer_text(elapsed_secs: u64) -> String {
     format!("工作中… {elapsed}")
 }
 
-fn render_running_footer(theme: &GpuiTheme, elapsed_secs: u64) -> impl IntoElement {
+fn render_running_footer(
+    theme: &GpuiTheme,
+    elapsed_secs: u64,
+    footer_key: &str,
+    waiting_user: bool,
+) -> impl IntoElement {
+    let footer_text = if theme.humorous_process_copy {
+        let elapsed = format_running_footer_elapsed(elapsed_secs);
+        crate::cards::format_running_footer_humor(footer_key, waiting_user, &elapsed)
+    } else {
+        format_running_footer_text(elapsed_secs)
+    };
     div()
         .w_full()
         .min_w(px(0.))
@@ -7843,7 +7925,11 @@ fn render_running_footer(theme: &GpuiTheme, elapsed_secs: u64) -> impl IntoEleme
                 .w(px(7.))
                 .h(px(7.))
                 .rounded_full()
-                .bg(theme.signal_running)
+                .bg(if waiting_user {
+                    theme.signal_pending
+                } else {
+                    theme.signal_running
+                })
                 .flex_shrink_0(),
         )
         .child(
@@ -7856,7 +7942,7 @@ fn render_running_footer(theme: &GpuiTheme, elapsed_secs: u64) -> impl IntoEleme
                 .font_features(theme.tabular_nums())
                 .text_size(px(theme.typo.ui_sm_size))
                 .text_color(theme.text_muted)
-                .child(format_running_footer_text(elapsed_secs)),
+                .child(footer_text),
         )
 }
 
@@ -9376,5 +9462,48 @@ mod tests {
                 "terminal candidate must prefill/launch pi command: {joined}"
             );
         }
+    }
+
+    #[test]
+    fn wo_095_process_range_live_turn_detection_guards_midturn_flips() {
+        let mut transcript = vec![
+            TranscriptItem::user("u1", "第一轮", "10:00"),
+            make_tool("t1", ToolCategory::Read, "read_file"),
+            make_tool("t2", ToolCategory::Exec, "shell"),
+            TranscriptItem::assistant("a1", "第一轮完成", "10:01", false),
+            TranscriptItem::user("u2", "第二轮", "10:02"),
+            make_tool("t3", ToolCategory::Read, "read_file"),
+            make_tool("t4", ToolCategory::Exec, "shell"),
+        ];
+
+        // While running, Turn 1 (range 1..3) is settled, while Turn 2's tail ToolGroup (5..7) is live.
+        assert!(!is_process_range_in_live_turn(true, &transcript, 3));
+        assert!(is_process_range_in_live_turn(true, &transcript, 7));
+
+        // When thread stops running, Turn 2's tail ToolGroup is no longer live.
+        assert!(!is_process_range_in_live_turn(false, &transcript, 7));
+
+        // Once Turn 2 begins streaming its final AssistantMessage, the preceding process settles immediately.
+        transcript.push(TranscriptItem::assistant("a2", "第二轮回复中…", "10:03", true));
+        assert!(!is_process_range_in_live_turn(true, &transcript, 7));
+
+        // Thread activity helper treats Running & NeedsAttention as active, but agy bg-listening-only as inactive.
+        let mut thread = make_thread("thr-live", transcript);
+        thread.state = ThreadRunState::Running {
+            action_summary: "运行中".into(),
+        };
+        assert!(is_thread_turn_active(&thread));
+
+        thread.harness = HarnessKind::Agy;
+        thread.state = ThreadRunState::Running {
+            action_summary: "后台监听中 · 等待子会话".into(),
+        };
+        assert!(!is_thread_turn_active(&thread));
+
+        thread.state = ThreadRunState::NeedsAttention;
+        assert!(is_thread_turn_active(&thread));
+
+        thread.state = ThreadRunState::Completed;
+        assert!(!is_thread_turn_active(&thread));
     }
 }
