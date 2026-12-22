@@ -180,6 +180,13 @@ impl CoreWorker {
                 reason: "Codex 适配器未启用，已降级为摘录新建".to_string(),
             };
         }
+        let mode = self
+            .db
+            .get_thread_permission_mode(&source.id)
+            .ok()
+            .flatten()
+            .or_else(|| source.permission_mode.clone());
+        let policy = crate::model::codex_permission_policy(mode.as_deref());
         let client = match self.ensure_codex_client() {
             Ok(c) => c,
             Err(err) => {
@@ -188,13 +195,6 @@ impl CoreWorker {
                 };
             }
         };
-        let mode = self
-            .db
-            .get_thread_permission_mode(&source.id)
-            .ok()
-            .flatten()
-            .or_else(|| source.permission_mode.clone());
-        let policy = crate::model::codex_permission_policy(mode.as_deref());
         let req = ThreadForkRequest {
             thread_id: source_native_sid,
             cwd: cwd.map(str::to_string),
