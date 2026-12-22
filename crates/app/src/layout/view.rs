@@ -15,7 +15,7 @@ use gpui_base::{GlobalState, TextSelection};
 use gpui_component::input::Input;
 use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
-use workbench_core::command::{UiCommand, WatchdogEntryPhase};
+use workbench_core::command::UiCommand;
 use workbench_core::layout::{
     LayoutMetrics, LayoutState, MAIN_MIN_WIDTH, MainContentResizeSide, SIDEBAR_MAX_WIDTH,
     SIDEBAR_MIN_WIDTH, WindowChromeMode, WindowControlsSlot, effective_main_content_width,
@@ -2238,127 +2238,6 @@ pub(super) fn confirmed_count(thread: &workbench_core::model::ThreadSummary) -> 
     paths.len()
 }
 
-impl WorkbenchShell {
-    fn watchdog_banner(&self, theme: &GpuiTheme, cx: &Context<Self>) -> Option<gpui::Div> {
-        let visible: Vec<_> = self
-            .watchdog_alerts
-            .iter()
-            .filter(|alert| {
-                !self.ignored_watchdog_alerts.contains(&(
-                    alert.thread_id.clone(),
-                    std::mem::discriminant(&alert.phase),
-                ))
-            })
-            .collect();
-        let count = visible.len();
-        if count == 0 {
-            return None;
-        }
-        let index = self.watchdog_alert_index % count;
-        let alert = visible[index];
-        let status = match alert.phase {
-            WatchdogEntryPhase::Observing { remaining_secs } => {
-                format!("防误杀观察中，剩余 {remaining_secs} 秒")
-            }
-            WatchdogEntryPhase::Judging => "后台模型复核中".to_owned(),
-            WatchdogEntryPhase::Terminated => "已确认卡死并自动终止".to_owned(),
-            WatchdogEntryPhase::ParentWakeAttempted => "主会话已尝试唤醒".to_owned(),
-        };
-        let terminated = matches!(alert.phase, WatchdogEntryPhase::Terminated);
-        let signal = theme.signal(workbench_core::theme::SignalPriority::Pending);
-        let view_id = alert.thread_id.clone();
-        let stop_id = view_id.clone();
-        let ignore_key = (view_id.clone(), std::mem::discriminant(&alert.phase));
-        let title = if alert.title.trim().is_empty() {
-            &alert.thread_id
-        } else {
-            &alert.title
-        };
-        let tooltip = format!(
-            "{title} · 已静默 {} 秒 · {}",
-            alert.stalled_secs, alert.detail
-        );
-        let button = |id: &'static str| {
-            div()
-                .id(SharedString::from(format!("{id}-{}", alert.thread_id)))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .h(px(crate::theme::MIN_DANGEROUS_HIT_SIZE))
-                .px(px(7.))
-                .rounded(theme.r_control)
-                .cursor_pointer()
-                .hover(|s| s.bg(theme.hover))
-                .active(|s| s.bg(theme.active))
-        };
-        Some(
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .px(px(12.))
-                .py(px(3.))
-                .bg(signal.bg)
-                .text_color(signal.ink)
-                .text_size(px(theme.typo.ui_size))
-                .whitespace_nowrap()
-                .when(count > 1, |row| {
-                    row.child(
-                        button("watchdog-next")
-                            .child(format!("{}/{} ›", index + 1, count))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.watchdog_alert_index = (index + 1) % count;
-                                cx.notify();
-                            })),
-                    )
-                })
-                .child(
-                    div()
-                        .id("watchdog-status")
-                        .min_w(px(0.))
-                        .flex_1()
-                        .truncate()
-                        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-                        .child(format!("{status} · {title}")),
-                )
-                .child(button("watchdog-view").child("查看").on_click(cx.listener(
-                    move |this, _, window, cx| {
-                        this.select_thread(view_id.clone(), None, window, cx);
-                    },
-                )))
-                .when(!terminated, |row| {
-                    row.child(
-                        button("watchdog-stop")
-                            .text_color(theme.signal_error_ink)
-                            .child("终止")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.dispatch_core_command(UiCommand::StopTurn {
-                                    thread_id: stop_id.clone(),
-                                });
-                                cx.notify();
-                            })),
-                    )
-                })
-                .child(
-                    button("watchdog-ignore")
-                        .child("忽略")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.ignored_watchdog_alerts.insert(ignore_key.clone());
-                            // Core retains terminated entries until explicitly dismissed.
-                            if terminated {
-                                this.dispatch_core_command(UiCommand::DismissWatchdogAlert {
-                                    thread_id: ignore_key.0.clone(),
-                                });
-                            }
-                            cx.notify();
-                        })),
-                ),
-        )
-    }
-}
-
 fn context_strip(
     theme: &GpuiTheme,
     store: &WorkbenchStore,
@@ -4018,26 +3897,24 @@ impl Render for WorkbenchShell {
             focus_rings,
             cx,
         );
-        let banner = self.watchdog_banner(&theme, cx);
-        let shell_top_context: AnyElement = if is_tabs_mode || banner.is_some() {
-            let tab_strip = is_tabs_mode.then(|| {
-                super::session_tabs::render_session_tab_strip(
-                    &theme,
-                    &session_tab_models,
-                    session_tab_menu.as_ref(),
-                    &self.tabs_scroll,
-                    metrics.right_panel_visible,
-                    cx,
-                )
-            });
+        let visible_watchdog_alerts = self.visible_watchdog_alerts();
+        let watchdog_recovered_notice = self.active_watchdog_recovered_notice();
+        let shell_top_context: AnyElement = if is_tabs_mode {
+            let tab_strip = super::session_tabs::render_session_tab_strip(
+                &theme,
+                &session_tab_models,
+                session_tab_menu.as_ref(),
+                &self.tabs_scroll,
+                metrics.right_panel_visible,
+                cx,
+            );
             div()
                 .w_full()
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
-                .children(tab_strip)
+                .child(tab_strip)
                 .child(context)
-                .children(banner)
                 .into_any_element()
         } else {
             context
@@ -4196,6 +4073,9 @@ impl Render for WorkbenchShell {
                     transcript_focus,
                     show_jump_to_bottom,
                     jump_to_bottom_label,
+                    watchdog_alerts: &visible_watchdog_alerts,
+                    watchdog_expanded_alert_ids: &self.watchdog_expanded_alert_ids,
+                    watchdog_recovered_notice: watchdog_recovered_notice.as_ref(),
                     show_load_earlier,
                     archived_pages_remaining,
                     agy_plan_expanded: active_agy_plan_expanded,

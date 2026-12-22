@@ -665,6 +665,7 @@ impl WorkbenchShell {
                 }
 
                 if origin.is_user() {
+                    self.clear_watchdog_recovered_notice();
                     self.clear_contextual_error_if_scope_matches(&target_thread_id);
                     if created_new_thread {
                         let draft_scope = super::compose::contextual_error_scope_for(
@@ -2149,13 +2150,34 @@ impl WorkbenchShell {
                 true
             }
             CoreEvent::WatchdogStatusUpdated { alerts } => {
+                let now = std::time::Instant::now();
+                let recovered = crate::thread::watchdog::detect_watchdog_recovered_notice(
+                    &self.watchdog_alerts,
+                    &alerts,
+                    &self.ignored_watchdog_alerts,
+                    now,
+                );
                 // A countdown tick is still the same phase. Expire ignores on recovery or escalation.
                 self.ignored_watchdog_alerts.retain(|(id, phase)| {
                     alerts.iter().any(|alert| {
                         &alert.thread_id == id && std::mem::discriminant(&alert.phase) == *phase
                     })
                 });
+                self.watchdog_expanded_alert_ids
+                    .retain(|id| alerts.iter().any(|alert| &alert.thread_id == id));
                 self.watchdog_alerts = alerts;
+                if let Some(notice) = recovered {
+                    self.set_watchdog_recovered_notice(notice, cx);
+                } else if let Some(existing) = self.watchdog_recovered_notice.as_ref()
+                    && (existing.is_expired(now)
+                        || self
+                            .watchdog_alerts
+                            .iter()
+                            .any(|alert| alert.thread_id == existing.thread_id))
+                {
+                    self.clear_watchdog_recovered_notice();
+                }
+                self.transcript.remeasure_last_display_row();
                 true
             }
             CoreEvent::ShutdownComplete => false,

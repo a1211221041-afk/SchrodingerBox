@@ -7,9 +7,10 @@ pub mod annotations;
 pub mod prompt_rail;
 pub mod table;
 pub mod watch_notice;
+pub mod watchdog;
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -2024,6 +2025,19 @@ impl TranscriptController {
         self.grouping.remeasure_item(&self.list_state, index);
     }
 
+    /// Remeasures the last rendered virtual list row (e.g. when the tail-mounted Scheme C
+    /// watchdog timeline appears, changes phase, expands/collapses, or clears).
+    pub fn remeasure_last_display_row(&self) {
+        let count = self.list_state.item_count();
+        if count > 0 {
+            self.list_state.remeasure_items(count - 1..count);
+            if self.scroll_anchor.is_at_bottom() {
+                self.list_state.set_follow_mode(FollowMode::Tail);
+                self.list_state.scroll_to_end();
+            }
+        }
+    }
+
     /// Applies a batched tail streaming update without disturbing earlier rows or active selection.
     pub fn apply_tail_stream_update(&mut self, result: StreamApplyResult) {
         self.grouping
@@ -2217,6 +2231,9 @@ pub struct ThreadSheetProps<'a> {
     pub focus_rings: &'a crate::theme::FocusRingRegistry,
     pub show_jump_to_bottom: bool,
     pub jump_to_bottom_label: String,
+    pub watchdog_alerts: &'a [workbench_core::command::WatchdogAlertEntry],
+    pub watchdog_expanded_alert_ids: &'a HashSet<String>,
+    pub watchdog_recovered_notice: Option<&'a watchdog::WatchdogRecoveredNotice>,
     pub show_load_earlier: bool,
     pub archived_pages_remaining: usize,
     // Retained for the legacy `WorkbenchShell` constructor (`layout/view.rs`); the old top-bar
@@ -2392,6 +2409,10 @@ pub fn render_thread_sheet(
                         metrics.main_content_width,
                         status_left.clone(),
                         status_right.clone(),
+                        props.watchdog_alerts,
+                        props.watchdog_expanded_alert_ids,
+                        props.watchdog_recovered_notice,
+                        props.shell.clone(),
                         window,
                         cx,
                     ))
@@ -2434,6 +2455,9 @@ pub fn render_thread_sheet(
                     props.transcript_focus.clone(),
                     props.show_jump_to_bottom,
                     props.jump_to_bottom_label.clone(),
+                    props.watchdog_alerts,
+                    props.watchdog_expanded_alert_ids,
+                    props.watchdog_recovered_notice,
                     props.show_load_earlier,
                     props.archived_pages_remaining,
                     props.viewport_width,
@@ -3206,6 +3230,10 @@ fn render_empty_state(
     content_width: f32,
     status_left: String,
     status_right: String,
+    watchdog_alerts: &[workbench_core::command::WatchdogAlertEntry],
+    watchdog_expanded_alert_ids: &HashSet<String>,
+    watchdog_recovered_notice: Option<&watchdog::WatchdogRecoveredNotice>,
+    shell: WeakEntity<WorkbenchShell>,
     window: &mut Window,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
@@ -3593,7 +3621,18 @@ fn render_empty_state(
                             .into_any_element(),
                         _ => div().into_any_element(),
                     }
-                }),
+                })
+                .when_some(
+                    watchdog::render_watchdog_inline_timeline(
+                        theme,
+                        watchdog_alerts,
+                        watchdog_expanded_alert_ids,
+                        watchdog_recovered_notice,
+                        None,
+                        shell,
+                    ),
+                    |col, watchdog_el| col.child(div().w_full().pt(px(8.)).child(watchdog_el)),
+                ),
         )
 }
 
@@ -4404,6 +4443,9 @@ fn render_thread_transcript_body(
     transcript_focus: FocusHandle,
     show_jump_to_bottom: bool,
     jump_to_bottom_label: String,
+    watchdog_alerts: &[workbench_core::command::WatchdogAlertEntry],
+    watchdog_expanded_alert_ids: &HashSet<String>,
+    watchdog_recovered_notice: Option<&watchdog::WatchdogRecoveredNotice>,
     show_load_earlier: bool,
     archived_pages_remaining: usize,
     viewport_width: f32,
@@ -4543,6 +4585,33 @@ fn render_thread_transcript_body(
                     ),
             )
         })
+        .when(thread.transcript.is_empty(), |shell_div| {
+            let empty_watchdog = watchdog::render_watchdog_inline_timeline(
+                theme,
+                watchdog_alerts,
+                watchdog_expanded_alert_ids,
+                watchdog_recovered_notice,
+                Some(thread.id.as_str()),
+                shell_weak.clone(),
+            );
+            shell_div.when_some(empty_watchdog, |el, watchdog_el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px(px(32.))
+                        .pt(px(16.))
+                        .pb(px(12.))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(content_width))
+                                .child(watchdog_el),
+                        ),
+                )
+            })
+        })
         // Virtualized variable-height list: only builds elements around the visible viewport
         .child(
             list(list_state, move |ix, _window, cx| {
@@ -4635,6 +4704,12 @@ fn render_thread_transcript_body(
 
                 // Read lightweight snapshot data first so we never nest `read` + `update` on `shell_entity`.
                 let mut live_branches = Vec::new();
+                let mut tail_watchdog: Option<(
+                    Vec<workbench_core::command::WatchdogAlertEntry>,
+                    HashSet<String>,
+                    Option<watchdog::WatchdogRecoveredNotice>,
+                    String,
+                )> = None;
                 let row_snapshot = {
                     let shell_ref = shell_entity.read(cx);
                     let Some(active_thread) = shell_ref.store().active_display_thread() else {
@@ -4662,6 +4737,14 @@ fn render_thread_transcript_body(
                     }).flatten();
                     if is_last && current_wake().is_none() {
                         watch_notice::append_live_branches(shell_ref.store(), &active_thread.id, &mut live_branches);
+                    }
+                    if is_last {
+                        tail_watchdog = Some((
+                            shell_ref.visible_watchdog_alerts(),
+                            shell_ref.watchdog_expanded_alert_ids().clone(),
+                            shell_ref.active_watchdog_recovered_notice(),
+                            active_thread.id.clone(),
+                        ));
                     }
                     match display_row {
                         TranscriptDisplayRow::Single { transcript_index } => {
@@ -5421,21 +5504,62 @@ fn render_thread_transcript_body(
                         )
                     }
                 };
-                if live_branches.is_empty() {
+                let watchdog_tail = tail_watchdog.as_ref().and_then(
+                    |(alerts, expanded, recovered, active_tid)| {
+                        watchdog::render_watchdog_inline_timeline(
+                            &theme,
+                            alerts,
+                            expanded,
+                            recovered.as_ref(),
+                            Some(active_tid.as_str()),
+                            list_shell.clone(),
+                        )
+                    },
+                );
+                if live_branches.is_empty() && watchdog_tail.is_none() {
                     return row;
                 }
-                let live = WatchNoticeRenderState {
-                    branches: live_branches,
-                    raw_expanded: false,
-                    entries_collapsed: false,
-                };
-                let deck = render_watch_wake_notice(
-                    &theme, "", "live-watch", "", "", &live, false, None, list_shell.clone(),
-                );
-                div().w_full().flex().flex_col().child(row)
-                    .child(div().w_full().px(px(32.)).pb(px(12.)).flex().justify_center()
-                        .child(reading_lane(content_width, TRANSCRIPT_STATUS_RAIL_LEADING_PX, deck)))
-                    .into_any_element()
+                let mut col = div().w_full().flex().flex_col().child(row);
+                if !live_branches.is_empty() {
+                    let live = WatchNoticeRenderState {
+                        branches: live_branches,
+                        raw_expanded: false,
+                        entries_collapsed: false,
+                    };
+                    let deck = render_watch_wake_notice(
+                        &theme, "", "live-watch", "", "", &live, false, None, list_shell.clone(),
+                    );
+                    col = col.child(
+                        div()
+                            .w_full()
+                            .px(px(32.))
+                            .pb(px(12.))
+                            .flex()
+                            .justify_center()
+                            .child(reading_lane(
+                                content_width,
+                                TRANSCRIPT_STATUS_RAIL_LEADING_PX,
+                                deck,
+                            )),
+                    );
+                }
+                if let Some(watchdog_el) = watchdog_tail {
+                    col = col.child(
+                        div()
+                            .w_full()
+                            .px(px(32.))
+                            .pb(px(12.))
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(content_width))
+                                    .child(watchdog_el),
+                            ),
+                    );
+                }
+                col.into_any_element()
             })
             .flex_1()
             .min_h(px(0.))
@@ -5509,52 +5633,70 @@ fn render_thread_transcript_body(
                     ),
             )
         })
-        // Floating "回到底部" button directly above the composer dock when scrolled off tail
-        .when(show_jump_to_bottom, |container| {
-            container.child(
-                div()
-                    .absolute()
-                    .bottom(px(12.))
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .id("btn-jump-to-bottom")
-                            .h(px(32.))
-                            .px(px(13.))
-                            .rounded(theme.r_control)
-                            .bg(theme.floating)
-                            .border_1()
-                            .border_color(theme.line_strong)
-                            .shadow(theme.sh_floating.clone())
-                            .cursor_pointer()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.))
-                            .hover(|s| s.bg(theme.hover))
-                            .active(|s| s.bg(theme.active))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.jump_transcript_to_bottom(cx);
-                            }))
-                            .child(
-                                svg()
-                                    .path(IconName::ArrowDown.path())
-                                    .size(px(13.))
-                                    .text_color(theme.text),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(theme.typo.ui_sm_size))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme.text)
-                                    .child(jump_to_bottom_label.clone()),
-                            ),
+        // Bottom-center floating tail bubble: watchdog alert strictly supersedes "回到底部" when scrolled away (`WO-121`).
+        .when_some(
+            match watchdog::resolve_floating_tail_bubble(
+                watchdog_alerts,
+                show_jump_to_bottom,
+                &jump_to_bottom_label,
+            ) {
+                watchdog::FloatingTailBubble::None => None,
+                watchdog::FloatingTailBubble::WatchdogAlert { tone, label, count } => Some(
+                    watchdog::render_floating_watchdog_bubble(
+                        theme,
+                        tone,
+                        label,
+                        count,
+                        shell_weak.clone(),
                     ),
-            )
-        })
+                ),
+                watchdog::FloatingTailBubble::JumpToBottom { label } => Some(
+                    div()
+                        .absolute()
+                        .bottom(px(12.))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id("btn-jump-to-bottom")
+                                .h(px(32.))
+                                .px(px(13.))
+                                .rounded(theme.r_control)
+                                .bg(theme.floating)
+                                .border_1()
+                                .border_color(theme.line_strong)
+                                .shadow(theme.sh_floating.clone())
+                                .cursor_pointer()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.jump_transcript_to_bottom(cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path(IconName::ArrowDown.path())
+                                        .size(px(13.))
+                                        .text_color(theme.text),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.ui_sm_size))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text)
+                                        .child(label),
+                                ),
+                        )
+                        .into_any_element(),
+                ),
+            },
+            |container, bubble| container.child(bubble),
+        )
         .children(main_content_resizers)
         .when_some(prompt_rail_overlay, |container, rail| container.child(rail))
         .child(viewer)

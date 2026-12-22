@@ -326,6 +326,7 @@ impl WorkbenchShell {
         self.expanded_watch_notice_raw_ids.clear();
         self.collapsed_watch_notice_ids.clear();
         self.expanded_user_messages.clear();
+        self.clear_watchdog_recovered_notice();
         TextSelection::clear(window, cx);
         self.evict_inactive_thumbnail_caches(cx);
         self.transcript
