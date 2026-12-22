@@ -7237,7 +7237,9 @@ fn wo_119b_remote_stream_batcher_isolates_host_thread_flushes_in_order_and_clear
         thread_id: shared_tid.clone(),
         title: "Remote A".into(),
         harness: HarnessKind::Codex,
-        state: ThreadRunState::Running,
+        state: ThreadRunState::Running {
+            action_summary: "流式输出中".into(),
+        },
         updated_label: "刚刚".into(),
         updated_at_ms: 1000,
         total_transcript_items: 2,
@@ -7255,7 +7257,7 @@ fn wo_119b_remote_stream_batcher_isolates_host_thread_flushes_in_order_and_clear
             },
             SequencedTranscriptItem {
                 item_seq: 2,
-                item: TranscriptItem::ToolCall(Box::new(ToolCallRecord {
+                item: TranscriptItem::ToolCall(ToolCallRecord {
                     id: "tool-1".into(),
                     category: ToolCategory::Exec,
                     tool_name: "shell".into(),
@@ -7270,7 +7272,7 @@ fn wo_119b_remote_stream_batcher_isolates_host_thread_flushes_in_order_and_clear
                         cwd: None,
                     },
                     expanded: false,
-                })),
+                }),
             },
         ],
         earliest_seq: Some(1),
@@ -7409,7 +7411,7 @@ fn wo_119b_remote_stream_batcher_isolates_host_thread_flushes_in_order_and_clear
 
     // 4. Reconnect resync metadata preserves updated summary & off-page pending_interactions.
     let mut updated_summary = remote_summary.clone();
-    updated_summary.state = ThreadRunState::WaitingApproval;
+    updated_summary.state = ThreadRunState::NeedsAttention;
     updated_summary.title = "Remote A (Reconnected)".into();
     let off_page_pending = vec![PendingInteractionRef {
         id: "appr-offpage-1".into(),
@@ -7425,7 +7427,7 @@ fn wo_119b_remote_stream_batcher_isolates_host_thread_flushes_in_order_and_clear
         RemoteResyncReason::Reconnected,
     ));
     let active_remote = store.active_remote_thread.as_ref().expect("active remote");
-    assert_eq!(active_remote.thread.state, ThreadRunState::WaitingApproval);
+    assert_eq!(active_remote.thread.state, ThreadRunState::NeedsAttention);
     assert_eq!(active_remote.thread.title, "Remote A (Reconnected)");
     assert_eq!(active_remote.thread.pending_interactions, off_page_pending);
     assert_eq!(active_remote.summary.pending_interaction_count, 1);

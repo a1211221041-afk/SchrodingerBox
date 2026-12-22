@@ -632,6 +632,7 @@ mod tests {
         let approval_item = SequencedTranscriptItem {
             item_seq: 9,
             item: TranscriptItem::Interaction {
+                item_id: "item-appr-1".into(),
                 card: InteractionCard {
                     id: "appr-1".into(),
                     related_tool_id: None,
@@ -646,13 +647,12 @@ mod tests {
                     }),
                     resolution: None,
                 },
-                timestamp: "刚刚".into(),
             },
         };
         let barrier_interaction = coalescer.push_update(
             RemoteThreadViewUpdate::InteractionRequested {
                 item: Box::new(approval_item),
-                state: ThreadRunState::WaitingApproval,
+                state: ThreadRunState::NeedsAttention,
                 pending_interactions: Vec::new(),
             },
             t_bar + Duration::from_millis(2),
