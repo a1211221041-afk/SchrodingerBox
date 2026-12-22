@@ -1147,8 +1147,13 @@ impl CoreWorker {
                         CodexTurnStatus::Failed | CodexTurnStatus::InProgress => {}
                     }
                 }
+                if status != CodexTurnStatus::Completed {
+                    let _ = self.shared.remove_deferred_codex_prompts(&local_tid);
+                }
                 if !has_pending_interactions {
-                    if let Some(deferred) = self.shared.pop_deferred_codex_prompt(&local_tid) {
+                    if status == CodexTurnStatus::Completed
+                        && let Some(deferred) = self.shared.pop_deferred_codex_prompt(&local_tid)
+                    {
                         let fresh_thread = self
                             .db
                             .get_thread_metadata(&local_tid, now)

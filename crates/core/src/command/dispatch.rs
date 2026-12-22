@@ -258,6 +258,50 @@ impl CoreWorker {
         action: InteractionResolveAction,
         now: i64,
     ) {
+        // B6 defense-in-depth: strip any `SESSION_APPROVAL_NOTE_MARKER` on non-Codex threads
+        // so only Codex threads can ever persist or forward session-scoped approvals.
+        let action = match action {
+            InteractionResolveAction::Approval { approved, note } => {
+                let is_codex = self
+                    .db
+                    .get_thread_metadata(&thread_id, now)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|meta| meta.harness == HarnessKind::Codex);
+                let sanitized_note = if is_codex {
+                    note
+                } else {
+                    note.and_then(|raw| {
+                        let mut cur = raw.trim();
+                        let mut stripped = false;
+                        loop {
+                            if cur == crate::model::SESSION_APPROVAL_NOTE_MARKER {
+                                return None;
+                            }
+                            if let Some(rest) = cur
+                                .strip_prefix(crate::model::SESSION_APPROVAL_NOTE_MARKER)
+                                .and_then(|s| s.strip_prefix(':'))
+                            {
+                                cur = rest.trim();
+                                stripped = true;
+                            } else {
+                                break;
+                            }
+                        }
+                        if stripped {
+                            (!cur.is_empty()).then(|| cur.to_string())
+                        } else {
+                            Some(raw)
+                        }
+                    })
+                };
+                InteractionResolveAction::Approval {
+                    approved,
+                    note: sanitized_note,
+                }
+            }
+            other => other,
+        };
         match self
             .db
             .resolve_interaction(&thread_id, &interaction_id, action, now)
@@ -362,6 +406,14 @@ impl CoreWorker {
         images: Vec<ImageAttachment>,
         now: i64,
     ) {
+        // B2: Drain any staged new-thread Codex permission at entry so pre-flight validation
+        // failures, DB errors, or non-user submissions never leave stale elevated permissions.
+        let staged_codex_permission = if thread_id.is_none() && harness == HarnessKind::Codex {
+            self.shared.take_staged_codex_thread_permission()
+        } else {
+            None
+        };
+
         // B-2 defense-in-depth: never allow submitting prompts into an already-archived thread.
         if let Some(ref tid) = thread_id
             && self
@@ -503,9 +555,10 @@ impl CoreWorker {
             now,
         ) {
             Ok((mut thread, user_item, created_new_thread)) => {
-                if created_new_thread
+                if origin.is_user()
+                    && created_new_thread
                     && thread.harness == HarnessKind::Codex
-                    && let Some(staged_mode) = self.shared.take_staged_codex_thread_permission()
+                    && let Some(staged_mode) = staged_codex_permission
                 {
                     let _ = self.db.update_thread_permission_mode(
                         &thread.id,

@@ -1076,7 +1076,7 @@ pub struct CodexPermissionPolicy {
     pub approvals_reviewer: Option<&'static str>,
     /// `sandbox` string sent on `thread/start`, `thread/resume`, and `thread/fork`.
     pub sandbox_start: Option<&'static str>,
-    /// `sandboxPolicy` object sent on `turn/start` (`{ "type": "readOnly" }` / `{ "type": "dangerFullAccess" }`).
+    /// `sandboxPolicy` object sent on `turn/start` (`{ "type": "readOnly" }` / `{ "type": "workspaceWrite" }` / `{ "type": "dangerFullAccess" }`).
     pub turn_sandbox_policy: Option<serde_json::Value>,
 }
 
@@ -1173,7 +1173,7 @@ pub fn codex_permission_policy(mode: Option<&str>) -> CodexPermissionPolicy {
             approval_policy: Some("on-request"),
             approvals_reviewer: Some("auto_review"),
             sandbox_start: Some("workspace-write"),
-            turn_sandbox_policy: None,
+            turn_sandbox_policy: Some(serde_json::json!({ "type": "workspaceWrite" })),
         },
         CODEX_MODE_FULL_ACCESS => CodexPermissionPolicy {
             approval_policy: Some("never"),
@@ -10526,5 +10526,17 @@ mod tests {
         // Switching back to Astra restores all 6 dynamic thinking levels.
         assert!(store.select_model("gpt-6.3-astra"));
         assert_eq!(store.active_thinking_levels(), astra_levels);
+    }
+
+    #[test]
+    fn wo_093_b1_codex_auto_sets_explicit_workspace_write_turn_sandbox_policy() {
+        let auto = codex_permission_policy(Some(CODEX_MODE_AUTO));
+        assert_eq!(auto.approval_policy, Some("on-request"));
+        assert_eq!(auto.approvals_reviewer, Some("auto_review"));
+        assert_eq!(auto.sandbox_start, Some("workspace-write"));
+        assert_eq!(
+            auto.turn_sandbox_policy,
+            Some(serde_json::json!({ "type": "workspaceWrite" }))
+        );
     }
 }

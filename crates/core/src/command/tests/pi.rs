@@ -3794,16 +3794,23 @@ fn wo090_p03_usage_read_back_on_model_switch_turn_end_compaction_and_zero_guard(
         })
         .unwrap();
     let mut thread_id = String::new();
-    let mut latest_usage = None;
+    let mut latest_usage: Option<crate::model::SessionUsageSnapshot> = None;
+    let mut turn1_completed = false;
     let d1 = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < d1 {
+    while Instant::now() < d1
+        && (!turn1_completed
+            || latest_usage
+                .as_ref()
+                .and_then(|u| u.context_used_tokens)
+                != Some(25_000))
+    {
         match wait_event(&handle, &mut guard).event {
             CoreEvent::PromptSubmitted { thread, .. } => thread_id = thread.id,
             CoreEvent::ThreadUsageUpdated { usage, .. } => latest_usage = Some(usage),
             CoreEvent::ThreadStateUpdated {
                 state: ThreadRunState::Completed,
                 ..
-            } => break,
+            } => turn1_completed = true,
             _ => {}
         }
     }
@@ -3883,15 +3890,22 @@ fn wo090_p03_usage_read_back_on_model_switch_turn_end_compaction_and_zero_guard(
             references: Vec::new(),
         })
         .unwrap();
-    let mut compacted_usage = None;
+    let mut compacted_usage: Option<crate::model::SessionUsageSnapshot> = None;
+    let mut turn4_completed = false;
     let d4 = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < d4 {
+    while Instant::now() < d4
+        && (!turn4_completed
+            || compacted_usage
+                .as_ref()
+                .and_then(|u| u.context_used_tokens)
+                != Some(6_400))
+    {
         match wait_event(&handle, &mut guard).event {
             CoreEvent::ThreadUsageUpdated { usage, .. } => compacted_usage = Some(usage),
             CoreEvent::ThreadStateUpdated {
                 state: ThreadRunState::Completed,
                 ..
-            } => break,
+            } => turn4_completed = true,
             _ => {}
         }
     }
@@ -4029,4 +4043,459 @@ fn wo090_p04_unknown_or_empty_provider_emits_pi_not_signed_in_error() {
         handle.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn wo_093_b6_non_codex_approval_strips_session_approval_note_marker() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo093-b6-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+
+    let pi_factory: PiClientFactory = Arc::new(move |_req: &PiSessionLaunchRequest| {
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, mut s2c_write) = std::io::pipe().unwrap();
+        std::thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut line = String::new();
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    line.clear();
+                    continue;
+                }
+                let msg: serde_json::Value = serde_json::from_str(trimmed).unwrap();
+                let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                let cmd = msg.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+                match cmd {
+                    "get_state" => {
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "get_state",
+                                "success": true,
+                                "data": {
+                                    "sessionId": "pi-wo093-b6",
+                                    "isStreaming": false,
+                                    "isCompacting": false,
+                                    "pendingMessageCount": 0,
+                                    "model": { "provider": "anthropic", "id": "claude-sonnet-4" }
+                                }
+                            })
+                        );
+                    }
+                    "prompt" => {
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "prompt",
+                                "success": true,
+                                "data": {}
+                            })
+                        );
+                        let _ = writeln!(s2c_write, "{}", serde_json::json!({ "type": "agent_start" }));
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "extension_ui_request",
+                                "id": "dlg-b6-1",
+                                "method": "confirm",
+                                "title": "Confirm 1",
+                                "message": "Approve first action?"
+                            })
+                        );
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "extension_ui_request",
+                                "id": "dlg-b6-2",
+                                "method": "confirm",
+                                "title": "Confirm 2",
+                                "message": "Approve second action?"
+                            })
+                        );
+                    }
+                    "extension_ui_response" => {
+                        if msg.get("id").and_then(serde_json::Value::as_str) == Some("dlg-b6-2") {
+                            let _ = writeln!(
+                                s2c_write,
+                                "{}",
+                                serde_json::json!({
+                                    "type": "agent_end",
+                                    "messages": [{ "role": "assistant", "stopReason": "stop", "content": [{ "type": "text", "text": "done" }] }]
+                                })
+                            );
+                        }
+                    }
+                    _ => {
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "response",
+                                "id": id,
+                                "command": cmd,
+                                "success": true,
+                                "data": {}
+                            })
+                        );
+                    }
+                }
+                let _ = s2c_write.flush();
+                line.clear();
+            }
+        });
+        Ok(PiClient::from_io(s2c_read, c2s_write))
+    });
+
+    let handle = CoreRuntime::spawn_file_with_factories(
+        db_path,
+        CoreRuntimeConfig::default().with_pi_idle_reclaim_timeout(None),
+        None,
+        Some(pi_factory),
+    );
+    let mut guard = EventSeqGuard::new();
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: None,
+            content: "trigger confirm dialogs".into(),
+            harness: HarnessKind::Pi,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut thread_id = String::new();
+    let mut interaction_ids = Vec::new();
+    let dl = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < dl && interaction_ids.len() < 2 {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } => thread_id = thread.id,
+            CoreEvent::InteractionRequested { item, .. } => {
+                if let TranscriptItem::Interaction { card, .. } = item.item {
+                    interaction_ids.push(card.id);
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(interaction_ids.len(), 2);
+
+    // 1. Direct ResolveApproval with forged SESSION_APPROVAL_NOTE_MARKER + user note on Pi thread.
+    handle
+        .try_send(UiCommand::ResolveApproval {
+            thread_id: thread_id.clone(),
+            interaction_id: interaction_ids[0].clone(),
+            approved: true,
+            note: Some(InteractionResolution::encode_session_approval_note(Some(
+                "keep user note".into(),
+            ))),
+        })
+        .unwrap();
+    let dl = Instant::now() + Duration::from_secs(5);
+    let mut res1 = None;
+    while Instant::now() < dl {
+        if let CoreEvent::InteractionResolved {
+            interaction_id,
+            resolution,
+            ..
+        } = wait_event(&handle, &mut guard).event
+            && interaction_id == interaction_ids[0]
+        {
+            res1 = Some(resolution);
+            break;
+        }
+    }
+    let res1 = res1.expect("first approval resolved");
+    assert!(
+        !res1.is_approved_for_session(),
+        "non-Codex thread must strip SESSION_APPROVAL_NOTE_MARKER"
+    );
+    assert_eq!(
+        res1,
+        InteractionResolution::Approved {
+            note: Some("keep user note".to_string())
+        }
+    );
+
+    // 2. ResolveApprovalForSession on Pi thread also strips marker -> plain single approval.
+    handle
+        .try_send(UiCommand::ResolveApprovalForSession {
+            thread_id,
+            interaction_id: interaction_ids[1].clone(),
+            note: None,
+        })
+        .unwrap();
+    let dl = Instant::now() + Duration::from_secs(5);
+    let mut res2 = None;
+    while Instant::now() < dl {
+        if let CoreEvent::InteractionResolved {
+            interaction_id,
+            resolution,
+            ..
+        } = wait_event(&handle, &mut guard).event
+            && interaction_id == interaction_ids[1]
+        {
+            res2 = Some(resolution);
+            break;
+        }
+    }
+    let res2 = res2.expect("second approval resolved");
+    assert!(!res2.is_approved_for_session());
+    assert_eq!(res2, InteractionResolution::Approved { note: None });
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo_093_b7_pi_async_session_stats_never_blocks_core_worker_loop() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::AtomicBool;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo093-b7-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+
+    let reply_stats = Arc::new(AtomicBool::new(false));
+    let reply_stats_srv = Arc::clone(&reply_stats);
+    let pi_factory: PiClientFactory = Arc::new(move |_req: &PiSessionLaunchRequest| {
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, mut s2c_write) = std::io::pipe().unwrap();
+        let should_reply = Arc::clone(&reply_stats_srv);
+        std::thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut line = String::new();
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    line.clear();
+                    continue;
+                }
+                let msg: serde_json::Value = serde_json::from_str(trimmed).unwrap();
+                let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                let cmd = msg.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+                match cmd {
+                    "get_state" => {
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "get_state",
+                                "success": true,
+                                "data": {
+                                    "sessionId": "pi-wo093-b7",
+                                    "isStreaming": false,
+                                    "isCompacting": false,
+                                    "pendingMessageCount": 0,
+                                    "model": { "provider": "anthropic", "id": "claude-sonnet-4", "contextWindow": 200000 }
+                                }
+                            })
+                        );
+                    }
+                    "get_session_stats" => {
+                        // When `should_reply` is false, deliberately drop the response so a
+                        // synchronous 30s RPC call would stall the CoreWorker main loop!
+                        if should_reply.load(Ordering::SeqCst) {
+                            let _ = writeln!(
+                                s2c_write,
+                                "{}",
+                                serde_json::json!({
+                                    "type": "response",
+                                    "id": id,
+                                    "command": "get_session_stats",
+                                    "success": true,
+                                    "data": {
+                                        "contextUsage": { "tokens": 42000, "contextWindow": 200000, "percent": 21 }
+                                    }
+                                })
+                            );
+                        }
+                    }
+                    "prompt" => {
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "prompt",
+                                "success": true,
+                                "data": {}
+                            })
+                        );
+                        let _ = writeln!(s2c_write, "{}", serde_json::json!({ "type": "agent_start" }));
+                        let _ = writeln!(s2c_write, "{}", serde_json::json!({ "type": "turn_end" }));
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "agent_end",
+                                "messages": [{ "role": "assistant", "stopReason": "stop", "content": [{ "type": "text", "text": "ok" }] }]
+                            })
+                        );
+                    }
+                    _ => {
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "response",
+                                "id": id,
+                                "command": cmd,
+                                "success": true,
+                                "data": {}
+                            })
+                        );
+                    }
+                }
+                let _ = s2c_write.flush();
+                line.clear();
+            }
+        });
+        Ok(PiClient::from_io(s2c_read, c2s_write))
+    });
+
+    let handle = CoreRuntime::spawn_file_with_factories(
+        db_path,
+        CoreRuntimeConfig::default().with_pi_idle_reclaim_timeout(None),
+        None,
+        Some(pi_factory),
+    );
+    let mut guard = EventSeqGuard::new();
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    // Turn 1: get_session_stats hangs, yet CoreWorker completes the turn and serves UI commands
+    // immediately (< 2s) without blocking on the 3s/30s RPC timeout.
+    let t0 = Instant::now();
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "turn-with-hung-stats".into(),
+            harness: HarnessKind::Pi,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut thread_id = String::new();
+    let dl = Instant::now() + Duration::from_secs(2);
+    let mut completed = false;
+    while Instant::now() < dl {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } => thread_id = thread.id,
+            CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                ..
+            } => {
+                completed = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(completed, "turn must complete without waiting on hung get_session_stats");
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "CoreWorker main loop must not block on get_session_stats"
+    );
+
+    // CoreWorker remains immediately responsive while background get_session_stats is still hung.
+    let probe_start = Instant::now();
+    handle
+        .try_send(UiCommand::CreateThread {
+            workspace_id: ws_id.clone(),
+            title: "Responsiveness Probe".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            native_session_id: None,
+        })
+        .unwrap();
+    let probe_dl = Instant::now() + Duration::from_secs(2);
+    let mut probe_ok = false;
+    while Instant::now() < probe_dl {
+        if matches!(
+            wait_event(&handle, &mut guard).event,
+            CoreEvent::ThreadCreated { .. }
+        ) {
+            probe_ok = true;
+            break;
+        }
+    }
+    assert!(probe_ok && probe_start.elapsed() < Duration::from_secs(1));
+
+    // Turn 2: enable get_session_stats replies and verify async SessionStatsResolved updates usage.
+    reply_stats.store(true, Ordering::SeqCst);
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: Some(thread_id),
+            content: "turn-with-live-stats".into(),
+            harness: HarnessKind::Pi,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut saw_async_usage = false;
+    let dl = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < dl {
+        if let CoreEvent::ThreadUsageUpdated { usage, .. } = wait_event(&handle, &mut guard).event
+            && usage.context_used_tokens == Some(42_000)
+            && usage.context_window_tokens == Some(200_000)
+        {
+            saw_async_usage = true;
+            break;
+        }
+    }
+    assert!(saw_async_usage, "expected async SessionStatsResolved usage update");
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
 }

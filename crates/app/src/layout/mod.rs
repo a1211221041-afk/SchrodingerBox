@@ -3448,9 +3448,39 @@ impl Drop for WorkbenchShell {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn posix_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_pi_login_osascript_args(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
+    let raw_dir = dir.to_string_lossy();
+    let target = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let target_str = target.to_string_lossy();
+    let shell_cmd = if raw_dir.contains(['\r', '\n', '\0']) || target_str.contains(['\r', '\n', '\0'])
+    {
+        "pi".to_string()
+    } else {
+        let sh_dir = posix_single_quote(&target_str);
+        format!("cd {sh_dir} && pi")
+    };
+    vec![
+        "-e".into(),
+        "on run argv".into(),
+        "-e".into(),
+        "tell application \"Terminal\"".into(),
+        "-e".into(),
+        "activate".into(),
+        "-e".into(),
+        "do script (item 1 of argv)".into(),
+        "-e".into(),
+        "end tell".into(),
+        "-e".into(),
+        "end run".into(),
+        "--".into(),
+        shell_cmd.into(),
+    ]
 }
 
 /// Builds platform-ordered terminal launch candidates that open at `dir` and pre-launch `pi`
@@ -3460,12 +3490,14 @@ pub(crate) fn pi_login_terminal_command_candidates(
 ) -> Vec<(&'static str, Vec<std::ffi::OsString>)> {
     #[cfg(windows)]
     {
+        let _ = dir;
         vec![
             (
                 "wt.exe",
                 vec![
                     "-d".into(),
-                    dir.as_os_str().to_os_string(),
+                    ".".into(),
+                    "--".into(),
                     "powershell.exe".into(),
                     "-NoExit".into(),
                     "-Command".into(),
@@ -3522,19 +3554,79 @@ pub(crate) fn pi_login_terminal_command_candidates(
     }
     #[cfg(target_os = "macos")]
     {
-        let target = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
-        let sh_dir = posix_single_quote(&target.to_string_lossy());
-        let shell_cmd = format!("cd {sh_dir} && pi");
-        let apple_escaped = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!(
-            "tell application \"Terminal\"\nactivate\ndo script \"{apple_escaped}\"\nend tell"
-        );
-        vec![("osascript", vec!["-e".into(), script.into()])]
+        vec![("osascript", macos_pi_login_osascript_args(dir))]
     }
     #[cfg(not(any(windows, unix)))]
     {
         let _ = dir;
         Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod pi_login_terminal_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn wo_093_b5_pi_login_terminal_candidates_prevent_command_injection() {
+        let semi_dir = Path::new(r"C:\tmp\repo;new-tab cmd.exe /c calc");
+        let candidates = pi_login_terminal_command_candidates(semi_dir);
+        assert!(!candidates.is_empty());
+
+        #[cfg(windows)]
+        {
+            let (wt_prog, wt_args) = &candidates[0];
+            assert_eq!(*wt_prog, "wt.exe");
+            let expected: Vec<std::ffi::OsString> = vec![
+                "-d".into(),
+                ".".into(),
+                "--".into(),
+                "powershell.exe".into(),
+                "-NoExit".into(),
+                "-Command".into(),
+                "pi".into(),
+            ];
+            assert_eq!(wt_args, &expected);
+            for arg in wt_args {
+                let s = arg.to_string_lossy();
+                assert!(
+                    !s.contains(';') && !s.contains("calc"),
+                    "wt.exe args must never interpolate raw workspace path: {s}"
+                );
+            }
+        }
+
+        // macOS osascript uses `on run argv` + `--` and never interpolates dir into AppleScript.
+        let mac_semi = macos_pi_login_osascript_args(Path::new("/tmp/a;b'c\"d"));
+        assert!(mac_semi.iter().any(|a| a == "on run argv"));
+        assert!(mac_semi.iter().any(|a| a == "do script (item 1 of argv)"));
+        assert!(mac_semi.iter().any(|a| a == "--"));
+        let last_arg = mac_semi.last().unwrap().to_string_lossy();
+        assert!(
+            last_arg.ends_with("&& pi"),
+            "valid path must pass single-quoted cd + pi via argv: {last_arg}"
+        );
+        assert!(
+            !mac_semi[..mac_semi.len() - 1]
+                .iter()
+                .any(|a| a.to_string_lossy().contains("a;b")),
+            "AppleScript source arguments must never interpolate directory path"
+        );
+
+        // Paths containing \n, \r, or \0 must be rejected and fall back strictly to `pi`.
+        for bad in [
+            Path::new("/tmp/bad\nrm -rf /"),
+            Path::new("/tmp/bad\rwhoami"),
+            Path::new("/tmp/bad\0id"),
+        ] {
+            let args = macos_pi_login_osascript_args(bad);
+            assert_eq!(
+                args.last().map(|a| a.to_string_lossy().into_owned()),
+                Some("pi".to_string()),
+                "control-char path must fall back strictly to `pi`"
+            );
+        }
     }
 }
 
