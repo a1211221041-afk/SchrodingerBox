@@ -369,7 +369,7 @@ jobs:
     needs:
       - prepare
       - build
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'failure') }}
+    if: ${{ always() && needs.prepare.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'failure' || needs.build.result == 'cancelled') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -390,8 +390,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [[ "$BUILD_RESULT" == "failure" ]]; then
-            echo "::warning::部分平台构建失败，本次 Release 仅包含成功构建的平台产物，请检查 build 任务日志。"
+          if [[ "$BUILD_RESULT" != "success" ]]; then
+            echo "::warning::部分平台构建失败或被取消（build=${BUILD_RESULT}），本次 Release 仅包含成功构建的平台产物，请检查 build 任务日志。"
           fi
 
           shopt -s nullglob
@@ -413,8 +413,8 @@ jobs:
           done < SHA256SUMS.txt
 
           partial_notice=""
-          if [[ "$BUILD_RESULT" == "failure" ]]; then
-            partial_notice=$'\n> ⚠️ **注意**：本次流水线中有个别平台构建失败，当前仅附带成功产出的平台包，完整日志请查看 GitHub Actions。\n'
+          if [[ "$BUILD_RESULT" != "success" ]]; then
+            partial_notice=$'\n> ⚠️ **注意**：本次流水线中有个别平台构建失败或被取消，当前仅附带成功产出的平台包，完整日志请查看 GitHub Actions。\n'
           fi
 
           cat > ../release-notes.md <<EOF
