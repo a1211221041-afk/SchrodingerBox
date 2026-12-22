@@ -6,9 +6,331 @@
 //! (opened with `PROCESS_QUERY_LIMITED_INFORMATION`). Falls back to `K32QueryWorkingSet`
 //! non-shared resident page summation for the current process on older Windows builds.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+
+const EXCLUDED_EXTERNAL_TOOL_STEMS: &[&str] = &[
+    "cargo",
+    "rustc",
+    "rustdoc",
+    "link",
+    "lld",
+    "lld-link",
+    "cl",
+    "msbuild",
+    "cmake",
+    "ninja",
+    "make",
+    "gcc",
+    "g++",
+    "clang",
+    "clang++",
+    "cc1",
+    "go",
+    "javac",
+    "java",
+    "gradle",
+    "mvn",
+    "dotnet",
+    "python",
+    "python3",
+    "pip",
+    "uv",
+    "npm",
+    "pnpm",
+    "yarn",
+    "bun",
+    "tsc",
+    "esbuild",
+    "vite",
+    "webpack",
+    "git",
+    "gh",
+    "pwsh",
+    "powershell",
+    "cmd",
+    "bash",
+    "sh",
+    "curl",
+    "tar",
+    "7z",
+    "conhost",
+    "openconsole",
+];
+
+/// Normalizes a process executable path or filename into a lowercase stem without `.exe`.
+pub fn normalize_process_exe_stem(exe_name: &str) -> String {
+    let trimmed = exe_name.trim();
+    let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    let lower = base.to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
+}
+
+/// Returns `true` when `exe_name` identifies a common external build, compiler, script, or shell
+/// tool spawned during agent command execution that must be excluded from runtime memory telemetry.
+pub fn is_excluded_external_tool_process(exe_name: &str) -> bool {
+    let stem = normalize_process_exe_stem(exe_name);
+    if stem.is_empty() {
+        return false;
+    }
+    EXCLUDED_EXTERNAL_TOOL_STEMS.contains(&stem.as_str())
+}
+
+/// Mutually-exclusive process ownership bucket for runtime monitor telemetry (`WO-107`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessBucket {
+    Codex,
+    Pi,
+    Agy,
+    McpOther,
+}
+
+/// Managed Job Object PID group attributed to a single Harness engine instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineJobGroup {
+    pub engine: ProcessBucket,
+    pub root_pid: Option<u32>,
+    pub job_pids: Vec<u32>,
+}
+
+/// Strictly mutually-exclusive private working set breakdown across Workbench main process,
+/// each managed Harness engine (`codex`, `pi`, `agy`), and remaining managed `child / MCP`
+/// processes, with external build/shell tools filtered out (`WO-107`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineMemoryBreakdown {
+    pub app_pid: u32,
+    pub app_private_ws_bytes: u64,
+    pub app_peak_private_ws_bytes: u64,
+    pub codex_private_ws_bytes: u64,
+    pub pi_private_ws_bytes: u64,
+    pub agy_private_ws_bytes: u64,
+    pub mcp_other_private_ws_bytes: u64,
+    pub codex_pids: Vec<u32>,
+    pub pi_pids: Vec<u32>,
+    pub agy_pids: Vec<u32>,
+    pub mcp_other_pids: Vec<u32>,
+    pub filtered_external_tool_pids: usize,
+    pub skipped_pids: usize,
+}
+
+impl EngineMemoryBreakdown {
+    pub const fn app_private_ws_kib(&self) -> u64 {
+        self.app_private_ws_bytes / 1024
+    }
+
+    pub const fn app_peak_private_ws_kib(&self) -> u64 {
+        self.app_peak_private_ws_bytes / 1024
+    }
+
+    pub const fn codex_private_ws_kib(&self) -> u64 {
+        self.codex_private_ws_bytes / 1024
+    }
+
+    pub const fn pi_private_ws_kib(&self) -> u64 {
+        self.pi_private_ws_bytes / 1024
+    }
+
+    pub const fn agy_private_ws_kib(&self) -> u64 {
+        self.agy_private_ws_bytes / 1024
+    }
+
+    pub const fn mcp_other_private_ws_kib(&self) -> u64 {
+        self.mcp_other_private_ws_bytes / 1024
+    }
+
+    pub fn pids_for(&self, bucket: ProcessBucket) -> &[u32] {
+        match bucket {
+            ProcessBucket::Codex => &self.codex_pids,
+            ProcessBucket::Pi => &self.pi_pids,
+            ProcessBucket::Agy => &self.agy_pids,
+            ProcessBucket::McpOther => &self.mcp_other_pids,
+        }
+    }
+
+    pub const fn private_ws_kib_for(&self, bucket: ProcessBucket) -> u64 {
+        match bucket {
+            ProcessBucket::Codex => self.codex_private_ws_kib(),
+            ProcessBucket::Pi => self.pi_private_ws_kib(),
+            ProcessBucket::Agy => self.agy_private_ws_kib(),
+            ProcessBucket::McpOther => self.mcp_other_private_ws_kib(),
+        }
+    }
+
+    pub fn total_alive_managed_children(&self) -> usize {
+        self.codex_pids.len()
+            + self.pi_pids.len()
+            + self.agy_pids.len()
+            + self.mcp_other_pids.len()
+    }
+
+    pub fn all_managed_child_pids(&self) -> Vec<u32> {
+        let mut all = Vec::with_capacity(self.total_alive_managed_children());
+        all.extend_from_slice(&self.codex_pids);
+        all.extend_from_slice(&self.pi_pids);
+        all.extend_from_slice(&self.agy_pids);
+        all.extend_from_slice(&self.mcp_other_pids);
+        all
+    }
+
+    pub const fn total_managed_private_ws_bytes(&self) -> u64 {
+        self.app_private_ws_bytes
+            .saturating_add(self.codex_private_ws_bytes)
+            .saturating_add(self.pi_private_ws_bytes)
+            .saturating_add(self.agy_private_ws_bytes)
+            .saturating_add(self.mcp_other_private_ws_bytes)
+    }
+}
+
+fn stem_matches_promoted_engine(engine: ProcessBucket, exe_name: Option<&str>) -> bool {
+    let Some(name) = exe_name else {
+        return false;
+    };
+    let stem = normalize_process_exe_stem(name);
+    if stem.is_empty() || stem.contains("mcp") {
+        return false;
+    }
+    match engine {
+        ProcessBucket::Codex => stem == "codex",
+        ProcessBucket::Pi => stem == "pi" || stem == "node",
+        ProcessBucket::Agy => stem == "agy" || stem == "antigravity" || stem == "node",
+        ProcessBucket::McpOther => false,
+    }
+}
+
+/// Pure, strictly mutually-exclusive process-tree memory aggregator (`WO-107`).
+///
+/// Each live PID is visited at most once and attributed to at most one bucket (`Codex`, `Pi`,
+/// `Agy`, or `McpOther`). External build/compiler/script/shell tools are excluded before memory
+/// summation so `cargo`/`rustc`/etc. never pollute runtime monitor readings or peaks.
+pub fn aggregate_engine_memory_breakdown<FName, FMem>(
+    app_pid: u32,
+    app_private_ws_bytes: u64,
+    prev_app_peak_bytes: u64,
+    groups: &[EngineJobGroup],
+    mut resolve_exe_name: FName,
+    mut sample_private_ws: FMem,
+) -> EngineMemoryBreakdown
+where
+    FName: FnMut(u32) -> Option<String>,
+    FMem: FnMut(u32) -> Option<u64>,
+{
+    let mut breakdown = EngineMemoryBreakdown {
+        app_pid,
+        app_private_ws_bytes,
+        app_peak_private_ws_bytes: prev_app_peak_bytes.max(app_private_ws_bytes),
+        ..EngineMemoryBreakdown::default()
+    };
+
+    let mut seen_pids = HashSet::new();
+    seen_pids.insert(0);
+    seen_pids.insert(app_pid);
+
+    for group in groups {
+        let mut local_seen = HashSet::new();
+        let mut candidates: Vec<(u32, Option<String>, bool)> = Vec::new();
+        for &pid in &group.job_pids {
+            if seen_pids.contains(&pid) || !local_seen.insert(pid) {
+                continue;
+            }
+            let exe_name = resolve_exe_name(pid);
+            let excluded = exe_name
+                .as_deref()
+                .is_some_and(is_excluded_external_tool_process);
+            candidates.push((pid, exe_name, excluded));
+        }
+
+        let effective_root_pid = if group.engine == ProcessBucket::McpOther {
+            None
+        } else {
+            match group
+                .root_pid
+                .and_then(|root| candidates.iter().find(|(pid, _, _)| *pid == root))
+            {
+                Some((root_pid, _, false)) => Some(*root_pid),
+                Some((_, _, true)) => {
+                    // Windows `.cmd` shims (`pi.cmd` / `agy.cmd`) launch via `cmd.exe` -> `node.exe`.
+                    // Promote the actual non-excluded engine runtime child to the engine bucket
+                    // while excluding the `cmd.exe` shim itself.
+                    candidates
+                        .iter()
+                        .find(|(_, exe, excluded)| {
+                            !*excluded && stem_matches_promoted_engine(group.engine, exe.as_deref())
+                        })
+                        .or_else(|| {
+                            candidates.iter().find(|(_, exe, excluded)| {
+                                !*excluded
+                                    && !exe
+                                        .as_deref()
+                                        .map(normalize_process_exe_stem)
+                                        .is_some_and(|stem| stem.contains("mcp"))
+                            })
+                        })
+                        .map(|(pid, _, _)| *pid)
+                }
+                None => {
+                    // Root launcher already exited (e.g. batch shim exited after spawning `node`);
+                    // only promote a candidate whose executable clearly identifies the engine.
+                    candidates
+                        .iter()
+                        .find(|(_, exe, excluded)| {
+                            !*excluded && stem_matches_promoted_engine(group.engine, exe.as_deref())
+                        })
+                        .map(|(pid, _, _)| *pid)
+                }
+            }
+        };
+
+        for (pid, _exe_name, excluded) in candidates {
+            if !seen_pids.insert(pid) {
+                continue;
+            }
+            if excluded {
+                breakdown.filtered_external_tool_pids =
+                    breakdown.filtered_external_tool_pids.saturating_add(1);
+                continue;
+            }
+            let Some(private_ws_bytes) = sample_private_ws(pid) else {
+                breakdown.skipped_pids = breakdown.skipped_pids.saturating_add(1);
+                continue;
+            };
+            let bucket = if Some(pid) == effective_root_pid {
+                group.engine
+            } else {
+                ProcessBucket::McpOther
+            };
+            match bucket {
+                ProcessBucket::Codex => {
+                    breakdown.codex_private_ws_bytes = breakdown
+                        .codex_private_ws_bytes
+                        .saturating_add(private_ws_bytes);
+                    breakdown.codex_pids.push(pid);
+                }
+                ProcessBucket::Pi => {
+                    breakdown.pi_private_ws_bytes = breakdown
+                        .pi_private_ws_bytes
+                        .saturating_add(private_ws_bytes);
+                    breakdown.pi_pids.push(pid);
+                }
+                ProcessBucket::Agy => {
+                    breakdown.agy_private_ws_bytes = breakdown
+                        .agy_private_ws_bytes
+                        .saturating_add(private_ws_bytes);
+                    breakdown.agy_pids.push(pid);
+                }
+                ProcessBucket::McpOther => {
+                    breakdown.mcp_other_private_ws_bytes = breakdown
+                        .mcp_other_private_ws_bytes
+                        .saturating_add(private_ws_bytes);
+                    breakdown.mcp_other_pids.push(pid);
+                }
+            }
+        }
+    }
+
+    breakdown
+}
 
 /// Point-in-time memory sample for a single OS process (all values in raw bytes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,17 +447,23 @@ impl ProcessTreeTelemetry {
     }
 }
 
-/// Stateful sampler tracking the monotonic historical peak across the full managed process tree.
+/// Stateful sampler tracking monotonic historical peaks across the main process and managed tree.
 #[derive(Debug, Default, Clone)]
 pub struct ProcessTreeSampler {
+    peak_app_private_ws_bytes: u64,
     peak_total_private_ws_bytes: u64,
 }
 
 impl ProcessTreeSampler {
     pub const fn new() -> Self {
         Self {
+            peak_app_private_ws_bytes: 0,
             peak_total_private_ws_bytes: 0,
         }
+    }
+
+    pub const fn peak_app_private_ws_bytes(&self) -> u64 {
+        self.peak_app_private_ws_bytes
     }
 
     pub const fn peak_total_private_ws_bytes(&self) -> u64 {
@@ -143,8 +471,9 @@ impl ProcessTreeSampler {
     }
 
     /// Samples `app.exe` and every PID in `job_pids`, attributing `codex_root_pid` separately from
-    /// other descendants (e.g. MCP servers / tool children). Any PID that exits concurrently or
-    /// refuses `OpenProcess` is safely counted in `skipped_pids` without panicking.
+    /// other descendants inside the Job Object without external-tool filtering (used by low-level
+    /// Job Object tests; runtime monitor telemetry uses [`Self::sample_engines`]).
+    /// Any PID that exits concurrently or refuses `OpenProcess` is safely counted in `skipped_pids`.
     pub fn sample(
         &mut self,
         codex_root_pid: Option<u32>,
@@ -153,14 +482,16 @@ impl ProcessTreeSampler {
         let app_sample = sample_current_process_memory()?;
         let app_pid = app_sample.pid;
         let app_private_ws_bytes = app_sample.private_working_set_bytes;
+        self.peak_app_private_ws_bytes = self.peak_app_private_ws_bytes.max(app_private_ws_bytes);
 
         let mut codex_private_ws_bytes = 0u64;
         let mut other_children_private_ws_bytes = 0u64;
         let mut skipped_pids = 0usize;
+        let mut visited = HashSet::new();
         let mut seen = Vec::with_capacity(job_pids.len());
 
         for &pid in job_pids {
-            if pid == 0 || pid == app_pid || seen.contains(&pid) {
+            if pid == 0 || pid == app_pid || !visited.insert(pid) {
                 continue;
             }
             seen.push(pid);
@@ -200,6 +531,52 @@ impl ProcessTreeSampler {
             alive_child_pids: seen,
             skipped_pids,
         })
+    }
+
+    /// Samples `app.exe` and per-engine Job Object groups, returning both the legacy aggregate
+    /// [`ProcessTreeTelemetry`] and the strictly mutually-exclusive [`EngineMemoryBreakdown`].
+    pub fn sample_engines(
+        &mut self,
+        groups: &[EngineJobGroup],
+    ) -> Result<(ProcessTreeTelemetry, EngineMemoryBreakdown), MemorySampleError> {
+        let app_sample = sample_current_process_memory()?;
+        let breakdown = aggregate_engine_memory_breakdown(
+            app_sample.pid,
+            app_sample.private_working_set_bytes,
+            self.peak_app_private_ws_bytes,
+            groups,
+            query_process_image_name,
+            |pid| {
+                sample_process_memory(pid)
+                    .ok()
+                    .map(|sample| sample.private_working_set_bytes)
+            },
+        );
+
+        self.peak_app_private_ws_bytes = breakdown.app_peak_private_ws_bytes;
+        let total_private_ws_bytes = breakdown.total_managed_private_ws_bytes();
+        self.peak_total_private_ws_bytes =
+            self.peak_total_private_ws_bytes.max(total_private_ws_bytes);
+
+        let other_children_private_ws_bytes = breakdown
+            .pi_private_ws_bytes
+            .saturating_add(breakdown.agy_private_ws_bytes)
+            .saturating_add(breakdown.mcp_other_private_ws_bytes);
+        let alive_child_pids = breakdown.all_managed_child_pids();
+        let telemetry = ProcessTreeTelemetry {
+            app_pid: breakdown.app_pid,
+            app_private_ws_bytes: breakdown.app_private_ws_bytes,
+            codex_pid: breakdown.codex_pids.first().copied(),
+            codex_private_ws_bytes: breakdown.codex_private_ws_bytes,
+            other_children_private_ws_bytes,
+            total_private_ws_bytes,
+            peak_total_private_ws_bytes: self.peak_total_private_ws_bytes,
+            alive_child_processes: alive_child_pids.len(),
+            alive_child_pids,
+            skipped_pids: breakdown.skipped_pids,
+        };
+
+        Ok((telemetry, breakdown))
     }
 }
 
@@ -261,6 +638,59 @@ pub fn sample_process_memory(pid: u32) -> Result<ProcessMemorySample, MemorySamp
             message: "external process memory sampling is unsupported on this platform".into(),
         })
     }
+}
+
+/// Best-effort executable file name lookup for `pid` (used to filter external build/shell tools).
+pub fn query_process_image_name(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        windows_impl::query_process_image_name_win32(pid)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_process_image_name(pid)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_process_image_name(pid)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_process_image_name(pid: u32) -> Option<String> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "comm=", "-p"])
+        .arg(pid.to_string())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())?;
+    let raw = std::str::from_utf8(&out.stdout).ok()?.trim();
+    let name = raw.rsplit('/').next().unwrap_or(raw).trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_image_name(pid: u32) -> Option<String> {
+    if let Ok(path) = std::fs::read_link(format!("/proc/{pid}/exe"))
+        && let Some(name) = path.file_name().and_then(|s| s.to_str())
+    {
+        let cleaned = name.strip_suffix(" (deleted)").unwrap_or(name).trim();
+        if !cleaned.is_empty() {
+            return Some(cleaned.to_string());
+        }
+    }
+    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -361,6 +791,7 @@ mod windows_impl {
     use super::{MemorySampleError, ProcessMemorySample};
 
     const ERROR_BAD_LENGTH: u32 = 24;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     /// Bit 8 (`Shared : 1`) inside `PSAPI_WORKING_SET_BLOCK`.
     const PSAPI_WS_BLOCK_SHARED_BIT: usize = 1usize << 8;
@@ -432,6 +863,44 @@ mod windows_impl {
             cb: u32,
         ) -> i32;
         fn K32QueryWorkingSet(process: *mut c_void, pv: *mut c_void, cb: u32) -> i32;
+        fn QueryFullProcessImageNameW(
+            h_process: *mut c_void,
+            dw_flags: u32,
+            lp_exe_name: *mut u16,
+            lpdw_size: *mut u32,
+        ) -> i32;
+    }
+
+    pub(super) fn query_process_image_name_win32(pid: u32) -> Option<String> {
+        if pid == 0 {
+            return None;
+        }
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if raw.is_null() {
+            return None;
+        }
+        let guard = OwnedHandle(raw);
+        let mut capacity: usize = 512;
+        for _ in 0..4 {
+            let mut buf = vec![0u16; capacity];
+            let mut len = buf.len() as u32;
+            let ok = unsafe {
+                QueryFullProcessImageNameW(guard.0, 0, buf.as_mut_ptr(), &mut len)
+            };
+            if ok != 0 {
+                let count = (len as usize).min(buf.len());
+                let path = String::from_utf16_lossy(&buf[..count]);
+                let name = path.rsplit(['\\', '/']).next().unwrap_or(&path).trim();
+                return (!name.is_empty()).then(|| name.to_string());
+            }
+            let err = unsafe { GetLastError() };
+            if err == ERROR_INSUFFICIENT_BUFFER {
+                capacity = capacity.saturating_mul(2).min(32_768);
+                continue;
+            }
+            return None;
+        }
+        None
     }
 
     struct OwnedHandle(*mut c_void);
@@ -641,5 +1110,184 @@ mod tests {
             telemetry.total_private_ws_bytes,
             telemetry.app_private_ws_bytes
         );
+    }
+
+    #[test]
+    fn wo_107_external_tool_process_filter_excludes_build_and_shell_tools_but_keeps_harness_and_mcp()
+    {
+        for excluded in [
+            "cargo.exe",
+            "CARGO.EXE",
+            r"C:\Users\dev\.cargo\bin\rustc.exe",
+            "rustdoc.exe",
+            "link.exe",
+            "lld.exe",
+            "lld-link.EXE",
+            "cl.exe",
+            "MSBuild.exe",
+            "cmake.exe",
+            "ninja",
+            "make",
+            "gcc",
+            "g++",
+            "clang",
+            "/usr/bin/clang++",
+            "cc1",
+            "go.exe",
+            "javac.exe",
+            "java.exe",
+            "gradle",
+            "mvn",
+            "dotnet.exe",
+            "python.exe",
+            "python3",
+            "pip.exe",
+            "uv.exe",
+            "npm.exe",
+            "pnpm.exe",
+            "yarn.exe",
+            "bun.exe",
+            "tsc.exe",
+            "esbuild.exe",
+            "vite",
+            "webpack",
+            "git.exe",
+            "gh.exe",
+            "pwsh.exe",
+            "PowerShell.exe",
+            "cmd.exe",
+            "bash",
+            "sh",
+            "curl.exe",
+            "tar.exe",
+            "7z.exe",
+            "conhost.exe",
+            "OpenConsole.exe",
+        ] {
+            assert!(
+                is_excluded_external_tool_process(excluded),
+                "expected external tool `{excluded}` to be filtered out"
+            );
+        }
+
+        for kept in [
+            "codex.exe",
+            "pi.exe",
+            "agy.EXE",
+            "antigravity.exe",
+            "node.exe",
+            "mcp-server.exe",
+            "localmcp.exe",
+            "everything-mcp",
+            "workbench.exe",
+            "",
+        ] {
+            assert!(
+                !is_excluded_external_tool_process(kept),
+                "expected managed Harness/MCP process `{kept}` to be retained"
+            );
+        }
+    }
+
+    #[test]
+    fn wo_107_engine_memory_breakdown_buckets_mutually_exclusively_filters_tools_and_zeroes_idle() {
+        use std::collections::HashMap;
+
+        let names: HashMap<u32, &str> = HashMap::from([
+            (100, "codex.exe"),
+            (101, "localmcp.exe"),
+            (102, "cargo.exe"),
+            (103, "rustc.exe"),
+            (104, "link.exe"),
+            (200, "cmd.exe"),  // Windows `pi.cmd` batch shim
+            (201, "node.exe"), // real Pi RPC runtime promoted out of `cmd.exe` shim
+            (202, "pwsh.exe"),
+            (203, "mcp-sqlite.exe"),
+            (300, "agy.EXE"),
+            (301, "OpenConsole.exe"),
+        ]);
+        let mib = 1024 * 1024;
+        let mem: HashMap<u32, u64> = HashMap::from([
+            (100, 95 * mib),
+            (101, 30 * mib),
+            (102, 600 * mib),
+            (103, 2400 * mib),
+            (104, 1200 * mib),
+            (200, 3 * mib),
+            (201, 140 * mib),
+            (202, 55 * mib),
+            (203, 25 * mib),
+            (300, 110 * mib),
+            (301, 18 * mib),
+        ]);
+
+        // Deliberately include overlapping PID `101` in two groups to prove strict mutual exclusion.
+        let groups = vec![
+            EngineJobGroup {
+                engine: ProcessBucket::Codex,
+                root_pid: Some(100),
+                job_pids: vec![100, 101, 102, 103, 104],
+            },
+            EngineJobGroup {
+                engine: ProcessBucket::Pi,
+                root_pid: Some(200),
+                job_pids: vec![200, 201, 202, 203, 101],
+            },
+            EngineJobGroup {
+                engine: ProcessBucket::Agy,
+                root_pid: Some(300),
+                job_pids: vec![300, 301],
+            },
+        ];
+
+        let bd = aggregate_engine_memory_breakdown(
+            10,
+            87 * mib,
+            80 * mib,
+            &groups,
+            |pid| names.get(&pid).map(|s| (*s).to_string()),
+            |pid| mem.get(&pid).copied(),
+        );
+
+        assert_eq!(bd.app_private_ws_kib(), 87 * 1024);
+        // Main process peak tracks ONLY app_private_ws_bytes (never 4+ GB of cargo/rustc/children).
+        assert_eq!(bd.app_peak_private_ws_kib(), 87 * 1024);
+        assert_eq!(bd.codex_pids, vec![100]);
+        assert_eq!(bd.codex_private_ws_kib(), 95 * 1024);
+        assert_eq!(bd.pi_pids, vec![201]);
+        assert_eq!(bd.pi_private_ws_kib(), 140 * 1024);
+        assert_eq!(bd.agy_pids, vec![300]);
+        assert_eq!(bd.agy_private_ws_kib(), 110 * 1024);
+        assert_eq!(bd.mcp_other_pids, vec![101, 203]);
+        assert_eq!(bd.mcp_other_private_ws_kib(), 55 * 1024);
+        assert_eq!(bd.filtered_external_tool_pids, 6);
+        assert_eq!(bd.total_alive_managed_children(), 5);
+        assert_eq!(
+            bd.total_managed_private_ws_bytes(),
+            (87 + 95 + 140 + 110 + 55) * mib
+        );
+
+        // When Pi and Agy are reclaimed / idle (empty groups), they must report strictly 0 KiB.
+        let codex_only = vec![EngineJobGroup {
+            engine: ProcessBucket::Codex,
+            root_pid: Some(100),
+            job_pids: vec![100, 102],
+        }];
+        let bd_idle = aggregate_engine_memory_breakdown(
+            10,
+            82 * mib,
+            bd.app_peak_private_ws_bytes,
+            &codex_only,
+            |pid| names.get(&pid).map(|s| (*s).to_string()),
+            |pid| mem.get(&pid).copied(),
+        );
+        assert_eq!(bd_idle.app_peak_private_ws_kib(), 87 * 1024);
+        assert_eq!(bd_idle.codex_private_ws_kib(), 95 * 1024);
+        assert_eq!(bd_idle.pi_private_ws_kib(), 0);
+        assert!(bd_idle.pi_pids.is_empty());
+        assert_eq!(bd_idle.agy_private_ws_kib(), 0);
+        assert!(bd_idle.agy_pids.is_empty());
+        assert_eq!(bd_idle.mcp_other_private_ws_kib(), 0);
+        assert!(bd_idle.mcp_other_pids.is_empty());
     }
 }
