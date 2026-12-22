@@ -165,6 +165,9 @@ pub enum ComposerPlacement {
     BottomDock,
 }
 
+/// Height (DIP) of the Scheme A Unified Dock top status cap when visible (`WO-104`).
+pub const COMPOSER_DOCK_CAP_HEIGHT: f32 = 44.0;
+
 /// Fixed square size (DIP) shared by icon-only Send / Queue / Submitting / Stop primary buttons
 /// so stage-5 `V4-11` status transitions never cause horizontal toolbar jitter (`WO-016`).
 pub const COMPOSER_PRIMARY_BTN_WIDTH: f32 = 32.0;
@@ -580,12 +583,12 @@ pub enum ComposerPopupMenu {
 pub const COMPOSER_PLACEHOLDER_DEFAULT: &str = "输入任务或指令…";
 /// Composer placeholder while the active thread is running with an empty queue (`WO-014`).
 pub const COMPOSER_PLACEHOLDER_RUNNING: &str = "任务运行中，Enter 加入排队…";
-/// Composer placeholder when the active thread has one or more queued messages (`WO-014`).
+/// Composer placeholder when the active thread has one or more queued messages (`WO-014` / `WO-104`).
 #[cfg(target_os = "macos")]
-pub const COMPOSER_PLACEHOLDER_QUEUED: &str = "Cmd+Enter 继续排队，点击托盘管理队列";
-/// Composer placeholder when the active thread has one or more queued messages (`WO-014`).
+pub const COMPOSER_PLACEHOLDER_QUEUED: &str = "Cmd+Enter 继续排队，点击顶盖管理队列";
+/// Composer placeholder when the active thread has one or more queued messages (`WO-014` / `WO-104`).
 #[cfg(not(target_os = "macos"))]
-pub const COMPOSER_PLACEHOLDER_QUEUED: &str = "Ctrl+Enter 继续排队，点击托盘管理队列";
+pub const COMPOSER_PLACEHOLDER_QUEUED: &str = "Ctrl+Enter 继续排队，点击顶盖管理队列";
 
 /// Computes the dynamic composer placeholder reflecting running & queued state (`WO-014`).
 pub const fn build_composer_placeholder(is_running: bool, queued_count: usize) -> &'static str {
@@ -625,6 +628,158 @@ pub struct ComposerPlanExpansionState {
 }
 
 impl Global for ComposerPlanExpansionState {}
+
+/// UI-local collapse state for the Scheme A embedded queue drawer (`WO-104`).
+/// Defaults to expanded so newly queued messages are immediately visible; users can fold/unfold
+/// the drawer per thread via the top-cap queue toggle button.
+#[derive(Debug, Clone, Default)]
+pub struct ComposerQueueDrawerState {
+    pub collapsed_threads: BTreeSet<String>,
+}
+
+impl Global for ComposerQueueDrawerState {}
+
+impl ComposerQueueDrawerState {
+    pub fn is_expanded(&self, thread_id: &str) -> bool {
+        !self.collapsed_threads.contains(thread_id)
+    }
+
+    pub fn toggle(&mut self, thread_id: &str) -> bool {
+        if self.collapsed_threads.remove(thread_id) {
+            true
+        } else {
+            self.collapsed_threads.insert(thread_id.to_string());
+            false
+        }
+    }
+}
+
+/// Per-render active-turn status snapshot projected into the Scheme A Unified Dock top cap
+/// (`WO-104`), replacing the external floating running row in `thread/mod.rs`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ComposerDockStatusState {
+    pub thread_id: String,
+    pub active: bool,
+    pub elapsed_secs: u64,
+    pub waiting_user: bool,
+    pub has_active_tools: bool,
+    pub footer_key: String,
+    pub pending_summary: Option<String>,
+}
+
+impl Global for ComposerDockStatusState {}
+
+/// Visual mode of the Scheme A Unified Dock top cap (`WO-104`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockCapKind {
+    Hidden,
+    WaitingUser,
+    Running,
+    QueuedIdle,
+}
+
+/// Pure, GPUI-free projection of the Scheme A Unified Dock top cap (`WO-104`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DockCapPresentation {
+    pub kind: DockCapKind,
+    pub status_text: String,
+    pub pending_summary: Option<String>,
+    pub queued_count: usize,
+    pub show_go_pending: bool,
+    pub show_queue_toggle: bool,
+    pub show_enter_queue_hint: bool,
+}
+
+/// Projects active-turn running/waiting status and queue count into the Scheme A Unified Dock
+/// top cap while preserving `WO-095`'s `Running` / `Thinking` / `WaitingUser` humor routing and
+/// standard-copy fallback.
+pub fn build_dock_cap_presentation(
+    placement: ComposerPlacement,
+    status: &ComposerDockStatusState,
+    queued_count: usize,
+    has_pending_action: bool,
+    humorous_process_copy: bool,
+) -> DockCapPresentation {
+    if placement == ComposerPlacement::CenteredEmpty {
+        return DockCapPresentation {
+            kind: DockCapKind::Hidden,
+            status_text: String::new(),
+            pending_summary: None,
+            queued_count: 0,
+            show_go_pending: false,
+            show_queue_toggle: false,
+            show_enter_queue_hint: false,
+        };
+    }
+
+    if status.waiting_user || has_pending_action {
+        let elapsed = crate::thread::format_running_footer_elapsed(status.elapsed_secs);
+        let status_text = if humorous_process_copy {
+            let key = if status.footer_key.is_empty() {
+                "running-footer:dock:waiting"
+            } else {
+                status.footer_key.as_str()
+            };
+            crate::cards::format_running_footer_humor(key, true, status.has_active_tools, &elapsed)
+        } else {
+            format!("等待确认 · {elapsed}")
+        };
+        return DockCapPresentation {
+            kind: DockCapKind::WaitingUser,
+            status_text,
+            pending_summary: status.pending_summary.clone(),
+            queued_count,
+            show_go_pending: has_pending_action,
+            show_queue_toggle: queued_count > 0,
+            show_enter_queue_hint: false,
+        };
+    }
+
+    if status.active {
+        let elapsed = crate::thread::format_running_footer_elapsed(status.elapsed_secs);
+        let status_text = if humorous_process_copy {
+            let key = if status.footer_key.is_empty() {
+                "running-footer:dock:running"
+            } else {
+                status.footer_key.as_str()
+            };
+            crate::cards::format_running_footer_humor(key, false, status.has_active_tools, &elapsed)
+        } else {
+            crate::thread::format_running_footer_text(status.elapsed_secs)
+        };
+        return DockCapPresentation {
+            kind: DockCapKind::Running,
+            status_text,
+            pending_summary: None,
+            queued_count,
+            show_go_pending: false,
+            show_queue_toggle: queued_count > 0,
+            show_enter_queue_hint: queued_count == 0,
+        };
+    }
+
+    if queued_count > 0 {
+        return DockCapPresentation {
+            kind: DockCapKind::QueuedIdle,
+            status_text: "队列待发送".to_string(),
+            pending_summary: None,
+            queued_count,
+            show_go_pending: false,
+            show_queue_toggle: true,
+            show_enter_queue_hint: false,
+        };
+    }
+
+    DockCapPresentation {
+        kind: DockCapKind::Hidden,
+        status_text: String::new(),
+        pending_summary: None,
+        queued_count: 0,
+        show_go_pending: false,
+        show_queue_toggle: false,
+        show_enter_queue_hint: false,
+    }
+}
 
 /// Per-render GPUI global snapshot of the active thread's queued messages (`WO-014`).
 ///
@@ -812,7 +967,7 @@ const TOOLBAR_HINT_SAFETY_MARGIN: f32 = 12.0;
 
 /// Computes the fixed horizontal width (DIP) consumed by the composer card insets, left `+` button,
 /// right `⋯` button, active primary/queue/go-pending buttons, and all outer flex gaps between them
-/// (excluding the optional `composer-enter-action-hint`).
+/// (excluding any optional enter-hint slot).
 fn toolbar_fixed_chrome(
     show_queue_btn: bool,
     show_go_pending: bool,
@@ -1007,17 +1162,109 @@ fn measure_model_control(theme: &GpuiTheme, window: &Window, label: &str, cap: f
     )
 }
 
-fn measure_enter_hint(theme: &GpuiTheme, window: &Window, label: &str) -> f32 {
-    if label.is_empty() {
-        return 0.0;
-    }
-    measure_text_width(
+fn measure_permission_control(theme: &GpuiTheme, window: &Window, label: &str, cap: f32) -> f32 {
+    // Leading shield icon (14) + gap (5) + text + chevron gap (4) + chevron (12) + horizontal padding (18).
+    (measure_text_width(
         theme,
         window,
         label,
-        theme.fonts.meta(),
-        gpui::FontWeight::NORMAL,
-    ) + 16.0
+        px(theme.typo.caption_size),
+        gpui::FontWeight::MEDIUM,
+    ) + 53.0)
+        .min(cap)
+}
+
+fn permission_chip_colors(
+    theme: &GpuiTheme,
+    mode_id: &str,
+    open: bool,
+) -> (gpui::Hsla, gpui::Hsla, gpui::Hsla, IconName) {
+    let normalized = mode_id.trim().to_ascii_lowercase();
+    if normalized == "accept-edits" || normalized == "acceptedits" {
+        let bg = theme
+            .signal_running
+            .opacity(if open { 0.18 } else { 0.12 });
+        let border = theme
+            .signal_running
+            .opacity(if open { 0.55 } else { 0.34 });
+        return (bg, border, theme.signal_running_ink, IconName::ShieldCheck);
+    }
+    let (bg, border, fg) = theme.agy_mode_badge_colors(mode_id, open);
+    let icon = if AgyModeOption::is_dangerously_skip_permissions_mode_id(&normalized)
+        || is_codex_full_access_mode(&normalized)
+        || normalized == "auto"
+        || normalize_codex_permission_mode(&normalized).as_deref() == Some(CODEX_MODE_AUTO)
+    {
+        IconName::ShieldAlert
+    } else {
+        IconName::ShieldCheck
+    };
+    (bg, border, fg, icon)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_permission_mode_chip(
+    theme: &GpuiTheme,
+    id: &'static str,
+    mode_id: &str,
+    label: &str,
+    full_tooltip: String,
+    width: f32,
+    interactive: bool,
+    open: bool,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement + use<> {
+    let (bg, border, fg, icon) = permission_chip_colors(theme, mode_id, open);
+    let show_chevron = interactive && width >= 96.0;
+    div()
+        .id(id)
+        .h(px(32.))
+        .w(px(width))
+        .px(px(9.))
+        .flex_shrink_0()
+        .overflow_hidden()
+        .rounded(px(8.))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(5.))
+        .tooltip(move |window, cx| Tooltip::new(full_tooltip.clone()).build(window, cx))
+        .when(interactive, |el| {
+            el.cursor_pointer()
+                .hover(|s| s.opacity(0.92))
+                .active(|s| s.bg(theme.active))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_composer_menu(ComposerPopupMenu::AgyMode, cx);
+                }))
+        })
+        .child(
+            svg()
+                .path(icon.path())
+                .size(px(14.))
+                .flex_shrink_0()
+                .text_color(fg),
+        )
+        .child(
+            div()
+                .min_w(px(0.))
+                .text_size(px(theme.typo.caption_size))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(fg)
+                .truncate()
+                .child(label.to_string()),
+        )
+        .when(show_chevron, |el| {
+            el.child(
+                svg()
+                    .path(IconName::ChevronDown.path())
+                    .size(px(12.))
+                    .flex_shrink_0()
+                    .text_color(fg.opacity(0.75)),
+            )
+        })
 }
 
 fn menu_button(
@@ -1077,7 +1324,7 @@ fn model_menu_button(
     let tip = format!("{} · {}", harness_icon.label(), label);
     div()
         .id(id)
-        .h(px(32.))
+        .h(px(30.))
         .w(px(width))
         .px(px(6.))
         .flex_shrink_0()
@@ -1107,6 +1354,201 @@ fn model_menu_button(
                 .text_color(theme.text_muted)
                 .truncate()
                 .child(label.to_string()),
+        )
+}
+
+fn render_dock_top_cap(
+    theme: &GpuiTheme,
+    cap: &DockCapPresentation,
+    thread_id: String,
+    queue_drawer_expanded: bool,
+    show_go_pending: bool,
+    host_width: f32,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let (cap_bg, dot_color, text_color) = match cap.kind {
+        DockCapKind::WaitingUser => (
+            theme.signal_pending.opacity(0.12),
+            theme.signal_pending,
+            theme.text,
+        ),
+        DockCapKind::Running => (
+            theme.signal_running.opacity(0.10),
+            theme.signal_running,
+            theme.text,
+        ),
+        DockCapKind::QueuedIdle | DockCapKind::Hidden => (
+            theme.inset.opacity(0.60),
+            theme.text_faint,
+            theme.text_muted,
+        ),
+    };
+    let show_pending_pill = cap.kind == DockCapKind::WaitingUser && host_width >= 500.0;
+    let show_enter_hint = cap.show_enter_queue_hint && host_width >= 480.0;
+    let pending_summary = show_pending_pill
+        .then_some(cap.pending_summary.clone())
+        .flatten();
+    let queued_count = cap.queued_count;
+    let status_text = cap.status_text.clone();
+
+    div()
+        .id("composer-dock-top-cap")
+        .w_full()
+        .h(px(COMPOSER_DOCK_CAP_HEIGHT))
+        .flex_shrink_0()
+        .px(px(14.))
+        .bg(cap_bg)
+        .border_b_1()
+        .border_color(theme.line)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .w(px(8.))
+                        .h(px(8.))
+                        .rounded_full()
+                        .bg(dot_color)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .truncate()
+                        .font_features(theme.tabular_nums())
+                        .text_size(theme.fonts.ui_sm())
+                        .text_color(text_color)
+                        .child(status_text),
+                )
+                .when_some(pending_summary, |row, cmd| {
+                    let tip = cmd.clone();
+                    row.child(
+                        div()
+                            .id("composer-dock-cap-pending-summary")
+                            .max_w(px(260.))
+                            .min_w(px(0.))
+                            .px(px(8.))
+                            .py(px(1.))
+                            .rounded(px(6.))
+                            .bg(theme.inset)
+                            .border_1()
+                            .border_color(theme.line)
+                            .font(theme.fonts.mono_font.clone())
+                            .text_size(theme.fonts.meta())
+                            .text_color(theme.text_muted)
+                            .truncate()
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .child(cmd),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .when(show_enter_hint, |bar| {
+                    bar.child(
+                        div()
+                            .id("composer-dock-cap-enter-hint")
+                            .flex_shrink_0()
+                            .text_size(theme.fonts.meta())
+                            .text_color(theme.text_faint)
+                            .whitespace_nowrap()
+                            .child("Enter 加入排队"),
+                    )
+                })
+                .when(cap.show_queue_toggle, |bar| {
+                    let toggle_tid = thread_id.clone();
+                    bar.child(
+                        div()
+                            .id("btn-composer-queue-drawer-toggle")
+                            .h(px(28.))
+                            .px(px(9.))
+                            .flex_shrink_0()
+                            .rounded(theme.r_control)
+                            .border_1()
+                            .border_color(theme.line)
+                            .when(queue_drawer_expanded, |el| el.bg(theme.active))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("展开 / 收起排队抽屉").build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_composer_queue_drawer(toggle_tid.clone(), cx);
+                            }))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(
+                                svg()
+                                    .path(IconName::List.path())
+                                    .size(px(14.))
+                                    .flex_shrink_0()
+                                    .text_color(theme.text_muted),
+                            )
+                            .child(
+                                div()
+                                    .font_features(theme.tabular_nums())
+                                    .text_size(theme.fonts.meta())
+                                    .text_color(theme.text)
+                                    .whitespace_nowrap()
+                                    .child(format!("排队 {queued_count}")),
+                            )
+                            .child(
+                                svg()
+                                    .path(if queue_drawer_expanded {
+                                        IconName::ChevronUp.path()
+                                    } else {
+                                        IconName::ChevronDown.path()
+                                    })
+                                    .size(px(13.))
+                                    .flex_shrink_0()
+                                    .text_color(theme.text_muted),
+                            ),
+                    )
+                })
+                .when(show_go_pending, |bar| {
+                    bar.child(
+                        div()
+                            .id("btn-composer-go-pending")
+                            .h(px(28.))
+                            .px(px(10.))
+                            .flex_shrink_0()
+                            .rounded(theme.r_control)
+                            .bg(theme.caution)
+                            .text_color(theme.brand_fg)
+                            .text_size(theme.fonts.caption())
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.92))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_pending_list(window, cx);
+                            }))
+                            .child("去处理"),
+                    )
+                }),
         )
 }
 
@@ -1320,30 +1762,35 @@ pub fn render_composer_card(
         .as_deref()
         .filter(|mode| !mode.trim().is_empty());
     let mode = mode.or_else(|| permission.map(|mode| agy_mode_label(mode).to_string()));
-    let danger = agy_mode_state
+    let mode_id_for_chip = agy_mode_state
         .as_ref()
         .map(|state| state.current_mode_id.as_str())
         .or(permission)
-        .is_some_and(|mode_id| {
-            AgyModeOption::is_skip_permissions_delegation_mode(mode_id)
-                || is_codex_full_access_mode(mode_id)
-        });
-    let go_pending_w = if show_go_pending {
-        measure_text_width(
-            theme,
-            window,
-            "去处理",
-            theme.fonts.caption(),
-            gpui::FontWeight::SEMIBOLD,
-        ) + 24.0
-    } else {
-        0.0
-    };
+        .unwrap_or("default")
+        .to_string();
+    let danger = AgyModeOption::is_skip_permissions_delegation_mode(&mode_id_for_chip)
+        || is_codex_full_access_mode(&mode_id_for_chip);
+    let dock_status_state = cx
+        .try_global::<ComposerDockStatusState>()
+        .cloned()
+        .unwrap_or_default();
+    let dock_cap = build_dock_cap_presentation(
+        props.placement,
+        &dock_status_state,
+        queue_state.items.len(),
+        show_go_pending,
+        theme.humorous_process_copy,
+    );
+    let queue_drawer_expanded = !is_empty_placement
+        && !queue_state.items.is_empty()
+        && cx
+            .try_global::<ComposerQueueDrawerState>()
+            .is_none_or(|st| st.is_expanded(&dock_status_state.thread_id));
     let fixed_chrome = toolbar_fixed_chrome(
         show_queue_btn,
-        show_go_pending,
+        false,
         !show_go_pending || show_stop,
-        go_pending_w,
+        0.0,
     );
     let harness_w = if is_empty_placement {
         measure_control(theme, window, harness_label, 156.)
@@ -1357,8 +1804,8 @@ pub fn render_composer_card(
         measure_model_control(theme, window, model_label, COMPOSER_MODEL_CAPSULE_MAX_WIDTH),
         measure_control(theme, window, &thinking, 128.),
         mode.as_ref()
-            .map_or(0., |label| measure_control(theme, window, label, 168.)),
-        measure_enter_hint(theme, window, actions.enter_hint),
+            .map_or(0., |label| measure_permission_control(theme, window, label, 196.)),
+        0.0,
     );
     let mut chips = tray_labels(&props, &queue_state, confirmed_slash.as_ref());
     if chips
@@ -1400,10 +1847,9 @@ pub fn render_composer_card(
         cx.try_global::<ComposerPlanExpansionState>()
             .is_some_and(|st| st.expanded_threads.contains(&ep.thread_id))
     });
-    let show_queued_shelf = !is_empty_placement && !queue_state.items.is_empty();
+    let show_queued_drawer = !is_empty_placement && !queue_state.items.is_empty();
     let show_inline_annotations = !is_empty_placement && !props.annotations.is_empty();
-    let has_dock_shelf =
-        execution_plan.is_some() || show_queued_shelf || show_inline_annotations;
+    let has_dock_shelf = execution_plan.is_some() || show_inline_annotations;
     let motion_snap = cx
         .try_global::<crate::theme::motion::ShellMotionSnapshot>()
         .cloned()
@@ -1682,16 +2128,14 @@ pub fn render_composer_card(
                                 confirmed_slash.as_ref(),
                                 cx,
                             ))
-                            .when(!show_queued_shelf && !queue_state.items.is_empty(), |el| {
+                            .when(!show_queued_drawer && !queue_state.items.is_empty(), |el| {
                                 el.child(render_queued_messages_tray(theme, &queue_state, cx))
                             }),
                     ),
             )
         })
-        // Compact v7.2 shelf directly above the composer box:
-        // 1) Collapsible Execution Plan bar (`WO-050` AC-3)
-        // 2) Queued messages rows (`WO-014`)
-        // 3) Inline annotation capsules bar (`WO-050` AC-2)
+        // Auxiliary shelves above the Unified Dock (Execution Plan & inline annotations).
+        // Queued messages are embedded directly inside the Unified Dock drawer (`WO-104`).
         .when(has_dock_shelf, |wrap| {
             wrap.child(
                 div()
@@ -1709,9 +2153,6 @@ pub fn render_composer_card(
                             host_width,
                             cx,
                         ))
-                    })
-                    .when(show_queued_shelf, |shelf| {
-                        shelf.child(render_queued_messages_tray(theme, &queue_state, cx))
                     })
                     .when(show_inline_annotations, |shelf| {
                         shelf.child(render_inline_annotation_chips_bar(
@@ -1828,7 +2269,23 @@ pub fn render_composer_card(
                         )
                     },
                 )
-                // Multiline input + action bar
+                // Scheme A Band 1: Unified Dock Top Cap (running / waiting / queued-idle; hidden when idle)
+                .when(dock_cap.kind != DockCapKind::Hidden, |card| {
+                    card.child(render_dock_top_cap(
+                        theme,
+                        &dock_cap,
+                        dock_status_state.thread_id.clone(),
+                        queue_drawer_expanded,
+                        show_go_pending,
+                        host_width,
+                        cx,
+                    ))
+                })
+                // Scheme A Band 2: Embedded Collapsible Queue Drawer (flush inset band, no second border)
+                .when(show_queued_drawer && queue_drawer_expanded, |card| {
+                    card.child(render_queued_messages_tray(theme, &queue_state, cx))
+                })
+                // Scheme A Band 3 & Band 4: Multiline editor + unified toolbar
                 .child(
                     div()
                         .px(px(15.))
@@ -2033,11 +2490,19 @@ pub fn render_composer_card(
                             let paste_shell = cx.weak_entity();
                             let actual_tray_h = estimate_composer_tray_height(
                                 execution_plan.is_some(),
-                                queue_state.items.len(),
+                                if queue_drawer_expanded {
+                                    queue_state.items.len()
+                                } else {
+                                    0
+                                },
                                 props.annotations.len(),
                                 has_tray_content,
                                 is_empty_placement,
-                            );
+                            ) + if dock_cap.kind != DockCapKind::Hidden {
+                                COMPOSER_DOCK_CAP_HEIGHT
+                            } else {
+                                0.0
+                            };
                             let geom = cx
                                 .try_global::<ComposerGeometryState>()
                                 .map(|s| s.0)
@@ -2122,7 +2587,14 @@ pub fn render_composer_card(
                                     }),
                             )
                         })
-                        .child(
+                        .child({
+                            let has_harness_seg = is_empty_placement && layout.harness > 0.;
+                            let has_model_seg = layout.model > 0.;
+                            let has_thinking_seg = layout.thinking > 0.;
+                            let has_engine_pill = has_harness_seg
+                                || layout.compact_config
+                                || has_model_seg
+                                || has_thinking_seg;
                             div()
                                 .h(px(40.))
                                 .flex_shrink_0()
@@ -2145,58 +2617,98 @@ pub fn render_composer_card(
                                         .min_w(px(0.))
                                         .flex()
                                         .items_center()
-                                        .gap(px(4.))
+                                        .gap(px(6.))
                                         .overflow_hidden()
-                                        .when(is_empty_placement && layout.harness > 0., |el| {
-                                            el.child(menu_button(
-                                                theme,
-                                                harness_btn_id,
-                                                harness_label,
-                                                layout.harness,
-                                                ComposerPopupMenu::Harness,
-                                                harness_open,
-                                                cx,
-                                            ))
-                                        })
-                                        .when(layout.compact_config, |el| {
-                                            // D3: Compact 1-click config trigger when both model and thinking collapse.
-                                            el.child(menu_button(
-                                                theme,
-                                                "btn-composer-compact-config",
-                                                "配置 ▾",
-                                                TOOLBAR_COMPACT_CONFIG_WIDTH,
-                                                ComposerPopupMenu::Model,
-                                                model_open,
-                                                cx,
-                                            ))
-                                        })
-                                        .when(layout.model > 0., |el| {
+                                        .when(has_engine_pill, |el| {
                                             el.child(
                                                 div()
-                                                    .max_w(px(COMPOSER_MODEL_CAPSULE_MAX_WIDTH))
+                                                    .id("composer-engine-seg-pill")
+                                                    .h(px(32.))
                                                     .flex_shrink_0()
+                                                    .rounded(px(8.))
+                                                    .border_1()
+                                                    .border_color(theme.line)
                                                     .overflow_hidden()
-                                                    .child(model_menu_button(
-                                                        theme,
-                                                        model_btn_id,
-                                                        model_harness_icon,
-                                                        model_label,
-                                                        layout.model,
-                                                        model_open,
-                                                        cx,
-                                                    )),
+                                                    .flex()
+                                                    .items_center()
+                                                    .when(has_harness_seg, |pill| {
+                                                        pill.child(menu_button(
+                                                            theme,
+                                                            harness_btn_id,
+                                                            harness_label,
+                                                            layout.harness,
+                                                            ComposerPopupMenu::Harness,
+                                                            harness_open,
+                                                            cx,
+                                                        ))
+                                                    })
+                                                    .when(
+                                                        has_harness_seg
+                                                            && (layout.compact_config
+                                                                || has_model_seg
+                                                                || has_thinking_seg),
+                                                        |pill| {
+                                                            pill.child(
+                                                                div()
+                                                                    .w(px(1.))
+                                                                    .h(px(16.))
+                                                                    .flex_shrink_0()
+                                                                    .bg(theme.line_strong),
+                                                            )
+                                                        },
+                                                    )
+                                                    .when(layout.compact_config, |pill| {
+                                                        // D3: Compact 1-click config trigger when both model and thinking collapse.
+                                                        pill.child(menu_button(
+                                                            theme,
+                                                            "btn-composer-compact-config",
+                                                            "配置 ▾",
+                                                            TOOLBAR_COMPACT_CONFIG_WIDTH,
+                                                            ComposerPopupMenu::Model,
+                                                            model_open,
+                                                            cx,
+                                                        ))
+                                                    })
+                                                    .when(has_model_seg, |pill| {
+                                                        pill.child(
+                                                            div()
+                                                                .max_w(px(
+                                                                    COMPOSER_MODEL_CAPSULE_MAX_WIDTH,
+                                                                ))
+                                                                .flex_shrink_0()
+                                                                .overflow_hidden()
+                                                                .child(model_menu_button(
+                                                                    theme,
+                                                                    model_btn_id,
+                                                                    model_harness_icon,
+                                                                    model_label,
+                                                                    layout.model,
+                                                                    model_open,
+                                                                    cx,
+                                                                )),
+                                                        )
+                                                    })
+                                                    .when(has_model_seg && has_thinking_seg, |pill| {
+                                                        pill.child(
+                                                            div()
+                                                                .w(px(1.))
+                                                                .h(px(16.))
+                                                                .flex_shrink_0()
+                                                                .bg(theme.line_strong),
+                                                        )
+                                                    })
+                                                    .when(has_thinking_seg, |pill| {
+                                                        pill.child(menu_button(
+                                                            theme,
+                                                            thinking_btn_id,
+                                                            &thinking,
+                                                            layout.thinking,
+                                                            ComposerPopupMenu::Thinking,
+                                                            thinking_open,
+                                                            cx,
+                                                        ))
+                                                    }),
                                             )
-                                        })
-                                        .when(layout.thinking > 0., |el| {
-                                            el.child(menu_button(
-                                                theme,
-                                                thinking_btn_id,
-                                                &thinking,
-                                                layout.thinking,
-                                                ComposerPopupMenu::Thinking,
-                                                thinking_open,
-                                                cx,
-                                            ))
                                         })
                                         .when(layout.mode > 0., |el| {
                                             el.when_some(mode, |el, label| {
@@ -2205,63 +2717,31 @@ pub fn render_composer_card(
                                                 } else {
                                                     &label
                                                 };
-                                                let pill = div()
-                                                    .flex_shrink_0()
-                                                    .overflow_hidden()
-                                                    .rounded(theme.r_control)
-                                                    .when(danger, |pill| {
-                                                        pill.bg(theme.signal_pending.opacity(0.16))
-                                                    });
-                                                if agy_mode_state.is_some() {
-                                                    el.child(pill.child(menu_button(
-                                                        theme,
-                                                        agy_mode_btn_id,
-                                                        short,
-                                                        layout.mode,
-                                                        ComposerPopupMenu::AgyMode,
-                                                        agy_mode_open,
-                                                        cx,
-                                                    )))
+                                                let tip = if props.active_harness
+                                                    == HarnessKind::Codex
+                                                {
+                                                    format!("Codex 权限模式 · {label}")
                                                 } else {
-                                                    let tip = label.clone();
-                                                    el.child(
-                                                        pill.id("composer-permission")
-                                                            .w(px(layout.mode))
-                                                            .px(px(6.))
-                                                            .h(px(28.))
-                                                            .line_height(px(28.))
-                                                            .truncate()
-                                                            .text_size(px(theme.typo.caption_size))
-                                                            .text_color(if danger {
-                                                                theme.signal_pending_ink
-                                                            } else {
-                                                                theme.text_muted
-                                                            })
-                                                            .tooltip(move |window, cx| {
-                                                                Tooltip::new(tip.clone())
-                                                                    .build(window, cx)
-                                                            })
-                                                            .child(short.to_string()),
-                                                    )
-                                                }
+                                                    format!("agy 执行模式 · {label}")
+                                                };
+                                                let interactive = agy_mode_state.is_some();
+                                                el.child(render_permission_mode_chip(
+                                                    theme,
+                                                    if interactive {
+                                                        agy_mode_btn_id
+                                                    } else {
+                                                        "composer-permission"
+                                                    },
+                                                    &mode_id_for_chip,
+                                                    short,
+                                                    tip,
+                                                    layout.mode,
+                                                    interactive,
+                                                    agy_mode_open,
+                                                    cx,
+                                                ))
                                             })
                                         }),
-                                )
-                                .when(
-                                    layout.enter_hint > 0.0 && !actions.enter_hint.is_empty(),
-                                    |bar| {
-                                        bar.child(
-                                            div()
-                                                .id("composer-enter-action-hint")
-                                                .px(px(6.))
-                                                .flex_shrink_0()
-                                                .overflow_hidden()
-                                                .text_size(theme.fonts.meta())
-                                                .text_color(theme.text_muted)
-                                                .whitespace_nowrap()
-                                                .child(actions.enter_hint),
-                                        )
-                                    },
                                 )
                                 .child(menu_button(
                                     theme,
@@ -2276,10 +2756,10 @@ pub fn render_composer_card(
                                     bar.child(
                                         div()
                                             .id("btn-composer-queue-dock")
-                                            .mr(px(4.))
+                                            .mr(px(2.))
                                             .size(px(COMPOSER_PRIMARY_BTN_WIDTH))
                                             .flex_shrink_0()
-                                            .rounded(px(10.))
+                                            .rounded(px(8.))
                                             .bg(theme.brand)
                                             .flex()
                                             .items_center()
@@ -2302,29 +2782,6 @@ pub fn render_composer_card(
                                             ),
                                     )
                                 })
-                                .when(show_go_pending, |bar| {
-                                    bar.child(
-                                        div()
-                                            .id("btn-composer-go-pending")
-                                            .h(px(COMPOSER_PRIMARY_BTN_WIDTH))
-                                            .px(px(10.))
-                                            .flex_shrink_0()
-                                            .rounded(px(10.))
-                                            .bg(theme.caution)
-                                            .text_color(theme.brand_fg)
-                                            .text_size(theme.fonts.caption())
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .hover(|s| s.opacity(0.92))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_pending_list(window, cx);
-                                            }))
-                                            .child("去处理"),
-                                    )
-                                })
                                 .when(!show_go_pending || show_stop, |bar| {
                                     bar.child(
                                         div()
@@ -2335,7 +2792,7 @@ pub fn render_composer_card(
                                             })
                                             .size(px(COMPOSER_PRIMARY_BTN_WIDTH))
                                             .flex_shrink_0()
-                                            .rounded(px(10.))
+                                            .rounded(px(8.))
                                             .relative()
                                             .overflow_hidden()
                                             .when_some(motion_snap.send_button_sweep, |el, p| {
@@ -2355,12 +2812,11 @@ pub fn render_composer_card(
                                             .flex()
                                             .items_center()
                                             .justify_center()
+                                            .when(show_stop, |el| {
+                                                el.border_1().border_color(theme.line_strong)
+                                            })
                                             .bg(if show_stop {
-                                                if actions.stop_pending {
-                                                    theme.raised
-                                                } else {
-                                                    theme.active
-                                                }
+                                                theme.raised
                                             } else if send_enabled {
                                                 theme.brand
                                             } else {
@@ -2388,7 +2844,12 @@ pub fn render_composer_card(
                                             })
                                             .when(show_stop && !actions.stop_pending, |el| {
                                                 el.cursor_pointer()
-                                                    .hover(|s| s.bg(theme.hover))
+                                                    .hover(|s| {
+                                                        s.bg(theme.signal_error.opacity(0.14))
+                                                            .border_color(
+                                                                theme.signal_error.opacity(0.45),
+                                                            )
+                                                    })
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.stop_active_turn(cx)
                                                     }))
@@ -2421,20 +2882,21 @@ pub fn render_composer_card(
                                                     }),
                                             ),
                                     )
-                                }),
-                        ),
+                                })
+                        })
                 )
+                // Scheme A Band 5: Integrated Dock Footer Telemetry Strip (3 core meters + offload switch)
+                .child(usage_bar::render_usage_metrics_bar(
+                    theme,
+                    &usage_metrics_state,
+                    active_usage_popover,
+                    host_width,
+                    cx,
+                ))
         })
-        .child(usage_bar::render_usage_metrics_bar(
-            theme,
-            &usage_metrics_state,
-            active_usage_popover,
-            host_width,
-            cx,
-        ))
-        // Mount the usage popover AFTER the usage metrics bar so GPUI capture-phase dispatch
-        // runs the trigger's `capture_any_mouse_down` BEFORE the popover's `on_mouse_down_out`,
-        // preventing any close-then-reopen race or switch flicker while keeping top z-order.
+        // Mount the usage popover AFTER the Unified Dock (containing `render_usage_metrics_bar`)
+        // so GPUI capture-phase dispatch runs the trigger's `capture_any_mouse_down` BEFORE the
+        // popover's `on_mouse_down_out`, preventing close-then-reopen races and keeping top z-order.
         .when_some(active_usage_popover, |wrap, kind| {
             wrap.child(usage_bar::render_usage_metrics_popover(
                 theme,
@@ -2866,15 +3328,18 @@ fn render_queued_messages_tray(
     let stop_pending = state.actions.stop_pending;
     let press_bg = theme.press_bg();
     let press_danger_bg = theme.press_danger_bg();
-    let slip = theme.wish_slip_colors();
 
+    // Scheme A embedded collapsible queue drawer: flush inset band separated by a 1px hairline
+    // divider inside the Unified Dock (no second rounded outer border).
     div()
         .id("composer-queued-tray")
         .w_full()
-        .rounded(px(9.))
-        .bg(theme.panel)
-        .border_1()
+        .flex_shrink_0()
+        .bg(theme.inset)
+        .border_b_1()
         .border_color(theme.line)
+        .px(px(8.))
+        .py(px(5.))
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -2882,10 +3347,11 @@ fn render_queued_messages_tray(
             div()
                 .id("composer-queued-tray-list")
                 .w_full()
-                .max_h(px(112.))
+                .max_h(px(176.))
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
+                .gap(px(2.))
                 .children(state.items.iter().enumerate().map(|(idx, item)| {
                     let msg_id = item.id;
                     let summary = item.summary.clone();
@@ -2901,10 +3367,10 @@ fn render_queued_messages_tray(
                     div()
                         .id(SharedString::from(format!("composer-queued-row-{idx}")))
                         .w_full()
-                        .min_h(px(38.))
-                        .px(px(12.))
-                        .py(px(6.))
-                        .when(idx > 0, |row| row.border_t_1().border_color(theme.line))
+                        .min_h(px(40.))
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(theme.r_control)
                         .hover(|s| s.bg(theme.hover))
                         .flex()
                         .flex_row()
@@ -2921,32 +3387,21 @@ fn render_queued_messages_tray(
                                 .gap(px(8.))
                                 .child(
                                     div()
-                                        .w(px(2.))
-                                        .h(px(16.))
-                                        .rounded_full()
-                                        .bg(slip.ribbon_ghost)
-                                        .flex_shrink_0(),
-                                )
-                                .child(
-                                    div()
+                                        .min_w(px(24.))
+                                        .h(px(24.))
+                                        .px(px(6.))
+                                        .rounded(px(6.))
+                                        .bg(theme.active)
                                         .flex_shrink_0()
                                         .flex()
-                                        .flex_row()
                                         .items_center()
-                                        .gap(px(4.))
-                                        .child(
-                                            svg()
-                                                .path(IconName::Clock.path())
-                                                .size(px(13.))
-                                                .text_color(theme.text_faint)
-                                                .flex_shrink_0(),
-                                        )
+                                        .justify_center()
                                         .child(
                                             div()
                                                 .font(theme.fonts.mono_font.clone())
                                                 .font_features(theme.tabular_nums())
                                                 .text_size(px(theme.typo.caption_size))
-                                                .text_color(theme.text_faint)
+                                                .text_color(theme.text_muted)
                                                 .child(format!("{}", idx + 1)),
                                         ),
                                 )
@@ -2955,7 +3410,7 @@ fn render_queued_messages_tray(
                                         .flex_1()
                                         .min_w(px(0.))
                                         .text_size(px(theme.typo.ui_sm_size))
-                                        .text_color(theme.text_muted)
+                                        .text_color(theme.text)
                                         .truncate()
                                         .child(summary),
                                 )
@@ -2965,7 +3420,7 @@ fn render_queued_messages_tray(
                                             .px(px(6.))
                                             .py(px(1.))
                                             .rounded(theme.r_chip)
-                                            .bg(theme.panel)
+                                            .bg(theme.floating)
                                             .border_1()
                                             .border_color(theme.line)
                                             .flex_shrink_0()
@@ -2973,7 +3428,7 @@ fn render_queued_messages_tray(
                                                 div()
                                                     .font_features(theme.tabular_nums())
                                                     .text_size(px(theme.typo.caption_size))
-                                                    .text_color(theme.text_faint)
+                                                    .text_color(theme.text_muted)
                                                     .child(format!("图 {image_count}")),
                                             ),
                                     )
@@ -2984,7 +3439,7 @@ fn render_queued_messages_tray(
                                             .px(px(6.))
                                             .py(px(1.))
                                             .rounded(theme.r_chip)
-                                            .bg(theme.panel)
+                                            .bg(theme.floating)
                                             .border_1()
                                             .border_color(theme.line)
                                             .flex_shrink_0()
@@ -2992,7 +3447,7 @@ fn render_queued_messages_tray(
                                                 div()
                                                     .font_features(theme.tabular_nums())
                                                     .text_size(px(theme.typo.caption_size))
-                                                    .text_color(theme.text_faint)
+                                                    .text_color(theme.text_muted)
                                                     .child(format!("引 {reference_count}")),
                                             ),
                                     )
@@ -3003,7 +3458,7 @@ fn render_queued_messages_tray(
                                             .px(px(6.))
                                             .py(px(1.))
                                             .rounded(theme.r_chip)
-                                            .bg(theme.panel)
+                                            .bg(theme.floating)
                                             .border_1()
                                             .border_color(theme.line)
                                             .flex_shrink_0()
@@ -3011,7 +3466,7 @@ fn render_queued_messages_tray(
                                                 div()
                                                     .font_features(theme.tabular_nums())
                                                     .text_size(px(theme.typo.caption_size))
-                                                    .text_color(theme.text_faint)
+                                                    .text_color(theme.text_muted)
                                                     .child(format!("注 {annotation_count}")),
                                             ),
                                     )
@@ -4986,9 +5441,9 @@ mod tests {
         assert!(prod_src.contains("btn-composer-plus-mention"));
         assert!(prod_src.contains("btn-composer-harness-empty"));
 
-        // Toolbar controls container and right-side enter_hint obey unified layout budgeting.
+        // Toolbar controls container stays unified; redundant `composer-enter-action-hint` is removed (`WO-104`).
         assert!(prod_src.contains("composer-toolbar-controls"));
-        assert!(prod_src.contains("layout.enter_hint > 0.0"));
+        assert!(!prod_src.contains("composer-enter-action-hint"));
     }
 
     #[test]
@@ -5662,5 +6117,205 @@ mod tests {
         assert!(prod_src.contains("fn model_menu_button("));
         assert!(prod_src.contains("measure_model_control("));
         assert!(!prod_src.contains("HARNESS_SVG_"));
+    }
+
+    #[test]
+    fn wo_104_scheme_a_unified_dock_top_cap_queue_drawer_and_toolbar_guards() {
+        // 1. CenteredEmpty never displays the Unified Dock top cap.
+        let running_status = ComposerDockStatusState {
+            thread_id: "thr-run".into(),
+            active: true,
+            elapsed_secs: 15,
+            waiting_user: false,
+            has_active_tools: true,
+            footer_key: "running-footer:thr-run:u1".into(),
+            pending_summary: None,
+        };
+        let empty_cap = build_dock_cap_presentation(
+            ComposerPlacement::CenteredEmpty,
+            &running_status,
+            2,
+            true,
+            true,
+        );
+        assert_eq!(empty_cap.kind, DockCapKind::Hidden);
+
+        // 2. Idle BottomDock with empty queue collapses the top cap cleanly (0 height).
+        let idle_status = ComposerDockStatusState {
+            thread_id: "thr-idle".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_dock_cap_presentation(
+                ComposerPlacement::BottomDock,
+                &idle_status,
+                0,
+                false,
+                true,
+            )
+            .kind,
+            DockCapKind::Hidden
+        );
+
+        // 3. Running with active tools routes to WO-095 HUMOR_RUNNING; humor off falls back cleanly.
+        let run_cap = build_dock_cap_presentation(
+            ComposerPlacement::BottomDock,
+            &running_status,
+            0,
+            false,
+            true,
+        );
+        assert_eq!(run_cap.kind, DockCapKind::Running);
+        assert!(run_cap.show_enter_queue_hint);
+        assert!(!run_cap.show_queue_toggle);
+        let run_quip = run_cap
+            .status_text
+            .strip_suffix(" · 15秒")
+            .expect("running cap must include elapsed suffix");
+        assert!(crate::cards::HUMOR_RUNNING.contains(&run_quip));
+
+        let run_std = build_dock_cap_presentation(
+            ComposerPlacement::BottomDock,
+            &running_status,
+            2,
+            false,
+            false,
+        );
+        assert_eq!(run_std.kind, DockCapKind::Running);
+        assert_eq!(run_std.status_text, "工作中… 15秒");
+        assert!(run_std.show_queue_toggle);
+        assert!(!run_std.show_enter_queue_hint);
+
+        // 4. Thinking-only turn routes to WO-095 HUMOR_THINKING.
+        let thinking_status = ComposerDockStatusState {
+            has_active_tools: false,
+            elapsed_secs: 4,
+            ..running_status.clone()
+        };
+        let think_cap = build_dock_cap_presentation(
+            ComposerPlacement::BottomDock,
+            &thinking_status,
+            0,
+            false,
+            true,
+        );
+        let think_quip = think_cap
+            .status_text
+            .strip_suffix(" · 4秒")
+            .expect("thinking cap must include elapsed suffix");
+        assert!(crate::cards::HUMOR_THINKING.contains(&think_quip));
+
+        // 5. WaitingUser routes to WO-095 HUMOR_WAITING_USER, preserves pending summary & go-pending CTA.
+        let waiting_status = ComposerDockStatusState {
+            thread_id: "thr-wait".into(),
+            active: true,
+            elapsed_secs: 12,
+            waiting_user: true,
+            has_active_tools: true,
+            footer_key: "running-footer:thr-wait:u1".into(),
+            pending_summary: Some("git push origin main".into()),
+        };
+        let wait_cap = build_dock_cap_presentation(
+            ComposerPlacement::BottomDock,
+            &waiting_status,
+            1,
+            true,
+            true,
+        );
+        assert_eq!(wait_cap.kind, DockCapKind::WaitingUser);
+        assert!(wait_cap.show_go_pending);
+        assert!(wait_cap.show_queue_toggle);
+        assert_eq!(
+            wait_cap.pending_summary.as_deref(),
+            Some("git push origin main")
+        );
+        let wait_quip = wait_cap
+            .status_text
+            .strip_suffix(" · 12秒")
+            .expect("waiting cap must include elapsed suffix");
+        assert!(crate::cards::HUMOR_WAITING_USER.contains(&wait_quip));
+
+        let wait_std = build_dock_cap_presentation(
+            ComposerPlacement::BottomDock,
+            &waiting_status,
+            0,
+            true,
+            false,
+        );
+        assert_eq!(wait_std.status_text, "等待确认 · 12秒");
+
+        // 6. Idle thread with queued messages renders QueuedIdle cap with drawer toggle.
+        let queued_idle = build_dock_cap_presentation(
+            ComposerPlacement::BottomDock,
+            &idle_status,
+            3,
+            false,
+            true,
+        );
+        assert_eq!(queued_idle.kind, DockCapKind::QueuedIdle);
+        assert_eq!(queued_idle.status_text, "队列待发送");
+        assert!(queued_idle.show_queue_toggle);
+        assert_eq!(queued_idle.queued_count, 3);
+
+        // 7. Per-thread collapsible queue drawer state defaults to expanded and toggles cleanly.
+        let mut drawer = ComposerQueueDrawerState::default();
+        assert!(drawer.is_expanded("thr-a"));
+        assert!(!drawer.toggle("thr-a"));
+        assert!(!drawer.is_expanded("thr-a"));
+        assert!(drawer.is_expanded("thr-b"));
+        assert!(drawer.toggle("thr-a"));
+        assert!(drawer.is_expanded("thr-a"));
+
+        // 8. Static structural guards for Scheme A Unified Dock, WO-086, and SVG `.text_color(...)`.
+        let prod_src = include_str!("mod.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("composer production source before #[cfg(test)]");
+        assert!(prod_src.contains("composer-dock-top-cap"));
+        assert!(prod_src.contains("btn-composer-queue-drawer-toggle"));
+        assert!(prod_src.contains("composer-engine-seg-pill"));
+        assert!(prod_src.contains("render_permission_mode_chip("));
+        assert!(!prod_src.contains("composer-enter-action-hint"));
+
+        // Queue drawer lives inside the Unified Dock (no second rounded outer border on the tray).
+        let tray_start = prod_src
+            .find("fn render_queued_messages_tray(")
+            .expect("render_queued_messages_tray");
+        let tray_end = prod_src[tray_start..]
+            .find("fn render_annotation_cards_slot(")
+            .map(|off| tray_start + off)
+            .expect("render_annotation_cards_slot");
+        let tray_src = &prod_src[tray_start..tray_end];
+        assert!(tray_src.contains(".border_b_1()"));
+        assert!(!tray_src.contains(".rounded(px(9.))"));
+
+        // Integrated footer mounts inside the Unified Dock before the usage popover.
+        let dock_pos = prod_src
+            .find("composer-drop-zone-dock")
+            .expect("composer-drop-zone-dock");
+        let bar_pos = prod_src
+            .find("usage_bar::render_usage_metrics_bar(")
+            .expect("render_usage_metrics_bar");
+        let pop_pos = prod_src
+            .find("usage_bar::render_usage_metrics_popover(")
+            .expect("render_usage_metrics_popover");
+        assert!(dock_pos < bar_pos && bar_pos < pop_pos);
+
+        // Every svg() call in composer/mod.rs production source sets explicit .text_color(...).
+        let mut cursor = 0usize;
+        while let Some(rel) = prod_src[cursor..].find("svg()") {
+            let start = cursor + rel;
+            let end = (start + 560).min(prod_src.len());
+            let mut safe_end = end;
+            while safe_end < prod_src.len() && !prod_src.is_char_boundary(safe_end) {
+                safe_end += 1;
+            }
+            let snippet = &prod_src[start..safe_end];
+            assert!(
+                snippet.contains(".text_color("),
+                "svg() near byte {start} in composer/mod.rs must set explicit .text_color(...): {snippet}"
+            );
+            cursor = start + 5;
+        }
     }
 }
