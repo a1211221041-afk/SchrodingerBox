@@ -1,17 +1,30 @@
 //! Public per-million-token model price catalog and request cost estimator.
 //!
-//! Reads the local pricing catalog (`~/.sb/pricing/models-dev.json`) strictly
-//! read-only when present, falling back to a built-in table of common Google/Anthropic/OpenAI
-//! models so cost estimation remains functional offline and in isolated test environments.
+//! Reads the local pricing catalog (`~/.sb/pricing/models-dev.json`) when present,
+//! supports one-shot fetching & atomic caching from `https://models.dev/api.json`,
+//! and falls back to a built-in table of common Google/Anthropic/OpenAI models so
+//! cost estimation remains functional offline and in isolated test environments.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::Read as _;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-/// Maximum `models-dev.json` file size accepted before reading into memory (8 MiB, R-007 P1-3).
+/// Authoritative public model pricing endpoint (no GitHub API rate limits).
+pub const MODELS_DEV_API_URL: &str = "https://models.dev/api.json";
+
+/// Maximum `models-dev.json` payload / file size accepted into memory (8 MiB, R-007 P1-3).
 const MAX_PRICING_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+const BUILTIN_SOURCE_LABEL: &str = "内置定价表";
+
+static MODELS_DEV_FETCH_ATTEMPTED: AtomicBool = AtomicBool::new(false);
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Per-million-token USD pricing for one model.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -88,13 +101,20 @@ impl ModelPriceCatalog {
         Self::builtin()
     }
 
-    /// Parses a compact `models-dev.json` file read-only with a strict pre-read size cap.
+    /// Parses a `models-dev.json` file (compact cache or raw `models.dev/api.json`)
+    /// read-only with a strict pre-read size cap.
+    pub fn load_from_path(path: &Path) -> Result<Self, String> {
+        Self::from_models_dev_file(path)
+    }
+
+    /// Parses a `models-dev.json` file (compact cache or raw `models.dev/api.json`)
+    /// read-only with a strict pre-read size cap.
     pub fn from_models_dev_file(path: &Path) -> Result<Self, String> {
-        let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+        let meta = fs::metadata(path).map_err(|e| e.to_string())?;
         if meta.len() > MAX_PRICING_FILE_BYTES {
             return Err("models-dev catalog exceeds maximum allowed size".to_string());
         }
-        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let file = File::open(path).map_err(|e| e.to_string())?;
         let mut raw = String::new();
         file.take(MAX_PRICING_FILE_BYTES + 1)
             .read_to_string(&mut raw)
@@ -105,30 +125,14 @@ impl ModelPriceCatalog {
         Self::from_models_dev_json(&raw, "models-dev.json")
     }
 
-    /// Parses a compact `models-dev.json` JSON string and merges built-in fallback prices
-    /// for any missing models without overwriting catalog entries.
+    /// Parses either a compact `models-dev.json` cache or raw `https://models.dev/api.json`
+    /// payload and merges built-in fallback prices for any missing models without overwriting
+    /// live catalog entries.
     pub fn from_models_dev_json(raw: &str, source_label: &str) -> Result<Self, String> {
-        let root: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
-        let providers_obj = root
-            .get("providers")
-            .and_then(Value::as_object)
-            .ok_or_else(|| "models-dev catalog missing providers object".to_string())?;
-
-        let mut providers: HashMap<String, HashMap<String, CatalogEntry>> = HashMap::new();
-        for (provider_id, models_val) in providers_obj {
-            let Some(models_obj) = models_val.as_object() else {
-                continue;
-            };
-            let provider_map = providers.entry(provider_id.clone()).or_default();
-            for (model_id, entry_val) in models_obj {
-                if let Some(entry) = parse_compact_entry(entry_val) {
-                    provider_map.insert(model_id.clone(), entry);
-                }
-            }
+        if (raw.len() as u64) > MAX_PRICING_FILE_BYTES {
+            return Err("models-dev catalog exceeds maximum allowed size".to_string());
         }
-        if providers.is_empty() {
-            return Err("models-dev catalog contained zero priced models".to_string());
-        }
+        let mut providers = parse_models_dev_providers(raw)?;
         // Fill any missing built-in fallback models without overriding live models-dev entries.
         for (provider, model, entry) in builtin_entries() {
             providers
@@ -149,11 +153,15 @@ impl ModelPriceCatalog {
                 .or_default()
                 .insert(model.to_string(), entry);
         }
-        Self::build_indexes(providers, "内置定价表".to_string())
+        Self::build_indexes(providers, BUILTIN_SOURCE_LABEL.to_string())
     }
 
     pub fn source_label(&self) -> &str {
         &self.source_label
+    }
+
+    pub fn is_builtin(&self) -> bool {
+        self.source_label == BUILTIN_SOURCE_LABEL
     }
 
     fn build_indexes(
@@ -473,6 +481,144 @@ fn non_neg_f64(val: Option<&Value>) -> Option<f64> {
     (n.is_finite() && n >= 0.0).then_some(n)
 }
 
+fn parse_models_dev_providers(
+    raw: &str,
+) -> Result<HashMap<String, HashMap<String, CatalogEntry>>, String> {
+    let root: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    let root_obj = root
+        .as_object()
+        .ok_or_else(|| "models-dev catalog root must be a JSON object".to_string())?;
+
+    let mut providers: HashMap<String, HashMap<String, CatalogEntry>> = HashMap::new();
+    if let Some(providers_obj) = root_obj.get("providers").and_then(Value::as_object) {
+        for (provider_id, models_val) in providers_obj {
+            let Some(models_obj) = models_val.as_object() else {
+                continue;
+            };
+            let mut provider_map = HashMap::new();
+            for (model_id, entry_val) in models_obj {
+                if let Some(entry) = parse_compact_entry(entry_val) {
+                    provider_map.insert(model_id.clone(), entry);
+                }
+            }
+            if !provider_map.is_empty() {
+                providers.insert(provider_id.clone(), provider_map);
+            }
+        }
+    } else {
+        for (provider_id, provider_val) in root_obj {
+            let Some(models_obj) = provider_val
+                .as_object()
+                .and_then(|obj| obj.get("models"))
+                .and_then(Value::as_object)
+            else {
+                continue;
+            };
+            let mut provider_map = HashMap::new();
+            for (model_id, model_val) in models_obj {
+                if let Some(entry) = parse_api_model_entry(provider_id, model_id, model_val) {
+                    provider_map.insert(model_id.clone(), entry);
+                }
+            }
+            if !provider_map.is_empty() {
+                providers.insert(provider_id.clone(), provider_map);
+            }
+        }
+    }
+
+    if providers.is_empty() {
+        return Err("models-dev catalog contained zero priced models".to_string());
+    }
+    Ok(providers)
+}
+
+fn parse_api_model_entry(provider_id: &str, model_id: &str, val: &Value) -> Option<CatalogEntry> {
+    let obj = val.as_object()?;
+    let cost = obj.get("cost")?.as_object()?;
+    let input = non_neg_f64(cost.get("input"))?;
+    let output = non_neg_f64(cost.get("output"))?;
+    let cache_read = match cost.get("cache_read") {
+        None | Some(Value::Null) => None,
+        other => Some(non_neg_f64(other)?),
+    };
+    let cache_write = match cost.get("cache_write") {
+        None | Some(Value::Null) => None,
+        other => Some(non_neg_f64(other)?),
+    };
+    let (canonical_is_self, canonical_target) = match obj
+        .get("canonical_model_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(target) => {
+            let self_id = format!("{provider_id}/{model_id}");
+            if target == self_id {
+                (true, None)
+            } else {
+                (false, Some(target.to_string()))
+            }
+        }
+        None => (false, None),
+    };
+    Some(CatalogEntry {
+        price: ModelPrice {
+            input,
+            output,
+            cache_read,
+            cache_write,
+        },
+        canonical_is_self,
+        canonical_target,
+    })
+}
+
+fn serialize_compact_catalog(
+    providers: &HashMap<String, HashMap<String, CatalogEntry>>,
+    fetched_at_ms: u64,
+) -> Result<String, String> {
+    let mut providers_map = serde_json::Map::new();
+    let sorted_providers: BTreeMap<&String, &HashMap<String, CatalogEntry>> =
+        providers.iter().collect();
+    for (provider_id, models) in sorted_providers {
+        let mut models_map = serde_json::Map::new();
+        let sorted_models: BTreeMap<&String, &CatalogEntry> = models.iter().collect();
+        for (model_id, entry) in sorted_models {
+            let mut arr = Vec::with_capacity(5);
+            arr.push(Value::from(entry.price.input));
+            arr.push(Value::from(entry.price.output));
+            let has_canonical = entry.canonical_is_self || entry.canonical_target.is_some();
+            let has_cache_write = entry.price.cache_write.is_some();
+            let has_cache_read = entry.price.cache_read.is_some();
+            if has_cache_read || has_cache_write || has_canonical {
+                arr.push(match entry.price.cache_read {
+                    Some(v) => Value::from(v),
+                    None => Value::Null,
+                });
+            }
+            if has_cache_write || has_canonical {
+                arr.push(match entry.price.cache_write {
+                    Some(v) => Value::from(v),
+                    None => Value::Null,
+                });
+            }
+            if entry.canonical_is_self {
+                arr.push(Value::Bool(true));
+            } else if let Some(ref target) = entry.canonical_target {
+                arr.push(Value::String(target.clone()));
+            }
+            models_map.insert(model_id.clone(), Value::Array(arr));
+        }
+        if !models_map.is_empty() {
+            providers_map.insert(provider_id.clone(), Value::Object(models_map));
+        }
+    }
+    let mut root = serde_json::Map::new();
+    root.insert("fetchedAtMs".to_string(), Value::from(fetched_at_ms));
+    root.insert("providers".to_string(), Value::Object(providers_map));
+    serde_json::to_string(&Value::Object(root)).map_err(|e| e.to_string())
+}
+
 fn parse_compact_entry(val: &Value) -> Option<CatalogEntry> {
     let arr = val.as_array()?;
     if arr.len() < 2 || arr.len() > 5 {
@@ -677,7 +823,8 @@ fn price_name_candidates(model: &str) -> Vec<String> {
     seen
 }
 
-fn default_models_dev_path() -> Option<PathBuf> {
+/// Returns the canonical local cache path `~/.sb/pricing/models-dev.json`, even if not created yet.
+pub fn models_dev_cache_path() -> Option<PathBuf> {
     #[cfg(windows)]
     let home = std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
@@ -692,11 +839,177 @@ fn default_models_dev_path() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())?;
-    let path = home
-        .join(".sb")
-        .join("pricing")
-        .join("models-dev.json");
-    path.is_file().then_some(path)
+    Some(home.join(".sb").join("pricing").join("models-dev.json"))
+}
+
+fn default_models_dev_path() -> Option<PathBuf> {
+    models_dev_cache_path().filter(|path| path.is_file())
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+/// Validates a compact or raw `models.dev/api.json` payload in memory, compacts it, and
+/// atomically writes it to `dest_path` via a sibling temporary file + rename.
+/// Never overwrites `dest_path` if parsing fails or yields zero priced entries.
+pub fn write_validated_models_dev_cache(
+    raw: &str,
+    dest_path: &Path,
+) -> Result<ModelPriceCatalog, String> {
+    if (raw.len() as u64) > MAX_PRICING_FILE_BYTES {
+        return Err("models-dev catalog exceeds maximum allowed size".to_string());
+    }
+    let providers = parse_models_dev_providers(raw)?;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let compact_json = serialize_compact_catalog(&providers, now_ms)?;
+    if (compact_json.len() as u64) > MAX_PRICING_FILE_BYTES {
+        return Err("models-dev catalog exceeds maximum allowed size".to_string());
+    }
+    let catalog = ModelPriceCatalog::from_models_dev_json(&compact_json, "models-dev.json")?;
+
+    if let Ok(meta) = fs::symlink_metadata(dest_path)
+        && is_symlink_or_reparse(&meta)
+    {
+        return Err("refusing to overwrite symlink pricing cache".to_string());
+    }
+    if let Some(parent) = dest_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("创建定价缓存目录失败：{e}"))?;
+    }
+
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("models-dev.json");
+    let tmp_name = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
+    let tmp_path = match dest_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
+
+    let write_result = (|| -> Result<(), String> {
+        let mut file = File::create_new(&tmp_path)
+            .map_err(|e| format!("无法创建定价临时缓存文件 {}：{e}", tmp_path.display()))?;
+        file.write_all(compact_json.as_bytes())
+            .map_err(|e| format!("写入定价临时缓存文件失败：{e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("刷新定价临时缓存文件失败：{e}"))?;
+        drop(file);
+        fs::rename(&tmp_path, dest_path)
+            .map_err(|e| format!("原子保存定价缓存文件 {} 失败：{e}", dest_path.display()))
+    })();
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(catalog)
+}
+
+fn fetch_models_dev_api_json() -> Result<String, String> {
+    let mut command = Command::new("curl");
+    super::apply_sanitized_harness_env(&mut command, &[]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+        .args([
+            "-q",
+            "-fsSL",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "20",
+            "--proto",
+            "=https",
+            "--globoff",
+            "--user-agent",
+            concat!("SchrodingerBox/", env!("CARGO_PKG_VERSION")),
+            "--",
+            MODELS_DEV_API_URL,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = command.spawn().map_err(|e| format!("无法启动 curl：{e}"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法读取 curl 输出流".to_string())?;
+    let mut buf = Vec::new();
+    let read_res = stdout
+        .by_ref()
+        .take(MAX_PRICING_FILE_BYTES + 1)
+        .read_to_end(&mut buf);
+    drop(stdout);
+    if let Err(err) = read_res {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("读取 models.dev 定价数据失败：{err}"));
+    }
+    if (buf.len() as u64) > MAX_PRICING_FILE_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("models-dev catalog exceeds maximum allowed size".to_string());
+    }
+    let mut stderr_buf = Vec::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.take(8192).read_to_end(&mut stderr_buf);
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("等待 curl 退出失败：{e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "拉取 models.dev 定价失败（{status}）：{}",
+            String::from_utf8_lossy(&stderr_buf).trim()
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| format!("models.dev 定价数据不是有效的 UTF-8：{e}"))
+}
+
+/// Fetches the latest public pricing catalog from `https://models.dev/api.json`, validates it,
+/// and atomically caches it at `~/.sb/pricing/models-dev.json`.
+pub fn fetch_and_cache_models_dev_catalog() -> Result<ModelPriceCatalog, String> {
+    let dest_path = models_dev_cache_path()
+        .ok_or_else(|| "无法定位用户主目录以缓存 models-dev.json".to_string())?;
+    let raw = fetch_models_dev_api_json()?;
+    write_validated_models_dev_cache(&raw, &dest_path)
+}
+
+/// Ensures `~/.sb/pricing/models-dev.json` is populated once per process:
+/// - If the local cache file already exists, loads and returns it without any network request.
+/// - Otherwise attempts a single fetch from `https://models.dev/api.json`, validates & caches it
+///   atomically, and records the attempt in an `AtomicBool` so offline environments never repeat
+///   network timeouts on subsequent scans.
+/// - Any network, validation, or I/O failure degrades silently to `None` (caller keeps built-in).
+pub fn ensure_public_pricing_catalog_cached() -> Option<ModelPriceCatalog> {
+    let path = models_dev_cache_path()?;
+    if path.is_file() {
+        return ModelPriceCatalog::from_models_dev_file(&path).ok();
+    }
+    if MODELS_DEV_FETCH_ATTEMPTED.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let raw = fetch_models_dev_api_json().ok()?;
+    write_validated_models_dev_cache(&raw, &path).ok()
 }
 
 fn builtin_entry(
@@ -984,5 +1297,150 @@ mod tests {
 
         let base_price = catalog.find("qwen", Some("qwen")).expect("qwen");
         assert_eq!(base_price.input, 0.5);
+    }
+
+    struct TempPricingDir(PathBuf);
+    impl TempPricingDir {
+        fn new(name: &str) -> Self {
+            let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "wo102-pricing-{name}-{}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempPricingDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn validates_and_atomically_caches_raw_models_dev_api_json_and_prices_unpriced_model() {
+        let tmp = TempPricingDir::new("cache_ok");
+        let cache_path = tmp.0.join("pricing").join("models-dev.json");
+
+        let builtin = ModelPriceCatalog::builtin();
+        assert!(builtin.find("deepseek-v4-custom", None).is_none());
+
+        let raw_api_json = r#"{
+            "deepseek": {
+                "id": "deepseek",
+                "models": {
+                    "deepseek-v4-custom": {
+                        "id": "deepseek-v4-custom",
+                        "cost": {
+                            "input": 0.5,
+                            "output": 2.0,
+                            "cache_read": 0.05
+                        },
+                        "canonical_model_id": "deepseek/deepseek-v4-custom"
+                    },
+                    "deepseek-no-cost": {
+                        "id": "deepseek-no-cost"
+                    }
+                }
+            },
+            "reseller-x": {
+                "id": "reseller-x",
+                "models": {
+                    "ds-alias": {
+                        "id": "ds-alias",
+                        "cost": {
+                            "input": 0,
+                            "output": 0
+                        },
+                        "canonical_model_id": "deepseek/deepseek-v4-custom"
+                    }
+                }
+            }
+        }"#;
+
+        let written =
+            write_validated_models_dev_cache(raw_api_json, &cache_path).expect("write cache");
+        assert_eq!(written.source_label(), "models-dev.json");
+        assert!(cache_path.is_file());
+
+        let entries: Vec<_> = fs::read_dir(cache_path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["models-dev.json"]);
+
+        let loaded = ModelPriceCatalog::load_from_path(&cache_path).expect("load cached");
+        assert_eq!(loaded.source_label(), "models-dev.json");
+        let direct = loaded
+            .find("deepseek-v4-custom", None)
+            .expect("previously unpriced model should now be priced");
+        assert_eq!(direct.input, 0.5);
+        assert_eq!(direct.output, 2.0);
+        assert_eq!(direct.cache_read, Some(0.05));
+        assert_eq!(direct.cache_write, None);
+
+        let aliased = loaded
+            .find("ds-alias", Some("reseller-x"))
+            .expect("canonical alias should resolve");
+        assert_eq!(aliased.input, 0.5);
+        assert_eq!(aliased.output, 2.0);
+
+        let est = loaded.estimate_requests(&[PricedUsageRequest {
+            model: Some("deepseek-v4-custom".into()),
+            provider: None,
+            input_tokens: 1_000_000,
+            cached_read_tokens: Some(200_000),
+            cached_write_tokens: Some(0),
+            output_tokens: 500_000,
+        }]);
+        assert_eq!(est.priced_requests, 1);
+        assert!(est.unpriced_models.is_empty());
+        // 800k * 0.5 + 200k * 0.05 + 500k * 2.0 = $0.40 + $0.01 + $1.00 = $1.41
+        assert_eq!(est.total_cost_micros, Some(1_410_000));
+    }
+
+    #[test]
+    fn rejects_invalid_or_empty_pricing_json_without_overwriting_existing_cache() {
+        let tmp = TempPricingDir::new("cache_reject");
+        let cache_path = tmp.0.join("models-dev.json");
+
+        let valid_initial = r#"{
+            "providers": {
+                "custom": {
+                    "custom-model-a": [1.0, 4.0, 0.1, null, true]
+                }
+            }
+        }"#;
+        write_validated_models_dev_cache(valid_initial, &cache_path).expect("seed cache");
+        let before_bytes = fs::read(&cache_path).unwrap();
+
+        for bad_payload in [
+            "",
+            "   ",
+            "{not-valid-json",
+            "[]",
+            "{}",
+            r#"{"providers":{}}"#,
+            r#"{"providers":{"openai":{}}}"#,
+            r#"{"providers":{"openai":{"bad":"not-an-array"}}}"#,
+            r#"{"openai":{"models":{"no-cost":{"id":"no-cost"}}}}"#,
+        ] {
+            assert!(
+                write_validated_models_dev_cache(bad_payload, &cache_path).is_err(),
+                "expected invalid payload to be rejected: {bad_payload}"
+            );
+        }
+
+        assert_eq!(fs::read(&cache_path).unwrap(), before_bytes);
+        let reloaded = ModelPriceCatalog::load_from_path(&cache_path).expect("still loadable");
+        assert_eq!(
+            reloaded.find("custom-model-a", Some("custom")).unwrap().input,
+            1.0
+        );
+        let entries: Vec<_> = fs::read_dir(&tmp.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["models-dev.json"]);
     }
 }
