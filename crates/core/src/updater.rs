@@ -12,6 +12,12 @@ use serde::{Deserialize, Serialize};
 pub const GITHUB_REPO: &str = "biground/SchrodingerBox";
 pub const LATEST_RELEASE_API_URL: &str =
     "https://api.github.com/repos/biground/SchrodingerBox/releases/latest";
+pub const LATEST_RELEASE_WEB_URL: &str =
+    "https://github.com/biground/SchrodingerBox/releases/latest";
+pub const RELEASE_DOWNLOAD_BASE_URL: &str =
+    "https://github.com/biground/SchrodingerBox/releases/download";
+pub const RELEASE_TAG_BASE_URL: &str =
+    "https://github.com/biground/SchrodingerBox/releases/tag";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemVer {
@@ -222,14 +228,117 @@ pub fn parse_github_release_json(
     })
 }
 
+fn strip_ascii_prefix<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    let (head, tail) = value.split_at_checked(prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then_some(tail)
+}
+
+fn is_safe_asset_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.trim() == name
+        && !matches!(name, "." | "..")
+        && !name.contains(['/', '\\', ':', '\0'])
+        && !name.chars().any(char::is_control)
+}
+
+fn is_safe_release_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && !tag.contains(['/', '\\'])
+        && !tag.contains("..")
+        && !tag.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        && parse_semver(tag).is_some()
+}
+
+pub fn extract_release_tag_from_location(location: &str) -> Option<String> {
+    let location = location.trim();
+    let rest = strip_ascii_prefix(location, RELEASE_TAG_BASE_URL)
+        .and_then(|s| s.strip_prefix('/'))
+        .or_else(|| {
+            location
+                .strip_prefix('/')
+                .and_then(|s| strip_ascii_prefix(s, GITHUB_REPO))
+                .and_then(|s| strip_ascii_prefix(s, "/releases/tag/"))
+        })?;
+    let raw_tag = rest.split(['?', '#']).next()?;
+    let tag = raw_tag.strip_suffix('/').unwrap_or(raw_tag);
+    is_safe_release_tag(tag).then(|| tag.to_owned())
+}
+
+pub fn extract_release_tag_from_headers(headers: &str) -> Result<String, String> {
+    let location = headers
+        .lines()
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("location") {
+                Some(value.trim())
+            } else {
+                None
+            }
+        })
+        .next_back()
+        .ok_or_else(|| "GitHub Release 页面响应头中缺少 Location 重定向地址".to_owned())?;
+    extract_release_tag_from_location(location)
+        .ok_or_else(|| format!("GitHub Release 重定向地址无效：{location}"))
+}
+
+pub fn parse_sha256sums_entries(sums_text: &str) -> Vec<(String, String)> {
+    sums_text
+        .lines()
+        .filter_map(|line| {
+            let (hash, rest) = line.split_once(' ')?;
+            let name = rest.strip_prefix(' ').or_else(|| rest.strip_prefix('*'))?;
+            (hash.len() == 64
+                && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                && is_safe_asset_filename(name))
+            .then(|| (hash.to_ascii_lowercase(), name.to_owned()))
+        })
+        .collect()
+}
+
 pub fn parse_sha256sums_for_file(sums_text: &str, filename: &str) -> Option<String> {
-    sums_text.lines().find_map(|line| {
-        let (hash, rest) = line.split_once(' ')?;
-        let name = rest.strip_prefix(' ').or_else(|| rest.strip_prefix('*'))?;
-        (name.eq_ignore_ascii_case(filename)
-            && hash.len() == 64
-            && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then(|| hash.to_ascii_lowercase())
+    parse_sha256sums_entries(sums_text)
+        .into_iter()
+        .find_map(|(hash, name)| name.eq_ignore_ascii_case(filename).then_some(hash))
+}
+
+pub fn parse_release_from_sha256sums(
+    tag: &str,
+    sums_text: &str,
+    target_os: &str,
+    target_arch: &str,
+) -> Result<UpdateReleaseInfo, String> {
+    if !is_safe_release_tag(tag) {
+        return Err(format!("无效的发布版本标签：{tag}"));
+    }
+    let entries = parse_sha256sums_entries(sums_text);
+    if entries.is_empty() {
+        return Err(format!(
+            "无法解析 {tag} 的 SHA256SUMS.txt：未找到有效的校验项"
+        ));
+    }
+    let assets: Vec<ReleaseAssetInfo> = entries
+        .into_iter()
+        .map(|(_, filename)| ReleaseAssetInfo {
+            download_url: format!("{RELEASE_DOWNLOAD_BASE_URL}/{tag}/{filename}"),
+            name: filename,
+            size_bytes: 0,
+        })
+        .collect();
+    let (target_asset, is_installer) = select_platform_asset(&assets, target_os, target_arch);
+    let checksums_asset = Some(ReleaseAssetInfo {
+        name: "SHA256SUMS.txt".to_owned(),
+        download_url: format!("{RELEASE_DOWNLOAD_BASE_URL}/{tag}/SHA256SUMS.txt"),
+        size_bytes: 0,
+    });
+    Ok(UpdateReleaseInfo {
+        tag_name: tag.to_owned(),
+        name: tag.to_owned(),
+        body: String::new(),
+        html_url: format!("{RELEASE_TAG_BASE_URL}/{tag}"),
+        published_at: String::new(),
+        target_asset,
+        checksums_asset,
+        is_installer,
     })
 }
 
@@ -253,7 +362,13 @@ pub fn compute_file_sha256_hex(path: &Path) -> Result<String, String> {
     Ok(hex)
 }
 
-fn curl(url: &str, current_version: &str, output: Option<File>) -> Result<Vec<u8>, String> {
+fn curl_request(
+    url: &str,
+    current_version: &str,
+    extra_args: &[&str],
+    follow_redirects: bool,
+    output: Option<File>,
+) -> Result<Vec<u8>, String> {
     let mut command = Command::new("curl");
     crate::harness::apply_sanitized_harness_env(&mut command, &[]);
     #[cfg(windows)]
@@ -266,13 +381,14 @@ fn curl(url: &str, current_version: &str, output: Option<File>) -> Result<Vec<u8
     command
         .args([
             "-q",
-            "-fsSL",
+            if follow_redirects { "-fsSL" } else { "-fsS" },
             "--connect-timeout",
             "15",
             "--proto",
             "=https",
             "--globoff",
         ])
+        .args(extra_args)
         .arg("--user-agent")
         .arg(format!("SchrodingerBox/{current_version}"))
         .arg("--")
@@ -293,14 +409,85 @@ fn curl(url: &str, current_version: &str, output: Option<File>) -> Result<Vec<u8
     Ok(response.stdout)
 }
 
+fn curl(url: &str, current_version: &str, output: Option<File>) -> Result<Vec<u8>, String> {
+    curl_request(url, current_version, &[], true, output)
+}
+
 fn curl_text(url: &str, version: &str) -> Result<String, String> {
     String::from_utf8(curl(url, version, None)?)
         .map_err(|err| format!("更新信息不是有效的 UTF-8 文本：{err}"))
 }
 
+fn curl_api_text(url: &str, version: &str) -> Result<String, String> {
+    let bytes = curl_request(
+        url,
+        version,
+        &[
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "X-GitHub-Api-Version: 2022-11-28",
+        ],
+        true,
+        None,
+    )?;
+    String::from_utf8(bytes).map_err(|err| format!("更新信息不是有效的 UTF-8 文本：{err}"))
+}
+
+fn curl_head_headers(url: &str, version: &str) -> Result<String, String> {
+    let bytes = curl_request(url, version, &["--head"], false, None)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn format_combined_check_error(api_err: &str, fallback_err: &str) -> String {
+    if api_err.contains("403") {
+        format!(
+            "GitHub API 限流（403），且零限流降级通道检查失败：{fallback_err}（API 原始错误：{api_err}）"
+        )
+    } else {
+        format!("GitHub API 检查失败：{api_err}；降级通道亦失败：{fallback_err}")
+    }
+}
+
+fn resolve_latest_release(
+    fetch_api: impl FnOnce() -> Result<UpdateReleaseInfo, String>,
+    fetch_fallback: impl FnOnce() -> Result<UpdateReleaseInfo, String>,
+) -> Result<UpdateReleaseInfo, String> {
+    match fetch_api() {
+        Ok(release) => Ok(release),
+        Err(api_err) => fetch_fallback()
+            .map_err(|fallback_err| format_combined_check_error(&api_err, &fallback_err)),
+    }
+}
+
+fn fetch_latest_release_via_api(
+    current_version: &str,
+    target_os: &str,
+    target_arch: &str,
+) -> Result<UpdateReleaseInfo, String> {
+    let json = curl_api_text(LATEST_RELEASE_API_URL, current_version)?;
+    parse_github_release_json(&json, target_os, target_arch)
+}
+
+fn fetch_latest_release_via_web_fallback(
+    current_version: &str,
+    target_os: &str,
+    target_arch: &str,
+) -> Result<UpdateReleaseInfo, String> {
+    let headers = curl_head_headers(LATEST_RELEASE_WEB_URL, current_version)?;
+    let tag = extract_release_tag_from_headers(&headers)?;
+    let checksums_url = format!("{RELEASE_DOWNLOAD_BASE_URL}/{tag}/SHA256SUMS.txt");
+    let sums_text = curl_text(&checksums_url, current_version)?;
+    parse_release_from_sha256sums(&tag, &sums_text, target_os, target_arch)
+}
+
 pub fn check_latest_release(current_version: &str) -> Result<UpdateCheckOutcome, String> {
-    let json = curl_text(LATEST_RELEASE_API_URL, current_version)?;
-    let release = parse_github_release_json(&json, std::env::consts::OS, std::env::consts::ARCH)?;
+    let target_os = std::env::consts::OS;
+    let target_arch = std::env::consts::ARCH;
+    let release = resolve_latest_release(
+        || fetch_latest_release_via_api(current_version, target_os, target_arch),
+        || fetch_latest_release_via_web_fallback(current_version, target_os, target_arch),
+    )?;
     let current = current_version.to_owned();
     if is_version_newer(&current, &release.tag_name) {
         Ok(UpdateCheckOutcome::UpdateAvailable { current, release })
@@ -347,7 +534,7 @@ pub fn download_and_verify_release(
         .as_ref()
         .ok_or("此版本没有适用于当前平台的更新包")?;
     let name = asset.name.as_str();
-    if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\', ':', '\0']) {
+    if !is_safe_asset_filename(name) {
         return Err(format!("更新包文件名无效：{name}"));
     }
     fs::create_dir_all(dest_dir)
@@ -651,5 +838,205 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap().as_slice(), b"abc");
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap(); // Fails if any partial file was left behind.
+    }
+
+    #[test]
+    fn extracts_release_tag_from_web_redirect_headers() {
+        let proxy_headers = concat!(
+            "HTTP/1.1 200 Connection established\r\n\r\n",
+            "HTTP/1.1 302 Found\r\n",
+            "Location: https://github.com/biground/SchrodingerBox/releases/tag/v0.1.2\r\n",
+            "Content-Length: 0\r\n"
+        );
+        assert_eq!(
+            extract_release_tag_from_headers(proxy_headers).as_deref(),
+            Ok("v0.1.2")
+        );
+
+        let http2_headers = "HTTP/2 302\nlocation: https://github.com/biground/SchrodingerBox/releases/tag/v1.2.3-rc.1/?ref=latest#notes\n";
+        assert_eq!(
+            extract_release_tag_from_headers(http2_headers).as_deref(),
+            Ok("v1.2.3-rc.1")
+        );
+
+        let relative_headers = "HTTP/1.1 302 Found\r\nLocation: /biground/SchrodingerBox/releases/tag/v0.2.0/\r\n";
+        assert_eq!(
+            extract_release_tag_from_headers(relative_headers).as_deref(),
+            Ok("v0.2.0")
+        );
+
+        let multi_hop = concat!(
+            "HTTP/1.1 301 Moved Permanently\r\n",
+            "Location: https://github.com/biground/SchrodingerBox/releases/latest\r\n\r\n",
+            "HTTP/1.1 302 Found\r\n",
+            "Location: https://github.com/biground/SchrodingerBox/releases/tag/v0.3.0\r\n"
+        );
+        assert_eq!(
+            extract_release_tag_from_headers(multi_hop).as_deref(),
+            Ok("v0.3.0")
+        );
+
+        assert!(extract_release_tag_from_headers("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n").is_err());
+
+        for bad_location in [
+            "https://evil.com/biground/SchrodingerBox/releases/tag/v0.1.2",
+            "https://github.com.evil.com/biground/SchrodingerBox/releases/tag/v0.1.2",
+            "http://github.com/biground/SchrodingerBox/releases/tag/v0.1.2",
+            "https://github.com/other/repo/releases/tag/v0.1.2",
+            "https://github.com/biground/SchrodingerBox/releases",
+            "https://github.com/biground/SchrodingerBox/releases/tag/",
+            "https://github.com/biground/SchrodingerBox/releases/tag/..",
+            "https://github.com/biground/SchrodingerBox/releases/tag/v0.1.2/extra",
+            "https://github.com/biground/SchrodingerBox/releases/tag/v0.1.2//",
+            r"https://github.com/biground/SchrodingerBox/releases/tag/v0.1.2\..\x",
+            "https://github.com/biground/SchrodingerBox/releases/tag/not-semver",
+            "https://github.com/biground/SchrodingerBox/releases/tag/ v0.1.2",
+            "https://github.com/biground/SchrodingerBox/releases/tag/v0.1.2\t?x=1",
+        ] {
+            assert_eq!(
+                extract_release_tag_from_location(bad_location),
+                None,
+                "expected rejection for {bad_location:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_sha256sums_entries_and_filters_unsafe_filenames() {
+        let sums = format!(
+            "{}  sb-windows-x64-v0.1.2-setup.exe\r\n\
+             {ABC_SHA256} *sb-windows-x64-v0.1.2.zip\n\
+             {ABC_SHA256}  \n\
+             {ABC_SHA256}   leading-space.zip\n\
+             {ABC_SHA256}  .\n\
+             {ABC_SHA256}  ..\n\
+             {ABC_SHA256}  ../evil.zip\n\
+             {ABC_SHA256}  ..\\evil.zip\n\
+             {ABC_SHA256}  dir/nested.zip\n\
+             {ABC_SHA256}  C:drive.zip\n\
+             {ABC_SHA256}  nul\0byte.zip\n\
+             {ABC_SHA256}  tab\tchar.zip\n\
+             short  valid.zip\n\
+             {}  nonhex.zip\n",
+            ABC_SHA256.to_uppercase(),
+            "g".repeat(64),
+        );
+        let entries = parse_sha256sums_entries(&sums);
+        assert_eq!(
+            entries,
+            vec![
+                (
+                    ABC_SHA256.to_owned(),
+                    "sb-windows-x64-v0.1.2-setup.exe".to_owned(),
+                ),
+                (
+                    ABC_SHA256.to_owned(),
+                    "sb-windows-x64-v0.1.2.zip".to_owned(),
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn builds_release_info_from_sha256sums_fallback() {
+        let sums = format!(
+            "{ABC_SHA256}  sb-linux-x64-v0.1.2.tar.gz\n\
+             {ABC_SHA256}  sb-windows-x64-v0.1.2-setup.exe\n\
+             {ABC_SHA256}  sb-windows-x64-v0.1.2.zip\n\
+             {ABC_SHA256}  sb_0.1.2_amd64.deb\n"
+        );
+
+        let win = parse_release_from_sha256sums("v0.1.2", &sums, "windows", "x86_64").unwrap();
+        assert_eq!(win.tag_name, "v0.1.2");
+        assert_eq!(win.name, "v0.1.2");
+        assert_eq!(win.body, "");
+        assert_eq!(win.published_at, "");
+        assert_eq!(
+            win.html_url,
+            "https://github.com/biground/SchrodingerBox/releases/tag/v0.1.2"
+        );
+        assert!(win.is_installer);
+        assert_eq!(
+            win.target_asset,
+            Some(ReleaseAssetInfo {
+                name: "sb-windows-x64-v0.1.2-setup.exe".into(),
+                download_url: "https://github.com/biground/SchrodingerBox/releases/download/v0.1.2/sb-windows-x64-v0.1.2-setup.exe".into(),
+                size_bytes: 0,
+            })
+        );
+        assert_eq!(
+            win.checksums_asset,
+            Some(ReleaseAssetInfo {
+                name: "SHA256SUMS.txt".into(),
+                download_url: "https://github.com/biground/SchrodingerBox/releases/download/v0.1.2/SHA256SUMS.txt".into(),
+                size_bytes: 0,
+            })
+        );
+
+        let linux = parse_release_from_sha256sums("v0.1.2", &sums, "linux", "x86_64").unwrap();
+        assert!(!linux.is_installer);
+        assert_eq!(
+            linux.target_asset.as_ref().map(|a| a.name.as_str()),
+            Some("sb_0.1.2_amd64.deb")
+        );
+
+        let mac = parse_release_from_sha256sums("v0.1.2", &sums, "macos", "aarch64").unwrap();
+        assert_eq!(mac.target_asset, None);
+        assert!(!mac.is_installer);
+        assert!(mac.checksums_asset.is_some());
+
+        assert!(parse_release_from_sha256sums("../v0.1.2", &sums, "windows", "x86_64").is_err());
+        assert!(parse_release_from_sha256sums("v0.1.2", "<html>not sums</html>", "windows", "x86_64").is_err());
+    }
+
+    #[test]
+    fn resolves_latest_release_with_fallback_and_merged_errors() {
+        let api_release = UpdateReleaseInfo {
+            tag_name: "v0.1.2".into(),
+            name: "v0.1.2".into(),
+            body: "release notes".into(),
+            html_url: "https://github.com/biground/SchrodingerBox/releases/tag/v0.1.2".into(),
+            published_at: "2026-12-22T00:00:00Z".into(),
+            target_asset: None,
+            checksums_asset: None,
+            is_installer: false,
+        };
+        let fallback_release = UpdateReleaseInfo {
+            body: String::new(),
+            published_at: String::new(),
+            ..api_release.clone()
+        };
+
+        let ok = resolve_latest_release(
+            || Ok(api_release.clone()),
+            || unreachable!("fallback should not run when API succeeds"),
+        )
+        .unwrap();
+        assert_eq!(ok, api_release);
+
+        let recovered = resolve_latest_release(
+            || Err("请求更新失败（exit code: 22）：curl: (22) The requested URL returned error: 403".into()),
+            || Ok(fallback_release.clone()),
+        )
+        .unwrap();
+        assert_eq!(recovered, fallback_release);
+
+        let rate_limit_both_failed = resolve_latest_release(
+            || Err("请求更新失败（exit code: 22）：curl: (22) The requested URL returned error: 403".into()),
+            || Err("请求更新失败（exit code: 28）：timeout".into()),
+        )
+        .unwrap_err();
+        assert!(rate_limit_both_failed.contains("403"));
+        assert!(rate_limit_both_failed.contains("限流"));
+        assert!(rate_limit_both_failed.contains("timeout"));
+
+        let network_both_failed = resolve_latest_release(
+            || Err("dns failure".into()),
+            || Err("connection refused".into()),
+        )
+        .unwrap_err();
+        assert!(network_both_failed.contains("dns failure"));
+        assert!(network_both_failed.contains("connection refused"));
+        assert!(!network_both_failed.contains("限流"));
     }
 }
