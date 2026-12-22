@@ -482,6 +482,17 @@ const TREE_BRANCH_ARM_PX: f32 = 8.0;
 const TREE_DEEP_BRANCH_X: f32 = 63.0;
 const TREE_DEEP_INDENT_PX: f32 = 64.0;
 
+/// Fixed horizontal geometry constants for sidebar descendant rows (`depth >= 1`) (`WO-097`).
+///
+/// Every descendant row reserves a fixed chevron slot so sibling parents and leaf rows align their
+/// harness icons (`icon_x`) and titles (`title_x`) on the exact same vertical columns, while each
+/// nested generation steps strictly right by `DESCENDANT_INDENT_STEP_PX` up to `TREE_MAX_FULL_DEPTH`.
+pub const DESCENDANT_ROW_PL_PX: f32 = 4.0;
+pub const DESCENDANT_CHEVRON_SLOT_PX: f32 = 14.0;
+pub const DESCENDANT_ROW_GAP_PX: f32 = 4.0;
+pub const DESCENDANT_ICON_SIZE_PX: f32 = 12.0;
+pub const DESCENDANT_INDENT_STEP_PX: f32 = 18.0;
+
 /// Fixed horizontal chevron gutter reserved on every L2 primary/standalone session row (`WO-056` / `WO-062`),
 /// ensuring engine icons across both row types align on the exact same vertical column (`x = 26px`).
 pub const SIDEBAR_L2_CHEVRON_GUTTER_PX: f32 = 16.0;
@@ -1238,6 +1249,73 @@ pub fn compute_well_guide_layout(
     ancestor_continuations: &[bool],
 ) -> SidebarTreeGuideLayout {
     compute_tree_guide_layout(depth, ancestor_continuations)
+}
+
+/// Deterministic horizontal geometry for a rendered sidebar descendant row (`depth >= 1`) (`WO-097`).
+///
+/// All x-coordinates are measured relative to the inner left edge of the root family well
+/// (`ml(34px) + border_l_1()`), where `depth = 1` sits flush against the family well rail (`x = 0`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DescendantRowGeometry {
+    /// Additional left indent for nested generations (`depth >= 2`), capped at
+    /// `TREE_MAX_FULL_DEPTH * DESCENDANT_INDENT_STEP_PX` (`54.0px`).
+    pub extra_indent_px: f32,
+    /// X position of this row's own nested branch rail (`border_l_1()`) when `depth >= 2`.
+    pub branch_rail_x: Option<f32>,
+    /// X positions inside `0..extra_indent_px` for continuing ancestor rails (`ancestor_depth >= 2`
+    /// and `continues == true`). `ancestor_depth = 1` is already drawn by the outer family well.
+    pub continuation_rail_xs: Vec<f32>,
+    /// X center of the fixed chevron slot (`extra_indent_px + pl + chevron / 2`).
+    pub chevron_center_x: f32,
+    /// X left edge of the Harness icon (`extra_indent_px + pl + chevron + gap`), identical for
+    /// both parent rows (`child_count > 0`) and leaf rows (`child_count == 0`).
+    pub icon_x: f32,
+    /// X left edge of the title column (`icon_x + icon_size + gap`), identical for both parent
+    /// rows (`child_count > 0`) and leaf rows (`child_count == 0`).
+    pub title_x: f32,
+    /// Compact `L{depth}` badge shown when `depth > TREE_MAX_FULL_DEPTH` (`depth >= 4`) after
+    /// indent capping.
+    pub depth_badge: Option<String>,
+}
+
+/// Computes deterministic horizontal alignment and vertical continuation rails for a sidebar
+/// descendant row (`WO-097`).
+pub fn compute_descendant_row_geometry(
+    depth: usize,
+    ancestor_continuations: &[bool],
+) -> DescendantRowGeometry {
+    let extra_levels = depth.saturating_sub(1).min(TREE_MAX_FULL_DEPTH);
+    let extra_indent_px = (extra_levels as f32) * DESCENDANT_INDENT_STEP_PX;
+    let branch_rail_x = (depth > 1).then_some(extra_indent_px);
+
+    let mut continuation_rail_xs = Vec::new();
+    if depth > 1 {
+        let max_ancestor_depth = (depth - 1).min(TREE_MAX_FULL_DEPTH);
+        for ancestor_depth in 2..=max_ancestor_depth {
+            let idx = ancestor_depth - 1;
+            if ancestor_continuations.get(idx).copied().unwrap_or(false) {
+                continuation_rail_xs
+                    .push(((ancestor_depth - 1) as f32) * DESCENDANT_INDENT_STEP_PX);
+            }
+        }
+    }
+
+    let chevron_center_x =
+        extra_indent_px + DESCENDANT_ROW_PL_PX + DESCENDANT_CHEVRON_SLOT_PX * 0.5;
+    let icon_x =
+        extra_indent_px + DESCENDANT_ROW_PL_PX + DESCENDANT_CHEVRON_SLOT_PX + DESCENDANT_ROW_GAP_PX;
+    let title_x = icon_x + DESCENDANT_ICON_SIZE_PX + DESCENDANT_ROW_GAP_PX;
+    let depth_badge = (depth > TREE_MAX_FULL_DEPTH).then(|| format!("L{depth}"));
+
+    DescendantRowGeometry {
+        extra_indent_px,
+        branch_rail_x,
+        continuation_rail_xs,
+        chevron_center_x,
+        icon_x,
+        title_x,
+        depth_badge,
+    }
 }
 
 /// Child stems share their x coordinate with the next lane.
@@ -8211,6 +8289,67 @@ fn render_local_child_row(
     let trailing_status = render_status_slot(theme, row_status, false);
     let is_hover_only_done = row_status == SidebarRowStatus::ReadDoneChild;
     let engine_color = harness_icon.color(theme.mode);
+    let geometry = compute_descendant_row_geometry(node.depth, &node.ancestor_continuations);
+
+    let chevron_slot: AnyElement = if node.child_count > 0 {
+        let id = thread.id.clone();
+        let chevron = if node.collapsed {
+            IconName::ChevronRight
+        } else {
+            IconName::ChevronDown
+        };
+        let show_collapsed_unread_badge = node.collapsed && node.unread_descendant_count > 0;
+        let badge_color = if node.failed_unread_descendant_count > 0 {
+            theme.bad
+        } else {
+            v7_blue_tint(theme.mode)
+        };
+        let badge_ring = if is_selected {
+            theme.active
+        } else {
+            theme.panel
+        };
+        div()
+            .id(SharedString::from(format!("btn-toggle-children-{id}")))
+            .relative()
+            .size(px(DESCENDANT_CHEVRON_SLOT_PX))
+            .flex_shrink_0()
+            .rounded(px(4.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(|s| s.bg(theme.active))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_parent_thread_collapsed(id.clone(), cx);
+                cx.stop_propagation();
+            }))
+            .child(
+                svg()
+                    .path(chevron.path())
+                    .size(px(10.))
+                    .text_color(theme.text_ghost),
+            )
+            .when(show_collapsed_unread_badge, |btn| {
+                btn.child(
+                    div()
+                        .absolute()
+                        .top(px(-1.))
+                        .right(px(-1.))
+                        .size(px(7.))
+                        .rounded_full()
+                        .bg(badge_color)
+                        .border(px(1.5))
+                        .border_color(badge_ring),
+                )
+            })
+            .into_any_element()
+    } else {
+        div()
+            .size(px(DESCENDANT_CHEVRON_SLOT_PX))
+            .flex_shrink_0()
+            .into_any_element()
+    };
 
     let row_card = div()
         .id(SharedString::from(format!("thread-row-child-{}", thread.id)))
@@ -8219,13 +8358,13 @@ fn render_local_child_row(
         .w_full()
         .min_w(px(0.))
         .h(px(26.))
-        .pl(px(10.))
+        .pl(px(DESCENDANT_ROW_PL_PX))
         .pr(px(6.))
         .rounded_r(px(6.))
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(6.))
+        .gap(px(DESCENDANT_ROW_GAP_PX))
         .cursor_pointer()
         .text_size(theme.fonts.caption())
         .line_height(px(18.))
@@ -8282,65 +8421,11 @@ fn render_local_child_row(
                 }
             }
         }))
-        .when(node.child_count > 0, |row| {
-            let id = thread.id.clone();
-            let chevron = if node.collapsed {
-                IconName::ChevronRight
-            } else {
-                IconName::ChevronDown
-            };
-            let show_collapsed_unread_badge = node.collapsed && node.unread_descendant_count > 0;
-            let badge_color = if node.failed_unread_descendant_count > 0 {
-                theme.bad
-            } else {
-                v7_blue_tint(theme.mode)
-            };
-            let badge_ring = if is_selected {
-                theme.active
-            } else {
-                theme.panel
-            };
-            row.child(
-                div()
-                    .id(SharedString::from(format!("btn-toggle-children-{id}")))
-                    .relative()
-                    .size(px(14.))
-                    .flex_shrink_0()
-                    .rounded(px(4.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(|s| s.bg(theme.active))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_parent_thread_collapsed(id.clone(), cx);
-                        cx.stop_propagation();
-                    }))
-                    .child(
-                        svg()
-                            .path(chevron.path())
-                            .size(px(10.))
-                            .text_color(theme.text_ghost),
-                    )
-                    .when(show_collapsed_unread_badge, |btn| {
-                        btn.child(
-                            div()
-                                .absolute()
-                                .top(px(-1.))
-                                .right(px(-1.))
-                                .size(px(7.))
-                                .rounded_full()
-                                .bg(badge_color)
-                                .border(px(1.5))
-                                .border_color(badge_ring),
-                        )
-                    }),
-            )
-        })
+        .child(chevron_slot)
         .child(
             svg()
                 .data(harness_icon.svg_bytes())
-                .size(px(12.))
+                .size(px(DESCENDANT_ICON_SIZE_PX))
                 .flex_shrink_0()
                 .text_color(if is_selected {
                     engine_color
@@ -8351,6 +8436,9 @@ fn render_local_child_row(
                     el.group_hover(row_group.clone(), |s| s.text_color(engine_color))
                 }),
         )
+        .when_some(geometry.depth_badge.clone(), |row, badge| {
+            row.child(render_descendant_depth_badge(theme, badge, false))
+        })
         .child(
             div()
                 .flex_1()
@@ -8397,22 +8485,70 @@ fn render_local_child_row(
         ))
         .into_any_element();
 
-    if node.depth > 1 {
-        let extra_indent = ((node.depth - 1).min(TREE_MAX_FULL_DEPTH) as f32) * 14.0;
-        div()
-            .w_full()
-            .pl(px(extra_indent))
-            .child(
-                div()
-                    .w_full()
-                    .border_l_1()
-                    .border_color(theme.line)
-                    .child(row_card),
-            )
-            .into_any_element()
-    } else {
-        row_card
+    wrap_descendant_row_with_guides(theme, &geometry, row_card)
+}
+
+fn render_descendant_depth_badge(theme: &GpuiTheme, label: String, offline: bool) -> AnyElement {
+    div()
+        .h(px(18.))
+        .px(px(4.))
+        .rounded(px(4.))
+        .bg(theme.inset)
+        .border_1()
+        .border_color(theme.line)
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .font(theme.fonts.mono_font.clone())
+        .font_features(theme.tabular_nums())
+        .text_size(theme.fonts.meta())
+        .line_height(px(16.))
+        .text_color(if offline {
+            theme.text_ghost
+        } else {
+            theme.text_faint
+        })
+        .child(label)
+        .into_any_element()
+}
+
+fn wrap_descendant_row_with_guides(
+    theme: &GpuiTheme,
+    geometry: &DescendantRowGeometry,
+    row_card: AnyElement,
+) -> AnyElement {
+    if geometry.extra_indent_px <= 0.0 {
+        return row_card;
     }
+    let line_color = theme.line;
+    div()
+        .relative()
+        .w_full()
+        .pl(px(geometry.extra_indent_px))
+        .children(
+            geometry
+                .continuation_rail_xs
+                .iter()
+                .copied()
+                .map(move |rail_x| {
+                    div()
+                        .absolute()
+                        .left(px(rail_x))
+                        .top(px(0.))
+                        .bottom(px(0.))
+                        .w(px(1.))
+                        .bg(line_color)
+                }),
+        )
+        .child(
+            div()
+                .w_full()
+                .border_l_1()
+                .border_color(line_color)
+                .child(row_card),
+        )
+        .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8506,6 +8642,72 @@ fn render_remote_child_row(
     let trailing_status = render_status_slot(theme, row_status, is_offline);
     let is_hover_only_done = row_status == SidebarRowStatus::ReadDoneChild;
     let engine_color = harness_icon.color(theme.mode);
+    let geometry = compute_descendant_row_geometry(node.depth, &node.ancestor_continuations);
+
+    let chevron_slot: AnyElement = if node.child_count > 0 {
+        let collapse_key = remote_parent_collapse_key(host_id_str, &remote.thread_id);
+        let chevron = if node.collapsed {
+            IconName::ChevronRight
+        } else {
+            IconName::ChevronDown
+        };
+        let show_collapsed_unread_badge = node.collapsed && node.unread_descendant_count > 0;
+        let badge_color = if is_offline {
+            theme.text_ghost
+        } else if node.failed_unread_descendant_count > 0 {
+            theme.bad
+        } else {
+            v7_blue_tint(theme.mode)
+        };
+        let badge_ring = if is_selected {
+            theme.active
+        } else {
+            theme.panel
+        };
+        div()
+            .id(SharedString::from(format!(
+                "btn-toggle-{id_prefix}-{child_idx}-{}",
+                remote.thread_id
+            )))
+            .relative()
+            .size(px(DESCENDANT_CHEVRON_SLOT_PX))
+            .flex_shrink_0()
+            .rounded(px(4.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(|s| s.bg(theme.active))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_parent_thread_collapsed(collapse_key.clone(), cx);
+                cx.stop_propagation();
+            }))
+            .child(
+                svg()
+                    .path(chevron.path())
+                    .size(px(10.))
+                    .text_color(theme.text_ghost),
+            )
+            .when(show_collapsed_unread_badge, |btn| {
+                btn.child(
+                    div()
+                        .absolute()
+                        .top(px(-1.))
+                        .right(px(-1.))
+                        .size(px(7.))
+                        .rounded_full()
+                        .bg(badge_color)
+                        .border(px(1.5))
+                        .border_color(badge_ring),
+                )
+            })
+            .into_any_element()
+    } else {
+        div()
+            .size(px(DESCENDANT_CHEVRON_SLOT_PX))
+            .flex_shrink_0()
+            .into_any_element()
+    };
 
     let row_card = div()
         .id(SharedString::from(format!(
@@ -8517,13 +8719,13 @@ fn render_remote_child_row(
         .w_full()
         .min_w(px(0.))
         .h(px(26.))
-        .pl(px(10.))
+        .pl(px(DESCENDANT_ROW_PL_PX))
         .pr(px(6.))
         .rounded_r(px(6.))
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(6.))
+        .gap(px(DESCENDANT_ROW_GAP_PX))
         .cursor_pointer()
         .text_size(theme.fonts.caption())
         .line_height(px(18.))
@@ -8590,70 +8792,11 @@ fn render_remote_child_row(
                 );
             }
         }))
-        .when(node.child_count > 0, |row| {
-            let collapse_key = remote_parent_collapse_key(host_id_str, &remote.thread_id);
-            let chevron = if node.collapsed {
-                IconName::ChevronRight
-            } else {
-                IconName::ChevronDown
-            };
-            let show_collapsed_unread_badge = node.collapsed && node.unread_descendant_count > 0;
-            let badge_color = if is_offline {
-                theme.text_ghost
-            } else if node.failed_unread_descendant_count > 0 {
-                theme.bad
-            } else {
-                v7_blue_tint(theme.mode)
-            };
-            let badge_ring = if is_selected {
-                theme.active
-            } else {
-                theme.panel
-            };
-            row.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "btn-toggle-{id_prefix}-{child_idx}-{}",
-                        remote.thread_id
-                    )))
-                    .relative()
-                    .size(px(14.))
-                    .flex_shrink_0()
-                    .rounded(px(4.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(|s| s.bg(theme.active))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_parent_thread_collapsed(collapse_key.clone(), cx);
-                        cx.stop_propagation();
-                    }))
-                    .child(
-                        svg()
-                            .path(chevron.path())
-                            .size(px(10.))
-                            .text_color(theme.text_ghost),
-                    )
-                    .when(show_collapsed_unread_badge, |btn| {
-                        btn.child(
-                            div()
-                                .absolute()
-                                .top(px(-1.))
-                                .right(px(-1.))
-                                .size(px(7.))
-                                .rounded_full()
-                                .bg(badge_color)
-                                .border(px(1.5))
-                                .border_color(badge_ring),
-                        )
-                    }),
-            )
-        })
+        .child(chevron_slot)
         .child(
             svg()
                 .data(harness_icon.svg_bytes())
-                .size(px(12.))
+                .size(px(DESCENDANT_ICON_SIZE_PX))
                 .flex_shrink_0()
                 .text_color(if is_offline {
                     theme.text_ghost
@@ -8666,6 +8809,9 @@ fn render_remote_child_row(
                     el.group_hover(row_group.clone(), |s| s.text_color(engine_color))
                 }),
         )
+        .when_some(geometry.depth_badge.clone(), |row, badge| {
+            row.child(render_descendant_depth_badge(theme, badge, is_offline))
+        })
         .child(
             div()
                 .flex_1()
@@ -8708,22 +8854,7 @@ fn render_remote_child_row(
         ))
         .into_any_element();
 
-    if node.depth > 1 {
-        let extra_indent = ((node.depth - 1).min(TREE_MAX_FULL_DEPTH) as f32) * 14.0;
-        div()
-            .w_full()
-            .pl(px(extra_indent))
-            .child(
-                div()
-                    .w_full()
-                    .border_l_1()
-                    .border_color(theme.line)
-                    .child(row_card),
-            )
-            .into_any_element()
-    } else {
-        row_card
-    }
+    wrap_descendant_row_with_guides(theme, &geometry, row_card)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -13799,5 +13930,190 @@ mod tests {
         assert!(!prod_src.contains("compute_local_sibling_ordinals"));
         assert!(!prod_src.contains("sibling_ordinal"));
         assert!(!prod_src.contains("format!(\"#{"));
+    }
+
+    #[test]
+    fn wo_097_descendant_tree_geometry_aligns_siblings_and_steps_strictly_by_depth() {
+        let mut root = make_thread("r-097", None, None);
+        root.updated_at_ms = 6_000;
+        let mut c1_leaf = make_thread("c1-leaf", Some("r-097"), Some(DelegationPhase::Succeeded));
+        c1_leaf.updated_at_ms = 5_000;
+        let mut c2_parent =
+            make_thread("c2-parent", Some("r-097"), Some(DelegationPhase::Accepted));
+        c2_parent.updated_at_ms = 4_000;
+        let mut gc1_parent = make_thread(
+            "gc1-parent",
+            Some("c2-parent"),
+            Some(DelegationPhase::Accepted),
+        );
+        gc1_parent.updated_at_ms = 3_900;
+        let mut ggc1_cont = make_thread(
+            "ggc1-cont",
+            Some("gc1-parent"),
+            Some(DelegationPhase::Accepted),
+        );
+        ggc1_cont.updated_at_ms = 3_800;
+        let mut d4_node = make_thread(
+            "d4-node",
+            Some("ggc1-cont"),
+            Some(DelegationPhase::Accepted),
+        );
+        d4_node.updated_at_ms = 3_700;
+        let mut d5_node =
+            make_thread("d5-node", Some("d4-node"), Some(DelegationPhase::Succeeded));
+        d5_node.updated_at_ms = 3_600;
+        let mut gc2_leaf = make_thread(
+            "gc2-leaf",
+            Some("c2-parent"),
+            Some(DelegationPhase::Succeeded),
+        );
+        gc2_leaf.updated_at_ms = 3_500;
+        let mut gc3_last_parent = make_thread(
+            "gc3-last-parent",
+            Some("c2-parent"),
+            Some(DelegationPhase::Accepted),
+        );
+        gc3_last_parent.updated_at_ms = 3_400;
+        let mut ggc2_no_ghost = make_thread(
+            "ggc2-no-ghost",
+            Some("gc3-last-parent"),
+            Some(DelegationPhase::Succeeded),
+        );
+        ggc2_no_ghost.updated_at_ms = 3_300;
+        let mut c3_leaf = make_thread("c3-leaf", Some("r-097"), Some(DelegationPhase::Succeeded));
+        c3_leaf.updated_at_ms = 1_000;
+
+        let tree = build_sidebar_thread_tree(
+            &[
+                &root,
+                &c1_leaf,
+                &c2_parent,
+                &gc1_parent,
+                &ggc1_cont,
+                &d4_node,
+                &d5_node,
+                &gc2_leaf,
+                &gc3_last_parent,
+                &ggc2_no_ghost,
+                &c3_leaf,
+            ],
+            &BTreeSet::new(),
+        );
+        let find_node = |id: &str| {
+            tree.iter()
+                .find(|n| n.thread.id == id)
+                .unwrap_or_else(|| panic!("missing node {id}"))
+        };
+
+        // 1. Same depth: parent (`child_count > 0`) and leaf (`child_count == 0`) share exact `icon_x` & `title_x`.
+        let n_c1_leaf = find_node("c1-leaf");
+        let n_c2_parent = find_node("c2-parent");
+        assert_eq!(n_c1_leaf.depth, 1);
+        assert_eq!(n_c2_parent.depth, 1);
+        assert_eq!(n_c1_leaf.child_count, 0);
+        assert!(n_c2_parent.child_count > 0);
+        let g_c1_leaf =
+            compute_descendant_row_geometry(n_c1_leaf.depth, &n_c1_leaf.ancestor_continuations);
+        let g_c2_parent =
+            compute_descendant_row_geometry(n_c2_parent.depth, &n_c2_parent.ancestor_continuations);
+        assert_eq!(g_c1_leaf.icon_x, g_c2_parent.icon_x);
+        assert_eq!(g_c1_leaf.title_x, g_c2_parent.title_x);
+        assert_eq!(g_c1_leaf.chevron_center_x, 11.0);
+        assert_eq!(g_c1_leaf.icon_x, 22.0);
+        assert_eq!(g_c1_leaf.title_x, 38.0);
+        assert_eq!(g_c1_leaf.extra_indent_px, 0.0);
+        assert_eq!(g_c1_leaf.branch_rail_x, None);
+        assert!(g_c1_leaf.continuation_rail_xs.is_empty());
+        assert_eq!(g_c1_leaf.depth_badge, None);
+
+        let n_gc1_parent = find_node("gc1-parent");
+        let n_gc2_leaf = find_node("gc2-leaf");
+        assert_eq!(n_gc1_parent.depth, 2);
+        assert_eq!(n_gc2_leaf.depth, 2);
+        assert!(n_gc1_parent.child_count > 0);
+        assert_eq!(n_gc2_leaf.child_count, 0);
+        let g_gc1_parent = compute_descendant_row_geometry(
+            n_gc1_parent.depth,
+            &n_gc1_parent.ancestor_continuations,
+        );
+        let g_gc2_leaf =
+            compute_descendant_row_geometry(n_gc2_leaf.depth, &n_gc2_leaf.ancestor_continuations);
+        assert_eq!(g_gc1_parent.icon_x, g_gc2_leaf.icon_x);
+        assert_eq!(g_gc1_parent.title_x, g_gc2_leaf.title_x);
+        assert_eq!(g_gc1_parent.extra_indent_px, 18.0);
+        assert_eq!(g_gc1_parent.branch_rail_x, Some(18.0));
+        assert_eq!(g_gc1_parent.icon_x, 40.0);
+        assert_eq!(g_gc1_parent.title_x, 56.0);
+        assert_eq!(g_gc1_parent.depth_badge, None);
+
+        // 2. Strictly monotonic depth progression (`depth 1 < depth 2 < depth 3`, step >= 16px, specifically 18px).
+        let n_ggc1 = find_node("ggc1-cont");
+        let n_ggc2 = find_node("ggc2-no-ghost");
+        assert_eq!(n_ggc1.depth, 3);
+        assert_eq!(n_ggc2.depth, 3);
+        let g_ggc1 = compute_descendant_row_geometry(n_ggc1.depth, &n_ggc1.ancestor_continuations);
+        let g_ggc2 = compute_descendant_row_geometry(n_ggc2.depth, &n_ggc2.ancestor_continuations);
+
+        assert!(g_gc1_parent.icon_x > g_c2_parent.icon_x);
+        assert!(g_gc1_parent.title_x > g_c2_parent.title_x);
+        assert!(g_ggc1.icon_x > g_gc1_parent.icon_x);
+        assert!(g_ggc1.title_x > g_gc1_parent.title_x);
+        let step_1_to_2 = g_gc1_parent.icon_x - g_c2_parent.icon_x;
+        let step_2_to_3 = g_ggc1.icon_x - g_gc1_parent.icon_x;
+        assert!(step_1_to_2 >= 16.0);
+        assert!(step_2_to_3 >= 16.0);
+        assert_eq!(step_1_to_2, DESCENDANT_INDENT_STEP_PX);
+        assert_eq!(step_2_to_3, DESCENDANT_INDENT_STEP_PX);
+        assert_eq!(g_ggc1.extra_indent_px, 36.0);
+        assert_eq!(g_ggc1.branch_rail_x, Some(36.0));
+        assert_eq!(g_ggc1.icon_x, 58.0);
+        assert_eq!(g_ggc1.title_x, 74.0);
+        assert_eq!(g_ggc1.depth_badge, None);
+
+        // 3. Multi-level ancestor continuation rails at depth 3: present when depth-2 ancestor continues, absent (no ghost rail) when false.
+        assert_eq!(n_ggc1.ancestor_continuations, vec![true, true]);
+        assert_eq!(g_ggc1.continuation_rail_xs, vec![18.0]);
+        assert_eq!(n_ggc2.ancestor_continuations, vec![true, false]);
+        assert!(g_ggc2.continuation_rail_xs.is_empty());
+
+        // 4. Depth >= 4 caps indent at TREE_MAX_FULL_DEPTH * 18px = 54px and emits `L{depth}` badge.
+        let n_d4 = find_node("d4-node");
+        let n_d5 = find_node("d5-node");
+        let g_d4 = compute_descendant_row_geometry(n_d4.depth, &n_d4.ancestor_continuations);
+        let g_d5 = compute_descendant_row_geometry(n_d5.depth, &n_d5.ancestor_continuations);
+        assert_eq!(g_d4.extra_indent_px, 54.0);
+        assert_eq!(g_d4.branch_rail_x, Some(54.0));
+        assert_eq!(g_d4.icon_x, 76.0);
+        assert_eq!(g_d4.title_x, 92.0);
+        assert_eq!(g_d4.continuation_rail_xs, vec![18.0]);
+        assert_eq!(g_d4.depth_badge.as_deref(), Some("L4"));
+
+        assert_eq!(g_d5.extra_indent_px, g_d4.extra_indent_px);
+        assert_eq!(g_d5.icon_x, g_d4.icon_x);
+        assert_eq!(g_d5.title_x, g_d4.title_x);
+        assert_eq!(g_d5.depth_badge.as_deref(), Some("L5"));
+
+        // Depth 4 with both depth-2 and depth-3 ancestors continuing emits both continuation rails.
+        let g_d4_both = compute_descendant_row_geometry(4, &[true, true, true]);
+        assert_eq!(g_d4_both.continuation_rail_xs, vec![18.0, 36.0]);
+        assert_eq!(g_d4_both.branch_rail_x, Some(54.0));
+        assert_eq!(g_d4_both.depth_badge.as_deref(), Some("L4"));
+
+        // 5. Source guard: both local and remote descendant renderers share the unified geometry & guide helpers.
+        let src = include_str!("mod.rs");
+        let (prod_src, _) = src
+            .split_once("\nmod tests {")
+            .expect("sidebar/mod.rs must contain top-level `mod tests {`");
+        assert_eq!(
+            prod_src.matches("compute_descendant_row_geometry(").count(),
+            3,
+            "expected definition plus local & remote descendant row callers"
+        );
+        assert_eq!(
+            prod_src.matches("wrap_descendant_row_with_guides(").count(),
+            3,
+            "expected definition plus local & remote descendant row callers"
+        );
+        assert!(!prod_src.contains(") * 14.0;"));
     }
 }
