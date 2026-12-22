@@ -219,10 +219,13 @@ impl WorkbenchShell {
             CoreEvent::WorkspaceOpened { project, projects } => {
                 let opened_ws_id = project.id.clone();
                 let prev_ws_id = self.store.active_workspace_id.clone();
-                let is_empty_state = self.store.active_thread_id.is_none()
-                    && self.store.active_remote_thread.is_none();
+                let was_remote_new_draft = self.store.remote_new_thread_draft.is_some();
+                let is_empty_state = self.is_new_session_draft();
                 self.store.apply_workspace_opened(project, projects);
                 self.unhide_workspace_in_sidebar(&opened_ws_id, cx);
+                if was_remote_new_draft {
+                    self.sync_composer_from_store_draft(window, cx);
+                }
                 if is_empty_state && prev_ws_id != opened_ws_id {
                     if self.empty_drafts.switch_empty_workspace(
                         &mut self.store,

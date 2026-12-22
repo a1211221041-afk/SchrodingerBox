@@ -7732,4 +7732,35 @@ fn wo_119c1_remote_composer_stop_config_routing_and_blocks_local_paths() {
     assert_eq!(store.active_workspace_id, orig_local_ws);
     assert_eq!(store.selected_model_id, "local-codex-default");
     assert_eq!(store.thinking_level, ThinkingLevel::Medium);
+
+    // Loaded remote capabilities with unauthorized harness MUST NOT fall back to local catalog.
+    if let Some(d) = store.remote_new_thread_draft.as_mut() {
+        d.harness = HarnessKind::Pi;
+        d.model_id = None;
+    }
+    assert!(
+        store.active_available_models().is_empty(),
+        "unauthorized remote harness with loaded capabilities must not fall back to local models"
+    );
+
+    // Opening or switching to a local workspace MUST clear `remote_new_thread_draft` (B-1).
+    let existing_ws = store.workspaces[0].clone();
+    let all_ws = store.workspaces.clone();
+    store.apply_workspace_opened(existing_ws, all_ws);
+    assert!(
+        store.remote_new_thread_draft.is_none(),
+        "apply_workspace_opened must clear remote_new_thread_draft"
+    );
+
+    store.start_remote_new_thread_draft(
+        "host-remote-1".into(),
+        "sws-prod".into(),
+        Some("Prod Repo".into()),
+    );
+    assert!(store.remote_new_thread_draft.is_some());
+    assert!(store.select_workspace(&orig_local_ws));
+    assert!(
+        store.remote_new_thread_draft.is_none(),
+        "select_workspace must clear remote_new_thread_draft"
+    );
 }

@@ -3646,7 +3646,7 @@ impl WorkbenchShell {
     /// Ensures installed workspace/user `SKILL.md` entries (scanned off the UI thread) and
     /// cached workspace `agy` commands (zero `agy.EXE` spawn) are loaded for `/` completion (`WO-009`).
     pub(super) fn ensure_slash_sources_loaded(&mut self, cx: &mut Context<Self>) {
-        if self.store.active_remote_thread.is_some() {
+        if self.store.is_remote_composer_target() {
             return;
         }
         let workspace_root = self

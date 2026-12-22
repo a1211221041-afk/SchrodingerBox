@@ -3666,14 +3666,17 @@ impl WorkbenchStore {
             };
 
         if let Some((host_id, sw_id, current_model)) = remote_scope {
-            if let Some(caps) = self.remote_capabilities_for(host_id, Some(sw_id))
-                && let Some(allowed_ids) = caps.models_by_harness.get(&harness)
-                && !allowed_ids.is_empty()
-            {
-                let mut opts: Vec<ModelOption> = allowed_ids
-                    .iter()
-                    .map(|mid| self.synthesize_remote_model_option(harness, mid))
-                    .collect();
+            if let Some(caps) = self.remote_capabilities_for(host_id, Some(sw_id)) {
+                let mut opts: Vec<ModelOption> = caps
+                    .models_by_harness
+                    .get(&harness)
+                    .map(|allowed_ids| {
+                        allowed_ids
+                            .iter()
+                            .map(|mid| self.synthesize_remote_model_option(harness, mid))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 if let Some(cur) = current_model.map(str::trim).filter(|s| !s.is_empty())
                     && !opts.iter().any(|m| m.id == cur)
                 {
@@ -6043,6 +6046,7 @@ impl WorkbenchStore {
     ) {
         self.workspaces = all_projects;
         self.active_workspace_id = project.id;
+        self.remote_new_thread_draft = None;
     }
 
     /// Applies workspace removal after all threads were migrated to `ws-uncategorized` (`WO-118`).
@@ -8096,6 +8100,7 @@ impl WorkbenchStore {
             project.last_active_label = "刚刚".to_string();
             self.workspaces.insert(0, project);
             self.active_workspace_id = workspace_id.to_string();
+            self.remote_new_thread_draft = None;
             true
         } else {
             false

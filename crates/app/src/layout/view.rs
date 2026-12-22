@@ -716,8 +716,7 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         self.workspace_quick_menu = None;
-        let is_empty_state =
-            self.store.active_thread_id.is_none() && self.store.active_remote_thread.is_none();
+        let is_empty_state = self.is_new_session_draft();
         if is_empty_state {
             self.select_workspace_with_window(workspace_id, window, cx);
             return;
@@ -725,7 +724,7 @@ impl WorkbenchShell {
         // Historical thread safety: if user picks the same workspace as the active local thread,
         // keep the thread view undisturbed; switching to another workspace flushes the thread's
         // own draft and opens the target workspace's empty-state draft via `WorkspaceEmptyDraftCache`.
-        if self.store.active_remote_thread.is_none()
+        if !self.store.is_remote_composer_target()
             && self
                 .store
                 .active_thread_workspace()

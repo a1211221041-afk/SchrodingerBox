@@ -3045,7 +3045,7 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         self.select_workspace(workspace_id, cx);
-        if self.store.active_thread_id.is_none() && self.store.active_remote_thread.is_none() {
+        if self.is_new_session_draft() {
             self.pending_composer_draft_sync = false;
             self.sync_composer_from_store_draft(window, cx);
         }
@@ -3061,9 +3061,9 @@ impl WorkbenchShell {
             .store
             .workspace_by_id(&workspace_id)
             .map(|w| w.path.clone());
-        let is_empty_state =
-            self.store.active_thread_id.is_none() && self.store.active_remote_thread.is_none();
-        if is_empty_state {
+        let was_remote_new_draft = self.store.remote_new_thread_draft.is_some();
+        let is_empty_state = self.is_new_session_draft();
+        if is_empty_state || was_remote_new_draft {
             self.flush_pending_draft_save();
         }
         if self.store.select_workspace(&workspace_id) {
@@ -3074,6 +3074,9 @@ impl WorkbenchShell {
                 &prev_ws_id,
                 &workspace_id,
             );
+            if was_remote_new_draft {
+                self.pending_composer_draft_sync = true;
+            }
             if is_empty_state {
                 if draft_swapped {
                     if self.core_handle.is_some() {
@@ -3119,7 +3122,7 @@ impl WorkbenchShell {
         self.flush_pending_draft_save();
 
         let was_viewing_thread = self.store.active_thread_id.is_some()
-            || self.store.active_remote_thread.is_some()
+            || self.store.is_remote_composer_target()
             || self.store.viewing_archived_thread.is_some();
         if was_viewing_thread {
             if self.store.active_remote_thread.is_some() && self.core_handle.is_some() {
@@ -3213,8 +3216,7 @@ impl WorkbenchShell {
         if raw.trim().is_empty() {
             return;
         }
-        let is_empty_state =
-            self.store.active_thread_id.is_none() && self.store.active_remote_thread.is_none();
+        let is_empty_state = self.is_new_session_draft();
         if is_empty_state {
             self.flush_pending_draft_save();
         }
