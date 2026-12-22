@@ -1707,7 +1707,6 @@ fn quota_backcalc_card(
                 .child(title(theme, "账号额度反推（5h 窗口 & 周窗口）"))
                 .child(
                     div()
-                        .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_faint)
                         .child("基于 WO-101 反推口径：按窗口内本地估算费用与已用百分比反推剩余美元与总美元估值（仅供参考）"),
                 ),
@@ -1725,7 +1724,6 @@ fn quota_backcalc_card(
         return panel.child(
             div()
                 .py(px(6.))
-                .text_size(px(theme.typo.caption_size))
                 .text_color(theme.text_faint)
                 .child("尚未获取到账号 5h / 周额度快照（反推待采样）。发起 Codex 会话或点击右侧「刷新 agy 额度」后将自动展示反推估值。"),
         );
@@ -1750,7 +1748,6 @@ fn quota_backcalc_card(
             .child(
                 div()
                     .font(theme.fonts.mono_font.clone())
-                    .text_size(px(theme.typo.caption_size))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text)
                     .pb(px(6.))
@@ -1762,7 +1759,6 @@ fn quota_backcalc_card(
             col = col.child(
                 div()
                     .py(px(6.))
-                    .text_size(px(theme.typo.caption_size))
                     .text_color(theme.text_faint)
                     .child(empty_note),
             );
@@ -1783,7 +1779,6 @@ fn quota_backcalc_card(
                         .id(SharedString::from(format!("{id_prefix}-{idx}")))
                         .font(theme.fonts.mono_font.clone())
                         .font_features(theme.tabular_nums())
-                        .text_size(px(theme.typo.caption_size))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.brand)
                         .child(est.short_label.clone()),
@@ -1792,7 +1787,6 @@ fn quota_backcalc_card(
                 None => hint(
                     div()
                         .id(SharedString::from(format!("{id_prefix}-{idx}")))
-                        .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_faint)
                         .child("反推待采样"),
                     "当前窗口已用不足 1% 或本地费用低于 $0.01，数据不足暂不反推".to_string(),
@@ -1813,7 +1807,6 @@ fn quota_backcalc_card(
                                     .flex_1()
                                     .min_w(px(0.))
                                     .truncate()
-                                    .text_size(px(theme.typo.caption_size))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text)
                                     .child(format!("{} · {}", item.account_label, item.window_label)),
@@ -1822,7 +1815,6 @@ fn quota_backcalc_card(
                                 div()
                                     .font(theme.fonts.mono_font.clone())
                                     .font_features(theme.tabular_nums())
-                                    .text_size(px(theme.typo.caption_size))
                                     .text_color(theme.text_muted)
                                     .child(format!(
                                         "已用 {}% · 剩余 {}%",
@@ -1838,7 +1830,6 @@ fn quota_backcalc_card(
                                 div()
                                     .font(theme.fonts.mono_font.clone())
                                     .font_features(theme.tabular_nums())
-                                    .text_size(px(theme.typo.caption_size))
                                     .text_color(theme.text_faint)
                                     .child(if item.spent_usd >= 0.01 {
                                         format!("本窗口本地已耗 ${:.2}", item.spent_usd)

@@ -439,6 +439,7 @@ impl UiDensity {
         }
     }
 
+    #[allow(dead_code)]
     pub const fn desc(self) -> &'static str {
         match self {
             Self::Compact => "更密信息密度与较紧凑留白",
@@ -682,6 +683,7 @@ impl SessionNavMode {
         }
     }
 
+    #[allow(dead_code)]
     pub const fn desc(self) -> &'static str {
         match self {
             Self::Sidebar => "在左侧树状侧栏中管理所有工作区与活跃会话",
