@@ -43,12 +43,15 @@ pub struct RemoteHostThreadsPage {
     pub shared_workspaces: Option<Vec<RemoteSharedWorkspaceInfo>>,
 }
 
-/// Cause of an automatic remote thread transcript snapshot resynchronization (`M6-05`).
+/// Cause of an automatic remote thread transcript snapshot resynchronization (`M6-05`) or
+/// explicit remote history pagination (`WO-119C-1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum RemoteResyncReason {
     Lagged { missed_from_seq: u64 },
     Reconnected,
+    OlderHistoryPage { has_more: bool },
+    NewerHistoryPage { has_more: bool },
 }
 
 /// Active single remote thread view whose live stream is currently subscribed (`M6-05`).
@@ -362,6 +365,59 @@ impl RemoteHostViewManager {
         }
     }
 
+    /// Updates cached `model_id` / `thinking_level` on the active remote view after a confirmed
+    /// `update_thread_config` RPC (`WO-119C-1`).
+    pub fn update_active_config(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        model_id: Option<String>,
+        thinking_level: Option<crate::model::ThinkingLevel>,
+    ) {
+        if let Some(view) = self.active_view.as_mut()
+            && view.host_id == host_id
+            && view.thread_id == thread_id
+        {
+            view.summary.model_id = model_id;
+            view.summary.thinking_level = thinking_level;
+        }
+    }
+
+    /// Merges an older (`is_older`) or newer (`is_newer`) remote history page into the active
+    /// remote view without clobbering the opposite boundary flag (`WO-119C-1`).
+    pub fn apply_history_page(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        page: TranscriptPage,
+        is_older: bool,
+        is_newer: bool,
+    ) -> Option<(
+        Vec<SequencedTranscriptItem>,
+        Option<i64>,
+        RemoteThreadSummary,
+        Vec<PendingInteractionRef>,
+    )> {
+        let view = self.active_view.as_mut()?;
+        if view.host_id != host_id || view.thread_id != thread_id {
+            return None;
+        }
+        let page_has_more = page.has_more;
+        let page_total = page.total_items;
+        merge_transcript_items_by_seq(&mut view.items_by_seq, page.items);
+        view.total_items = page_total.max(view.items_by_seq.len());
+        view.summary.total_transcript_items = view.total_items;
+        if is_older && !is_newer {
+            view.has_more = page_has_more;
+        }
+        Some((
+            view.items(),
+            view.max_item_seq(),
+            view.summary.clone(),
+            view.pending_interactions.clone(),
+        ))
+    }
+
     /// Total transcript items currently resident across all remote thread views (0 when closed).
     pub fn cached_active_item_count(&self) -> usize {
         self.active_view
@@ -539,6 +595,8 @@ mod tests {
                 thread_id: thread_id.to_string(),
                 title: format!("Thread {thread_id}"),
                 harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
                 state: ThreadRunState::Idle,
                 updated_label: "刚刚".into(),
                 updated_at_ms: 1000,

@@ -410,6 +410,250 @@ impl CoreWorker {
                     Err(err) => PeerRpcControlReply::err(500, "store_error", err.to_string()),
                 }
             }
+            METHOD_GET_CAPABILITIES => {
+                let grant = match self.authorize_peer_request(ctx, &[], now) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
+                let req: RemoteGetCapabilitiesParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let resolved_sw_id = if let Some(ref sw_id) = req.shared_workspace_id {
+                    match self.authorize_peer_workspace(&grant, sw_id) {
+                        Ok(ws) => Some(ws.shared_workspace_id),
+                        Err(reply) => return *reply,
+                    }
+                } else {
+                    None
+                };
+                let mut harnesses = Vec::new();
+                let mut models_by_harness = BTreeMap::new();
+                for harness in &grant.allowed_harnesses {
+                    if let Some(models) = grant.allowed_models.get(harness) {
+                        let cleaned: Vec<String> = models
+                            .iter()
+                            .map(|m| m.trim().to_string())
+                            .filter(|m| !m.is_empty())
+                            .collect();
+                        if !cleaned.is_empty() {
+                            harnesses.push(*harness);
+                            models_by_harness.insert(*harness, cleaned);
+                        }
+                    }
+                }
+                PeerRpcControlReply::ok(
+                    serde_json::to_value(RemoteCapabilitiesResponse {
+                        host_id: local_host_id,
+                        shared_workspace_id: resolved_sw_id,
+                        harnesses,
+                        models_by_harness,
+                        capabilities: grant.capabilities.clone(),
+                    })
+                    .unwrap_or_else(|_| serde_json::json!({})),
+                )
+            }
+            METHOD_CREATE_THREAD => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::CreateThread, PeerCapabilityKind::Send],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
+                let req: RemoteCreateThreadParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                if let Some(ref op_id) = req.client_op_id
+                    && let Err(rej) = validate_opaque_remote_id("client_op_id", op_id)
+                {
+                    return PeerRpcControlReply::err(rej.status_code, rej.code, rej.reason);
+                }
+                if req.first_prompt.trim().is_empty() && req.annotations.is_empty() {
+                    return PeerRpcControlReply::err(
+                        400,
+                        "invalid_payload",
+                        "create_thread first_prompt must not be empty",
+                    );
+                }
+                let workspace = match self.authorize_peer_workspace(&grant, &req.shared_workspace_id)
+                {
+                    Ok(ws) => ws,
+                    Err(reply) => return *reply,
+                };
+                let requested_model = req
+                    .model_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let effective_model_id: String = if let Some(m) = requested_model {
+                    if !grant.allows_harness_and_model(req.harness, Some(m)) {
+                        return PeerRpcControlReply::err(
+                            403,
+                            "permission_denied",
+                            format!(
+                                "harness '{}' with model '{}' is not permitted by peer grant",
+                                req.harness.code(),
+                                m
+                            ),
+                        );
+                    }
+                    m.to_string()
+                } else if let Some(default_model) = grant.default_model_for_harness(req.harness) {
+                    default_model.to_string()
+                } else {
+                    return PeerRpcControlReply::err(
+                        403,
+                        "permission_denied",
+                        format!(
+                            "harness '{}' is not permitted by peer grant",
+                            req.harness.code()
+                        ),
+                    );
+                };
+
+                // Ordinary remote thread creation: never creates a delegation record or fake
+                // parent lineage, and uses a non-User background origin so the callee desktop UI
+                // does not hijack local focus away from the callee operator.
+                let origin = SubmitOrigin::Delegation {
+                    request_id: String::new(),
+                    parent_thread_id: String::new(),
+                };
+                let harness_prompt =
+                    crate::delegation::tools::format_prompt_with_references_and_annotations(
+                        &req.first_prompt,
+                        &[],
+                        &req.annotations,
+                    );
+                let (created_thread, user_item, created_new_thread) = match self
+                    .db
+                    .submit_prompt_with_attachments(
+                        &workspace.project_id,
+                        None,
+                        &req.first_prompt,
+                        req.harness,
+                        Some(effective_model_id.as_str()),
+                        req.thinking_level,
+                        &origin,
+                        &[],
+                        &req.annotations,
+                        &[],
+                        now,
+                    ) {
+                    Ok(triple) => triple,
+                    Err(err) => {
+                        return PeerRpcControlReply::err(500, "store_error", err.to_string());
+                    }
+                };
+
+                let response_model = created_thread
+                    .model_id
+                    .clone()
+                    .or_else(|| Some(effective_model_id.clone()));
+                let response_thinking = created_thread.thinking_level;
+                let user_item_seq = user_item.item_seq;
+                let created_tid = created_thread.id.clone();
+
+                self.emit(CoreEvent::PromptSubmitted {
+                    thread: created_thread.clone(),
+                    user_item,
+                    created_new_thread,
+                    origin,
+                });
+                self.enqueue_and_dispatch_prompt_with_images(
+                    created_thread,
+                    harness_prompt,
+                    Vec::new(),
+                    Some(effective_model_id),
+                    response_thinking,
+                    now,
+                );
+
+                PeerRpcControlReply::ok(
+                    serde_json::to_value(RemoteCreateThreadResponse {
+                        host_id: local_host_id,
+                        thread_id: created_tid,
+                        shared_workspace_id: workspace.shared_workspace_id,
+                        harness: req.harness,
+                        model_id: response_model,
+                        thinking_level: response_thinking,
+                        user_item_seq,
+                    })
+                    .unwrap_or_else(|_| serde_json::json!({})),
+                )
+            }
+            METHOD_UPDATE_THREAD_CONFIG => {
+                let grant = match self.authorize_peer_request(
+                    ctx,
+                    &[PeerCapabilityKind::ChangeConfig],
+                    now,
+                ) {
+                    Ok(g) => g,
+                    Err(reply) => return *reply,
+                };
+                let req: RemoteUpdateThreadConfigParams = match parse_strict_rpc_params(params) {
+                    Ok(v) => v,
+                    Err(reply) => return *reply,
+                };
+                let (meta, _ws) = match self.authorize_peer_thread(
+                    &grant,
+                    &req.thread_id,
+                    req.shared_workspace_id.as_deref(),
+                    now,
+                ) {
+                    Ok(pair) => pair,
+                    Err(reply) => return *reply,
+                };
+                let target_model = if let Some(ref raw_model) = req.model_id {
+                    let trimmed = raw_model.trim();
+                    if trimmed.is_empty() {
+                        return PeerRpcControlReply::err(
+                            400,
+                            "invalid_payload",
+                            "update_thread_config model_id must not be empty",
+                        );
+                    }
+                    if !grant.allows_harness_and_model(meta.harness, Some(trimmed)) {
+                        return PeerRpcControlReply::err(
+                            403,
+                            "permission_denied",
+                            format!(
+                                "harness '{}' with model '{}' is not permitted by peer grant",
+                                meta.harness.code(),
+                                trimmed
+                            ),
+                        );
+                    }
+                    Some(trimmed.to_string())
+                } else {
+                    meta.model_id.clone()
+                };
+                let target_thinking = req.thinking_level.or(meta.thinking_level);
+                match self.apply_thread_config_update(
+                    &meta.id,
+                    target_model.clone(),
+                    target_thinking,
+                    now,
+                ) {
+                    Ok(ev_opt) => {
+                        if let Some(ev) = ev_opt {
+                            self.emit(ev);
+                        }
+                        PeerRpcControlReply::ok(
+                            serde_json::to_value(RemoteUpdateThreadConfigResponse {
+                                host_id: local_host_id,
+                                thread_id: meta.id,
+                                model_id: target_model,
+                                thinking_level: target_thinking,
+                            })
+                            .unwrap_or_else(|_| serde_json::json!({})),
+                        )
+                    }
+                    Err(err) => PeerRpcControlReply::err(400, "config_update_failed", err),
+                }
+            }
             METHOD_LIST_THREADS => {
                 let grant = match self.authorize_peer_request(
                     ctx,

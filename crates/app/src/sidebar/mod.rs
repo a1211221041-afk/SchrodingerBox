@@ -6431,6 +6431,12 @@ fn render_remote_workspace_section(
         )
     };
     let has_rows = !section.families.is_empty() || !section.pending_unloaded.is_empty();
+    let new_remote_host_id = section.host_id.to_string();
+    let new_remote_sw_id = section.shared_workspace_id.clone();
+    let new_remote_ws_name = section.workspace_name.clone();
+    let empty_new_host_id = section.host_id.to_string();
+    let empty_new_sw_id = section.shared_workspace_id.clone();
+    let empty_new_ws_name = section.workspace_name.clone();
 
     div()
         .id(SharedString::from(format!(
@@ -6547,31 +6553,32 @@ fn render_remote_workspace_section(
                                 .text_color(theme.text_ghost),
                         ),
                 )
-                .when(unread_count > 0, |row| {
+                .child({
                     let keys = unread_keys.clone();
                     let tip = format!("全部标为已读（{unread_count}）");
-                    row.child(
-                        div()
-                            .absolute()
-                            .right(px(22.))
-                            .top_0()
-                            .bottom_0()
-                            .flex()
-                            .items_center()
-                            .opacity(0.)
-                            .group_hover(remote_group, |s| s.opacity(1.))
-                            .child(
-                                div()
-                                    .h(px(22.))
-                                    .px(px(2.))
-                                    .rounded(px(5.))
-                                    .bg(theme.raised)
-                                    .border_1()
-                                    .border_color(theme.line_strong)
-                                    .shadow(theme.sh_xs.clone())
-                                    .flex()
-                                    .items_center()
-                                    .child(
+                    div()
+                        .absolute()
+                        .right(px(22.))
+                        .top_0()
+                        .bottom_0()
+                        .flex()
+                        .items_center()
+                        .opacity(0.)
+                        .group_hover(remote_group, |s| s.opacity(1.))
+                        .child(
+                            div()
+                                .h(px(22.))
+                                .px(px(2.))
+                                .rounded(px(5.))
+                                .bg(theme.raised)
+                                .border_1()
+                                .border_color(theme.line_strong)
+                                .shadow(theme.sh_xs.clone())
+                                .flex()
+                                .items_center()
+                                .gap(px(2.))
+                                .when(unread_count > 0, |capsule| {
+                                    capsule.child(
                                         div()
                                             .id(SharedString::from(format!(
                                                 "btn-remote-ws-mark-read-{host_idx}-{ws_idx}"
@@ -6600,9 +6607,45 @@ fn render_remote_workspace_section(
                                                     .size(px(13.))
                                                     .text_color(v7_blue_tint(theme.mode)),
                                             ),
-                                    ),
-                            ),
-                    )
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "btn-remote-ws-new-{host_idx}-{ws_idx}"
+                                        )))
+                                        .size(px(20.))
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .hover(|s| s.bg(theme.active))
+                                        .active(|s| s.bg(theme.active))
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("在该远端工作区新建会话").build(window, cx)
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.start_remote_new_thread(
+                                                new_remote_host_id.clone(),
+                                                new_remote_sw_id.clone(),
+                                                Some(new_remote_ws_name.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(IconName::Plus.path())
+                                                .size(px(13.))
+                                                .text_color(theme.text),
+                                        ),
+                                ),
+                        )
                 }),
         )
         .when(!is_ws_collapsed, |ws_col| {
@@ -6662,11 +6705,39 @@ fn render_remote_workspace_section(
             } else {
                 ws_col.child(
                     div()
-                        .pl(px(24.))
-                        .py(px(4.))
+                        .id(SharedString::from(format!(
+                            "btn-remote-ws-empty-new-{host_idx}-{ws_idx}"
+                        )))
+                        .mx(px(8.))
+                        .mt(px(2.))
+                        .px(px(10.))
+                        .py(px(5.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                        .active(|s| s.bg(theme.active))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
                         .text_size(theme.fonts.micro_label())
                         .text_color(theme.text_faint)
-                        .child("暂无远端会话"),
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.start_remote_new_thread(
+                                empty_new_host_id.clone(),
+                                empty_new_sw_id.clone(),
+                                Some(empty_new_ws_name.clone()),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(
+                            svg()
+                                .path(IconName::Plus.path())
+                                .size(px(12.))
+                                .text_color(theme.text_faint),
+                        )
+                        .child("新建远端会话"),
                 )
             }
         })
@@ -11716,6 +11787,8 @@ mod tests {
             thread_id: "rthr-1".into(),
             title: "修复 mTLS 证书校验".into(),
             harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
             state: ThreadRunState::Idle,
             updated_label: "刚刚".into(),
             updated_at_ms: 1000,
@@ -11989,6 +12062,8 @@ mod tests {
             thread_id: "r-lab-root".into(),
             title: "打包与 Vulkan 实测".into(),
             harness: HarnessKind::Pi,
+            model_id: None,
+            thinking_level: None,
             state: ThreadRunState::Running {
                 action_summary: "采集 Vulkan 帧时间".into(),
             },
@@ -12049,6 +12124,8 @@ mod tests {
                     thread_id: "r-revoked".into(),
                     title: "已吊销会话".into(),
                     harness: HarnessKind::Codex,
+                    model_id: None,
+                    thinking_level: None,
                     state: ThreadRunState::Running {
                         action_summary: "x".into(),
                     },
@@ -12255,6 +12332,8 @@ mod tests {
             thread_id: id.into(),
             title: format!("Title {id}"),
             harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
             state,
             updated_label: "刚刚".into(),
             updated_at_ms,
@@ -12403,6 +12482,8 @@ mod tests {
             thread_id: "r-root".into(),
             title: "远端主会话".into(),
             harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
             state: ThreadRunState::Completed,
             updated_label: "刚刚".into(),
             updated_at_ms: 1000,
@@ -12678,6 +12759,8 @@ mod tests {
             thread_id: id.into(),
             title: format!("{host} {id}"),
             harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
             state,
             updated_label: "刚刚".into(),
             updated_at_ms,
@@ -13074,6 +13157,8 @@ mod tests {
                         thread_id: "r-1".into(),
                         title: "Remote Pinned".into(),
                         harness: HarnessKind::Codex,
+                        model_id: None,
+                        thinking_level: None,
                         state: ThreadRunState::Completed,
                         updated_label: "刚刚".into(),
                         updated_at_ms: 6_000,
@@ -13089,6 +13174,8 @@ mod tests {
                         thread_id: "r-2".into(),
                         title: "Remote Normal".into(),
                         harness: HarnessKind::Pi,
+                        model_id: None,
+                        thinking_level: None,
                         state: ThreadRunState::Idle,
                         updated_label: "刚刚".into(),
                         updated_at_ms: 3_000,
@@ -13242,6 +13329,8 @@ mod tests {
             thread_id: "r-p".into(),
             title: "Remote Parent".into(),
             harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
             state: ThreadRunState::Completed,
             updated_label: "刚刚".into(),
             updated_at_ms: 1_000,
@@ -13646,6 +13735,8 @@ mod tests {
                     thread_id: "r-pay-1".into(),
                     title: "Fix invoice rounding".into(),
                     harness: HarnessKind::Codex,
+                    model_id: None,
+                    thinking_level: None,
                     state: ThreadRunState::Completed,
                     updated_label: "刚刚".into(),
                     updated_at_ms: 5_000,
@@ -14881,6 +14972,8 @@ mod tests {
             thread_id: id.into(),
             title: format!("Remote {id}"),
             harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
             state,
             updated_label: "刚刚".into(),
             updated_at_ms,

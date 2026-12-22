@@ -12,13 +12,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 use workbench_core::command::{CoreEvent, CoreHandle, CoreRuntime, CoreRuntimeConfig, UiCommand};
-use workbench_core::model::{HarnessKind, TranscriptItem};
+use workbench_core::model::{HarnessKind, ThinkingLevel, TranscriptItem};
 use workbench_core::peer::{
     HostIdentity, PAIRING_V2_PREFIX, PeerCapabilities, PeerGrantDraft, PeerPermissionGrant,
-    PeerPushEvent, PeerRpcClient, RemoteThreadCancelParams, RemoteThreadSendParams, ScopedFsError,
-    SubscribeThreadViewParams, decode_pairing_v2_code, generate_pairing_v2_secret_hex,
-    hash_pairing_secret_hex, list_scoped_dir_entries, read_scoped_file_bounded,
-    resolve_scoped_workspace_path,
+    PeerPushEvent, PeerRpcClient, RemoteCreateThreadParams, RemoteGetCapabilitiesParams,
+    RemoteResyncReason, RemoteThreadCancelParams, RemoteThreadSendParams,
+    RemoteUpdateThreadConfigParams, ScopedFsError, SubscribeThreadViewParams,
+    decode_pairing_v2_code, generate_pairing_v2_secret_hex, hash_pairing_secret_hex,
+    list_scoped_dir_entries, read_scoped_file_bounded, resolve_scoped_workspace_path,
 };
 use workbench_core::store::{
     CreatePeerInviteParams, PeerInviteStatus, RedeemPeerInviteParams, WorkbenchDb, unix_epoch_ms,
@@ -1416,6 +1417,381 @@ fn wo_119a_live_subscription_breaks_on_model_shrink_unshare_and_expiry() {
         assert_eq!(resub_c_err.status_code, 403);
         assert_eq!(resub_c_err.code, "permission_denied");
     });
+
+    peer_a.shutdown_sync();
+    server.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo_119c1_remote_create_thread_update_config_and_stop_enforce_grants() {
+    let dir = temp_test_dir("wo119c1-p0-ops");
+    let (server, server_id, server_addr) = spawn_peer_node(&dir, "server");
+    let (peer_a, peer_a_id, peer_a_addr) = spawn_peer_node(&dir, "peer-a");
+
+    mutually_pair_nodes(
+        (&server, &server_id, server_addr),
+        (&peer_a, &peer_a_id, peer_a_addr),
+    );
+
+    let _proj_p0 = open_and_share_workspace(&server, &dir.join("ws-p0"), "sws-p0");
+
+    // Configure an explicit local default model & thinking level on server so we can prove
+    // remote `create_thread` and `update_thread_config` NEVER fall back to or mutate local defaults.
+    server
+        .try_send(UiCommand::SetHarnessDefaults {
+            harness: HarnessKind::Codex,
+            model_id: Some("local-default-model".into()),
+            thinking_level: Some(ThinkingLevel::Medium),
+        })
+        .unwrap();
+    recv_matching(&server, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::HarnessDefaultsUpdated { defaults }
+            if defaults
+                .get(&HarnessKind::Codex)
+                .and_then(|c| c.model_id.as_deref())
+                == Some("local-default-model") =>
+        {
+            Some(())
+        }
+        _ => None,
+    });
+
+    // Grant v1: read_only on sws-p0 / Codex / ["M1", "M2"] (no create, no send, no config, no stop).
+    let grant_v1 = update_grant(
+        &server,
+        &peer_a_id,
+        0,
+        make_draft(
+            &["sws-p0"],
+            HarnessKind::Codex,
+            &["M1", "M2"],
+            PeerCapabilities::read_only(),
+        ),
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let created_tid = rt.block_on(async {
+        let client_a = PeerRpcClient::connect_tcp(
+            &peer_a.peer_mtls_connector().unwrap(),
+            &server_id,
+            &server_addr.to_string(),
+        )
+        .await
+        .expect("connect A -> Server");
+
+        // 1. `get_capabilities` returns strictly the granted intersection.
+        let caps = client_a
+            .get_capabilities(&RemoteGetCapabilitiesParams {
+                shared_workspace_id: Some("sws-p0".into()),
+            })
+            .await
+            .expect("get_capabilities for sws-p0");
+        assert_eq!(caps.host_id, server_id);
+        assert_eq!(caps.shared_workspace_id.as_deref(), Some("sws-p0"));
+        assert_eq!(caps.harnesses, vec![HarnessKind::Codex]);
+        assert_eq!(
+            caps.models_by_harness.get(&HarnessKind::Codex),
+            Some(&vec!["M1".to_string(), "M2".to_string()])
+        );
+        assert!(!caps.capabilities.allow_create_thread);
+        assert!(!caps.capabilities.allow_change_config);
+        assert!(!caps.capabilities.allow_stop);
+
+        // Unauthorized workspace query returns 404 not_found.
+        let unauth_ws_caps = client_a
+            .get_capabilities(&RemoteGetCapabilitiesParams {
+                shared_workspace_id: Some("sws-other".into()),
+            })
+            .await
+            .expect_err("ungranted workspace capabilities must return 404");
+        assert_eq!(unauth_ws_caps.status_code, 404);
+
+        // 2. `create_thread` without `allow_create_thread` is rejected with 403.
+        let denied_create = client_a
+            .create_thread(&RemoteCreateThreadParams {
+                shared_workspace_id: "sws-p0".into(),
+                harness: HarnessKind::Codex,
+                model_id: Some("M1".into()),
+                thinking_level: Some(ThinkingLevel::High),
+                first_prompt: "should be denied".into(),
+                client_op_id: Some("op-denied-1".into()),
+                annotations: Vec::new(),
+            })
+            .await
+            .expect_err("create_thread without allow_create_thread must fail");
+        assert_eq!(denied_create.status_code, 403);
+        assert_eq!(denied_create.code, "permission_denied");
+
+        // 3. Grant v2: enable create_thread + send (still no change_config / stop).
+        let mut caps_v2 = PeerCapabilities::read_only();
+        caps_v2.allow_create_thread = true;
+        caps_v2.allow_send = true;
+        let grant_v2 = update_grant(
+            &server,
+            &peer_a_id,
+            grant_v1.version,
+            make_draft(&["sws-p0"], HarnessKind::Codex, &["M1", "M2"], caps_v2),
+        );
+
+        // Unauthorized model must be rejected with 403 (never silently accepted).
+        let unauth_model_create = client_a
+            .create_thread(&RemoteCreateThreadParams {
+                shared_workspace_id: "sws-p0".into(),
+                harness: HarnessKind::Codex,
+                model_id: Some("local-default-model".into()),
+                thinking_level: None,
+                first_prompt: "try unauthorized model".into(),
+                client_op_id: Some("op-unauth-model".into()),
+                annotations: Vec::new(),
+            })
+            .await
+            .expect_err("unauthorized model in create_thread must return 403");
+        assert_eq!(unauth_model_create.status_code, 403);
+        assert_eq!(unauth_model_create.code, "permission_denied");
+
+        // Omitting model_id picks the grant's deterministic default ("M1"), NEVER server's local default.
+        let created = client_a
+            .create_thread(&RemoteCreateThreadParams {
+                shared_workspace_id: "sws-p0".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: Some(ThinkingLevel::High),
+                first_prompt: "远端新建普通会话首条消息".into(),
+                client_op_id: Some("op-create-ok".into()),
+                annotations: Vec::new(),
+            })
+            .await
+            .expect("authorized create_thread succeeds");
+        assert_eq!(created.host_id, server_id);
+        assert_eq!(created.shared_workspace_id, "sws-p0");
+        assert_eq!(created.harness, HarnessKind::Codex);
+        assert_eq!(created.model_id.as_deref(), Some("M1"));
+        assert_eq!(created.thinking_level, Some(ThinkingLevel::High));
+        assert!(created.user_item_seq >= 1);
+
+        // Verify the created thread is an ordinary thread (no fake delegation / parent lineage).
+        let listed = client_a
+            .list_threads(&Default::default())
+            .await
+            .expect("list threads after create_thread");
+        let created_summary = listed
+            .threads
+            .iter()
+            .find(|t| t.thread_id == created.thread_id)
+            .expect("created thread listed");
+        assert!(created_summary.parent_thread_id.is_none());
+        assert!(created_summary.delegation_request_id.is_none());
+        assert!(created_summary.delegation_phase.is_none());
+        assert_eq!(created_summary.model_id.as_deref(), Some("M1"));
+        assert_eq!(created_summary.thinking_level, Some(ThinkingLevel::High));
+
+        // 4. `update_thread_config` without `allow_change_config` -> 403.
+        let denied_cfg = client_a
+            .update_thread_config(&RemoteUpdateThreadConfigParams {
+                shared_workspace_id: Some("sws-p0".into()),
+                thread_id: created.thread_id.clone(),
+                model_id: Some("M2".into()),
+                thinking_level: Some(ThinkingLevel::Low),
+            })
+            .await
+            .expect_err("update_thread_config without allow_change_config must return 403");
+        assert_eq!(denied_cfg.status_code, 403);
+        assert_eq!(denied_cfg.code, "permission_denied");
+
+        // 5. `thread_cancel` without `allow_stop` -> 403.
+        let denied_stop = client_a
+            .thread_cancel(&RemoteThreadCancelParams {
+                shared_workspace_id: Some("sws-p0".into()),
+                delegation_id: None,
+                request_id: None,
+                thread_id: Some(created.thread_id.clone()),
+                reason: Some("stop without grant".into()),
+            })
+            .await
+            .expect_err("thread_cancel without allow_stop must return 403");
+        assert_eq!(denied_stop.status_code, 403);
+        assert_eq!(denied_stop.code, "permission_denied");
+
+        // 6. Grant v3: enable change_config + stop.
+        let mut caps_v3 = PeerCapabilities::read_only();
+        caps_v3.allow_create_thread = true;
+        caps_v3.allow_send = true;
+        caps_v3.allow_change_config = true;
+        caps_v3.allow_stop = true;
+        update_grant(
+            &server,
+            &peer_a_id,
+            grant_v2.version,
+            make_draft(&["sws-p0"], HarnessKind::Codex, &["M1", "M2"], caps_v3),
+        );
+
+        // Switching to an unauthorized model still returns 403!
+        let unauth_cfg = client_a
+            .update_thread_config(&RemoteUpdateThreadConfigParams {
+                shared_workspace_id: Some("sws-p0".into()),
+                thread_id: created.thread_id.clone(),
+                model_id: Some("M-FORBIDDEN".into()),
+                thinking_level: None,
+            })
+            .await
+            .expect_err("update_thread_config to unauthorized model must return 403");
+        assert_eq!(unauth_cfg.status_code, 403);
+        assert_eq!(unauth_cfg.code, "permission_denied");
+
+        // Switching to authorized model M2 + XHigh succeeds and persists on the thread only.
+        let updated_cfg = client_a
+            .update_thread_config(&RemoteUpdateThreadConfigParams {
+                shared_workspace_id: Some("sws-p0".into()),
+                thread_id: created.thread_id.clone(),
+                model_id: Some("M2".into()),
+                thinking_level: Some(ThinkingLevel::XHigh),
+            })
+            .await
+            .expect("authorized update_thread_config succeeds");
+        assert_eq!(updated_cfg.thread_id, created.thread_id);
+        assert_eq!(updated_cfg.model_id.as_deref(), Some("M2"));
+        assert_eq!(updated_cfg.thinking_level, Some(ThinkingLevel::XHigh));
+
+        let listed_after = client_a
+            .list_threads(&Default::default())
+            .await
+            .expect("list threads after update_thread_config");
+        let refreshed = listed_after
+            .threads
+            .iter()
+            .find(|t| t.thread_id == created.thread_id)
+            .expect("updated thread present");
+        assert_eq!(refreshed.model_id.as_deref(), Some("M2"));
+        assert_eq!(refreshed.thinking_level, Some(ThinkingLevel::XHigh));
+
+        // Stopping with `allow_stop` succeeds.
+        let stop_ok = client_a
+            .thread_cancel(&RemoteThreadCancelParams {
+                shared_workspace_id: Some("sws-p0".into()),
+                delegation_id: None,
+                request_id: None,
+                thread_id: Some(created.thread_id.clone()),
+                reason: Some("manual_stop".into()),
+            })
+            .await
+            .expect("authorized thread_cancel succeeds");
+        assert_eq!(stop_ok["ok"], json!(true));
+        assert_eq!(stop_ok["cancelled"], json!(true));
+
+        created.thread_id
+    });
+
+    // Verify server's local harness defaults were NEVER modified by remote create/config updates.
+    server
+        .try_send(UiCommand::LoadInitialState {
+            thread_page_size: 20,
+        })
+        .unwrap();
+    let server_snap = recv_matching(&server, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::InitialStateLoaded(snap) => Some(snap),
+        _ => None,
+    });
+    let codex_default = server_snap
+        .harness_defaults
+        .get(&HarnessKind::Codex)
+        .expect("server local codex defaults preserved");
+    assert_eq!(
+        codex_default.model_id.as_deref(),
+        Some("local-default-model")
+    );
+    assert_eq!(codex_default.thinking_level, Some(ThinkingLevel::Medium));
+
+    // Verify end-to-end local UiCommand -> CoreEvent roundtrip from peer_a:
+    // CreateRemoteThread -> RemoteThreadOpened, UpdateRemoteThreadConfig -> RemoteThreadConfigUpdated,
+    // StopRemoteThread -> RemoteThreadStopped, LoadRemoteTranscriptPage -> RemoteThreadResynced.
+    peer_a
+        .try_send(UiCommand::CreateRemoteThread {
+            host_id: server_id.clone(),
+            shared_workspace_id: "sws-p0".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: Some(ThinkingLevel::Low),
+            first_prompt: "通过 UiCommand::CreateRemoteThread 新建远端会话".into(),
+            annotations: Vec::new(),
+        })
+        .unwrap();
+    let (opened_tid, opened_model, opened_thinking) =
+        recv_matching(&peer_a, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::RemoteThreadOpened {
+                host_id, thread, ..
+            } if host_id == server_id && thread.thread_id != created_tid => Some((
+                thread.thread_id,
+                thread.model_id,
+                thread.thinking_level,
+            )),
+            _ => None,
+        });
+    assert_eq!(opened_model.as_deref(), Some("M1"));
+    assert_eq!(opened_thinking, Some(ThinkingLevel::Low));
+
+    peer_a
+        .try_send(UiCommand::UpdateRemoteThreadConfig {
+            host_id: server_id.clone(),
+            thread_id: opened_tid.clone(),
+            shared_workspace_id: Some("sws-p0".into()),
+            model_id: Some("M2".into()),
+            thinking_level: Some(ThinkingLevel::High),
+        })
+        .unwrap();
+    let (cfg_model, cfg_thinking) = recv_matching(&peer_a, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::RemoteThreadConfigUpdated {
+            host_id,
+            thread_id,
+            model_id,
+            thinking_level,
+        } if host_id == server_id && thread_id == opened_tid => Some((model_id, thinking_level)),
+        _ => None,
+    });
+    assert_eq!(cfg_model.as_deref(), Some("M2"));
+    assert_eq!(cfg_thinking, Some(ThinkingLevel::High));
+
+    peer_a
+        .try_send(UiCommand::StopRemoteThread {
+            host_id: server_id.clone(),
+            thread_id: opened_tid.clone(),
+        })
+        .unwrap();
+    recv_matching(&peer_a, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::RemoteThreadStopped { host_id, thread_id }
+            if host_id == server_id && thread_id == opened_tid =>
+        {
+            Some(())
+        }
+        _ => None,
+    });
+
+    peer_a
+        .try_send(UiCommand::LoadRemoteTranscriptPage {
+            host_id: server_id.clone(),
+            thread_id: opened_tid.clone(),
+            shared_workspace_id: Some("sws-p0".into()),
+            before_seq: Some(2),
+            after_seq: None,
+            limit: 20,
+        })
+        .unwrap();
+    let resync_reason = recv_matching(&peer_a, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::RemoteThreadResynced {
+            host_id,
+            thread_id,
+            reason,
+            ..
+        } if host_id == server_id && thread_id == opened_tid => Some(reason),
+        _ => None,
+    });
+    assert!(matches!(
+        resync_reason,
+        RemoteResyncReason::OlderHistoryPage { .. }
+    ));
 
     peer_a.shutdown_sync();
     server.shutdown_sync();

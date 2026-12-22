@@ -3256,7 +3256,9 @@ impl WorkbenchShell {
     }
 
     pub(super) fn is_new_session_draft(&self) -> bool {
-        self.store.active_thread_id.is_none() && self.store.active_remote_thread.is_none()
+        self.store.active_thread_id.is_none()
+            && self.store.active_remote_thread.is_none()
+            && self.store.remote_new_thread_draft.is_none()
     }
 
     pub(super) fn apply_new_session_default_model_policy(
@@ -3392,6 +3394,22 @@ impl WorkbenchShell {
 
     pub fn refresh_active_harness_models(&mut self, harness: HarnessKind, cx: &mut Context<Self>) {
         if self.core_handle.is_some() {
+            if let Some(remote) = self.store.active_remote_thread.as_ref() {
+                self.dispatch_core_command(UiCommand::LoadRemoteCapabilities {
+                    host_id: remote.host_id.clone(),
+                    shared_workspace_id: Some(remote.shared_workspace_id.clone()),
+                });
+                cx.notify();
+                return;
+            }
+            if let Some(draft) = self.store.remote_new_thread_draft.as_ref() {
+                self.dispatch_core_command(UiCommand::LoadRemoteCapabilities {
+                    host_id: draft.host_id.clone(),
+                    shared_workspace_id: Some(draft.shared_workspace_id.clone()),
+                });
+                cx.notify();
+                return;
+            }
             if !self
                 .model_sync
                 .try_begin_manual_sync(harness, Instant::now())
@@ -3414,6 +3432,36 @@ impl WorkbenchShell {
         self.add_workspace_menu_open = false;
         self.workspace_quick_menu = None;
         self.header_more_menu_open = false;
+        if let Some(draft) = self.store.remote_new_thread_draft.clone() {
+            // Remote new-thread draft: strictly isolated from local harness defaults.
+            let caps = self
+                .store
+                .remote_capabilities_for(&draft.host_id, Some(&draft.shared_workspace_id))
+                .cloned();
+            if let Some(ref c) = caps
+                && !c.harnesses.is_empty()
+                && !c.harnesses.contains(&harness)
+            {
+                self.show_toast(
+                    crate::theme::ToastTone::Error,
+                    format!("远端授权未开放 {} 引擎", harness.label()),
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+            let next_model = caps
+                .as_ref()
+                .and_then(|c| c.models_by_harness.get(&harness))
+                .and_then(|ms| ms.first())
+                .cloned();
+            if let Some(active_draft) = self.store.remote_new_thread_draft.as_mut() {
+                active_draft.harness = harness;
+                active_draft.model_id = next_model;
+            }
+            cx.notify();
+            return;
+        }
         if self.is_new_session_draft() {
             self.app_recent_harness = Some(harness);
             let active_ws = self.store.active_workspace_id.clone();

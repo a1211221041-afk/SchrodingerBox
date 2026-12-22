@@ -2032,6 +2032,24 @@ impl WorkbenchShell {
     }
 
     pub fn jump_transcript_to_bottom(&mut self, cx: &mut Context<Self>) {
+        if self.core_handle.is_some()
+            && let Some(remote) = self.store.active_remote_thread.clone()
+            && remote.thread.has_newer_history
+        {
+            self.pending_prompt_anchor_jump = None;
+            self.pending_newer_history_thread = None;
+            self.pending_history_anchor = None;
+            self.store.set_active_search_jump(None);
+            self.dispatch_core_command(UiCommand::OpenRemoteThread {
+                host_id: remote.host_id,
+                thread_id: remote.summary.thread_id,
+                shared_workspace_id: Some(remote.shared_workspace_id),
+                tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                stream_queue_capacity: None,
+            });
+            cx.notify();
+            return;
+        }
         let reload_tail_tid = if self.core_handle.is_some()
             && self.store.active_remote_thread.is_none()
         {
@@ -2194,6 +2212,37 @@ impl WorkbenchShell {
     }
 
     pub fn load_earlier_history(&mut self, cx: &mut Context<Self>) {
+        if let Some(remote) = self.store.active_remote_thread.clone() {
+            let pending_key = remote.draft_key();
+            if self
+                .pending_history_anchor
+                .as_ref()
+                .is_some_and(|(pending_tid, _)| pending_tid == &pending_key)
+            {
+                return;
+            }
+            if !remote.thread.has_older_history {
+                return;
+            }
+            let Some(before_seq) = remote.thread.earliest_loaded_seq else {
+                return;
+            };
+            let fallback_top = self.transcript.top_anchor_snapshot(&remote.thread);
+            if self.core_handle.is_some() {
+                self.pending_history_anchor = Some((pending_key, fallback_top));
+                self.dispatch_core_command(UiCommand::LoadRemoteTranscriptPage {
+                    host_id: remote.host_id,
+                    thread_id: remote.summary.thread_id,
+                    shared_workspace_id: Some(remote.shared_workspace_id),
+                    before_seq: Some(before_seq),
+                    after_seq: None,
+                    limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                });
+                cx.notify();
+            }
+            return;
+        }
+
         let Some(thread_id) = self.store.active_thread_id.clone() else {
             return;
         };
@@ -2243,16 +2292,29 @@ impl WorkbenchShell {
         cx: &mut Context<Self>,
     ) {
         let delta_y: f32 = event.delta.pixel_delta(gpui::px(20.)).y.into();
-        let Some(thread) = self.store.active_thread() else {
+        let Some((pending_key, has_older, has_newer)) =
+            if let Some(ref remote) = self.store.active_remote_thread {
+                Some((
+                    remote.draft_key(),
+                    remote.thread.has_more_history(),
+                    remote.thread.has_newer_history,
+                ))
+            } else {
+                self.store.active_thread().map(|thread| {
+                    (
+                        thread.id.clone(),
+                        thread.has_more_history(),
+                        thread.has_newer_history,
+                    )
+                })
+            }
+        else {
             return;
         };
-        let thread_id = thread.id.clone();
-        let has_older = thread.has_more_history();
-        let has_newer = thread.has_newer_history;
         let already_loading = self
             .pending_history_anchor
             .as_ref()
-            .is_some_and(|(pending_tid, _)| pending_tid == &thread_id);
+            .is_some_and(|(pending_tid, _)| pending_tid == &pending_key);
         if should_auto_load_earlier_on_scroll(
             delta_y,
             self.transcript.is_at_top_boundary(),
@@ -2271,7 +2333,33 @@ impl WorkbenchShell {
         has_newer_history: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.core_handle.is_none() || self.store.active_remote_thread.is_some() {
+        if self.core_handle.is_none() {
+            return;
+        }
+        if let Some(remote) = self.store.active_remote_thread.clone() {
+            let Some(latest_loaded_seq) = remote.thread.latest_loaded_seq else {
+                return;
+            };
+            let pending_key = remote.draft_key();
+            let already_loading = self.pending_newer_history_thread.as_deref()
+                == Some(pending_key.as_str());
+            if should_auto_load_newer_on_scroll(
+                delta_y,
+                self.transcript.is_at_bottom_boundary(),
+                has_newer_history,
+                already_loading,
+            ) {
+                self.pending_newer_history_thread = Some(pending_key);
+                self.dispatch_core_command(UiCommand::LoadRemoteTranscriptPage {
+                    host_id: remote.host_id,
+                    thread_id: remote.summary.thread_id,
+                    shared_workspace_id: Some(remote.shared_workspace_id),
+                    before_seq: None,
+                    after_seq: Some(latest_loaded_seq),
+                    limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                });
+                cx.notify();
+            }
             return;
         }
         let Some((thread_id, latest_loaded_seq)) = self

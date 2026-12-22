@@ -108,22 +108,24 @@ use crate::theme::ToolCategory;
 use crate::peer::{
     ActiveRemoteStreamHandle, HostIdentity, HostIdentitySummary, ListRemoteThreadsParams,
     ListRemoteThreadsResponse, ListSharedWorkspacesResponse, LivePeerTrustStore,
-    METHOD_DELEGATE_RECONCILE, METHOD_DELEGATE_START, METHOD_DELEGATE_STATUS,
-    METHOD_LIST_SHARED_WORKSPACES, METHOD_LIST_THREADS, METHOD_READ_THREAD, METHOD_THREAD_CANCEL,
-    METHOD_THREAD_SEND, METHOD_THREAD_TRANSCRIPT_SNAPSHOT, METHOD_WATCH_REGISTER,
+    METHOD_CREATE_THREAD, METHOD_DELEGATE_RECONCILE, METHOD_DELEGATE_START,
+    METHOD_DELEGATE_STATUS, METHOD_GET_CAPABILITIES, METHOD_LIST_SHARED_WORKSPACES,
+    METHOD_LIST_THREADS, METHOD_READ_THREAD, METHOD_THREAD_CANCEL, METHOD_THREAD_SEND,
+    METHOD_THREAD_TRANSCRIPT_SNAPSHOT, METHOD_UPDATE_THREAD_CONFIG, METHOD_WATCH_REGISTER,
     METHOD_WATCH_TERMINAL_CALLBACK, PairingNonceRegistry, PeerDialTarget, PeerError,
     PeerMtlsAcceptor, PeerMtlsConnector, PeerNetworkRuntime, PeerRpcBackend, PeerRpcClient,
     PeerRpcError, PeerRpcServerMetrics, PeerRuntimeShared, ReadRemoteThreadParams,
-    RelayRegistrationState, RelayTlsConfig, RemoteDelegateReconcileParams,
-    RemoteDelegateReconcileResponse, RemoteDelegateStartParams, RemoteDelegateStartResponse,
-    RemoteDelegateStatusParams, RemoteHostThreadsPage, RemoteHostViewManager,
+    RelayRegistrationState, RelayTlsConfig, RemoteCapabilitiesResponse, RemoteCreateThreadParams,
+    RemoteCreateThreadResponse, RemoteDelegateReconcileParams, RemoteDelegateReconcileResponse,
+    RemoteDelegateStartParams, RemoteDelegateStartResponse, RemoteDelegateStatusParams,
+    RemoteGetCapabilitiesParams, RemoteHostThreadsPage, RemoteHostViewManager, RemoteResyncReason,
     RemoteSharedWorkspaceInfo, RemoteThreadCancelParams, RemoteThreadSendParams,
-    RemoteThreadSummary, RemoteViewPushOutcome, RemoteViewStreamSignal, RemoteWatchRegisterParams,
+    RemoteThreadSummary, RemoteUpdateThreadConfigParams, RemoteUpdateThreadConfigResponse,
+    RemoteViewPushOutcome, RemoteViewStreamSignal, RemoteWatchRegisterParams,
     RemoteWatchRegisterResponse, SubscribeThreadViewParams, ThreadTranscriptSnapshotParams,
-    WatchTerminalCallbackParams, audit_remote_json_value,
-    connect_peer_with_fallback, consume_peer_pairing_code_into_db,
-    discover_local_interface_tailnet_ips, normalize_sha256_hex, send_watch_terminal_callback,
-    spawn_remote_thread_stream_task, validate_opaque_remote_id,
+    WatchTerminalCallbackParams, audit_remote_json_value, connect_peer_with_fallback,
+    consume_peer_pairing_code_into_db, discover_local_interface_tailnet_ips, normalize_sha256_hex,
+    send_watch_terminal_callback, spawn_remote_thread_stream_task, validate_opaque_remote_id,
 };
 use crate::peer::rpc::{
     AuthorizedThreadViewSnapshot, METHOD_AUTHORIZE_THREAD_VIEW,
@@ -1352,6 +1354,37 @@ enum WorkerAsyncResult {
         draft_key: String,
         draft_version: u64,
         result: Result<serde_json::Value, PeerRpcError>,
+    },
+    /// Completed UI-initiated remote `create_thread` RPC (`WO-119C-1`).
+    RemoteThreadCreated {
+        host_id: String,
+        shared_workspace_id: String,
+        result: Result<RemoteCreateThreadResponse, PeerRpcError>,
+    },
+    /// Completed UI-initiated remote `thread_cancel` RPC (`WO-119C-1`).
+    RemoteThreadStopped {
+        host_id: String,
+        thread_id: String,
+        result: Result<serde_json::Value, PeerRpcError>,
+    },
+    /// Completed UI-initiated remote `get_capabilities` RPC (`WO-119C-1`).
+    RemoteCapabilitiesLoaded {
+        host_id: String,
+        result: Result<RemoteCapabilitiesResponse, PeerRpcError>,
+    },
+    /// Completed UI-initiated remote `update_thread_config` RPC (`WO-119C-1`).
+    RemoteThreadConfigUpdated {
+        host_id: String,
+        thread_id: String,
+        result: Result<RemoteUpdateThreadConfigResponse, PeerRpcError>,
+    },
+    /// Completed UI-initiated remote older/newer transcript page RPC (`WO-119C-1`).
+    RemoteTranscriptPageLoaded {
+        host_id: String,
+        thread_id: String,
+        is_older: bool,
+        is_newer: bool,
+        result: Result<crate::model::TranscriptPage, PeerRpcError>,
     },
     /// Live remote thread view stream signal (Opened / Push / Resynced / Error, `M6-05`).
     RemoteViewStream(RemoteViewStreamSignal),

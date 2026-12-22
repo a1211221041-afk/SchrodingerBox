@@ -255,7 +255,9 @@ pub fn resolve_composer_actions(
     has_pending_interaction: bool,
     queued_count: usize,
 ) -> ComposerActions {
-    let can_stop_local = !is_remote && is_local_running && !is_optimistic_local && !is_archived;
+    let can_stop_active = !is_archived
+        && ((!is_remote && is_local_running && !is_optimistic_local)
+            || (is_remote && is_remote_running && !remote_disconnected));
 
     if is_archived {
         return ComposerActions {
@@ -284,8 +286,8 @@ pub fn resolve_composer_actions(
             primary: ComposerPrimaryAction::Blocked,
             enter_hint: "远端暂不支持附图",
             can_send_or_queue: false,
-            can_stop: false,
-            stop_pending: false,
+            can_stop: can_stop_active,
+            stop_pending: stop_pending && can_stop_active,
             blocked_reason: Some("远端暂不支持发送图片，请先移除图片".into()),
             queued_count,
         };
@@ -295,13 +297,13 @@ pub fn resolve_composer_actions(
             primary: ComposerPrimaryAction::Blocked,
             enter_hint: "批注已过期",
             can_send_or_queue: false,
-            can_stop: can_stop_local,
-            stop_pending: stop_pending && can_stop_local,
+            can_stop: can_stop_active,
+            stop_pending: stop_pending && can_stop_active,
             blocked_reason: Some("草稿含过期批注，请重绑或移除后再发送".into()),
             queued_count,
         };
     }
-    if stop_pending && can_stop_local {
+    if stop_pending && can_stop_active {
         return ComposerActions {
             primary: ComposerPrimaryAction::Stopping,
             enter_hint: "停止中…",
@@ -328,37 +330,24 @@ pub fn resolve_composer_actions(
             primary: ComposerPrimaryAction::GoPending,
             enter_hint: "请先处理待交互",
             can_send_or_queue: false,
-            can_stop: can_stop_local,
+            can_stop: can_stop_active,
             stop_pending: false,
             blocked_reason: Some("当前有待处理交互，请在待处理面板或问题卡中操作".into()),
             queued_count,
         };
     }
-    if can_stop_local {
+    if can_stop_active {
         return ComposerActions {
             primary: ComposerPrimaryAction::Stop,
             enter_hint: if has_valid_draft {
                 "Enter 排队"
+            } else if is_remote {
+                "远端运行中 · 可输入排队"
             } else {
                 "运行中 · 可输入排队"
             },
             can_send_or_queue: has_valid_draft,
             can_stop: true,
-            stop_pending: false,
-            blocked_reason: has_only_references.then(|| "补充任务内容后可加入排队".into()),
-            queued_count,
-        };
-    }
-    if is_remote && is_remote_running {
-        return ComposerActions {
-            primary: ComposerPrimaryAction::Queue,
-            enter_hint: if has_valid_draft {
-                "Enter 排队"
-            } else {
-                "远端运行中"
-            },
-            can_send_or_queue: has_valid_draft,
-            can_stop: false,
             stop_pending: false,
             blocked_reason: has_only_references.then(|| "补充任务内容后可加入排队".into()),
             queued_count,
@@ -5987,6 +5976,8 @@ mod tests {
             thread_id: "rthr-42".into(),
             title: "远端性能优化报告".into(),
             harness: HarnessKind::Pi,
+            model_id: None,
+            thinking_level: None,
             state: ThreadRunState::Completed,
             updated_label: "刚刚".into(),
             updated_at_ms: 3000,
@@ -6193,6 +6184,8 @@ mod tests {
             thread_id: "rthr-agy-1".into(),
             title: "远端 agy 会话".into(),
             harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
             state: ThreadRunState::Idle,
             updated_label: "刚刚".into(),
             updated_at_ms: 4000,

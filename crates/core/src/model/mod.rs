@@ -23,9 +23,9 @@ use serde::{Deserialize, Serialize};
 use crate::delegation::DelegationPhase;
 use crate::lifecycle::{DisconnectBannerState, ProcessReclaimReport};
 use crate::peer::{
-    HostIdentitySummary, PairedPeerRecord, RemoteHostThreadsPage, RemotePendingInteraction,
-    RemoteResyncReason, RemoteSharedWorkspaceInfo, RemoteThreadSummary, RemoteThreadViewUpdate,
-    SharedWorkspaceRecord, is_tailnet_ip,
+    HostIdentitySummary, PairedPeerRecord, RemoteCapabilitiesResponse, RemoteHostThreadsPage,
+    RemotePendingInteraction, RemoteResyncReason, RemoteSharedWorkspaceInfo, RemoteThreadSummary,
+    RemoteThreadViewUpdate, SharedWorkspaceRecord, is_tailnet_ip,
 };
 use crate::process::LifecycleMode;
 use crate::store::truncate_utf8_bytes;
@@ -1839,8 +1839,8 @@ impl ActiveRemoteThreadState {
             title: summary.title.clone(),
             harness: summary.harness,
             native_session_id: None,
-            model_id: None,
-            thinking_level: None,
+            model_id: summary.model_id.clone(),
+            thinking_level: summary.thinking_level,
             state: summary.state.clone(),
             updated_label: summary.updated_label.clone(),
             updated_at_ms: summary.updated_at_ms,
@@ -2095,6 +2095,8 @@ impl ActiveRemoteThreadState {
             self.summary = summary;
             self.summary.total_transcript_items = total;
             self.thread.title = self.summary.title.clone();
+            self.thread.model_id = self.summary.model_id.clone();
+            self.thread.thinking_level = self.summary.thinking_level;
             self.thread.state = self.summary.state.clone();
             self.thread.updated_label = self.summary.updated_label.clone();
             self.thread.updated_at_ms = self.summary.updated_at_ms;
@@ -2122,10 +2124,22 @@ impl ActiveRemoteThreadState {
                 .collect(),
         };
         self.summary.pending_interaction_count = self.thread.pending_interactions.len();
-        self.resync_notice = Some(match reason {
-            RemoteResyncReason::Reconnected => "已重连并按序号同步最新消息".into(),
-            RemoteResyncReason::Lagged { .. } => "已从远端快照补齐遗漏消息".into(),
-        });
+        match reason {
+            RemoteResyncReason::Reconnected => {
+                self.resync_notice = Some("已重连并按序号同步最新消息".into());
+            }
+            RemoteResyncReason::Lagged { .. } => {
+                self.resync_notice = Some("已从远端快照补齐遗漏消息".into());
+            }
+            RemoteResyncReason::OlderHistoryPage { has_more } => {
+                self.thread.has_older_history = has_more;
+                self.resync_notice = None;
+            }
+            RemoteResyncReason::NewerHistoryPage { has_more } => {
+                self.thread.has_newer_history = has_more;
+                self.resync_notice = None;
+            }
+        }
     }
 
     pub fn extract_cached_excerpt(&self, max_bytes: usize) -> Option<(String, Option<i64>, bool)> {
@@ -2151,6 +2165,32 @@ impl ActiveRemoteThreadState {
             })?;
         let (snippet, truncated) = truncate_utf8_bytes(candidate.0, max_bytes.max(1));
         Some((snippet.to_string(), Some(candidate.1), truncated))
+    }
+}
+
+/// Pending remote new-thread draft targeting a specific `(host_id, shared_workspace_id)` (`WO-119C-1`).
+///
+/// Strictly isolated from local `active_workspace_id`, `selected_new_thread_harness`,
+/// `selected_model_id`, and `thinking_level` so drafting or creating a remote thread never
+/// mutates local defaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteNewThreadDraft {
+    pub host_id: String,
+    pub host_display_name: String,
+    pub shared_workspace_id: String,
+    pub workspace_name: String,
+    pub harness: HarnessKind,
+    pub model_id: Option<String>,
+    pub thinking_level: ThinkingLevel,
+}
+
+impl RemoteNewThreadDraft {
+    pub fn draft_key(&self) -> String {
+        WorkbenchStore::remote_new_thread_draft_key(&self.host_id, &self.shared_workspace_id)
+    }
+
+    pub fn header_label(&self) -> String {
+        format!("@{} · {}", self.host_display_name, self.workspace_name)
     }
 }
 
@@ -2270,6 +2310,10 @@ pub struct WorkbenchStore {
     pub remote_host_states: BTreeMap<String, RemoteHostSidebarState>,
     /// Currently open single remote thread view (evicted immediately on switch/close, `M6-05`/`M6-06`).
     pub active_remote_thread: Option<ActiveRemoteThreadState>,
+    /// Active remote new-thread draft state when creating a session inside a remote shared workspace (`WO-119C-1`).
+    pub remote_new_thread_draft: Option<RemoteNewThreadDraft>,
+    /// Cached caller-scoped capabilities from paired remote hosts keyed by `(host_id, shared_workspace_id_or_empty)` (`WO-119C-1`).
+    pub remote_capabilities_cache: BTreeMap<(String, String), RemoteCapabilitiesResponse>,
     /// Persisted archived local threads displayed in the Settings "已归档" page (`WO-007`).
     pub archived_threads: Vec<ArchivedThreadRecord>,
     /// Currently previewed archived thread opened from Settings without returning it to the sidebar (`WO-007`).
@@ -2374,6 +2418,8 @@ impl WorkbenchStore {
             peer_relay_status_message: None,
             remote_host_states: BTreeMap::new(),
             active_remote_thread: None,
+            remote_new_thread_draft: None,
+            remote_capabilities_cache: BTreeMap::new(),
             archived_threads: Vec::new(),
             viewing_archived_thread: None,
             prompt_anchors: HashMap::new(),
@@ -2458,6 +2504,8 @@ impl WorkbenchStore {
             peer_relay_status_message: None,
             remote_host_states: BTreeMap::new(),
             active_remote_thread: None,
+            remote_new_thread_draft: None,
+            remote_capabilities_cache: BTreeMap::new(),
             archived_threads: Vec::new(),
             viewing_archived_thread: None,
             prompt_anchors: HashMap::new(),
@@ -3163,6 +3211,8 @@ impl WorkbenchStore {
             peer_relay_status_message: None,
             remote_host_states: BTreeMap::new(),
             active_remote_thread: None,
+            remote_new_thread_draft: None,
+            remote_capabilities_cache: BTreeMap::new(),
             archived_threads: Vec::new(),
             viewing_archived_thread: None,
             prompt_anchors: HashMap::new(),
@@ -3237,10 +3287,28 @@ impl WorkbenchStore {
         format!("remote::{}::{}", host_id.trim(), thread_id.trim())
     }
 
-    /// Active composer draft key: local thread ID, remote scoped key, or `None` in centered empty state.
+    /// Canonical draft key scoped to a remote new-thread draft (`remote_new::<host_id>::<shared_workspace_id>`).
+    pub fn remote_new_thread_draft_key(host_id: &str, shared_workspace_id: &str) -> String {
+        format!(
+            "remote_new::{}::{}",
+            host_id.trim(),
+            shared_workspace_id.trim()
+        )
+    }
+
+    /// Returns `true` when the active composer targets either an existing remote thread or a
+    /// remote new-thread draft (`WO-119C-1`).
+    pub fn is_remote_composer_target(&self) -> bool {
+        self.active_remote_thread.is_some() || self.remote_new_thread_draft.is_some()
+    }
+
+    /// Active composer draft key: remote thread key, remote new-thread key, local thread ID,
+    /// or `None` in local centered empty state.
     pub fn active_composer_draft_key(&self) -> Option<String> {
         if let Some(ref remote) = self.active_remote_thread {
             Some(remote.draft_key())
+        } else if let Some(ref draft) = self.remote_new_thread_draft {
+            Some(draft.draft_key())
         } else {
             self.active_thread_id.clone()
         }
@@ -3255,11 +3323,16 @@ impl WorkbenchStore {
             .is_some_and(|t| t.state.is_running())
     }
 
-    /// Returns the Harness governing the active thread (remote or local), or the selected new-thread Harness.
+    /// Returns the Harness governing the active thread (remote or local), remote new-thread draft,
+    /// or the selected local new-thread Harness.
     pub fn active_harness(&self) -> HarnessKind {
-        self.active_display_thread()
-            .map(|t| t.harness)
-            .unwrap_or(self.selected_new_thread_harness)
+        if let Some(ref draft) = self.remote_new_thread_draft {
+            draft.harness
+        } else {
+            self.active_display_thread()
+                .map(|t| t.harness)
+                .unwrap_or(self.selected_new_thread_harness)
+        }
     }
 
     /// Returns the persisted native session file path (e.g. Pi JSONL v3 `.jsonl`) for `thread_id`.
@@ -3317,6 +3390,7 @@ impl WorkbenchStore {
         let ws_id = thread.workspace_id.clone();
 
         self.active_remote_thread = None;
+        self.remote_new_thread_draft = None;
         self.focused_interaction_id = None;
         self.active_search_jump = None;
         self.thread_forks.insert(new_tid.clone(), fork_info);
@@ -3514,13 +3588,161 @@ impl WorkbenchStore {
             .collect()
     }
 
-    /// Lists composer model options scoped to [`Self::active_harness`].
+    /// Looks up cached remote capabilities for `(host_id, shared_workspace_id)` with host-level fallback.
+    pub fn remote_capabilities_for(
+        &self,
+        host_id: &str,
+        shared_workspace_id: Option<&str>,
+    ) -> Option<&RemoteCapabilitiesResponse> {
+        if let Some(sw) = shared_workspace_id
+            && let Some(caps) = self
+                .remote_capabilities_cache
+                .get(&(host_id.to_string(), sw.to_string()))
+        {
+            return Some(caps);
+        }
+        self.remote_capabilities_cache
+            .get(&(host_id.to_string(), String::new()))
+    }
+
+    /// Returns authorized harnesses for the active remote target if capabilities have been loaded.
+    pub fn active_remote_allowed_harnesses(&self) -> Option<&[HarnessKind]> {
+        let (host_id, sw_id) = if let Some(ref remote) = self.active_remote_thread {
+            (
+                remote.host_id.as_str(),
+                Some(remote.shared_workspace_id.as_str()),
+            )
+        } else if let Some(ref draft) = self.remote_new_thread_draft {
+            (
+                draft.host_id.as_str(),
+                Some(draft.shared_workspace_id.as_str()),
+            )
+        } else {
+            return None;
+        };
+        self.remote_capabilities_for(host_id, sw_id)
+            .filter(|caps| !caps.harnesses.is_empty())
+            .map(|caps| caps.harnesses.as_slice())
+    }
+
+    fn synthesize_remote_model_option(&self, harness: HarnessKind, model_id: &str) -> ModelOption {
+        if let Some(found) = find_model_option_for_harness(&self.available_models, harness, model_id)
+        {
+            return found.clone();
+        }
+        ModelOption {
+            id: model_id.to_string(),
+            label: model_id.to_string(),
+            harness,
+            context_window_tokens: None,
+            supports_image: None,
+            supported_thinking_levels: Vec::new(),
+        }
+    }
+
+    /// Lists composer model options scoped to [`Self::active_harness`], strictly trimmed to
+    /// peer-granted models when targeting a remote thread or remote new-thread draft (`WO-119C-1`).
     pub fn active_available_models(&self) -> Vec<ModelOption> {
-        let filtered = self.models_for_harness(self.active_harness());
+        let harness = self.active_harness();
+        let remote_scope: Option<(&str, &str, Option<&str>)> =
+            if let Some(ref remote) = self.active_remote_thread {
+                Some((
+                    remote.host_id.as_str(),
+                    remote.shared_workspace_id.as_str(),
+                    remote
+                        .summary
+                        .model_id
+                        .as_deref()
+                        .or(remote.thread.model_id.as_deref()),
+                ))
+            } else if let Some(ref draft) = self.remote_new_thread_draft {
+                Some((
+                    draft.host_id.as_str(),
+                    draft.shared_workspace_id.as_str(),
+                    draft.model_id.as_deref(),
+                ))
+            } else {
+                None
+            };
+
+        if let Some((host_id, sw_id, current_model)) = remote_scope {
+            if let Some(caps) = self.remote_capabilities_for(host_id, Some(sw_id))
+                && let Some(allowed_ids) = caps.models_by_harness.get(&harness)
+                && !allowed_ids.is_empty()
+            {
+                let mut opts: Vec<ModelOption> = allowed_ids
+                    .iter()
+                    .map(|mid| self.synthesize_remote_model_option(harness, mid))
+                    .collect();
+                if let Some(cur) = current_model.map(str::trim).filter(|s| !s.is_empty())
+                    && !opts.iter().any(|m| m.id == cur)
+                {
+                    opts.insert(0, self.synthesize_remote_model_option(harness, cur));
+                }
+                return opts;
+            }
+            let mut fallback = self.models_for_harness(harness);
+            if let Some(cur) = current_model.map(str::trim).filter(|s| !s.is_empty())
+                && !fallback.iter().any(|m| m.id == cur)
+            {
+                fallback.insert(0, self.synthesize_remote_model_option(harness, cur));
+            }
+            if !fallback.is_empty() {
+                return fallback;
+            }
+        }
+
+        let filtered = self.models_for_harness(harness);
         if filtered.is_empty() {
             self.available_models.clone()
         } else {
             filtered
+        }
+    }
+
+    /// Returns the effective selected model option for the active composer target (remote thread,
+    /// remote new-thread draft, or local thread/draft) without mutating local defaults (`WO-119C-1`).
+    pub fn active_selected_model(&self) -> Option<ModelOption> {
+        if let Some(ref remote) = self.active_remote_thread {
+            let mid = remote
+                .summary
+                .model_id
+                .as_deref()
+                .or(remote.thread.model_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(id) = mid {
+                return Some(self.synthesize_remote_model_option(remote.summary.harness, id));
+            }
+            return self.active_available_models().into_iter().next();
+        }
+        if let Some(ref draft) = self.remote_new_thread_draft {
+            if let Some(id) = draft
+                .model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(self.synthesize_remote_model_option(draft.harness, id));
+            }
+            return self.active_available_models().into_iter().next();
+        }
+        self.selected_model().cloned()
+    }
+
+    /// Returns the effective thinking level for the active composer target without reading or
+    /// mutating local `self.thinking_level` when viewing a remote target (`WO-119C-1`).
+    pub fn active_thinking_level(&self) -> ThinkingLevel {
+        if let Some(ref remote) = self.active_remote_thread {
+            remote
+                .summary
+                .thinking_level
+                .or(remote.thread.thinking_level)
+                .unwrap_or(ThinkingLevel::High)
+        } else if let Some(ref draft) = self.remote_new_thread_draft {
+            draft.thinking_level
+        } else {
+            self.thinking_level
         }
     }
 
@@ -4046,6 +4268,7 @@ impl WorkbenchStore {
         }
         self.active_thread_id = None;
         self.active_remote_thread = None;
+        self.remote_new_thread_draft = None;
         self.viewing_archived_thread = None;
         self.focused_interaction_id = None;
         self.active_search_jump = None;
@@ -4088,6 +4311,7 @@ impl WorkbenchStore {
         self.active_workspace_id = workspace_id;
         self.active_thread_id = Some(thread_id.to_string());
         self.active_remote_thread = None;
+        self.remote_new_thread_draft = None;
         self.viewing_archived_thread = None;
         self.focused_interaction_id = resolved_focus;
         if self
@@ -4739,6 +4963,15 @@ impl WorkbenchStore {
         {
             self.active_remote_thread = None;
         }
+        if self
+            .remote_new_thread_draft
+            .as_ref()
+            .is_some_and(|draft| draft.host_id == host_id)
+        {
+            self.remote_new_thread_draft = None;
+        }
+        self.remote_capabilities_cache
+            .retain(|(h, _), _| h != host_id);
     }
 
     pub fn set_shared_workspaces(&mut self, workspaces: Vec<SharedWorkspaceRecord>) {
@@ -5177,6 +5410,7 @@ impl WorkbenchStore {
             *existing = summary.clone();
         }
         self.active_thread_id = None;
+        self.remote_new_thread_draft = None;
         self.focused_interaction_id = None;
         if self.persistence_backed {
             self.evict_inactive_thread_caches(None);
@@ -5315,6 +5549,142 @@ impl WorkbenchStore {
 
     pub fn close_active_remote_thread(&mut self) -> bool {
         self.active_remote_thread.take().is_some()
+    }
+
+    /// Enters remote new-thread draft mode targeting `(host_id, shared_workspace_id)` without
+    /// touching local workspace selection or local default harness/model/thinking preferences (`WO-119C-1`).
+    pub fn start_remote_new_thread_draft(
+        &mut self,
+        host_id: String,
+        shared_workspace_id: String,
+        workspace_name: Option<String>,
+    ) {
+        let host_display_name = self.peer_display_name(&host_id);
+        let resolved_ws_name = workspace_name
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.remote_host_states
+                    .get(&host_id)
+                    .and_then(|hs| {
+                        hs.shared_workspaces
+                            .iter()
+                            .find(|sw| sw.shared_workspace_id == shared_workspace_id)
+                            .map(|sw| sw.name.clone())
+                    })
+            })
+            .unwrap_or_else(|| shared_workspace_id.clone());
+        let (harness, model_id) =
+            if let Some(caps) = self.remote_capabilities_for(&host_id, Some(&shared_workspace_id)) {
+                let h = caps
+                    .harnesses
+                    .first()
+                    .copied()
+                    .unwrap_or(HarnessKind::Codex);
+                let m = caps
+                    .models_by_harness
+                    .get(&h)
+                    .and_then(|list| list.first())
+                    .cloned();
+                (h, m)
+            } else {
+                (HarnessKind::Codex, None)
+            };
+
+        self.active_thread_id = None;
+        self.active_remote_thread = None;
+        self.viewing_archived_thread = None;
+        self.focused_interaction_id = None;
+        self.active_search_jump = None;
+        self.remote_new_thread_draft = Some(RemoteNewThreadDraft {
+            host_id,
+            host_display_name,
+            shared_workspace_id,
+            workspace_name: resolved_ws_name,
+            harness,
+            model_id,
+            thinking_level: ThinkingLevel::High,
+        });
+        if self.persistence_backed {
+            self.evict_inactive_thread_caches(None);
+        }
+    }
+
+    pub fn clear_remote_new_thread_draft(&mut self) -> bool {
+        self.remote_new_thread_draft.take().is_some()
+    }
+
+    /// Updates a remote thread's effective `model_id` / `thinking_level` in `active_remote_thread`,
+    /// sidebar cache, and pinned cache without touching local defaults (`WO-119C-1`).
+    pub fn apply_remote_thread_config_updated(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
+    ) -> bool {
+        let mut updated = false;
+        if let Some(view) = self.active_remote_thread.as_mut()
+            && view.host_id == host_id
+            && view.summary.thread_id == thread_id
+        {
+            view.summary.model_id = model_id.clone();
+            view.summary.thinking_level = thinking_level;
+            view.thread.model_id = model_id.clone();
+            view.thread.thinking_level = thinking_level;
+            updated = true;
+        }
+        if let Some(host_state) = self.remote_host_states.get_mut(host_id)
+            && let Some(row) = host_state
+                .threads
+                .iter_mut()
+                .find(|t| t.thread_id == thread_id)
+        {
+            row.model_id = model_id.clone();
+            row.thinking_level = thinking_level;
+            updated = true;
+        }
+        if let Some(cached) = self
+            .pinned_remote_thread_cache
+            .get_mut(&(host_id.to_string(), thread_id.to_string()))
+        {
+            cached.model_id = model_id;
+            cached.thinking_level = thinking_level;
+            updated = true;
+        }
+        updated
+    }
+
+    /// Records caller-scoped effective capabilities from a remote paired host and aligns any
+    /// matching remote new-thread draft to permitted harness/model options (`WO-119C-1`).
+    pub fn apply_remote_capabilities_loaded(&mut self, caps: RemoteCapabilitiesResponse) {
+        let key_sw = caps.shared_workspace_id.clone().unwrap_or_default();
+        self.remote_capabilities_cache
+            .insert((caps.host_id.clone(), key_sw.clone()), caps.clone());
+        if !key_sw.is_empty() {
+            self.remote_capabilities_cache
+                .entry((caps.host_id.clone(), String::new()))
+                .or_insert_with(|| caps.clone());
+        }
+        if let Some(draft) = self.remote_new_thread_draft.as_mut()
+            && draft.host_id == caps.host_id
+            && (key_sw.is_empty() || draft.shared_workspace_id == key_sw)
+        {
+            if !caps.harnesses.is_empty() && !caps.harnesses.contains(&draft.harness) {
+                draft.harness = caps.harnesses[0];
+                draft.model_id = None;
+            }
+            if let Some(allowed) = caps.models_by_harness.get(&draft.harness)
+                && !allowed.is_empty()
+            {
+                let cur_ok = draft
+                    .model_id
+                    .as_deref()
+                    .is_some_and(|m| allowed.iter().any(|a| a == m));
+                if !cur_ok {
+                    draft.model_id = Some(allowed[0].clone());
+                }
+            }
+        }
     }
 
     pub fn extract_cached_remote_excerpt(
@@ -6738,6 +7108,7 @@ impl WorkbenchStore {
         self.active_workspace_id = workspace_id;
         self.active_thread_id = Some(thread_id.to_string());
         self.active_remote_thread = None;
+        self.remote_new_thread_draft = None;
         self.focused_interaction_id = None;
         self.active_search_jump = None;
         self.viewing_archived_thread = Some(thread);
@@ -8160,10 +8531,22 @@ impl WorkbenchStore {
         self.prompt_anchors.remove(thread_id);
     }
 
-    /// Returns the prompt anchors for `thread`: prefers the authoritative SQLite cache populated
-    /// by `CoreEvent::ThreadPromptAnchorsLoaded`, and falls back to deriving live from
-    /// `thread.archived_history_pages` + `thread.transcript` in pure in-memory/test mode (`WO-028`).
+    /// Returns the prompt anchors for `thread`:
+    /// - When `thread` is the active remote thread, derives anchors strictly from the remote
+    ///   host's `items_by_seq` (host-isolated, never consulting local SQLite `prompt_anchors`);
+    /// - Otherwise prefers the authoritative local SQLite cache populated by
+    ///   `CoreEvent::ThreadPromptAnchorsLoaded`, falling back to in-memory derivation (`WO-028`).
     pub fn prompt_anchors_for_thread(&self, thread: &ThreadSummary) -> Vec<ThreadPromptAnchor> {
+        if let Some(ref remote) = self.active_remote_thread
+            && std::ptr::eq(&remote.thread, thread)
+        {
+            let sequenced: Vec<(i64, &TranscriptItem)> = remote
+                .items_by_seq
+                .iter()
+                .map(|(seq, entry)| (*seq, &entry.item))
+                .collect();
+            return build_prompt_anchors_from_items(sequenced);
+        }
         if let Some(cached) = self.prompt_anchors.get(&thread.id) {
             return cached.clone();
         }
@@ -9841,6 +10224,8 @@ mod tests {
             thread_id: "rthr-1".into(),
             title: "远端构建排查".into(),
             harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
             state: ThreadRunState::Idle,
             updated_label: "刚刚".into(),
             updated_at_ms: 2000,
@@ -9950,6 +10335,8 @@ mod tests {
             thread_id: "r-child".into(),
             title: "远端子任务".into(),
             harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
             state: ThreadRunState::Running {
                 action_summary: "运行中".into(),
             },
@@ -10081,6 +10468,8 @@ mod tests {
             thread_id: id.into(),
             title: title.into(),
             harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
             state: ThreadRunState::Completed,
             updated_label: "刚刚".into(),
             updated_at_ms,

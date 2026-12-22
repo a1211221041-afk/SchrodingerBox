@@ -24,16 +24,19 @@ use super::mtls::{
 use super::policy::audit_remote_json_value;
 use super::rpc::{
     AuthorizedThreadViewSnapshot, ListRemoteThreadsParams, ListRemoteThreadsResponse,
-    ListSharedWorkspacesResponse, METHOD_AUTHORIZE_THREAD_VIEW, METHOD_DELEGATE_RECONCILE,
-    METHOD_DELEGATE_START, METHOD_DELEGATE_STATUS, METHOD_LIST_SHARED_WORKSPACES,
-    METHOD_LIST_THREADS, METHOD_READ_THREAD, METHOD_RESOLVE_INTERACTION,
-    METHOD_SUBSCRIBE_THREAD_VIEW, METHOD_THREAD_CANCEL, METHOD_THREAD_SEND,
-    METHOD_THREAD_TRANSCRIPT_SNAPSHOT, METHOD_UNSUBSCRIBE_THREAD_VIEW, METHOD_WATCH_REGISTER,
+    ListSharedWorkspacesResponse, METHOD_AUTHORIZE_THREAD_VIEW, METHOD_CREATE_THREAD,
+    METHOD_DELEGATE_RECONCILE, METHOD_DELEGATE_START, METHOD_DELEGATE_STATUS,
+    METHOD_GET_CAPABILITIES, METHOD_LIST_SHARED_WORKSPACES, METHOD_LIST_THREADS,
+    METHOD_READ_THREAD, METHOD_RESOLVE_INTERACTION, METHOD_SUBSCRIBE_THREAD_VIEW,
+    METHOD_THREAD_CANCEL, METHOD_THREAD_SEND, METHOD_THREAD_TRANSCRIPT_SNAPSHOT,
+    METHOD_UNSUBSCRIBE_THREAD_VIEW, METHOD_UPDATE_THREAD_CONFIG, METHOD_WATCH_REGISTER,
     METHOD_WATCH_TERMINAL_CALLBACK, PeerPushEvent, PeerRpcError, PeerRpcFrame,
-    ReadRemoteThreadParams, RemoteDelegateReconcileParams, RemoteDelegateReconcileResponse,
+    ReadRemoteThreadParams, RemoteCapabilitiesResponse, RemoteCreateThreadParams,
+    RemoteCreateThreadResponse, RemoteDelegateReconcileParams, RemoteDelegateReconcileResponse,
     RemoteDelegateStartParams, RemoteDelegateStartResponse, RemoteDelegateStatusParams,
-    RemoteResolveInteractionParams, RemoteResolveInteractionResponse, RemoteThreadCancelParams,
-    RemoteThreadSendParams, RemoteThreadViewUpdate, RemoteWatchRegisterParams,
+    RemoteGetCapabilitiesParams, RemoteResolveInteractionParams, RemoteResolveInteractionResponse,
+    RemoteThreadCancelParams, RemoteThreadSendParams, RemoteThreadViewUpdate,
+    RemoteUpdateThreadConfigParams, RemoteUpdateThreadConfigResponse, RemoteWatchRegisterParams,
     RemoteWatchRegisterResponse, SubscribeThreadViewParams, SubscribeThreadViewResponse,
     ThreadTranscriptSnapshotParams, UnsubscribeThreadViewParams, WatchTerminalCallbackParams,
     read_rpc_frame, write_rpc_frame,
@@ -1155,6 +1158,27 @@ impl PeerRpcClient {
 
     pub async fn list_shared_workspaces(&self) -> Result<ListSharedWorkspacesResponse, PeerRpcError> {
         self.call_typed(METHOD_LIST_SHARED_WORKSPACES, &json!({})).await
+    }
+
+    pub async fn get_capabilities(
+        &self,
+        params: &RemoteGetCapabilitiesParams,
+    ) -> Result<RemoteCapabilitiesResponse, PeerRpcError> {
+        self.call_typed(METHOD_GET_CAPABILITIES, params).await
+    }
+
+    pub async fn create_thread(
+        &self,
+        params: &RemoteCreateThreadParams,
+    ) -> Result<RemoteCreateThreadResponse, PeerRpcError> {
+        self.call_typed(METHOD_CREATE_THREAD, params).await
+    }
+
+    pub async fn update_thread_config(
+        &self,
+        params: &RemoteUpdateThreadConfigParams,
+    ) -> Result<RemoteUpdateThreadConfigResponse, PeerRpcError> {
+        self.call_typed(METHOD_UPDATE_THREAD_CONFIG, params).await
     }
 
     pub async fn list_threads(

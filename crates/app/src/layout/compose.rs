@@ -40,6 +40,26 @@ use super::view::{
 pub(super) const SUBMIT_GUARD_TIMEOUT: Duration = Duration::from_secs(30);
 const DRAFT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
 pub(super) const QUEUED_SUBMIT_ORIGIN_PREFIX: &str = "queued::";
+pub(super) const REMOTE_LOCAL_PATH_BLOCKED_MSG: &str = "远端会话不支持直接附加本机绝对路径";
+
+/// Composes user text with optional local file path attachments.
+///
+/// P0 security ban (`WO-119C-1`): when targeting a remote host thread or remote new-thread draft,
+/// NEVER auto-concatenates controller-local absolute paths into outbound prompt text.
+pub(super) fn compose_prompt_for_target(
+    is_remote: bool,
+    text: &str,
+    files: &[FilePathAttachment],
+) -> Result<String, &'static str> {
+    if is_remote {
+        if !files.is_empty() {
+            return Err(REMOTE_LOCAL_PATH_BLOCKED_MSG);
+        }
+        Ok(text.to_string())
+    } else {
+        Ok(compose_prompt_with_file_paths(text, files))
+    }
+}
 
 /// Returns `true` when `origin` belongs to an out-of-band queued-message dispatch (single-item
 /// steer, steer-all, or auto-dequeue) whose receipt must NOT wipe the live composer draft (`WO-014`).
@@ -146,12 +166,18 @@ pub(super) struct ResolvedQueuedSubmission {
 }
 
 /// Merges one or more queued messages (in FIFO order) into a single harness-formatted submission
-/// payload, deduplicating attached thread references while preserving all annotations & images
-/// (`WO-014`).
-pub(super) fn merge_queued_messages_for_steer(
+/// payload for either a local (`is_remote == false`) or remote (`is_remote == true`) target.
+///
+/// When `is_remote == true`, rejects any queued message carrying controller-local file path
+/// attachments (`WO-119C-1` P0 security ban) instead of auto-concatenating local absolute paths.
+pub(super) fn merge_queued_messages_for_target(
     items: &[QueuedMessage],
     harness: HarnessKind,
-) -> Option<ResolvedQueuedSubmission> {
+    is_remote: bool,
+) -> Result<Option<ResolvedQueuedSubmission>, &'static str> {
+    if is_remote && items.iter().any(|item| !item.files.is_empty()) {
+        return Err(REMOTE_LOCAL_PATH_BLOCKED_MSG);
+    }
     let mut text_parts: Vec<String> = Vec::new();
     let mut references: Vec<ThreadReference> = Vec::new();
     let mut annotations: Vec<DraftAnnotation> = Vec::new();
@@ -162,7 +188,11 @@ pub(super) fn merge_queued_messages_for_steer(
             Some(ref chip) => chip.compose_submit_text_for_harness(harness, &item.text),
             None => item.text.clone(),
         };
-        let composed = compose_prompt_with_file_paths(&composed, &item.files);
+        let composed = if is_remote {
+            composed
+        } else {
+            compose_prompt_with_file_paths(&composed, &item.files)
+        };
         let trimmed = composed.trim();
         if !trimmed.is_empty() {
             text_parts.push(trimmed.to_string());
@@ -181,14 +211,25 @@ pub(super) fn merge_queued_messages_for_steer(
 
     let content = text_parts.join("\n\n");
     if content.trim().is_empty() && annotations.is_empty() && images.is_empty() {
-        return None;
+        return Ok(None);
     }
-    Some(ResolvedQueuedSubmission {
+    Ok(Some(ResolvedQueuedSubmission {
         content,
         references,
         annotations,
         images,
-    })
+    }))
+}
+
+/// Merges one or more queued messages (in FIFO order) into a single local harness-formatted
+/// submission payload (`WO-014`).
+pub(super) fn merge_queued_messages_for_steer(
+    items: &[QueuedMessage],
+    harness: HarnessKind,
+) -> Option<ResolvedQueuedSubmission> {
+    merge_queued_messages_for_target(items, harness, false)
+        .ok()
+        .flatten()
 }
 
 const STALE_NOTICE: &str = "批注已过期，请先对照原文并重绑或移除";
@@ -547,10 +588,28 @@ pub(super) fn remote_contextual_error_scope(host_id: &str, thread_id: &str) -> S
     format!("remote::{host_id}::{thread_id}")
 }
 
-/// Extracts `(host_id, thread_id)` from remote prompt error operations such as
-/// `SendRemoteThreadPrompt(host_id/thread_id)` or `SendRemoteAnnotatedPrompt(host_id/thread_id)`
-/// and returns its canonical `remote::{host_id}::{thread_id}` scope (`005` / F3).
+/// Computes the canonical `ContextualError::scope` key for a remote new-thread draft (`WO-119C-1`).
+pub(super) fn remote_new_contextual_error_scope(
+    host_id: &str,
+    shared_workspace_id: &str,
+) -> String {
+    format!("remote_new::{host_id}::{shared_workspace_id}")
+}
+
+/// Extracts `(host_id, target_id)` from remote prompt/create error operations such as
+/// `SendRemoteThreadPrompt(host_id/thread_id)`, `SendRemoteAnnotatedPrompt(host_id/thread_id)`,
+/// or `CreateRemoteThread(host_id/shared_workspace_id)` and returns its canonical scope (`005` / F3).
 pub(super) fn parse_remote_submit_error_scope(operation: &str) -> Option<String> {
+    if let Some(inner) = operation
+        .strip_prefix("CreateRemoteThread(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let (host_id, sw_id) = inner.split_once('/')?;
+        if !host_id.is_empty() && !sw_id.is_empty() {
+            return Some(remote_new_contextual_error_scope(host_id, sw_id));
+        }
+        return None;
+    }
     let inner = operation
         .strip_prefix("SendRemoteThreadPrompt(")
         .or_else(|| operation.strip_prefix("SendRemoteAnnotatedPrompt("))?
@@ -581,6 +640,11 @@ impl PendingSubmitKind {
             Self::Remote {
                 host_id, thread_id, ..
             } => remote_contextual_error_scope(host_id, thread_id),
+            Self::RemoteNew {
+                host_id,
+                shared_workspace_id,
+                ..
+            } => remote_new_contextual_error_scope(host_id, shared_workspace_id),
         }
     }
 }
@@ -610,6 +674,11 @@ pub(super) enum PendingSubmitKind {
     Remote {
         host_id: String,
         thread_id: String,
+        draft_key: String,
+    },
+    RemoteNew {
+        host_id: String,
+        shared_workspace_id: String,
         draft_key: String,
     },
 }
@@ -720,6 +789,31 @@ impl SubmitGuardState {
         matches
     }
 
+    pub(super) fn on_remote_thread_opened(
+        &mut self,
+        host_id: &str,
+        shared_workspace_id: &str,
+    ) -> Option<String> {
+        let matches = matches!(
+            &self.active,
+            Some(PendingSubmitGuard {
+                kind: PendingSubmitKind::RemoteNew {
+                    host_id: ph,
+                    shared_workspace_id: psw,
+                    ..
+                },
+                ..
+            }) if ph == host_id && psw == shared_workspace_id
+        );
+        if matches {
+            let guard = self.active.take()?;
+            if let PendingSubmitKind::RemoteNew { draft_key, .. } = guard.kind {
+                return Some(draft_key);
+            }
+        }
+        None
+    }
+
     /// Handles a `CoreEvent::Error` receipt and returns both the originating submission scope
     /// (for scoped `ContextualError` attribution) and any optimistic rollback payload (`005` / F3).
     pub(super) fn on_core_error_with_scope(
@@ -776,6 +870,26 @@ impl SubmitGuardState {
                 || op.starts_with("SendRemoteAnnotatedPrompt") =>
             {
                 let expected = remote_contextual_error_scope(host_id, thread_id);
+                if let Some(parsed) = parse_remote_submit_error_scope(op)
+                    && parsed != expected
+                {
+                    return None;
+                }
+                let origin_scope = self.active.take()?.kind.origin_scope();
+                Some(SubmitCoreErrorMatch {
+                    origin_scope,
+                    rollback: None,
+                })
+            }
+            (
+                PendingSubmitKind::RemoteNew {
+                    host_id,
+                    shared_workspace_id,
+                    ..
+                },
+                op,
+            ) if op.starts_with("CreateRemoteThread") => {
+                let expected = remote_new_contextual_error_scope(host_id, shared_workspace_id);
                 if let Some(parsed) = parse_remote_submit_error_scope(op)
                     && parsed != expected
                 {
@@ -924,6 +1038,9 @@ impl WorkbenchShell {
     pub(super) fn current_contextual_error_scope(&self) -> String {
         if let Some(remote) = self.store.active_remote_thread.as_ref() {
             return remote_contextual_error_scope(&remote.host_id, &remote.summary.thread_id);
+        }
+        if let Some(draft) = self.store.remote_new_thread_draft.as_ref() {
+            return remote_new_contextual_error_scope(&draft.host_id, &draft.shared_workspace_id);
         }
         contextual_error_scope_for(
             self.store.active_thread_id.as_deref(),
@@ -1310,6 +1427,13 @@ impl WorkbenchShell {
             &self.attachments_dir,
             &mut self.last_core_error,
         );
+        if self.last_core_error.as_deref() == Some(REMOTE_LOCAL_PATH_BLOCKED_MSG) {
+            self.show_toast(
+                crate::theme::ToastTone::Error,
+                REMOTE_LOCAL_PATH_BLOCKED_MSG,
+                cx,
+            );
+        }
         if let Some(payload) = outcome.draft_payload
             && self.core_handle.is_some()
         {
@@ -1394,6 +1518,13 @@ impl WorkbenchShell {
         );
         if !outcome.handled {
             return false;
+        }
+        if self.last_core_error.as_deref() == Some(REMOTE_LOCAL_PATH_BLOCKED_MSG) {
+            self.show_toast(
+                crate::theme::ToastTone::Error,
+                REMOTE_LOCAL_PATH_BLOCKED_MSG,
+                cx,
+            );
         }
         if let Some(payload) = outcome.draft_payload
             && self.core_handle.is_some()
@@ -1633,6 +1764,35 @@ impl WorkbenchShell {
     }
 
     pub fn select_model(&mut self, model_id: String, cx: &mut Context<Self>) {
+        // Remote active thread: dispatch `UpdateRemoteThreadConfig` without touching local defaults!
+        if let Some(remote) = self.store.active_remote_thread.clone() {
+            if self.core_handle.is_some() {
+                self.dispatch_core_command(UiCommand::UpdateRemoteThreadConfig {
+                    host_id: remote.host_id,
+                    thread_id: remote.summary.thread_id,
+                    shared_workspace_id: Some(remote.shared_workspace_id),
+                    model_id: Some(model_id),
+                    thinking_level: None,
+                });
+            } else {
+                self.store.apply_remote_thread_config_updated(
+                    &remote.host_id,
+                    &remote.summary.thread_id,
+                    Some(model_id),
+                    remote.summary.thinking_level,
+                );
+            }
+            self.composer_menu = None;
+            cx.notify();
+            return;
+        }
+        // Remote new-thread draft: update only the remote draft target (never local defaults!).
+        if let Some(draft) = self.store.remote_new_thread_draft.as_mut() {
+            draft.model_id = Some(model_id);
+            self.composer_menu = None;
+            cx.notify();
+            return;
+        }
         if self.store.select_model(&model_id) {
             let model_harness = self
                 .store
@@ -1662,6 +1822,35 @@ impl WorkbenchShell {
     }
 
     pub fn set_thinking_level(&mut self, level: ThinkingLevel, cx: &mut Context<Self>) {
+        // Remote active thread: dispatch `UpdateRemoteThreadConfig` without touching local defaults!
+        if let Some(remote) = self.store.active_remote_thread.clone() {
+            if self.core_handle.is_some() {
+                self.dispatch_core_command(UiCommand::UpdateRemoteThreadConfig {
+                    host_id: remote.host_id,
+                    thread_id: remote.summary.thread_id,
+                    shared_workspace_id: Some(remote.shared_workspace_id),
+                    model_id: None,
+                    thinking_level: Some(level),
+                });
+            } else {
+                self.store.apply_remote_thread_config_updated(
+                    &remote.host_id,
+                    &remote.summary.thread_id,
+                    remote.summary.model_id,
+                    Some(level),
+                );
+            }
+            self.composer_menu = None;
+            cx.notify();
+            return;
+        }
+        // Remote new-thread draft: update only the remote draft target (never local defaults!).
+        if let Some(draft) = self.store.remote_new_thread_draft.as_mut() {
+            draft.thinking_level = level;
+            self.composer_menu = None;
+            cx.notify();
+            return;
+        }
         self.store.set_thinking_level(level);
         if self.is_new_session_draft() {
             let active_harness = self.store.active_harness();
@@ -1769,8 +1958,50 @@ impl WorkbenchShell {
 
     pub fn stop_active_turn(&mut self, cx: &mut Context<Self>) {
         self.composer_menu = None;
-        // D1 safety: NEVER stop a background local thread while viewing a remote thread.
-        if self.store.active_remote_thread.is_some() || self.store.is_viewing_archived_thread() {
+        if self.store.is_viewing_archived_thread() {
+            return;
+        }
+        // Remote active thread: dispatch `StopRemoteThread` strictly to the remote host
+        // (NEVER falls through to local `StopTurn`).
+        if let Some(remote) = self.store.active_remote_thread.clone() {
+            if !remote.summary.state.is_running() {
+                return;
+            }
+            if self.core_handle.is_some() {
+                let stop_key = remote.draft_key();
+                if self.stop_pending_for.as_deref() == Some(stop_key.as_str()) {
+                    return;
+                }
+                match self.try_dispatch_core_command(UiCommand::StopRemoteThread {
+                    host_id: remote.host_id,
+                    thread_id: remote.summary.thread_id,
+                }) {
+                    Ok(()) => {
+                        self.stop_pending_for = Some(stop_key.clone());
+                        self.stop_pending_timeout_task = Some(cx.spawn(async move |weak, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_secs(15))
+                                .await;
+                            let _ = weak.update(cx, |this, cx| {
+                                if this.stop_pending_for.as_deref() == Some(stop_key.as_str()) {
+                                    this.stop_pending_for = None;
+                                    this.stop_pending_timeout_task = None;
+                                    this.show_toast(
+                                        crate::theme::ToastTone::Error,
+                                        "远端停止未确认，请检查运行状态",
+                                        cx,
+                                    );
+                                    cx.notify();
+                                }
+                            });
+                        }));
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        self.show_toast(crate::theme::ToastTone::Error, err, cx);
+                    }
+                }
+            }
             return;
         }
         // Cancel any active local replay stream before settling the turn in the store.
@@ -2008,7 +2239,17 @@ impl WorkbenchShell {
             .store
             .draft_files_for(active_draft_key.as_deref())
             .to_vec();
-        let raw = compose_prompt_with_file_paths(&raw_without_files, &draft_files);
+        let is_remote_target = self.store.is_remote_composer_target();
+        let raw = match compose_prompt_for_target(is_remote_target, &raw_without_files, &draft_files)
+        {
+            Ok(composed) => composed,
+            Err(msg) => {
+                self.last_core_error = Some(msg.to_string());
+                self.show_toast(crate::theme::ToastTone::Error, msg, cx);
+                cx.notify();
+                return;
+            }
+        };
         let annotations = self
             .store
             .draft_annotations_for(active_draft_key.as_deref());
@@ -2127,6 +2368,57 @@ impl WorkbenchShell {
                         self.set_submit_contextual_error_for_scope(
                             origin_scope,
                             "SendRemoteThreadPrompt",
+                            err,
+                        );
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        if let Some(remote_draft) = self.store.remote_new_thread_draft.clone() {
+            let draft_key = remote_draft.draft_key();
+            let draft_payload = self.store.draft_payload_for(Some(&draft_key));
+            if self.core_handle.is_some() {
+                let Some(guard_id) = self.submit_guard.try_begin(
+                    PendingSubmitKind::RemoteNew {
+                        host_id: remote_draft.host_id.clone(),
+                        shared_workspace_id: remote_draft.shared_workspace_id.clone(),
+                        draft_key: draft_key.clone(),
+                    },
+                    Instant::now(),
+                ) else {
+                    return;
+                };
+                let origin_scope = remote_new_contextual_error_scope(
+                    &remote_draft.host_id,
+                    &remote_draft.shared_workspace_id,
+                );
+                let cmd = UiCommand::CreateRemoteThread {
+                    host_id: remote_draft.host_id,
+                    shared_workspace_id: remote_draft.shared_workspace_id,
+                    harness: remote_draft.harness,
+                    model_id: remote_draft.model_id,
+                    thinking_level: Some(remote_draft.thinking_level),
+                    first_prompt: raw,
+                    annotations: draft_payload.annotations,
+                };
+                match self.try_dispatch_core_command(cmd) {
+                    Ok(()) => {
+                        self.clear_contextual_error_if_scope_matches(&origin_scope);
+                        self.button_sweep.trigger(
+                            crate::theme::motion::BottomEdgeSweepState::COMPOSER_SEND_KEY,
+                            Instant::now(),
+                            cx.reduce_motion(),
+                        );
+                        self.arm_submit_guard_timeout(guard_id, window, cx);
+                    }
+                    Err(err) => {
+                        self.submit_guard.cancel_active();
+                        self.set_submit_contextual_error_for_scope(
+                            origin_scope,
+                            "CreateRemoteThread",
                             err,
                         );
                     }
@@ -2477,11 +2769,22 @@ impl WorkbenchShell {
             .draft_annotations_for(key.as_deref())
             .iter()
             .any(|ann| self.annotation_is_stale(key.as_deref(), ann));
-        let is_remote = self.store.active_remote_thread.is_some();
-        let remote_disconnected = self.store.active_remote_thread.as_ref().is_some_and(|r| {
+        let is_remote = self.store.is_remote_composer_target();
+        let remote_host_for_conn = self
+            .store
+            .active_remote_thread
+            .as_ref()
+            .map(|r| r.host_id.as_str())
+            .or_else(|| {
+                self.store
+                    .remote_new_thread_draft
+                    .as_ref()
+                    .map(|d| d.host_id.as_str())
+            });
+        let remote_disconnected = remote_host_for_conn.is_some_and(|hid| {
             self.store
                 .remote_host_states
-                .get(&r.host_id)
+                .get(hid)
                 .is_some_and(|st| {
                     matches!(
                         st.status,
@@ -2521,9 +2824,12 @@ impl WorkbenchShell {
                 .active_thread_id
                 .as_deref()
                 .is_some_and(WorkbenchStore::is_optimistic_thread_id);
-        let stop_pending = !is_remote
-            && self.store.active_thread_id.is_some()
-            && self.stop_pending_for == self.store.active_thread_id;
+        let stop_pending = if let Some(ref remote) = self.store.active_remote_thread {
+            self.stop_pending_for.as_deref() == Some(remote.draft_key().as_str())
+        } else {
+            self.store.active_thread_id.is_some()
+                && self.stop_pending_for == self.store.active_thread_id
+        };
         // D1: `NeedsAttention` itself blocks send/queue even before `pending_interactions`
         // list catches up, while local threads keep Stop enabled via `is_local_stoppable`.
         let has_pending_interaction = self.store.active_display_thread().is_some_and(|t| {
@@ -2728,10 +3034,13 @@ impl WorkbenchShell {
             );
             return;
         }
-        if self.store.active_remote_thread.is_none()
-            && self.store.active_thread_id.is_some()
-            && self.stop_pending_for == self.store.active_thread_id
-        {
+        let is_stopping = if let Some(ref remote) = self.store.active_remote_thread {
+            self.stop_pending_for.as_deref() == Some(remote.draft_key().as_str())
+        } else {
+            self.store.active_thread_id.is_some()
+                && self.stop_pending_for == self.store.active_thread_id
+        };
+        if is_stopping {
             self.show_toast(
                 crate::theme::ToastTone::Info,
                 "正在停止当前运行，请稍候",
@@ -2751,9 +3060,20 @@ impl WorkbenchShell {
             return;
         };
         let harness = self.store.active_harness();
-        let Some(resolved) = merge_queued_messages_for_steer(std::slice::from_ref(item), harness)
-        else {
-            return;
+        let is_remote = self.store.active_remote_thread.is_some();
+        let resolved = match merge_queued_messages_for_target(
+            std::slice::from_ref(item),
+            harness,
+            is_remote,
+        ) {
+            Ok(Some(resolved)) => resolved,
+            Ok(None) => return,
+            Err(msg) => {
+                self.last_core_error = Some(msg.to_string());
+                self.show_toast(crate::theme::ToastTone::Error, msg, cx);
+                cx.notify();
+                return;
+            }
         };
 
         let dispatch_res = if let Some(remote) = self.store.active_remote_thread.clone() {
@@ -2798,10 +3118,13 @@ impl WorkbenchShell {
             );
             return;
         }
-        if self.store.active_remote_thread.is_none()
-            && self.store.active_thread_id.is_some()
-            && self.stop_pending_for == self.store.active_thread_id
-        {
+        let is_stopping = if let Some(ref remote) = self.store.active_remote_thread {
+            self.stop_pending_for.as_deref() == Some(remote.draft_key().as_str())
+        } else {
+            self.store.active_thread_id.is_some()
+                && self.stop_pending_for == self.store.active_thread_id
+        };
+        if is_stopping {
             self.show_toast(
                 crate::theme::ToastTone::Info,
                 "正在停止当前运行，请稍候",
@@ -2867,12 +3190,24 @@ impl WorkbenchShell {
             combined_items.push(composer_item);
         }
         let harness = self.store.active_harness();
-        let Some(resolved) = merge_queued_messages_for_steer(&combined_items, harness) else {
-            self.queued_messages
-                .restore_front_batch(&thread_key, queued_batch);
-            self.sync_composer_placeholder(window, cx);
-            cx.notify();
-            return;
+        let resolved = match merge_queued_messages_for_target(&combined_items, harness, is_remote) {
+            Ok(Some(resolved)) => resolved,
+            Ok(None) => {
+                self.queued_messages
+                    .restore_front_batch(&thread_key, queued_batch);
+                self.sync_composer_placeholder(window, cx);
+                cx.notify();
+                return;
+            }
+            Err(msg) => {
+                self.queued_messages
+                    .restore_front_batch(&thread_key, queued_batch);
+                self.last_core_error = Some(msg.to_string());
+                self.show_toast(crate::theme::ToastTone::Error, msg, cx);
+                self.sync_composer_placeholder(window, cx);
+                cx.notify();
+                return;
+            }
         };
 
         let dispatch_res = if let Some(remote) = self.store.active_remote_thread.clone() {
@@ -2968,11 +3303,23 @@ impl WorkbenchShell {
         let Some(item) = self.queued_messages.pop_front(&draft_key) else {
             return false;
         };
-        let Some(resolved) =
-            merge_queued_messages_for_steer(std::slice::from_ref(&item), remote.summary.harness)
-        else {
-            self.sync_composer_placeholder(window, cx);
-            return false;
+        let resolved = match merge_queued_messages_for_target(
+            std::slice::from_ref(&item),
+            remote.summary.harness,
+            true,
+        ) {
+            Ok(Some(resolved)) => resolved,
+            Ok(None) => {
+                self.sync_composer_placeholder(window, cx);
+                return false;
+            }
+            Err(msg) => {
+                self.queued_messages.push_front(&draft_key, item);
+                self.last_core_error = Some(msg.to_string());
+                self.show_toast(crate::theme::ToastTone::Error, msg, cx);
+                self.sync_composer_placeholder(window, cx);
+                return false;
+            }
         };
         if self
             .dispatch_resolved_to_remote_thread(
@@ -4730,7 +5077,7 @@ pub(super) fn ingest_external_paths_into_store(
     last_error: &mut Option<String>,
 ) -> ExternalPathsDropOutcome {
     let active_key = store.active_composer_draft_key();
-    let is_remote = store.active_remote_thread.is_some();
+    let is_remote = store.is_remote_composer_target();
     let now_ms = unix_epoch_ms();
 
     let mut attached_images = 0usize;
@@ -4789,6 +5136,13 @@ pub(super) fn ingest_external_paths_into_store(
             continue;
         }
 
+        if is_remote {
+            if first_error.is_none() {
+                first_error = Some(REMOTE_LOCAL_PATH_BLOCKED_MSG.to_string());
+            }
+            continue;
+        }
+
         if let Some(file_att) = FilePathAttachment::from_path(path)
             && let Some(payload) = store.attach_draft_file(active_key.as_deref(), file_att)
         {
@@ -4834,6 +5188,7 @@ pub(super) fn ingest_clipboard_item_into_store(
 
     let mut clipboard_images: Vec<(Vec<u8>, Option<&'static str>, Option<String>)> = Vec::new();
     let mut file_image_paths = Vec::new();
+    let mut has_non_image_external_paths = false;
 
     for entry in clip.entries() {
         match entry {
@@ -4852,11 +5207,26 @@ pub(super) fn ingest_clipboard_item_into_store(
                 for p in ext_paths.paths() {
                     if p.is_file() && is_supported_image_file_extension(p) {
                         file_image_paths.push(p.clone());
+                    } else {
+                        has_non_image_external_paths = true;
                     }
                 }
             }
             _ => {}
         }
+    }
+
+    // P0 security ban: pasting local file paths into a remote session is blocked cleanly.
+    if store.is_remote_composer_target()
+        && has_non_image_external_paths
+        && clipboard_images.is_empty()
+        && file_image_paths.is_empty()
+    {
+        *last_error = Some(REMOTE_LOCAL_PATH_BLOCKED_MSG.to_string());
+        return ClipboardPasteOutcome {
+            handled: true,
+            draft_payload: None,
+        };
     }
 
     // Ordinary text or non-image paths fall through untouched to `Textarea`.
@@ -4868,7 +5238,7 @@ pub(super) fn ingest_clipboard_item_into_store(
     }
 
     // Cross-host remote threads strictly forbid image attachments (v3 hard redline).
-    if store.active_remote_thread.is_some() {
+    if store.is_remote_composer_target() {
         *last_error = Some("跨电脑远端会话不支持粘贴或发送图片附件，请切换至本机会话".to_string());
         return ClipboardPasteOutcome {
             handled: true,

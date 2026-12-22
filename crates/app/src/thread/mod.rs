@@ -2262,13 +2262,30 @@ pub fn render_thread_sheet(
     let metrics = props.metrics;
     let store = props.store;
     let active_remote = store.active_remote_thread();
+    let active_remote_draft = store.remote_new_thread_draft.as_ref();
     let active_thread = store.active_display_thread();
-    let workspace_name = active_remote
-        .map(|r| r.shared_workspace_id.as_str())
-        .or_else(|| store.active_thread_workspace().map(|w| w.name.as_str()))
-        .unwrap_or("未选择工作区");
+    let workspace_name_owned = active_remote
+        .map(|r| {
+            let ws_name = store
+                .remote_host_states
+                .get(&r.host_id)
+                .and_then(|hs| {
+                    hs.shared_workspaces
+                        .iter()
+                        .find(|sw| sw.shared_workspace_id == r.shared_workspace_id)
+                        .map(|sw| sw.name.as_str())
+                })
+                .unwrap_or(r.shared_workspace_id.as_str());
+            format!("@{} · {}", r.host_display_name, ws_name)
+        })
+        .or_else(|| active_remote_draft.map(|d| d.header_label()))
+        .or_else(|| store.active_thread_workspace().map(|w| w.name.clone()))
+        .unwrap_or_else(|| "未选择工作区".to_string());
+    let workspace_name = workspace_name_owned.as_str();
     let active_harness = store.active_harness();
     let active_models = store.active_available_models();
+    let active_selected_model = store.active_selected_model();
+    let active_thinking_level = store.active_thinking_level();
     let active_thinking_levels = store.active_thinking_levels();
     let active_agy_bg = store
         .active_thread()
@@ -2298,12 +2315,15 @@ pub fn render_thread_sheet(
         });
     // R-009: include NeedsAttention / pending interactions so users can stop & settle from the dock;
     // when agy foreground turn ended and only background listening remains, keep Send available.
-    let is_running = active_remote.is_none()
-        && active_thread.is_some_and(|t| {
+    let is_running = if let Some(remote) = active_remote {
+        remote.summary.state.is_running()
+    } else {
+        active_thread.is_some_and(|t| {
             (t.state.is_running() && !is_agy_bg_listening_only)
                 || t.state == ThreadRunState::NeedsAttention
                 || t.has_pending_interactions()
-        });
+        })
+    };
     let turn_metrics = store.active_turn_metrics();
     let state_label = if let Some(remote) = active_remote {
         Some(match &remote.summary.state {
@@ -2319,7 +2339,9 @@ pub fn render_thread_sheet(
     } else {
         active_thread.map(|t| t.state.label())
     };
-    let remote_host_name = active_remote.map(|r| r.host_display_name.as_str());
+    let remote_host_name = active_remote
+        .map(|r| r.host_display_name.as_str())
+        .or_else(|| active_remote_draft.map(|d| d.host_display_name.as_str()));
     let (status_left, status_right) = format_composer_status_strip(
         &turn_metrics,
         state_label,
@@ -2515,9 +2537,9 @@ pub fn render_thread_sheet(
                                         workspace_name,
                                         active_harness,
                                         is_remote: active_remote.is_some(),
-                                        selected_model: store.selected_model(),
+                                        selected_model: active_selected_model.as_ref(),
                                         available_models: &active_models,
-                                        thinking_level: store.thinking_level,
+                                        thinking_level: active_thinking_level,
                                         available_thinking_levels: &active_thinking_levels,
                                         open_menu: props.open_composer_menu,
                                         references: store
@@ -3255,10 +3277,17 @@ fn render_empty_state(
         1.0
     };
     let emblem_arm_px = (12.0 * emblem_expand).round();
-    let workspace_label = if store.workspaces.is_empty() {
-        "选择本地工作区…"
+    let active_remote_draft = store.remote_new_thread_draft.as_ref();
+    let is_remote_draft = active_remote_draft.is_some();
+    let active_selected_model = store.active_selected_model();
+    let active_thinking_level = store.active_thinking_level();
+    let active_draft_key = store.active_composer_draft_key();
+    let workspace_label = if let Some(draft) = active_remote_draft {
+        draft.header_label()
+    } else if store.workspaces.is_empty() {
+        "选择本地工作区…".to_string()
     } else {
-        workspace_name
+        workspace_name.to_string()
     };
     let emblem_glow = gpui::BoxShadow {
         color: theme.brand.opacity(0.12),
@@ -3393,11 +3422,15 @@ fn render_empty_state(
                         .when(workspace_menu_open, |row| row.bg(theme.active))
                         .hover(|s| s.bg(theme.hover))
                         .active(|s| s.bg(theme.active))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_workspace_quick_menu(
-                                WorkspaceQuickMenuTarget::EmptyState,
-                                cx,
-                            );
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if is_remote_draft {
+                                this.start_new_thread(None, window, cx);
+                            } else {
+                                this.toggle_workspace_quick_menu(
+                                    WorkspaceQuickMenuTarget::EmptyState,
+                                    cx,
+                                );
+                            }
                         }))
                         .flex()
                         .flex_row()
@@ -3405,10 +3438,18 @@ fn render_empty_state(
                         .gap(px(6.))
                         .child(
                             svg()
-                                .path(IconName::FolderOpen.path())
+                                .path(if is_remote_draft {
+                                    IconName::Server.path()
+                                } else {
+                                    IconName::FolderOpen.path()
+                                })
                                 .size(px(13.))
                                 .flex_shrink_0()
-                                .text_color(theme.text_muted),
+                                .text_color(if is_remote_draft {
+                                    theme.signal_running_ink
+                                } else {
+                                    theme.text_muted
+                                }),
                         )
                         .child(
                             div()
@@ -3416,13 +3457,21 @@ fn render_empty_state(
                                 .text_size(theme.fonts.caption())
                                 .line_height(px(20.))
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.text_muted)
+                                .text_color(if is_remote_draft {
+                                    theme.signal_running_ink
+                                } else {
+                                    theme.text_muted
+                                })
                                 .truncate()
-                                .child(workspace_label.to_owned()),
+                                .child(workspace_label.clone()),
                         )
                         .child(
                             svg()
-                                .path(IconName::ChevronDown.path())
+                                .path(if is_remote_draft {
+                                    IconName::X.path()
+                                } else {
+                                    IconName::ChevronDown.path()
+                                })
                                 .size(px(12.))
                                 .flex_shrink_0()
                                 .text_color(theme.text_faint),
@@ -3440,16 +3489,16 @@ fn render_empty_state(
                         is_composing,
                         workspace_name,
                         active_harness,
-                        is_remote: false,
-                        selected_model: store.selected_model(),
+                        is_remote: is_remote_draft,
+                        selected_model: active_selected_model.as_ref(),
                         available_models: active_models,
-                        thinking_level: store.thinking_level,
+                        thinking_level: active_thinking_level,
                         available_thinking_levels: active_thinking_levels,
                         open_menu: open_composer_menu,
-                        references: store.draft_references_for(store.active_thread_id.as_deref()),
-                        annotations: store.draft_annotations_for(store.active_thread_id.as_deref()),
-                        images: store.draft_images_for(store.active_thread_id.as_deref()),
-                        files: store.draft_files_for(store.active_thread_id.as_deref()),
+                        references: store.draft_references_for(active_draft_key.as_deref()),
+                        annotations: store.draft_annotations_for(active_draft_key.as_deref()),
+                        images: store.draft_images_for(active_draft_key.as_deref()),
+                        files: store.draft_files_for(active_draft_key.as_deref()),
                         image_thumbnails: draft_image_thumbnails,
                         paired_peers: &store.paired_peers,
                         turn_metrics,

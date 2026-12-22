@@ -163,6 +163,268 @@ impl CoreWorker {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dispatch_create_remote_thread(
+        &mut self,
+        host_id: &str,
+        shared_workspace_id: &str,
+        harness: HarnessKind,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
+        first_prompt: String,
+        annotations: Vec<crate::model::DraftAnnotation>,
+    ) {
+        let host = host_id.trim().to_string();
+        let sw_id = shared_workspace_id.trim().to_string();
+        let dial_target = match self.peer_dial_target_for_host(&host) {
+            Ok(t) => t,
+            Err(err) => {
+                self.emit(CoreEvent::Error {
+                    operation: format!("CreateRemoteThread({host}/{sw_id})"),
+                    message: err.to_string(),
+                });
+                return;
+            }
+        };
+        let op_id = self.next_notice_id("rcreate");
+        let params = RemoteCreateThreadParams {
+            shared_workspace_id: sw_id.clone(),
+            harness,
+            model_id,
+            thinking_level,
+            first_prompt,
+            client_op_id: Some(op_id),
+            annotations,
+        };
+        let connector = self.peer_mtls_connector();
+        let tx = self.async_result_tx.clone();
+        let peer_shared = Arc::clone(&self.peer_shared);
+        let rt = self.peer_net.handle();
+        rt.spawn(async move {
+            let result = async {
+                let client = connect_peer_and_report_transport(
+                    &connector,
+                    &dial_target,
+                    &peer_shared,
+                    &tx,
+                )
+                .await?;
+                client.create_thread(&params).await
+            }
+            .await;
+            let _ = tx.send(WorkerAsyncResult::RemoteThreadCreated {
+                host_id: host,
+                shared_workspace_id: sw_id,
+                result,
+            });
+        });
+    }
+
+    pub(super) fn dispatch_stop_remote_thread(&mut self, host_id: &str, thread_id: &str) {
+        let host = host_id.trim().to_string();
+        let tid = thread_id.trim().to_string();
+        let dial_target = match self.peer_dial_target_for_host(&host) {
+            Ok(t) => t,
+            Err(err) => {
+                self.emit(CoreEvent::Error {
+                    operation: format!("StopRemoteThread({host}/{tid})"),
+                    message: err.to_string(),
+                });
+                return;
+            }
+        };
+        let shared_workspace_id = self
+            .remote_views
+            .active_view()
+            .filter(|v| v.host_id == host && v.thread_id == tid)
+            .map(|v| v.shared_workspace_id.clone());
+        let params = RemoteThreadCancelParams {
+            shared_workspace_id,
+            delegation_id: None,
+            request_id: None,
+            thread_id: Some(tid.clone()),
+            reason: Some("manual_stop".to_string()),
+        };
+        let connector = self.peer_mtls_connector();
+        let tx = self.async_result_tx.clone();
+        let peer_shared = Arc::clone(&self.peer_shared);
+        let rt = self.peer_net.handle();
+        rt.spawn(async move {
+            let result = async {
+                let client = connect_peer_and_report_transport(
+                    &connector,
+                    &dial_target,
+                    &peer_shared,
+                    &tx,
+                )
+                .await?;
+                client.thread_cancel(&params).await
+            }
+            .await;
+            let _ = tx.send(WorkerAsyncResult::RemoteThreadStopped {
+                host_id: host,
+                thread_id: tid,
+                result,
+            });
+        });
+    }
+
+    pub(super) fn dispatch_load_remote_capabilities(
+        &mut self,
+        host_id: &str,
+        shared_workspace_id: Option<String>,
+    ) {
+        let host = host_id.trim().to_string();
+        let dial_target = match self.peer_dial_target_for_host(&host) {
+            Ok(t) => t,
+            Err(err) => {
+                self.emit(CoreEvent::Error {
+                    operation: format!("LoadRemoteCapabilities({host})"),
+                    message: err.to_string(),
+                });
+                return;
+            }
+        };
+        let params = RemoteGetCapabilitiesParams {
+            shared_workspace_id,
+        };
+        let connector = self.peer_mtls_connector();
+        let tx = self.async_result_tx.clone();
+        let peer_shared = Arc::clone(&self.peer_shared);
+        let rt = self.peer_net.handle();
+        rt.spawn(async move {
+            let result = async {
+                let client = connect_peer_and_report_transport(
+                    &connector,
+                    &dial_target,
+                    &peer_shared,
+                    &tx,
+                )
+                .await?;
+                client.get_capabilities(&params).await
+            }
+            .await;
+            let _ = tx.send(WorkerAsyncResult::RemoteCapabilitiesLoaded {
+                host_id: host,
+                result,
+            });
+        });
+    }
+
+    pub(super) fn dispatch_update_remote_thread_config(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        shared_workspace_id: Option<String>,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
+    ) {
+        let host = host_id.trim().to_string();
+        let tid = thread_id.trim().to_string();
+        let dial_target = match self.peer_dial_target_for_host(&host) {
+            Ok(t) => t,
+            Err(err) => {
+                self.emit(CoreEvent::Error {
+                    operation: format!("UpdateRemoteThreadConfig({host}/{tid})"),
+                    message: err.to_string(),
+                });
+                return;
+            }
+        };
+        let params = RemoteUpdateThreadConfigParams {
+            shared_workspace_id,
+            thread_id: tid.clone(),
+            model_id,
+            thinking_level,
+        };
+        let connector = self.peer_mtls_connector();
+        let tx = self.async_result_tx.clone();
+        let peer_shared = Arc::clone(&self.peer_shared);
+        let rt = self.peer_net.handle();
+        rt.spawn(async move {
+            let result = async {
+                let client = connect_peer_and_report_transport(
+                    &connector,
+                    &dial_target,
+                    &peer_shared,
+                    &tx,
+                )
+                .await?;
+                client.update_thread_config(&params).await
+            }
+            .await;
+            let _ = tx.send(WorkerAsyncResult::RemoteThreadConfigUpdated {
+                host_id: host,
+                thread_id: tid,
+                result,
+            });
+        });
+    }
+
+    pub(super) fn dispatch_load_remote_transcript_page(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        shared_workspace_id: Option<String>,
+        before_seq: Option<i64>,
+        after_seq: Option<i64>,
+        limit: usize,
+    ) {
+        let host = host_id.trim().to_string();
+        let tid = thread_id.trim().to_string();
+        if before_seq.is_some() && after_seq.is_some() {
+            self.emit(CoreEvent::Error {
+                operation: format!("LoadRemoteTranscriptPage({host}/{tid})"),
+                message: "before_seq and after_seq cannot be specified together".to_string(),
+            });
+            return;
+        }
+        let dial_target = match self.peer_dial_target_for_host(&host) {
+            Ok(t) => t,
+            Err(err) => {
+                self.emit(CoreEvent::Error {
+                    operation: format!("LoadRemoteTranscriptPage({host}/{tid})"),
+                    message: err.to_string(),
+                });
+                return;
+            }
+        };
+        let is_older = before_seq.is_some();
+        let is_newer = after_seq.is_some();
+        let params = ThreadTranscriptSnapshotParams {
+            shared_workspace_id,
+            thread_id: tid.clone(),
+            after_seq,
+            before_seq,
+            limit: Some(limit.clamp(1, 500)),
+            ack_subscription_id: None,
+        };
+        let connector = self.peer_mtls_connector();
+        let tx = self.async_result_tx.clone();
+        let peer_shared = Arc::clone(&self.peer_shared);
+        let rt = self.peer_net.handle();
+        rt.spawn(async move {
+            let result = async {
+                let client = connect_peer_and_report_transport(
+                    &connector,
+                    &dial_target,
+                    &peer_shared,
+                    &tx,
+                )
+                .await?;
+                client.thread_transcript_snapshot(&params).await
+            }
+            .await;
+            let _ = tx.send(WorkerAsyncResult::RemoteTranscriptPageLoaded {
+                host_id: host,
+                thread_id: tid,
+                is_older,
+                is_newer,
+                result,
+            });
+        });
+    }
+
     pub(super) fn dispatch_resolve_remote_interaction(
         &mut self,
         host_id: &str,

@@ -39,8 +39,9 @@ use crate::model::{
 };
 use crate::peer::{
     HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, PeerGrantDraft, PeerPermissionGrant,
-    RelayTlsConfig, RemoteHostThreadsPage, RemoteInteractionAction, RemotePendingInteraction,
-    RemoteResyncReason, RemoteThreadSummary, RemoteThreadViewUpdate, SharedWorkspaceRecord,
+    RelayTlsConfig, RemoteCapabilitiesResponse, RemoteHostThreadsPage, RemoteInteractionAction,
+    RemotePendingInteraction, RemoteResyncReason, RemoteThreadSummary, RemoteThreadViewUpdate,
+    SharedWorkspaceRecord,
 };
 use crate::process::ProcessTreeTelemetry;
 
@@ -676,6 +677,43 @@ pub enum UiCommand {
         tail_limit: usize,
         stream_queue_capacity: Option<usize>,
     },
+    /// Creates a new ordinary thread in a remote shared workspace and subscribes to it (`WO-119C-1`).
+    CreateRemoteThread {
+        host_id: String,
+        shared_workspace_id: String,
+        harness: HarnessKind,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
+        first_prompt: String,
+        annotations: Vec<DraftAnnotation>,
+    },
+    /// Stops an actively running turn on a remote paired host without affecting local threads (`WO-119C-1`).
+    StopRemoteThread {
+        host_id: String,
+        thread_id: String,
+    },
+    /// Queries caller-scoped harnesses, models, and capabilities from a remote paired host (`WO-119C-1`).
+    LoadRemoteCapabilities {
+        host_id: String,
+        shared_workspace_id: Option<String>,
+    },
+    /// Updates model/thinking config on an existing remote thread without touching local defaults (`WO-119C-1`).
+    UpdateRemoteThreadConfig {
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: Option<String>,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
+    },
+    /// Loads an older (`before_seq`) or newer (`after_seq`) transcript page for the active remote thread (`WO-119C-1`).
+    LoadRemoteTranscriptPage {
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: Option<String>,
+        before_seq: Option<i64>,
+        after_seq: Option<i64>,
+        limit: usize,
+    },
     /// Closes the active remote thread view, unsubscribes on the peer, and evicts its cache (`M6-05`).
     CloseRemoteThread,
     /// Sends a follow-up user prompt (with optional cross-host thread references) to an open remote
@@ -887,6 +925,11 @@ impl UiCommand {
             Self::SetPeerRelayUrl { .. } => "SetPeerRelayUrl",
             Self::LoadRemoteHostThreads { .. } => "LoadRemoteHostThreads",
             Self::OpenRemoteThread { .. } => "OpenRemoteThread",
+            Self::CreateRemoteThread { .. } => "CreateRemoteThread",
+            Self::StopRemoteThread { .. } => "StopRemoteThread",
+            Self::LoadRemoteCapabilities { .. } => "LoadRemoteCapabilities",
+            Self::UpdateRemoteThreadConfig { .. } => "UpdateRemoteThreadConfig",
+            Self::LoadRemoteTranscriptPage { .. } => "LoadRemoteTranscriptPage",
             Self::CloseRemoteThread => "CloseRemoteThread",
             Self::SendRemoteThreadPrompt { .. }
             | Self::SendRemoteAnnotatedPrompt { .. }
@@ -1286,6 +1329,20 @@ pub enum CoreEvent {
         thread_id: String,
         draft_key: String,
         draft_version: u64,
+    },
+    /// Remote `thread_cancel` accepted for `(host_id, thread_id)` (`WO-119C-1`).
+    RemoteThreadStopped {
+        host_id: String,
+        thread_id: String,
+    },
+    /// Caller-scoped effective capabilities loaded from a remote paired host (`WO-119C-1`).
+    RemoteCapabilitiesLoaded(RemoteCapabilitiesResponse),
+    /// Remote thread model/thinking configuration updated authoritatively on the callee (`WO-119C-1`).
+    RemoteThreadConfigUpdated {
+        host_id: String,
+        thread_id: String,
+        model_id: Option<String>,
+        thinking_level: Option<ThinkingLevel>,
     },
     /// Pending approvals/questions synced from a paired remote host for local sidebar inbox (`V3-06`).
     RemoteHostPendingInteractionsSynced {
