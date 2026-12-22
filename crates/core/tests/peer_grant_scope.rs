@@ -1,4 +1,4 @@
-﻿//! Integration & adversarial tests for WO-119A-1:
+//! Integration & adversarial tests for WO-119A-1:
 //! - Multi-peer workspace / harness / model / capability isolation & strict default-deny
 //! - `wbpair2:` single-use invite redemption, replay/race rejection, tamper/expiry/fingerprint guards
 //! - `UpdatePeerGrant` optimistic lock, permission shrink & revocation isolation, shared-workspace cascade
@@ -1180,7 +1180,7 @@ fn wo_119a_live_subscription_breaks_on_model_shrink_unshare_and_expiry() {
         server
             .try_send(UiCommand::AppendTranscriptItem {
                 thread_id: tid.to_string(),
-                item: Box::new(TranscriptItem::assistant(item_id, text, "鍒氬垰", false)),
+                item: Box::new(TranscriptItem::assistant(item_id, text, "刚刚", false)),
             })
             .unwrap();
         recv_matching(&server, Duration::from_secs(5), |ev| match ev {
@@ -1560,7 +1560,7 @@ fn wo_119c1_remote_create_thread_update_config_and_stop_enforce_grants() {
                 harness: HarnessKind::Codex,
                 model_id: None,
                 thinking_level: Some(ThinkingLevel::High),
-                first_prompt: "杩滅鏂板缓鏅€氫細璇濋鏉℃秷鎭?.into(),
+                first_prompt: "远端新建普通会话首条消息".into(),
                 client_op_id: Some("op-create-ok".into()),
                 annotations: Vec::new(),
             })
@@ -1715,7 +1715,7 @@ fn wo_119c1_remote_create_thread_update_config_and_stop_enforce_grants() {
             harness: HarnessKind::Codex,
             model_id: None,
             thinking_level: Some(ThinkingLevel::Low),
-            first_prompt: "閫氳繃 UiCommand::CreateRemoteThread 鏂板缓杩滅浼氳瘽".into(),
+            first_prompt: "通过 UiCommand::CreateRemoteThread 新建远端会话".into(),
             annotations: Vec::new(),
         })
         .unwrap();

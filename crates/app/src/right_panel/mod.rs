@@ -1556,7 +1556,7 @@ pub fn render_right_panel(
     // 3. Body: strictly `Library` ("文件库") or `Context` ("上下文").
     match props.inspector_page {
         InspectorPage::Library => {
-            let is_remote_ctx = store.is_remote_context();
+            let is_remote_ctx = store.is_remote_composer_target();
             let remote_host_label = remote.map(|r| r.host_display_name.as_str()).or_else(|| {
                 store
                     .remote_new_thread_draft

@@ -28,7 +28,7 @@ impl WorkbenchShell {
     /// Returns the active local workspace root eligible for file browsing, or `None` when a remote
     /// host thread or remote new-thread draft is active or no local workspace is selected.
     pub(super) fn eligible_local_files_root(&self) -> Option<String> {
-        let is_remote = self.store.is_remote_context();
+        let is_remote = self.store.is_remote_composer_target();
         let ws_path = self.store.active_thread_workspace().map(|w| w.path.as_str());
         RightPanelFilesState::eligible_local_root(is_remote, ws_path)
     }
