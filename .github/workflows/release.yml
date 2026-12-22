@@ -106,7 +106,7 @@ jobs:
                   {
                       "platform": "macos-arm64",
                       "label": "macOS arm64",
-                      "os": "macos-14",
+                      "os": "macos-15",
                       "toolchain": "1.100.0-aarch64-apple-darwin",
                   }
               )
