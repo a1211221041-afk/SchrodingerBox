@@ -18,7 +18,7 @@ use crate::model::{
     split_search_terms,
 };
 
-use super::{StoreError, WorkbenchDb, parse_thread_summary_row};
+use super::{StoreError, WorkbenchDb, WorkspaceThreadCounts, parse_thread_summary_row};
 
 /// Maximum tail span loaded continuously when jumping to a historical `item_seq` before falling
 /// back to a bounded centered window (protects memory on 2000-item stress threads).
@@ -899,6 +899,75 @@ impl WorkbenchDb {
         self.build_transcript_page(thread_id, before_items, total_items)
     }
 
+    /// Counts active (non-archived) total threads and root threads grouped by `project_id`
+    /// without reading any transcript rows (`WO-112`).
+    ///
+    /// A thread counts as a root when it has no `parent_thread_id`, points to itself, or its
+    /// parent is archived or belongs to a different workspace (matching sidebar tree grouping).
+    pub fn count_active_threads_by_workspace(
+        &self,
+    ) -> Result<BTreeMap<String, WorkspaceThreadCounts>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                 t.project_id,
+                 COUNT(*) AS total_threads,
+                 COALESCE(SUM(CASE
+                     WHEN t.parent_thread_id IS NULL
+                       OR TRIM(t.parent_thread_id) = ''
+                       OR t.parent_thread_id = t.id
+                       OR NOT EXISTS (
+                           SELECT 1 FROM threads p
+                           WHERE p.id = t.parent_thread_id
+                             AND p.archived_at_ms IS NULL
+                             AND p.project_id = t.project_id
+                       )
+                     THEN 1 ELSE 0
+                 END), 0) AS root_threads
+             FROM threads t
+             WHERE t.archived_at_ms IS NULL
+             GROUP BY t.project_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                WorkspaceThreadCounts {
+                    total_threads: row.get::<_, i64>(1)?.max(0) as usize,
+                    root_threads: row.get::<_, i64>(2)?.max(0) as usize,
+                },
+            ))
+        })?;
+        let mut counts = BTreeMap::new();
+        for row in rows {
+            let (project_id, ws_counts) = row?;
+            counts.insert(project_id, ws_counts);
+        }
+        Ok(counts)
+    }
+
+    /// Loads all active (non-archived) lightweight [`ThreadSummary`] rows belonging to
+    /// `workspace_id` in one query (zero transcript rows loaded, `WO-112`).
+    pub fn load_workspace_active_threads(
+        &self,
+        workspace_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<ThreadSummary>, StoreError> {
+        let sql = format!(
+            "SELECT {THREAD_SUMMARY_SELECT_COLUMNS}
+             FROM threads t
+             WHERE t.archived_at_ms IS NULL AND t.project_id = ?1
+             ORDER BY t.updated_at_ms DESC, t.id ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![workspace_id], |row| {
+            parse_thread_summary_row(row, now_ms)
+        })?;
+        let mut threads = Vec::new();
+        for row in rows {
+            threads.push(row?);
+        }
+        Ok(threads)
+    }
+
     /// Deletes a local thread and cascades its transcript items, attachments, blobs, and FTS5 rows
     /// via SQLite foreign-key cascade + `trg_transcript_items_after_delete` (`V3-16`).
     pub fn delete_thread(&mut self, thread_id: &str) -> Result<bool, StoreError> {
@@ -1613,6 +1682,98 @@ mod tests {
                 "excluded content '{forbidden}' must not leak via fuzzy search"
             );
         }
+    }
+
+    #[test]
+    fn wo_112_counts_and_loads_workspace_active_threads_excluding_archived() {
+        let mut db = WorkbenchDb::open_in_memory().unwrap();
+        let t0 = 1_767_500_000_000_i64;
+        let ws_a = db
+            .open_or_create_project(r"D:\WorkSpace\ws-alpha", t0)
+            .unwrap();
+        let ws_b = db
+            .open_or_create_project(r"D:\WorkSpace\ws-beta", t0 + 1)
+            .unwrap();
+
+        let mut root_ids = Vec::new();
+        for i in 0..7 {
+            let thr = db
+                .create_thread(
+                    &ws_a.id,
+                    &format!("Alpha Root {i}"),
+                    HarnessKind::Codex,
+                    None,
+                    None,
+                    None,
+                    t0 + 10 + i as i64,
+                )
+                .unwrap();
+            root_ids.push(thr.id);
+        }
+        // Attach 2 child threads under root 0 in ws_a.
+        for j in 0..2 {
+            let child = db
+                .create_thread(
+                    &ws_a.id,
+                    &format!("Alpha Child {j}"),
+                    HarnessKind::Codex,
+                    None,
+                    None,
+                    None,
+                    t0 + 50 + j as i64,
+                )
+                .unwrap();
+            db.conn()
+                .execute(
+                    "UPDATE threads SET parent_thread_id = ?1 WHERE id = ?2",
+                    params![root_ids[0], child.id],
+                )
+                .unwrap();
+        }
+        // Archive root 6 in ws_a — must not appear in counts or full workspace load.
+        db.conn()
+            .execute(
+                "UPDATE threads SET archived_at_ms = ?1 WHERE id = ?2",
+                params![t0 + 100, root_ids[6]],
+            )
+            .unwrap();
+
+        // Create 2 roots in ws_b.
+        for k in 0..2 {
+            db.create_thread(
+                &ws_b.id,
+                &format!("Beta Root {k}"),
+                HarnessKind::Agy,
+                None,
+                None,
+                None,
+                t0 + 200 + k as i64,
+            )
+            .unwrap();
+        }
+
+        let counts = db.count_active_threads_by_workspace().unwrap();
+        assert_eq!(
+            counts.get(&ws_a.id).copied(),
+            Some(WorkspaceThreadCounts {
+                total_threads: 8, // 6 active roots + 2 children
+                root_threads: 6,
+            })
+        );
+        assert_eq!(
+            counts.get(&ws_b.id).copied(),
+            Some(WorkspaceThreadCounts {
+                total_threads: 2,
+                root_threads: 2,
+            })
+        );
+
+        let loaded_a = db.load_workspace_active_threads(&ws_a.id, t0 + 500).unwrap();
+        assert_eq!(loaded_a.len(), 8);
+        assert!(loaded_a.iter().all(|t| t.workspace_id == ws_a.id));
+        assert!(!loaded_a.iter().any(|t| t.id == root_ids[6]));
+        // Ordered by updated_at_ms DESC.
+        assert!(loaded_a.windows(2).all(|w| w[0].updated_at_ms >= w[1].updated_at_ms));
     }
 }
 

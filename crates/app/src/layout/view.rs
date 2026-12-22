@@ -3815,6 +3815,9 @@ impl Render for WorkbenchShell {
         let draft_image_thumbnails = &self.draft_thumb_cache;
         let collapsed_diff_files = &self.collapsed_diff_files;
         let collapsed_workspaces = &self.collapsed_workspaces;
+        let expanded_workspace_threads = &self.expanded_workspace_threads;
+        let loading_workspace_threads = &self.loading_workspace_threads;
+        let workspace_thread_counts = &self.workspace_thread_counts;
         let collapsed_parent_threads = &self.collapsed_parent_threads;
         let peer_host_groups = &self.peer_host_groups;
         let sidebar_host_filter = &self.sidebar_host_filter;
@@ -3952,6 +3955,9 @@ impl Render for WorkbenchShell {
             search_input: &self.search_input,
             inline_workspace_path_open,
             collapsed_workspaces,
+            expanded_workspace_threads,
+            loading_workspace_threads,
+            workspace_thread_counts,
             stashed_empty_draft_workspaces: &stashed_empty_draft_workspaces,
             collapsed_parent_threads,
             pinned_threads: &ui_prefs.pinned_threads,

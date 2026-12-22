@@ -551,7 +551,44 @@ pub struct SharedWorkspaceThreadsPage {
     pub has_more: bool,
 }
 
+/// Per-workspace active (non-archived) thread counts queried from SQLite (`WO-112`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkspaceThreadCounts {
+    /// All active (non-archived) threads in the workspace (roots + descendants).
+    pub total_threads: usize,
+    /// Active (non-archived) root threads in the workspace (matching sidebar family roots).
+    pub root_threads: usize,
+}
+
 impl WorkbenchDb {
+    /// Opens an existing file-backed SQLite database in read-only mode without running migrations
+    /// or creating missing files, safe for concurrent WAL background readers (`WO-112`).
+    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch("PRAGMA busy_timeout = 1500; PRAGMA query_only = ON;")?;
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode;", [], |row| row.get(0))
+            .unwrap_or_else(|_| "unknown".to_string());
+        let schema_version: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let attachments_dir = attachments_dir_for_db_path(path);
+        Ok(Self {
+            conn,
+            journal_mode,
+            schema_version,
+            attachments_dir,
+        })
+    }
+
     /// Opens (or creates) a file-backed SQLite database, creating parent directories if missing,
     /// enabling WAL mode + foreign keys, and applying pending schema migrations.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
