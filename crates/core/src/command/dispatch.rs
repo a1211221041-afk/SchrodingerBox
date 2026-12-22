@@ -1541,6 +1541,15 @@ impl CoreWorker {
                 .load_transcript_before(&thread_id, before_seq, limit)
                 .map(|page| Some(CoreEvent::OlderTranscriptPageLoaded(page)))
                 .map_err(|e| e.to_string()),
+            UiCommand::LoadNewerTranscriptPage {
+                thread_id,
+                after_seq,
+                limit,
+            } => self
+                .db
+                .load_transcript_after(&thread_id, after_seq, limit)
+                .map(|page| Some(CoreEvent::NewerTranscriptPageLoaded(page)))
+                .map_err(|e| e.to_string()),
             UiCommand::LoadTranscriptUntilSeq {
                 thread_id,
                 target_seq,

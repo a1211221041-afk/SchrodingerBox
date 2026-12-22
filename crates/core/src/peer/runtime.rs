@@ -910,6 +910,7 @@ mod tests {
             latest_seq: Some(12),
             total_items: 12,
             has_more: true,
+            has_newer: false,
             payload_blobs: vec![PayloadBlobMeta {
                 thread_id: "rthr-1".into(),
                 item_id: "blob-11".into(),
@@ -940,6 +941,7 @@ mod tests {
             latest_seq: Some(11),
             total_items: 12,
             has_more: true,
+            has_newer: false,
             payload_blobs: vec![
                 PayloadBlobMeta {
                     thread_id: "rthr-1".into(),

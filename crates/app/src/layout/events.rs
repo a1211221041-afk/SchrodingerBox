@@ -272,8 +272,16 @@ impl WorkbenchShell {
                 self.store.apply_thread_tail_page(thread, tail_page, draft);
                 self.mention_pinned_loaded_key = None;
                 let focused_id = self.store.focused_interaction_id.clone();
+                let pending_anchor_jump = self
+                    .pending_prompt_anchor_jump
+                    .take()
+                    .filter(|(tid, _, _)| tid == &selected_tid);
                 self.reset_transcript_for_thread_switch(focused_id.as_deref(), window, cx);
-                let _ = self.reveal_active_search_jump_target(cx);
+                if let Some((tid, target_item_id, _)) = pending_anchor_jump {
+                    let _ = self.reveal_and_highlight_prompt_anchor(&tid, &target_item_id, cx);
+                } else {
+                    let _ = self.reveal_active_search_jump_target(cx);
+                }
                 self.ensure_question_inputs_for_active_thread(window, cx);
                 self.sync_composer_from_store_draft(window, cx);
                 self.request_thread_prompt_anchors(&selected_tid);
@@ -323,6 +331,9 @@ impl WorkbenchShell {
                     existing.total_transcript_items = tail_page.total_items;
                     existing.transcript.clear();
                     existing.transcript_loaded = false;
+                    existing.earliest_loaded_seq = None;
+                    existing.latest_loaded_seq = None;
+                    existing.has_newer_history = false;
                 }
                 if !prev_delegation_failed && now_delegation_failed {
                     self.record_turn_finished_for_unread(
@@ -451,6 +462,27 @@ impl WorkbenchShell {
                     {
                         self.pending_library_asset_jump = None;
                     }
+                }
+                true
+            }
+            CoreEvent::NewerTranscriptPageLoaded(page) => {
+                if self.pending_newer_history_thread.as_deref() == Some(page.thread_id.as_str()) {
+                    self.pending_newer_history_thread = None;
+                }
+                if self.store.active_thread_id.as_deref() != Some(page.thread_id.as_str()) {
+                    return false;
+                }
+                let anchor_before = self
+                    .store
+                    .active_display_thread()
+                    .and_then(|thread| self.transcript.top_anchor_snapshot(thread));
+                let appended = self.store.apply_newer_transcript_page(page);
+                if appended > 0
+                    && let Some(thread) = self.store.active_display_thread()
+                {
+                    self.transcript
+                        .apply_history_append(thread, anchor_before);
+                    self.ensure_question_inputs_for_active_thread(window, cx);
                 }
                 true
             }
@@ -2014,8 +2046,11 @@ impl WorkbenchShell {
                     self.stop_pending_for = None;
                     self.stop_pending_timeout_task = None;
                 }
-                if operation == "LoadTranscriptUntilSeq" {
+                if operation == "LoadTranscriptUntilSeq" || operation == "SelectThreadAtSeq" {
                     self.pending_prompt_anchor_jump = None;
+                }
+                if operation == "LoadNewerTranscriptPage" {
+                    self.pending_newer_history_thread = None;
                 }
                 if self
                     .pending_library_asset_jump

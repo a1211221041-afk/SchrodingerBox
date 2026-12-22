@@ -440,6 +440,9 @@ pub struct TranscriptPage {
     pub latest_seq: Option<i64>,
     pub total_items: usize,
     pub has_more: bool,
+    /// True when SQLite holds newer items strictly following `latest_seq` (`WO-115`).
+    #[serde(default)]
+    pub has_newer: bool,
     /// Out-of-line large payload blob metadata associated with items in this page.
     pub payload_blobs: Vec<PayloadBlobMeta>,
 }
@@ -859,8 +862,14 @@ pub struct ThreadSummary {
     pub total_transcript_items: usize,
     /// Smallest SQLite `item_seq` currently loaded in `transcript` (cursor for upward pagination).
     pub earliest_loaded_seq: Option<i64>,
+    /// Largest SQLite `item_seq` currently loaded in `transcript` (cursor for downward pagination, `WO-115`).
+    #[serde(default)]
+    pub latest_loaded_seq: Option<i64>,
     /// True when SQLite holds older items preceding `earliest_loaded_seq`.
     pub has_older_history: bool,
+    /// True when SQLite holds newer items following `latest_loaded_seq` (`WO-115`).
+    #[serde(default)]
+    pub has_newer_history: bool,
     /// True when this thread's tail transcript is currently resident in memory.
     pub transcript_loaded: bool,
     /// Confirmed turn-level unified file changes projected from Harness (`turn/diff/updated` /
@@ -999,8 +1008,10 @@ impl ThreadSummary {
         self.turn_changes.clear();
         self.turn_changes.shrink_to_fit();
         self.earliest_loaded_seq = None;
+        self.latest_loaded_seq = None;
         self.transcript_loaded = false;
         self.has_older_history = self.total_transcript_items > 0;
+        self.has_newer_history = false;
         (evicted_items, evicted_diffs)
     }
 
@@ -1816,7 +1827,9 @@ impl ActiveRemoteThreadState {
             archived_history_pages: Vec::new(),
             total_transcript_items: total_items,
             earliest_loaded_seq,
+            latest_loaded_seq: items_by_seq.keys().next_back().copied(),
             has_older_history: snapshot.has_more,
+            has_newer_history: snapshot.has_newer,
             transcript_loaded: true,
             turn_changes: Vec::new(),
             has_unread_changes: false,
@@ -1848,6 +1861,7 @@ impl ActiveRemoteThreadState {
             .map(|e| e.item.clone())
             .collect();
         self.thread.earliest_loaded_seq = self.items_by_seq.keys().next().copied();
+        self.thread.latest_loaded_seq = self.items_by_seq.keys().next_back().copied();
         self.thread.total_transcript_items = self
             .thread
             .total_transcript_items
@@ -2733,7 +2747,9 @@ impl WorkbenchStore {
                 ],
                 total_transcript_items: 17,
                 earliest_loaded_seq: None,
+                latest_loaded_seq: None,
                 has_older_history: false,
+                has_newer_history: false,
                 transcript_loaded: true,
                 turn_changes: Vec::new(),
                 has_unread_changes: false,
@@ -2822,7 +2838,9 @@ impl WorkbenchStore {
                 ],
                 total_transcript_items: 5,
                 earliest_loaded_seq: None,
+                latest_loaded_seq: None,
                 has_older_history: false,
+                has_newer_history: false,
                 transcript_loaded: true,
                 turn_changes: Vec::new(),
                 has_unread_changes: false,
@@ -2864,7 +2882,9 @@ impl WorkbenchStore {
                 ],
                 total_transcript_items: 2,
                 earliest_loaded_seq: None,
+                latest_loaded_seq: None,
                 has_older_history: false,
+                has_newer_history: false,
                 transcript_loaded: true,
                 turn_changes: Vec::new(),
                 has_unread_changes: false,
@@ -2908,7 +2928,9 @@ impl WorkbenchStore {
                 ],
                 total_transcript_items: 2,
                 earliest_loaded_seq: None,
+                latest_loaded_seq: None,
                 has_older_history: false,
+                has_newer_history: false,
                 transcript_loaded: true,
                 turn_changes: Vec::new(),
                 has_unread_changes: false,
@@ -2939,7 +2961,9 @@ impl WorkbenchStore {
                 )],
                 total_transcript_items: 1,
                 earliest_loaded_seq: None,
+                latest_loaded_seq: None,
                 has_older_history: false,
+                has_newer_history: false,
                 transcript_loaded: true,
                 turn_changes: Vec::new(),
                 has_unread_changes: false,
@@ -3013,7 +3037,9 @@ impl WorkbenchStore {
                 ],
                 total_transcript_items: 3,
                 earliest_loaded_seq: None,
+                latest_loaded_seq: None,
                 has_older_history: false,
+                has_newer_history: false,
                 transcript_loaded: true,
                 turn_changes: Vec::new(),
                 has_unread_changes: false,
@@ -3231,7 +3257,9 @@ impl WorkbenchStore {
         thread.archived_history_pages.clear();
         thread.total_transcript_items = 0;
         thread.earliest_loaded_seq = None;
+        thread.latest_loaded_seq = None;
         thread.has_older_history = false;
+        thread.has_newer_history = false;
         thread.transcript_loaded = true;
 
         let new_tid = thread.id.clone();
@@ -3368,7 +3396,9 @@ impl WorkbenchStore {
             archived_history_pages: Vec::new(),
             total_transcript_items: 0,
             earliest_loaded_seq: None,
+            latest_loaded_seq: None,
             has_older_history: false,
+            has_newer_history: false,
             transcript_loaded: true,
             turn_changes: Vec::new(),
             has_unread_changes: false,
@@ -5610,7 +5640,9 @@ impl WorkbenchStore {
         thread_meta.archived_history_pages.clear();
         thread_meta.total_transcript_items = tail_page.total_items;
         thread_meta.earliest_loaded_seq = tail_page.earliest_seq;
+        thread_meta.latest_loaded_seq = tail_page.latest_seq;
         thread_meta.has_older_history = tail_page.has_more;
+        thread_meta.has_newer_history = tail_page.has_newer;
         thread_meta.transcript_loaded = true;
 
         let thread_harness = thread_meta.harness;
@@ -5695,8 +5727,67 @@ impl WorkbenchStore {
                     .map_or(seq, |prev| prev.min(seq)),
             );
         }
+        if thread.latest_loaded_seq.is_none() {
+            thread.latest_loaded_seq = page.latest_seq;
+        }
         thread.total_transcript_items = page.total_items;
         thread.has_older_history = page.has_more;
+
+        for meta in page.payload_blobs {
+            self.payload_blob_metas.insert(meta.item_id.clone(), meta);
+        }
+        count
+    }
+
+    /// Appends a newer SQLite transcript page (loaded via `after_seq`) into `thread_id` (`WO-115`).
+    ///
+    /// Returns the number of newly appended items.
+    pub fn apply_newer_transcript_page(&mut self, page: TranscriptPage) -> usize {
+        let thread = if let Some(pos) = self.threads.iter().position(|t| t.id == page.thread_id) {
+            &mut self.threads[pos]
+        } else if let Some(ref mut archived) = self.viewing_archived_thread
+            && archived.id == page.thread_id
+        {
+            archived
+        } else {
+            return 0;
+        };
+        let existing_ids: BTreeSet<String> = thread
+            .transcript
+            .iter()
+            .map(|item| item.id().to_string())
+            .collect();
+        let is_active = self.active_thread_id.as_deref() == Some(page.thread_id.as_str());
+        if is_active {
+            for seq_item in &page.items {
+                self.active_thread_item_seqs
+                    .insert(seq_item.item.id().to_string(), seq_item.item_seq);
+            }
+        }
+        let newer_items: Vec<TranscriptItem> = page
+            .items
+            .into_iter()
+            .map(|s| s.item)
+            .filter(|item| !existing_ids.contains(item.id()))
+            .collect();
+        let count = newer_items.len();
+        if count > 0 {
+            thread.transcript.extend(newer_items);
+        }
+        if let Some(seq) = page.earliest_seq
+            && thread.earliest_loaded_seq.is_none()
+        {
+            thread.earliest_loaded_seq = Some(seq);
+        }
+        if let Some(seq) = page.latest_seq {
+            thread.latest_loaded_seq = Some(
+                thread
+                    .latest_loaded_seq
+                    .map_or(seq, |prev| prev.max(seq)),
+            );
+        }
+        thread.total_transcript_items = page.total_items.max(thread.transcript.len());
+        thread.has_newer_history = page.has_newer;
 
         for meta in page.payload_blobs {
             self.payload_blob_metas.insert(meta.item_id.clone(), meta);
@@ -5807,7 +5898,9 @@ impl WorkbenchStore {
             archived_history_pages: Vec::new(),
             total_transcript_items: 1,
             earliest_loaded_seq: None,
+            latest_loaded_seq: None,
             has_older_history: false,
+            has_newer_history: false,
             transcript_loaded: true,
             turn_changes: Vec::new(),
             has_unread_changes: false,
@@ -5895,7 +5988,9 @@ impl WorkbenchStore {
         thread_meta.transcript = vec![user_item.item];
         thread_meta.total_transcript_items = 1;
         thread_meta.earliest_loaded_seq = Some(user_item.item_seq);
+        thread_meta.latest_loaded_seq = Some(user_item.item_seq);
         thread_meta.has_older_history = false;
+        thread_meta.has_newer_history = false;
         thread_meta.transcript_loaded = true;
 
         // Deduplicate any accidental pre-existing row with the same real ID, then replace the
@@ -6041,7 +6136,9 @@ impl WorkbenchStore {
                 thread_meta.transcript.clear();
                 thread_meta.total_transcript_items = thread_meta.total_transcript_items.max(1);
                 thread_meta.earliest_loaded_seq = None;
+                thread_meta.latest_loaded_seq = None;
                 thread_meta.has_older_history = true;
+                thread_meta.has_newer_history = false;
                 thread_meta.transcript_loaded = false;
                 self.threads.retain(|t| t.id != thread_id);
                 self.threads.insert(0, thread_meta);
@@ -6075,6 +6172,11 @@ impl WorkbenchStore {
                     if existing.earliest_loaded_seq.is_none() {
                         existing.earliest_loaded_seq = Some(user_item.item_seq);
                     }
+                    existing.latest_loaded_seq = Some(
+                        existing
+                            .latest_loaded_seq
+                            .map_or(user_item.item_seq, |prev| prev.max(user_item.item_seq)),
+                    );
                     existing.transcript.len().checked_sub(1)
                 } else {
                     None
@@ -6112,7 +6214,9 @@ impl WorkbenchStore {
             thread_meta.transcript = vec![user_item.item];
             thread_meta.total_transcript_items = 1;
             thread_meta.earliest_loaded_seq = Some(user_item.item_seq);
+            thread_meta.latest_loaded_seq = Some(user_item.item_seq);
             thread_meta.has_older_history = false;
+            thread_meta.has_newer_history = false;
             thread_meta.transcript_loaded = true;
             self.threads.retain(|t| t.id != thread_id);
             self.threads.insert(0, thread_meta);
@@ -6173,6 +6277,11 @@ impl WorkbenchStore {
             if existing.earliest_loaded_seq.is_none() {
                 existing.earliest_loaded_seq = Some(user_item_seq);
             }
+            existing.latest_loaded_seq = Some(
+                existing
+                    .latest_loaded_seq
+                    .map_or(user_item_seq, |prev| prev.max(user_item_seq)),
+            );
             existing.transcript_loaded = true;
             if record_active_seq {
                 self.active_thread_item_seqs
@@ -7337,6 +7446,11 @@ impl WorkbenchStore {
             if thread.earliest_loaded_seq.is_none() {
                 thread.earliest_loaded_seq = Some(item_seq);
             }
+            thread.latest_loaded_seq = Some(
+                thread
+                    .latest_loaded_seq
+                    .map_or(item_seq, |prev| prev.max(item_seq)),
+            );
             thread.updated_label = "刚刚".into();
             Some(StreamApplyResult::AppendedNew { index })
         };
@@ -8468,7 +8582,9 @@ impl WorkbenchStore {
             archived_history_pages: Vec::new(),
             total_transcript_items: 1,
             earliest_loaded_seq: None,
+            latest_loaded_seq: None,
             has_older_history: false,
+            has_newer_history: false,
             transcript_loaded: true,
             turn_changes: Vec::new(),
             has_unread_changes: false,
@@ -9359,7 +9475,9 @@ mod tests {
             archived_history_pages: Vec::new(),
             total_transcript_items: 1,
             earliest_loaded_seq: Some(1),
+            latest_loaded_seq: Some(1),
             has_older_history: false,
+            has_newer_history: false,
             transcript_loaded: true,
             turn_changes: Vec::new(),
             has_unread_changes: false,
@@ -9628,6 +9746,7 @@ mod tests {
                 latest_seq: Some(1),
                 total_items: 1,
                 has_more: false,
+                has_newer: false,
                 payload_blobs: Vec::new(),
             },
             7,
@@ -9658,6 +9777,7 @@ mod tests {
                 latest_seq: None,
                 total_items: 0,
                 has_more: false,
+                has_newer: false,
                 payload_blobs: Vec::new(),
             },
             8,
@@ -9698,6 +9818,7 @@ mod tests {
                 latest_seq: None,
                 total_items: 1,
                 has_more: false,
+                has_newer: false,
                 payload_blobs: Vec::new(),
             },
             1,
@@ -10240,7 +10361,9 @@ mod tests {
             archived_history_pages: Vec::new(),
             total_transcript_items: 1,
             earliest_loaded_seq: Some(1),
+            latest_loaded_seq: Some(1),
             has_older_history: false,
+            has_newer_history: false,
             transcript_loaded: true,
             turn_changes: Vec::new(),
             has_unread_changes: false,
@@ -10546,7 +10669,9 @@ mod tests {
             archived_history_pages: vec![page_oldest, page_mid, page_near],
             total_transcript_items: 28,
             earliest_loaded_seq: None,
+            latest_loaded_seq: None,
             has_older_history: false,
+            has_newer_history: false,
             transcript_loaded: false,
             turn_changes: Vec::new(),
             has_unread_changes: false,
@@ -10757,6 +10882,7 @@ mod tests {
                 latest_seq: None,
                 total_items: 1,
                 has_more: false,
+                has_newer: false,
                 payload_blobs: Vec::new(),
             },
             None,

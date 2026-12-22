@@ -1970,6 +1970,7 @@ impl WorkbenchShell {
         self.sync_session_tabs_to_store(cx);
         if switched {
             self.pending_history_anchor = None;
+        self.pending_newer_history_thread = None;
             self.question_inputs.clear();
             self.question_textareas.clear();
             self.reset_transcript_for_thread_switch(None, window, cx);
@@ -2024,6 +2025,7 @@ impl WorkbenchShell {
             }
         }
         self.pending_history_anchor = None;
+        self.pending_newer_history_thread = None;
         self.question_inputs.clear();
         self.question_textareas.clear();
         self.reset_transcript_for_thread_switch(None, window, cx);
@@ -2710,6 +2712,7 @@ impl WorkbenchShell {
                 }
             } else {
                 self.pending_history_anchor = None;
+        self.pending_newer_history_thread = None;
                 self.question_inputs.clear();
                 self.question_textareas.clear();
                 let focused_id = self.store.focused_interaction_id.clone();
@@ -2787,6 +2790,7 @@ impl WorkbenchShell {
             }
 
             self.pending_history_anchor = None;
+        self.pending_newer_history_thread = None;
             self.question_inputs.clear();
             self.question_textareas.clear();
             self.reset_transcript_for_thread_switch(None, window, cx);
@@ -2877,6 +2881,7 @@ impl WorkbenchShell {
                 before_seq,
             } => {
                 self.pending_history_anchor = None;
+        self.pending_newer_history_thread = None;
                 self.pending_library_asset_jump = Some(PendingLibraryAssetJump {
                     host_id: None,
                     thread_id: thread_id.clone(),
@@ -2952,6 +2957,7 @@ impl WorkbenchShell {
                     }
                 }
                 self.pending_history_anchor = None;
+        self.pending_newer_history_thread = None;
                 self.question_inputs.clear();
                 self.question_textareas.clear();
                 self.store.set_active_search_jump(item_id.as_ref().map(|iid| {
@@ -3368,6 +3374,7 @@ impl WorkbenchShell {
         }
         self.last_core_error = None;
         self.pending_history_anchor = None;
+        self.pending_newer_history_thread = None;
         self.question_inputs.clear();
         self.question_textareas.clear();
 

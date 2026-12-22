@@ -2082,6 +2082,35 @@ impl TranscriptController {
         );
     }
 
+    /// Appends newer display rows loaded via `LoadNewerTranscriptPage` while strictly
+    /// preserving the reader's current viewport position instead of snapping to the tail (`WO-115`).
+    pub fn apply_history_append(
+        &mut self,
+        thread: &ThreadSummary,
+        fallback_top: Option<(String, f32)>,
+    ) {
+        self.list_state.pause_following_tail();
+        self.sync_with_thread(thread);
+        if let Some((item_id, offset)) = fallback_top
+            && let Some(raw_ix) = thread.transcript.iter().position(|it| it.id() == item_id)
+            && let Some(row_ix) = self
+                .grouping
+                .cache
+                .borrow()
+                .projection
+                .display_row_for_transcript_index(raw_ix)
+        {
+            self.list_state.scroll_to(ListOffset {
+                item_ix: row_ix,
+                offset_in_item: px(offset),
+            });
+            self.scroll_anchor
+                .on_user_scroll(false, Some(&item_id), offset);
+        } else {
+            self.sync_scroll_anchor(Some(thread));
+        }
+    }
+
     pub fn jump_to_bottom(&mut self) {
         let _ = self.scroll_anchor.jump_to_bottom();
         self.detached_updates.clear();
@@ -2130,6 +2159,16 @@ impl TranscriptController {
         let top = self.list_state.logical_scroll_top();
         (top.item_ix == 0 && top.offset_in_item <= px(1.))
             || self.list_state.max_offset_for_scrollbar().y <= px(0.)
+    }
+
+    /// Returns `true` when the transcript list is at or near the bottom boundary (within 24px
+    /// of max scroll offset, following tail, or non-overflowing) (`WO-115`).
+    pub fn is_at_bottom_boundary(&self) -> bool {
+        let max_scroll_y = self.list_state.max_offset_for_scrollbar().y;
+        max_scroll_y <= px(0.)
+            || self.list_state.is_following_tail()
+            || self.list_state.is_scrolled_to_end().unwrap_or(false)
+            || (-self.list_state.scroll_px_offset_for_scrollbar().y) >= max_scroll_y - px(24.0)
     }
 
     pub fn copied_feedback_key(&self) -> Option<&str> {
@@ -6358,14 +6397,15 @@ fn resolve_last_active_user_message_id(
     if !is_running {
         return None;
     }
-    transcript.iter().rev().find_map(|item| match item {
-        TranscriptItem::UserMessage { id, content, .. }
-            if !is_system_watch_wake_message(content) =>
-        {
-            Some(id.as_str())
+    for item in transcript.iter().rev() {
+        if let TranscriptItem::UserMessage { id, content, .. } = item {
+            if is_system_watch_wake_message(content) {
+                return None;
+            }
+            return Some(id.as_str());
         }
-        _ => None,
-    })
+    }
+    None
 }
 
 fn resolve_user_message_lifecycle(
@@ -8293,7 +8333,9 @@ mod tests {
             archived_history_pages: Vec::new(),
             total_transcript_items: total,
             earliest_loaded_seq: Some(1),
+            latest_loaded_seq: None,
             has_older_history: false,
+            has_newer_history: false,
             transcript_loaded: true,
             turn_changes: Vec::new(),
             has_unread_changes: false,
@@ -9526,7 +9568,9 @@ mod tests {
             archived_history_pages: vec![older_page, parent_turn_page],
             total_transcript_items: 54,
             earliest_loaded_seq: None,
+            latest_loaded_seq: None,
             has_older_history: false,
+            has_newer_history: false,
             transcript_loaded: false,
             turn_changes: Vec::new(),
             has_unread_changes: false,
@@ -9606,17 +9650,17 @@ mod tests {
                 images: Vec::new(),
             },
             TranscriptItem::UserMessage {
-                id: "u2".into(),
-                content: "第二个愿望".into(),
-                timestamp: "21:35".into(),
+                id: "watch-wake-mid".into(),
+                content: "[workbench thread watch]\n- thread thr-child: completed".into(),
+                timestamp: "21:32".into(),
                 references: Vec::new(),
                 annotations: Vec::new(),
                 images: Vec::new(),
             },
             TranscriptItem::UserMessage {
-                id: "watch-wake".into(),
-                content: "[workbench thread watch]\n- thread thr-child: completed".into(),
-                timestamp: "21:36".into(),
+                id: "u2".into(),
+                content: "第二个愿望".into(),
+                timestamp: "21:35".into(),
                 references: Vec::new(),
                 annotations: Vec::new(),
                 images: Vec::new(),
@@ -9641,6 +9685,39 @@ mod tests {
         assert_eq!(
             resolve_user_message_lifecycle(&optimistic_tid, "u2", Some("u2")),
             UserMessageLifecycle::Sending
+        );
+    }
+
+    #[test]
+    fn wo_115_watch_wake_does_not_mark_previous_user_message_active() {
+        let transcript = vec![
+            TranscriptItem::UserMessage {
+                id: "u-compact".into(),
+                content: "/compact".into(),
+                timestamp: "21:30".into(),
+                references: Vec::new(),
+                annotations: Vec::new(),
+                images: Vec::new(),
+            },
+            TranscriptItem::system_notice("agy-compact-done-1", "上下文压缩已完成", "21:31"),
+            TranscriptItem::UserMessage {
+                id: "watch-wake".into(),
+                content: "[workbench thread watch]\n- thread thr-child: completed".into(),
+                timestamp: "21:36".into(),
+                references: Vec::new(),
+                annotations: Vec::new(),
+                images: Vec::new(),
+            },
+        ];
+
+        assert_eq!(
+            resolve_last_active_user_message_id(true, &transcript),
+            None,
+            "a running turn triggered by watch_wake must never retroactively mark an earlier user message active"
+        );
+        assert_eq!(
+            resolve_user_message_lifecycle("thr-real", "u-compact", None),
+            UserMessageLifecycle::Settled
         );
     }
 

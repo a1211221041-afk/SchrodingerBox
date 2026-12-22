@@ -7333,6 +7333,8 @@ fn agy_worker_with_active_turn() -> (CoreWorker, ThreadSummary, i64) {
             in_flight_thought: String::new(),
             tools_by_wire_id: HashMap::new(),
             confirmed_file_changes: Vec::new(),
+            prompt_is_compact: false,
+            emitted_assistant_text: false,
         },
     );
     (worker, thread, now)
@@ -8485,4 +8487,59 @@ fn wo089_should_auto_answer_blocks_when_acp_reported_mode_is_plan_even_if_db_is_
         let _ = c.shutdown(Duration::from_secs(2));
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo_115_compact_empty_end_turn_emits_system_notice_receipt() {
+    assert!(CoreWorker::is_compact_slash_prompt("/compact"));
+    assert!(CoreWorker::is_compact_slash_prompt("  /compact 保留核心上下文"));
+    assert!(CoreWorker::is_compact_slash_prompt("/COMPACT"));
+    assert!(!CoreWorker::is_compact_slash_prompt("/compaction"));
+    assert!(!CoreWorker::is_compact_slash_prompt("请执行 /compact"));
+
+    // 1. `/compact` turn completing with `end_turn`, no error, and no assistant body -> emits SystemNotice.
+    let (mut worker, thread, _) = agy_worker_with_active_turn();
+    worker
+        .active_agy_turns
+        .get_mut(&thread.id)
+        .unwrap()
+        .prompt_is_compact = true;
+    complete_agy_prompt(&mut worker, &thread.id);
+
+    let page = worker.db.load_transcript_tail(&thread.id, 20).unwrap();
+    let notices: Vec<&str> = page
+        .items
+        .iter()
+        .filter_map(|it| match &it.item {
+            TranscriptItem::SystemNotice { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notices.iter().any(|m| m.contains("上下文压缩已完成")),
+        "empty /compact end_turn must persist a completion SystemNotice, got {notices:?}"
+    );
+
+    // 2. `/compact` turn that already produced assistant text -> does NOT emit duplicate SystemNotice.
+    let (mut worker2, thread2, _) = agy_worker_with_active_turn();
+    {
+        let turn = worker2.active_agy_turns.get_mut(&thread2.id).unwrap();
+        turn.prompt_is_compact = true;
+        turn.emitted_assistant_text = true;
+    }
+    complete_agy_prompt(&mut worker2, &thread2.id);
+
+    let page2 = worker2.db.load_transcript_tail(&thread2.id, 20).unwrap();
+    let notices2: Vec<&str> = page2
+        .items
+        .iter()
+        .filter_map(|it| match &it.item {
+            TranscriptItem::SystemNotice { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !notices2.iter().any(|m| m.contains("上下文压缩已完成")),
+        "non-empty /compact turn must not duplicate completion SystemNotice"
+    );
 }

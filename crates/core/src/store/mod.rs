@@ -1262,7 +1262,9 @@ impl WorkbenchDb {
             archived_history_pages: Vec::new(),
             total_transcript_items: 0,
             earliest_loaded_seq: None,
+            latest_loaded_seq: None,
             has_older_history: false,
+            has_newer_history: false,
             transcript_loaded: true,
             turn_changes: Vec::new(),
             has_unread_changes: false,
@@ -1600,7 +1602,9 @@ impl WorkbenchDb {
             archived_history_pages: Vec::new(),
             total_transcript_items: transcript_items.len(),
             earliest_loaded_seq: None,
+            latest_loaded_seq: None,
             has_older_history: false,
+            has_newer_history: false,
             transcript_loaded: false,
             turn_changes: Vec::new(),
             has_unread_changes: false,
@@ -2627,7 +2631,9 @@ impl WorkbenchDb {
             archived_history_pages: Vec::new(),
             total_transcript_items: 0,
             earliest_loaded_seq: None,
+            latest_loaded_seq: None,
             has_older_history: false,
+            has_newer_history: false,
             transcript_loaded: true,
             turn_changes: Vec::new(),
             has_unread_changes: false,
@@ -3451,6 +3457,7 @@ impl WorkbenchDb {
                 latest_seq: None,
                 total_items,
                 has_more,
+                has_newer: false,
                 payload_blobs: Vec::new(),
             });
         }
@@ -3594,6 +3601,18 @@ impl WorkbenchDb {
         } else {
             false
         };
+        let has_newer = if let Some(latest) = latest_seq {
+            self.conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM transcript_items
+                    WHERE thread_id = ?1 AND item_seq > ?2
+                )",
+                params![thread_id, latest],
+                |r| r.get::<_, bool>(0),
+            )?
+        } else {
+            false
+        };
 
         let mut payload_blobs = Vec::new();
         for seq_item in &items {
@@ -3609,6 +3628,7 @@ impl WorkbenchDb {
             latest_seq,
             total_items,
             has_more,
+            has_newer,
             payload_blobs,
         })
     }
@@ -6623,7 +6643,9 @@ pub(super) fn parse_thread_summary_row(
         archived_history_pages: Vec::new(),
         total_transcript_items: total_items,
         earliest_loaded_seq: None,
+        latest_loaded_seq: None,
         has_older_history: total_items > 0,
+        has_newer_history: false,
         transcript_loaded: false,
         turn_changes: Vec::new(),
         has_unread_changes,
