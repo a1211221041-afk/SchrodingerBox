@@ -142,11 +142,30 @@ impl ActiveRemoteThreadView {
 
     /// Merges a resync/incremental [`TranscriptPage`] strictly by `item_seq` (idempotent, deduplicated).
     pub fn apply_snapshot(&mut self, page: TranscriptPage) {
+        self.apply_snapshot_with_meta(page, None, None);
+    }
+
+    /// Merges a resync/incremental [`TranscriptPage`] along with optional authoritative thread
+    /// summary and pending interactions returned on reconnect (`WO-119B`).
+    pub fn apply_snapshot_with_meta(
+        &mut self,
+        page: TranscriptPage,
+        thread: Option<RemoteThreadSummary>,
+        pending_interactions: Option<Vec<PendingInteractionRef>>,
+    ) {
         merge_transcript_items_by_seq(&mut self.items_by_seq, page.items);
         self.total_items = page.total_items.max(self.items_by_seq.len());
         self.has_more = page.has_more;
-        self.summary.total_transcript_items = self.total_items;
-        self.pending_interactions = collect_pending_refs_from_items(&self.items_by_seq);
+        if let Some(mut summary) = thread {
+            summary.total_transcript_items = summary.total_transcript_items.max(self.total_items);
+            self.summary = summary;
+        } else {
+            self.summary.total_transcript_items = self.total_items;
+        }
+        self.pending_interactions = match pending_interactions {
+            Some(pending) => pending,
+            None => collect_pending_refs_from_items(&self.items_by_seq),
+        };
         self.summary.pending_interaction_count = self.pending_interactions.len();
     }
 
@@ -430,6 +449,34 @@ impl RemoteHostViewManager {
         new_subscription_id: Option<u64>,
         page: TranscriptPage,
     ) -> Option<(Vec<SequencedTranscriptItem>, Option<i64>)> {
+        let (items, latest_seq, _, _) = self.apply_resync_snapshot_with_meta(
+            host_id,
+            thread_id,
+            new_subscription_id,
+            page,
+            None,
+            None,
+        )?;
+        Some((items, latest_seq))
+    }
+
+    /// Merges a snapshot resync response together with authoritative reconnect metadata
+    /// (`thread` summary and `pending_interactions`) so reconnect never drops off-page pending
+    /// cards or updated thread state (`WO-119B`).
+    pub fn apply_resync_snapshot_with_meta(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        new_subscription_id: Option<u64>,
+        page: TranscriptPage,
+        thread: Option<RemoteThreadSummary>,
+        pending_interactions: Option<Vec<PendingInteractionRef>>,
+    ) -> Option<(
+        Vec<SequencedTranscriptItem>,
+        Option<i64>,
+        RemoteThreadSummary,
+        Vec<PendingInteractionRef>,
+    )> {
         let view = self.active_view.as_mut()?;
         if view.host_id != host_id || view.thread_id != thread_id {
             return None;
@@ -437,8 +484,13 @@ impl RemoteHostViewManager {
         if let Some(sub_id) = new_subscription_id {
             view.subscription_id = sub_id;
         }
-        view.apply_snapshot(page);
-        Some((view.items(), view.max_item_seq()))
+        view.apply_snapshot_with_meta(page, thread, pending_interactions);
+        Some((
+            view.items(),
+            view.max_item_seq(),
+            view.summary.clone(),
+            view.pending_interactions.clone(),
+        ))
     }
 }
 

@@ -8,10 +8,10 @@ use workbench_core::command::UiCommand;
 use workbench_core::model::{
     DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation, HarnessKind, InteractionPayload,
     InteractionResolution, PayloadSliceRange, QuestionPromptAnswer, StreamBatchFlush,
-    ThreadRunState, TranscriptItem, WorkbenchStore, find_highlight_spans,
+    StreamDeltaBatcher, ThreadRunState, TranscriptItem, WorkbenchStore, find_highlight_spans,
     is_system_watch_wake_message, parse_file_preview_annotation_target, split_search_terms,
 };
-use workbench_core::peer::RemoteInteractionAction;
+use workbench_core::peer::{RemoteInteractionAction, RemoteThreadViewUpdate};
 
 pub(crate) fn resolve_transcript_tool_item_index(
     store: &WorkbenchStore,
@@ -34,6 +34,191 @@ use super::{WorkbenchShell, question_input_key};
 
 const INITIAL_PAYLOAD_CHUNK_BYTES: usize = crate::cards::OUTPUT_PAGE_BYTES;
 const ANCHOR_JUMP_HIGHLIGHT_DURATION: Duration = Duration::from_millis(160);
+
+/// 60 Hz frame-paced flush interval for remote streaming deltas (`WO-119B`).
+pub(super) const REMOTE_STREAM_FLUSH_INTERVAL_MS: u64 = 16;
+/// Early-flush byte threshold for the remote UI delta batcher (`WO-119B`).
+pub(super) const REMOTE_STREAM_MAX_BUFFERED_BYTES: usize = 4 * 1024;
+
+/// Streaming delta channel tracked by [`RemoteStreamBatchState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RemoteStreamDeltaKind {
+    AssistantText,
+    ReasoningSummary,
+    ReasoningDetail,
+    ToolOutput,
+}
+
+/// Coalesced remote streaming delta ready to commit to `WorkbenchStore` and `TextViewState`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RemoteStreamBatchFlush {
+    pub host_id: String,
+    pub thread_id: String,
+    pub item_id: String,
+    pub kind: RemoteStreamDeltaKind,
+    pub delta: String,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub merged_chunks: usize,
+}
+
+impl RemoteStreamBatchFlush {
+    pub(super) fn to_view_update(&self) -> RemoteThreadViewUpdate {
+        match self.kind {
+            RemoteStreamDeltaKind::AssistantText => RemoteThreadViewUpdate::StreamTextDelta {
+                item_id: self.item_id.clone(),
+                delta: self.delta.clone(),
+            },
+            RemoteStreamDeltaKind::ReasoningSummary => RemoteThreadViewUpdate::ReasoningDelta {
+                item_id: self.item_id.clone(),
+                delta: self.delta.clone(),
+                is_summary: true,
+            },
+            RemoteStreamDeltaKind::ReasoningDetail => RemoteThreadViewUpdate::ReasoningDelta {
+                item_id: self.item_id.clone(),
+                delta: self.delta.clone(),
+                is_summary: false,
+            },
+            RemoteStreamDeltaKind::ToolOutput => RemoteThreadViewUpdate::ToolOutputDelta {
+                item_id: self.item_id.clone(),
+                delta: self.delta.clone(),
+            },
+        }
+    }
+}
+
+/// Independent remote streaming delta batcher bound to a single `(host_id, thread_id)` scope
+/// (`WO-119B`). Completely isolated from the local `TranscriptController::stream_batcher`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RemoteStreamBatchState {
+    batcher: StreamDeltaBatcher,
+    scope: Option<(String, String)>,
+    pending_kind: Option<RemoteStreamDeltaKind>,
+}
+
+impl Default for RemoteStreamBatchState {
+    fn default() -> Self {
+        Self {
+            batcher: StreamDeltaBatcher::new(
+                REMOTE_STREAM_FLUSH_INTERVAL_MS,
+                REMOTE_STREAM_MAX_BUFFERED_BYTES,
+            ),
+            scope: None,
+            pending_kind: None,
+        }
+    }
+}
+
+impl RemoteStreamBatchState {
+    pub(super) fn bind_scope(
+        &mut self,
+        host_id: impl Into<String>,
+        thread_id: impl Into<String>,
+    ) {
+        let _ = self.batcher.flush_now();
+        self.pending_kind = None;
+        self.scope = Some((host_id.into(), thread_id.into()));
+    }
+
+    pub(super) fn clear(&mut self) {
+        let _ = self.batcher.flush_now();
+        self.pending_kind = None;
+        self.scope = None;
+    }
+
+    pub(super) fn matches_scope(&self, host_id: &str, thread_id: &str) -> bool {
+        self.scope
+            .as_ref()
+            .is_some_and(|(h, t)| h == host_id && t == thread_id)
+    }
+
+    pub(super) fn matches_host(&self, host_id: &str) -> bool {
+        self.scope.as_ref().is_some_and(|(h, _)| h == host_id)
+    }
+
+    pub(super) fn has_pending(&self) -> bool {
+        self.batcher.has_pending()
+    }
+
+    pub(super) fn flush_interval_ms(&self) -> u64 {
+        self.batcher.flush_interval_ms
+    }
+
+    pub(super) fn remaining_flush_ms(&self, now_ms: u64) -> Option<u64> {
+        self.batcher.remaining_flush_ms(now_ms)
+    }
+
+    #[cfg(test)]
+    pub(super) fn scope(&self) -> Option<(&str, &str)> {
+        self.scope
+            .as_ref()
+            .map(|(h, t)| (h.as_str(), t.as_str()))
+    }
+
+    /// Buffers a remote delta strictly for the currently bound `(host_id, thread_id)` scope.
+    /// Packets from any other host/thread (or after `clear()`) are dropped immediately so
+    /// late arrivals can never bleed into an identically named thread.
+    pub(super) fn push_delta(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        item_id: &str,
+        kind: RemoteStreamDeltaKind,
+        delta: &str,
+        now_ms: u64,
+    ) -> Vec<RemoteStreamBatchFlush> {
+        if delta.is_empty() || !self.matches_scope(host_id, thread_id) {
+            return Vec::new();
+        }
+        let mut emitted = Vec::new();
+        if self.batcher.has_pending()
+            && self.pending_kind != Some(kind)
+            && let Some(prev) = self.flush_now()
+        {
+            emitted.push(prev);
+        }
+        let flushes = self.batcher.push_delta(thread_id, item_id, delta, now_ms);
+        for flush in flushes {
+            emitted.push(RemoteStreamBatchFlush {
+                host_id: host_id.to_string(),
+                thread_id: flush.thread_id,
+                item_id: flush.item_id,
+                kind,
+                delta: flush.delta,
+                merged_chunks: flush.merged_chunks,
+            });
+        }
+        self.pending_kind = self.batcher.has_pending().then_some(kind);
+        emitted
+    }
+
+    pub(super) fn poll_flush(&mut self, now_ms: u64) -> Option<RemoteStreamBatchFlush> {
+        let flush = self.batcher.poll_flush(now_ms)?;
+        let kind = self.pending_kind.take()?;
+        let (host_id, _) = self.scope.as_ref()?.clone();
+        Some(RemoteStreamBatchFlush {
+            host_id,
+            thread_id: flush.thread_id,
+            item_id: flush.item_id,
+            kind,
+            delta: flush.delta,
+            merged_chunks: flush.merged_chunks,
+        })
+    }
+
+    pub(super) fn flush_now(&mut self) -> Option<RemoteStreamBatchFlush> {
+        let flush = self.batcher.flush_now()?;
+        let kind = self.pending_kind.take()?;
+        let (host_id, _) = self.scope.as_ref()?.clone();
+        Some(RemoteStreamBatchFlush {
+            host_id,
+            thread_id: flush.thread_id,
+            item_id: flush.item_id,
+            kind,
+            delta: flush.delta,
+            merged_chunks: flush.merged_chunks,
+        })
+    }
+}
 
 impl WorkbenchShell {
     pub(super) fn ensure_question_inputs_for_active_thread(
@@ -305,6 +490,121 @@ impl WorkbenchShell {
         false
     }
 
+    pub(super) fn clear_remote_stream_batch(&mut self) {
+        self.remote_stream_flush_task = None;
+        self.remote_stream_batcher.clear();
+    }
+
+    pub(super) fn bind_remote_stream_scope(&mut self, host_id: &str, thread_id: &str) {
+        self.remote_stream_flush_task = None;
+        self.remote_stream_batcher.bind_scope(host_id, thread_id);
+    }
+
+    pub(super) fn enqueue_remote_stream_delta(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        item_id: &str,
+        kind: RemoteStreamDeltaKind,
+        delta: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let is_active_remote = self
+            .store
+            .active_remote_thread
+            .as_ref()
+            .is_some_and(|r| r.host_id == host_id && r.summary.thread_id == thread_id);
+        if !is_active_remote {
+            return false;
+        }
+        if !self.remote_stream_batcher.matches_scope(host_id, thread_id) {
+            self.bind_remote_stream_scope(host_id, thread_id);
+        }
+
+        let now_ms = self.transcript.now_ms();
+        let emitted = self
+            .remote_stream_batcher
+            .push_delta(host_id, thread_id, item_id, kind, delta, now_ms);
+        let mut committed_any = false;
+        for batch in emitted {
+            if self.commit_remote_stream_batch(&batch, cx) {
+                committed_any = true;
+            }
+        }
+
+        if self.remote_stream_batcher.has_pending() && self.remote_stream_flush_task.is_none() {
+            let delay_ms = self
+                .remote_stream_batcher
+                .remaining_flush_ms(now_ms)
+                .unwrap_or_else(|| self.remote_stream_batcher.flush_interval_ms())
+                .max(1);
+            self.schedule_remote_stream_flush(delay_ms, cx);
+        }
+
+        committed_any
+    }
+
+    fn schedule_remote_stream_flush(&mut self, delay_ms: u64, cx: &mut Context<Self>) {
+        let wait = Duration::from_millis(delay_ms);
+        let task = cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.flush_remote_stream_batch(false, cx) {
+                    cx.notify();
+                }
+            });
+        });
+        self.remote_stream_flush_task = Some(task);
+    }
+
+    pub(super) fn flush_remote_stream_batch(&mut self, force: bool, cx: &mut Context<Self>) -> bool {
+        self.remote_stream_flush_task = None;
+        let now_ms = self.transcript.now_ms();
+        let flushed = if force {
+            self.remote_stream_batcher.flush_now()
+        } else {
+            self.remote_stream_batcher.poll_flush(now_ms)
+        };
+        if let Some(batch) = flushed {
+            return self.commit_remote_stream_batch(&batch, cx);
+        }
+        if !force
+            && let Some(remaining_ms) = self.remote_stream_batcher.remaining_flush_ms(now_ms)
+        {
+            self.schedule_remote_stream_flush(remaining_ms.max(1), cx);
+        }
+        false
+    }
+
+    fn commit_remote_stream_batch(
+        &mut self,
+        batch: &RemoteStreamBatchFlush,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let update = batch.to_view_update();
+        let Some(result) = self.store.apply_remote_thread_stream_delta(
+            &batch.host_id,
+            &batch.thread_id,
+            &update,
+        ) else {
+            return false;
+        };
+        if batch.kind == RemoteStreamDeltaKind::AssistantText {
+            // Streaming hot path (`WO-119B`): append directly into the mounted `TextViewState`
+            // without rebuilding the transcript projection or touching sidebar summaries.
+            self.transcript
+                .text_views
+                .push_stream_delta(&batch.item_id, &batch.delta, cx);
+        }
+        // Streaming deltas on the same message only mark `tail_changed` and NEVER inflate `new_message_count`.
+        self.transcript.record_detached_tail_changed(false);
+        self.transcript.apply_tail_stream_update(result);
+        if let Some(display_thread) = self.store.active_display_thread() {
+            self.transcript.sync_with_thread(display_thread);
+        }
+        true
+    }
+
     /// Resets the transcript controller on thread switch, synchronously releasing all inactive
     /// thread `Entity<TextViewState>` instances, right-panel file preview `Entity<TextViewState>`,
     /// bounded thumbnail caches, highlight caches, selection, and popover state (`V3-11`/`V3-14`/`V3-17`).
@@ -314,6 +614,13 @@ impl WorkbenchShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(remote) = self.store.active_remote_thread.as_ref() {
+            let host_id = remote.host_id.clone();
+            let thread_id = remote.summary.thread_id.clone();
+            self.bind_remote_stream_scope(&host_id, &thread_id);
+        } else {
+            self.clear_remote_stream_batch();
+        }
         self.annotation_popover = None;
         self.editing_user_message = None;
         self.editing_user_message_submitting = false;

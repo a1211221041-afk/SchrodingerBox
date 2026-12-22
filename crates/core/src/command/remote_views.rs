@@ -536,6 +536,7 @@ impl CoreWorker {
                 }
                 let thread = response.thread.clone();
                 let snapshot = response.snapshot.clone();
+                let pending_interactions = response.pending_interactions.clone();
                 let subscription_id = response.subscription_id;
                 let _ = self.remote_views.open_active_view(response);
                 self.peer_shared
@@ -544,6 +545,7 @@ impl CoreWorker {
                     host_id,
                     thread,
                     snapshot,
+                    pending_interactions,
                     subscription_id,
                 });
             }
@@ -574,6 +576,8 @@ impl CoreWorker {
                 thread_id,
                 transport,
                 new_subscription_id,
+                thread,
+                pending_interactions,
                 snapshot,
                 reason,
             } => {
@@ -588,12 +592,16 @@ impl CoreWorker {
                         transport: t,
                     });
                 }
-                if let Some((items, latest_seq)) = self.remote_views.apply_resync_snapshot(
-                    &host_id,
-                    &thread_id,
-                    new_subscription_id,
-                    snapshot,
-                ) {
+                if let Some((items, latest_seq, synced_summary, synced_pending)) =
+                    self.remote_views.apply_resync_snapshot_with_meta(
+                        &host_id,
+                        &thread_id,
+                        new_subscription_id,
+                        snapshot,
+                        thread,
+                        pending_interactions,
+                    )
+                {
                     self.peer_shared
                         .set_remote_view_cached_items(self.remote_views.cached_active_item_count());
                     self.emit(CoreEvent::RemoteThreadResynced {
@@ -601,6 +609,8 @@ impl CoreWorker {
                         thread_id,
                         items,
                         latest_seq,
+                        thread: Some(synced_summary),
+                        pending_interactions: synced_pending,
                         reason,
                     });
                 }

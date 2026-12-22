@@ -21,15 +21,16 @@ use super::relay_client::{
 use super::remote_view::RemoteResyncReason;
 use super::rpc::{
     PeerPushEvent, PeerRpcError, RemotePendingInteraction, RemoteResolveInteractionResponse,
-    RemoteThreadViewUpdate, SubscribeThreadViewParams, SubscribeThreadViewResponse,
-    ThreadTranscriptSnapshotParams, WatchTerminalCallbackParams,
+    RemoteThreadSummary, RemoteThreadViewUpdate, SubscribeThreadViewParams,
+    SubscribeThreadViewResponse, ThreadTranscriptSnapshotParams, WatchTerminalCallbackParams,
 };
 use super::service::{PeerRpcBackend, PeerRpcClient, PeerRpcServer, PeerRpcServerMetrics};
 use super::tailnet::is_tailnet_ip;
 use super::PeerError;
 use crate::model::{
     DEFAULT_TRANSCRIPT_PAGE_SIZE, MAX_INITIAL_USER_BACKFILL_ITEMS, MIN_INITIAL_TRANSCRIPT_ITEMS,
-    PeerTransportKind, SequencedTranscriptItem, TranscriptPage, is_user_or_parent_prompt_item,
+    PeerTransportKind, PendingInteractionRef, SequencedTranscriptItem, TranscriptPage,
+    is_user_or_parent_prompt_item,
 };
 
 const DIRECT_ENDPOINT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -551,6 +552,8 @@ pub enum RemoteViewStreamSignal {
         thread_id: String,
         transport: Option<PeerTransportKind>,
         new_subscription_id: Option<u64>,
+        thread: Option<RemoteThreadSummary>,
+        pending_interactions: Option<Vec<PendingInteractionRef>>,
         snapshot: TranscriptPage,
         reason: RemoteResyncReason,
     },
@@ -801,6 +804,8 @@ where
                                         thread_id: thread_id.clone(),
                                         transport: None,
                                         new_subscription_id: None,
+                                        thread: None,
+                                        pending_interactions: None,
                                         snapshot: page,
                                         reason: RemoteResyncReason::Lagged { missed_from_seq },
                                     });
@@ -847,6 +852,10 @@ where
                                                     thread_id: thread_id.clone(),
                                                     transport: Some(reconn.transport),
                                                     new_subscription_id: Some(current_sub_id),
+                                                    thread: Some(resp.thread),
+                                                    pending_interactions: Some(
+                                                        resp.pending_interactions,
+                                                    ),
                                                     snapshot: resp.snapshot,
                                                     reason: RemoteResyncReason::Reconnected,
                                                 });

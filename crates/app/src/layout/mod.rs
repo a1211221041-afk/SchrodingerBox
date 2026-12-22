@@ -1227,6 +1227,29 @@ pub(crate) enum WorkspaceQuickMenuTarget {
     EmptyState,
 }
 
+/// Resolves the UI resynchronization command for whichever view (remote or local) is currently
+/// active when the GPUI event subscription experiences `SubscriberFrame::Lagged` (`WO-119B`).
+pub(super) fn active_view_resync_command(store: &WorkbenchStore) -> Option<UiCommand> {
+    if let Some(remote) = store.active_remote_thread.as_ref() {
+        Some(UiCommand::OpenRemoteThread {
+            host_id: remote.host_id.clone(),
+            thread_id: remote.summary.thread_id.clone(),
+            shared_workspace_id: (!remote.shared_workspace_id.trim().is_empty())
+                .then(|| remote.shared_workspace_id.clone()),
+            tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+            stream_queue_capacity: None,
+        })
+    } else {
+        store
+            .active_thread_id
+            .clone()
+            .map(|thread_id| UiCommand::SelectThread {
+                thread_id,
+                tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+            })
+    }
+}
+
 pub struct WorkbenchShell {
     theme_mode: ThemeMode,
     backdrop_mode: ThemeMode,
@@ -1237,6 +1260,8 @@ pub struct WorkbenchShell {
     layout: LayoutState,
     store: WorkbenchStore,
     transcript: TranscriptController,
+    remote_stream_batcher: transcript::RemoteStreamBatchState,
+    remote_stream_flush_task: Option<Task<()>>,
     db_path: Option<PathBuf>,
     attachments_dir: PathBuf,
     runtime_monitor_open: bool,
@@ -2222,6 +2247,7 @@ impl WorkbenchShell {
                             this.rehydrate_expanded_workspaces_if_needed(cx);
                         }
                         if needs_resync {
+                            this.clear_remote_stream_batch();
                             this.sync_pinned_threads_to_store(cx);
                             if let Some(ref handle) = this.core_handle {
                                 let _ = handle.try_send(UiCommand::LoadInitialState {
@@ -2236,12 +2262,9 @@ impl WorkbenchShell {
                                         })
                                         .is_ok();
                                 }
-                                // R-018: also resynchronize the currently open thread's transcript stream.
-                                if let Some(active_tid) = this.store.active_thread_id.clone() {
-                                    let _ = handle.try_send(UiCommand::SelectThread {
-                                        thread_id: active_tid,
-                                        tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
-                                    });
+                                // R-018 / WO-119B: resynchronize whichever view is active (remote or local).
+                                if let Some(resync_cmd) = active_view_resync_command(&this.store) {
+                                    let _ = handle.try_send(resync_cmd);
                                 }
                             }
                         }
@@ -2283,6 +2306,8 @@ impl WorkbenchShell {
             layout,
             store,
             transcript,
+            remote_stream_batcher: transcript::RemoteStreamBatchState::default(),
+            remote_stream_flush_task: None,
             db_path: resolved_db_path.clone(),
             attachments_dir,
             runtime_monitor_open: false,
