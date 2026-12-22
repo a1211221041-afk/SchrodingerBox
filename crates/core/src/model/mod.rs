@@ -1785,25 +1785,48 @@ impl ActiveRemoteThreadState {
         snapshot: TranscriptPage,
         subscription_id: u64,
     ) -> Self {
+        Self::from_opened_with_pending(
+            host_id,
+            host_display_name,
+            summary,
+            snapshot,
+            Vec::new(),
+            subscription_id,
+        )
+    }
+
+    pub fn from_opened_with_pending(
+        host_id: String,
+        host_display_name: String,
+        summary: RemoteThreadSummary,
+        snapshot: TranscriptPage,
+        server_pending_interactions: Vec<PendingInteractionRef>,
+        subscription_id: u64,
+    ) -> Self {
         let mut items_by_seq = BTreeMap::new();
         for entry in snapshot.items {
             items_by_seq.insert(entry.item_seq, entry);
         }
         let transcript: Vec<TranscriptItem> =
             items_by_seq.values().map(|e| e.item.clone()).collect();
-        let pending_interactions: Vec<PendingInteractionRef> = transcript
-            .iter()
-            .filter_map(|item| match item {
-                TranscriptItem::Interaction { card, .. } if card.is_pending() => {
-                    Some(PendingInteractionRef {
-                        id: card.id.clone(),
-                        kind: card.kind(),
-                        summary: card.title.clone(),
+        let pending_interactions: Vec<PendingInteractionRef> =
+            if !server_pending_interactions.is_empty() {
+                server_pending_interactions
+            } else {
+                transcript
+                    .iter()
+                    .filter_map(|item| match item {
+                        TranscriptItem::Interaction { card, .. } if card.is_pending() => {
+                            Some(PendingInteractionRef {
+                                id: card.id.clone(),
+                                kind: card.kind(),
+                                summary: card.title.clone(),
+                            })
+                        }
+                        _ => None,
                     })
-                }
-                _ => None,
-            })
-            .collect();
+                    .collect()
+            };
         let mut summary = summary;
         summary.pending_interaction_count = summary
             .pending_interaction_count
@@ -2051,25 +2074,53 @@ impl ActiveRemoteThreadState {
     }
 
     pub fn apply_resync(&mut self, items: Vec<SequencedTranscriptItem>, reason: RemoteResyncReason) {
+        self.apply_resync_with_meta(items, None, None, reason);
+    }
+
+    pub fn apply_resync_with_meta(
+        &mut self,
+        items: Vec<SequencedTranscriptItem>,
+        thread: Option<RemoteThreadSummary>,
+        server_pending_interactions: Option<Vec<PendingInteractionRef>>,
+        reason: RemoteResyncReason,
+    ) {
         for entry in items {
             self.items_by_seq.insert(entry.item_seq, entry);
         }
         self.rebuild_transcript_vec();
-        self.thread.pending_interactions = self
-            .thread
-            .transcript
-            .iter()
-            .filter_map(|item| match item {
-                TranscriptItem::Interaction { card, .. } if card.is_pending() => {
-                    Some(PendingInteractionRef {
-                        id: card.id.clone(),
-                        kind: card.kind(),
-                        summary: card.title.clone(),
-                    })
-                }
-                _ => None,
-            })
-            .collect();
+        if let Some(summary) = thread {
+            let total = summary
+                .total_transcript_items
+                .max(self.thread.total_transcript_items);
+            self.summary = summary;
+            self.summary.total_transcript_items = total;
+            self.thread.title = self.summary.title.clone();
+            self.thread.state = self.summary.state.clone();
+            self.thread.updated_label = self.summary.updated_label.clone();
+            self.thread.updated_at_ms = self.summary.updated_at_ms;
+            self.thread.total_transcript_items = total;
+            self.thread.parent_thread_id = self.summary.parent_thread_id.clone();
+            self.thread.delegation_request_id = self.summary.delegation_request_id.clone();
+            self.thread.delegation_phase = self.summary.delegation_phase;
+        }
+        self.thread.pending_interactions = match server_pending_interactions {
+            Some(pending) => pending,
+            None => self
+                .thread
+                .transcript
+                .iter()
+                .filter_map(|item| match item {
+                    TranscriptItem::Interaction { card, .. } if card.is_pending() => {
+                        Some(PendingInteractionRef {
+                            id: card.id.clone(),
+                            kind: card.kind(),
+                            summary: card.title.clone(),
+                        })
+                    }
+                    _ => None,
+                })
+                .collect(),
+        };
         self.summary.pending_interaction_count = self.thread.pending_interactions.len();
         self.resync_notice = Some(match reason {
             RemoteResyncReason::Reconnected => "已重连并按序号同步最新消息".into(),
@@ -5096,6 +5147,23 @@ impl WorkbenchStore {
         snapshot: TranscriptPage,
         subscription_id: u64,
     ) {
+        self.apply_remote_thread_opened_with_pending(
+            host_id,
+            summary,
+            snapshot,
+            Vec::new(),
+            subscription_id,
+        );
+    }
+
+    pub fn apply_remote_thread_opened_with_pending(
+        &mut self,
+        host_id: String,
+        summary: RemoteThreadSummary,
+        snapshot: TranscriptPage,
+        pending_interactions: Vec<PendingInteractionRef>,
+        subscription_id: u64,
+    ) {
         let display_name = self.peer_display_name(&host_id);
         self.cache_remote_summary_if_pinned(&host_id, &summary);
         let entry = self.remote_host_states.entry(host_id.clone()).or_default();
@@ -5113,15 +5181,39 @@ impl WorkbenchStore {
         if self.persistence_backed {
             self.evict_inactive_thread_caches(None);
         }
-        let opened = ActiveRemoteThreadState::from_opened(
+        let opened = ActiveRemoteThreadState::from_opened_with_pending(
             host_id,
             display_name,
             summary,
             snapshot,
+            pending_interactions,
             subscription_id,
         );
         self.sync_remote_host_pending_for_thread(&opened.summary, &opened.thread.pending_interactions);
         self.active_remote_thread = Some(opened);
+    }
+
+    /// Fast-path streaming delta commit for the active remote thread (`WO-119B`).
+    ///
+    /// Mutates only the targeted transcript entry in `items_by_seq` and `thread.transcript`
+    /// without cloning `summary`/`pending_interactions` or refreshing sidebar thread rows.
+    pub fn apply_remote_thread_stream_delta(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        update: &RemoteThreadViewUpdate,
+    ) -> Option<StreamApplyResult> {
+        debug_assert!(matches!(
+            update,
+            RemoteThreadViewUpdate::StreamTextDelta { .. }
+                | RemoteThreadViewUpdate::ReasoningDelta { .. }
+                | RemoteThreadViewUpdate::ToolOutputDelta { .. }
+        ));
+        let view = self.active_remote_thread.as_mut()?;
+        if view.host_id != host_id || view.summary.thread_id != thread_id {
+            return None;
+        }
+        view.apply_update(update)
     }
 
     pub fn apply_remote_thread_updated(
@@ -5172,19 +5264,38 @@ impl WorkbenchStore {
         items: Vec<SequencedTranscriptItem>,
         reason: RemoteResyncReason,
     ) -> bool {
+        self.apply_remote_thread_resynced_with_meta(host_id, thread_id, items, None, None, reason)
+    }
+
+    pub fn apply_remote_thread_resynced_with_meta(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        items: Vec<SequencedTranscriptItem>,
+        thread: Option<RemoteThreadSummary>,
+        pending_interactions: Option<Vec<PendingInteractionRef>>,
+        reason: RemoteResyncReason,
+    ) -> bool {
         let Some(view) = self.active_remote_thread.as_mut() else {
             return false;
         };
         if view.host_id != host_id || view.summary.thread_id != thread_id {
             return false;
         }
-        view.apply_resync(items, reason);
+        view.apply_resync_with_meta(items, thread, pending_interactions, reason);
         let summary_snapshot = view.summary.clone();
         let pending_list = view.thread.pending_interactions.clone();
         self.cache_remote_summary_if_pinned(host_id, &summary_snapshot);
         if let Some(host_state) = self.remote_host_states.get_mut(host_id) {
             host_state.status = PeerConnectionStatus::Online;
             host_state.last_error = None;
+            if let Some(row) = host_state
+                .threads
+                .iter_mut()
+                .find(|t| t.thread_id == thread_id)
+            {
+                *row = summary_snapshot.clone();
+            }
         }
         self.sync_remote_host_pending_for_thread(&summary_snapshot, &pending_list);
         true

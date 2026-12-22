@@ -483,6 +483,7 @@ impl WorkbenchShell {
     }
 
     pub fn close_remote_thread_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_remote_stream_batch();
         self.flush_pending_draft_save();
         if self.core_handle.is_some() {
             self.dispatch_core_command(UiCommand::CloseRemoteThread);

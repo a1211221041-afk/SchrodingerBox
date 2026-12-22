@@ -1255,6 +1255,7 @@ pub enum CoreEvent {
         host_id: String,
         thread: RemoteThreadSummary,
         snapshot: TranscriptPage,
+        pending_interactions: Vec<PendingInteractionRef>,
         subscription_id: u64,
     },
     /// Live incremental update applied to the currently open remote thread view (`M6-05`).
@@ -1270,6 +1271,8 @@ pub enum CoreEvent {
         thread_id: String,
         items: Vec<SequencedTranscriptItem>,
         latest_seq: Option<i64>,
+        thread: Option<RemoteThreadSummary>,
+        pending_interactions: Vec<PendingInteractionRef>,
         reason: RemoteResyncReason,
     },
     /// Active remote thread view closed, unsubscribed on peer, and local cache evicted (`M6-05`).

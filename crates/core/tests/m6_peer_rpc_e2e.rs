@@ -1361,6 +1361,7 @@ fn on_demand_remote_sidebar_single_view_subscribe_unsubscribe_evict_and_lag_reco
             items,
             latest_seq,
             reason: RemoteResyncReason::Reconnected,
+            ..
         } if host_id == host_b.host_id
             && thread_id == target_tid
             && latest_seq == Some(27) =>

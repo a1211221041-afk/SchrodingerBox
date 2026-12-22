@@ -7194,3 +7194,304 @@ fn wo_063_chat_flow_hierarchy_vertical_rhythm_and_watch_title_cleanup() {
     assert!(branch_src.contains("FontWeight::NORMAL"));
     assert!(branch_src.contains("theme.text_faint"));
 }
+
+#[test]
+fn wo_119b_remote_stream_batcher_isolates_host_thread_flushes_in_order_and_clears_on_switch() {
+    use super::transcript::{
+        REMOTE_STREAM_FLUSH_INTERVAL_MS, RemoteStreamBatchState, RemoteStreamDeltaKind,
+    };
+    use workbench_core::model::{
+        PendingInteractionKind, PendingInteractionRef, StreamApplyResult, StreamDeltaBatcher,
+        ThreadRunState, ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem, TranscriptPage,
+    };
+    use workbench_core::peer::{RemoteResyncReason, RemoteThreadSummary};
+    use workbench_core::theme::ToolCategory;
+
+    // 1. Remote stream batcher uses 16 ms 60 Hz cadence, completely independent from local batcher.
+    let mut local_batcher = StreamDeltaBatcher::default();
+    let mut remote_batcher = RemoteStreamBatchState::default();
+    assert_eq!(remote_batcher.flush_interval_ms(), REMOTE_STREAM_FLUSH_INTERVAL_MS);
+    assert_eq!(REMOTE_STREAM_FLUSH_INTERVAL_MS, 16);
+    assert_ne!(
+        local_batcher.flush_interval_ms,
+        remote_batcher.flush_interval_ms()
+    );
+
+    // Prepare a store with a local thread AND a remote thread sharing the SAME thread_id name.
+    let mut store = WorkbenchStore::with_demo_data();
+    let shared_tid = "thr-same-name".to_string();
+    let mut local_thread = store.threads[0].clone();
+    local_thread.id = shared_tid.clone();
+    local_thread.transcript = vec![TranscriptItem::assistant(
+        "asst-1",
+        "local:",
+        "刚刚",
+        true,
+    )];
+    local_thread.transcript_loaded = true;
+    store.threads.push(local_thread);
+
+    let remote_summary = RemoteThreadSummary {
+        host_id: "host-a".into(),
+        shared_workspace_id: "sws-a".into(),
+        thread_id: shared_tid.clone(),
+        title: "Remote A".into(),
+        harness: HarnessKind::Codex,
+        state: ThreadRunState::Running,
+        updated_label: "刚刚".into(),
+        updated_at_ms: 1000,
+        total_transcript_items: 2,
+        parent_thread_id: None,
+        delegation_request_id: None,
+        delegation_phase: None,
+        pending_interaction_count: 0,
+    };
+    let remote_page = TranscriptPage {
+        thread_id: shared_tid.clone(),
+        items: vec![
+            SequencedTranscriptItem {
+                item_seq: 1,
+                item: TranscriptItem::assistant("asst-1", "remote:", "刚刚", true),
+            },
+            SequencedTranscriptItem {
+                item_seq: 2,
+                item: TranscriptItem::ToolCall(Box::new(ToolCallRecord {
+                    id: "tool-1".into(),
+                    category: ToolCategory::Exec,
+                    tool_name: "shell".into(),
+                    summary: "run".into(),
+                    status: ToolStatus::Running,
+                    line_count: None,
+                    duration_ms: None,
+                    payload: ToolPayload::Command {
+                        command: "echo hi".into(),
+                        output: String::new(),
+                        exit_code: None,
+                        cwd: None,
+                    },
+                    expanded: false,
+                })),
+            },
+        ],
+        earliest_seq: Some(1),
+        latest_seq: Some(2),
+        total_items: 2,
+        has_more: false,
+        has_newer: false,
+        payload_blobs: Vec::new(),
+    };
+    store.apply_remote_thread_opened("host-a".into(), remote_summary.clone(), remote_page, 7);
+    remote_batcher.bind_scope("host-a", &shared_tid);
+    assert_eq!(remote_batcher.scope(), Some(("host-a", shared_tid.as_str())));
+
+    // UI Lagged recovery targets the active remote thread (not None / local active_thread_id).
+    assert!(matches!(
+        active_view_resync_command(&store),
+        Some(UiCommand::OpenRemoteThread {
+            ref host_id,
+            ref thread_id,
+            ref shared_workspace_id,
+            ..
+        }) if host_id == "host-a"
+            && thread_id == &shared_tid
+            && shared_workspace_id.as_deref() == Some("sws-a")
+    ));
+
+    // 2. Concurrent local + remote buffering remain isolated; channel switch flushes prior delta in order.
+    assert!(
+        local_batcher
+            .push_delta(&shared_tid, "asst-1", "L1", 100)
+            .is_empty()
+    );
+    assert!(
+        remote_batcher
+            .push_delta(
+                "host-a",
+                &shared_tid,
+                "asst-1",
+                RemoteStreamDeltaKind::AssistantText,
+                "R1",
+                100,
+            )
+            .is_empty()
+    );
+    assert!(
+        remote_batcher
+            .push_delta(
+                "host-a",
+                &shared_tid,
+                "asst-1",
+                RemoteStreamDeltaKind::AssistantText,
+                "+R2",
+                108,
+            )
+            .is_empty()
+    );
+    // Switching channel to ToolOutput flushes AssistantText ("R1+R2") first in strict order!
+    let flushed_on_channel = remote_batcher.push_delta(
+        "host-a",
+        &shared_tid,
+        "tool-1",
+        RemoteStreamDeltaKind::ToolOutput,
+        "out-1\n",
+        110,
+    );
+    assert_eq!(flushed_on_channel.len(), 1);
+    assert_eq!(flushed_on_channel[0].kind, RemoteStreamDeltaKind::AssistantText);
+    assert_eq!(flushed_on_channel[0].delta, "R1+R2");
+    assert_eq!(flushed_on_channel[0].merged_chunks, 2);
+
+    let res = store.apply_remote_thread_stream_delta(
+        &flushed_on_channel[0].host_id,
+        &flushed_on_channel[0].thread_id,
+        &flushed_on_channel[0].to_view_update(),
+    );
+    assert_eq!(res, Some(StreamApplyResult::UpdatedExisting { index: 0 }));
+
+    // Before 16 ms expires (110 + 15 = 125), ToolOutput remains pending; at 126 ms it flushes.
+    assert!(remote_batcher.poll_flush(125).is_none());
+    let flushed_tool = remote_batcher
+        .poll_flush(126)
+        .expect("16ms window must flush remote tool delta");
+    assert_eq!(flushed_tool.kind, RemoteStreamDeltaKind::ToolOutput);
+    assert_eq!(flushed_tool.delta, "out-1\n");
+    let res_tool = store.apply_remote_thread_stream_delta(
+        &flushed_tool.host_id,
+        &flushed_tool.thread_id,
+        &flushed_tool.to_view_update(),
+    );
+    assert_eq!(res_tool, Some(StreamApplyResult::UpdatedExisting { index: 1 }));
+
+    // 3. Causal barrier before a non-delta update: flush_now drains buffered text first.
+    assert!(
+        remote_batcher
+            .push_delta(
+                "host-a",
+                &shared_tid,
+                "asst-1",
+                RemoteStreamDeltaKind::AssistantText,
+                "+R3",
+                130,
+            )
+            .is_empty()
+    );
+    let barrier_flush = remote_batcher
+        .flush_now()
+        .expect("non-delta barrier must flush buffered remote delta first");
+    assert_eq!(barrier_flush.delta, "+R3");
+    let _ = store.apply_remote_thread_stream_delta(
+        &barrier_flush.host_id,
+        &barrier_flush.thread_id,
+        &barrier_flush.to_view_update(),
+    );
+
+    // Local thread of the SAME thread_id was never touched by remote deltas.
+    let local_content = store
+        .threads
+        .iter()
+        .find(|t| t.id == shared_tid)
+        .and_then(|t| t.transcript.first())
+        .map(|it| match it {
+            TranscriptItem::AssistantMessage { content, .. } => content.as_str(),
+            _ => "",
+        });
+    assert_eq!(local_content, Some("local:"));
+    let remote_content = store
+        .active_remote_thread
+        .as_ref()
+        .and_then(|r| r.thread.transcript.first())
+        .map(|it| match it {
+            TranscriptItem::AssistantMessage { content, .. } => content.as_str(),
+            _ => "",
+        });
+    assert_eq!(remote_content, Some("remote:R1+R2+R3"));
+    assert!(local_batcher.has_pending(), "local batcher remains independent");
+
+    // 4. Reconnect resync metadata preserves updated summary & off-page pending_interactions.
+    let mut updated_summary = remote_summary.clone();
+    updated_summary.state = ThreadRunState::WaitingApproval;
+    updated_summary.title = "Remote A (Reconnected)".into();
+    let off_page_pending = vec![PendingInteractionRef {
+        id: "appr-offpage-1".into(),
+        kind: PendingInteractionKind::Approval,
+        summary: "需要批准远端构建".into(),
+    }];
+    assert!(store.apply_remote_thread_resynced_with_meta(
+        "host-a",
+        &shared_tid,
+        Vec::new(),
+        Some(updated_summary),
+        Some(off_page_pending.clone()),
+        RemoteResyncReason::Reconnected,
+    ));
+    let active_remote = store.active_remote_thread.as_ref().expect("active remote");
+    assert_eq!(active_remote.thread.state, ThreadRunState::WaitingApproval);
+    assert_eq!(active_remote.thread.title, "Remote A (Reconnected)");
+    assert_eq!(active_remote.thread.pending_interactions, off_page_pending);
+    assert_eq!(active_remote.summary.pending_interaction_count, 1);
+
+    // 5. Switching host/thread or clearing drops buffered deltas and rejects late packets
+    //    even for an identically named thread_id.
+    assert!(
+        remote_batcher
+            .push_delta(
+                "host-a",
+                &shared_tid,
+                "asst-1",
+                RemoteStreamDeltaKind::AssistantText,
+                "STALE-A",
+                140,
+            )
+            .is_empty()
+    );
+    assert!(remote_batcher.has_pending());
+
+    remote_batcher.bind_scope("host-b", &shared_tid);
+    assert!(!remote_batcher.has_pending(), "switching host must clear pending buffer");
+    assert!(remote_batcher.flush_now().is_none());
+
+    // Late packet from host-a with identical thread_id must be rejected cleanly.
+    assert!(
+        remote_batcher
+            .push_delta(
+                "host-a",
+                &shared_tid,
+                "asst-1",
+                RemoteStreamDeltaKind::AssistantText,
+                "LATE-FROM-A",
+                145,
+            )
+            .is_empty()
+    );
+    assert!(!remote_batcher.has_pending());
+
+    // Clearing on close/revoke drops everything and rejects further packets.
+    assert!(
+        remote_batcher
+            .push_delta(
+                "host-b",
+                &shared_tid,
+                "asst-1",
+                RemoteStreamDeltaKind::AssistantText,
+                "B1",
+                150,
+            )
+            .is_empty()
+    );
+    remote_batcher.clear();
+    assert!(!remote_batcher.has_pending());
+    assert!(remote_batcher.scope().is_none());
+    assert!(
+        remote_batcher
+            .push_delta(
+                "host-b",
+                &shared_tid,
+                "asst-1",
+                RemoteStreamDeltaKind::AssistantText,
+                "LATE-AFTER-CLEAR",
+                155,
+            )
+            .is_empty()
+    );
+    assert!(!remote_batcher.has_pending());
+}

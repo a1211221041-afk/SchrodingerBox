@@ -27,6 +27,7 @@ pub mod runtime;
 pub mod scoped_fs;
 pub mod service;
 pub mod tailnet;
+pub mod view_stream;
 
 use std::fmt;
 
@@ -102,6 +103,10 @@ pub use tailnet::{
     PeerBindError, bind_peer_tcp_listener, discover_local_interface_tailnet_ips,
     discover_tailnet_ips, is_tailnet_ip, is_tailnet_ipv4, is_tailnet_ipv6,
     parse_tailscale_status_json, select_default_peer_bind_addr, validate_peer_bind_addr,
+};
+pub use view_stream::{
+    REMOTE_DELTA_COALESCE_MAX_BYTES, REMOTE_DELTA_COALESCE_WINDOW, RemoteDeltaChannel,
+    RemoteDeltaCoalescer, matches_remote_thread_view_filter,
 };
 
 /// Persisted paired remote host record stored in SQLite `paired_peers` (`Schema v7`, `M6-01`).

@@ -36,10 +36,13 @@ pub struct PublishStats {
     pub pruned_disconnected: usize,
 }
 
+type EventFilter<E> = Box<dyn Fn(&E) -> bool + Send + Sync>;
+
 struct SubscriberSlot<E> {
     tx: Sender<SubscriberFrame<E>>,
     event_capacity: usize,
     lagged_from_seq: Option<u64>,
+    filter: Option<EventFilter<E>>,
 }
 
 struct RegistryInner<E> {
@@ -79,6 +82,28 @@ impl<E> EventSubscriptionRegistry<E> {
     /// Registers a new independent subscriber with a bounded queue holding up to
     /// `event_capacity` incremental events plus 1 reserved slot for a `Lagged` frame.
     pub fn subscribe(&self, event_capacity: usize) -> EventSubscription<E> {
+        self.register_subscriber(event_capacity, None)
+    }
+
+    /// Registers a new independent subscriber with a lightweight pre-enqueue `predicate`
+    /// (`WO-119B`). Events for which `predicate(event)` returns `false` consume zero queue
+    /// slots and never trigger `Lagged` on this subscriber.
+    pub fn subscribe_filtered<F>(
+        &self,
+        event_capacity: usize,
+        predicate: F,
+    ) -> EventSubscription<E>
+    where
+        F: Fn(&E) -> bool + Send + Sync + 'static,
+    {
+        self.register_subscriber(event_capacity, Some(Box::new(predicate)))
+    }
+
+    fn register_subscriber(
+        &self,
+        event_capacity: usize,
+        filter: Option<EventFilter<E>>,
+    ) -> EventSubscription<E> {
         let cap = event_capacity.max(1);
         let id = SubscriberId(self.inner.next_id.fetch_add(1, Ordering::Relaxed));
         // Reserve 1 extra slot exclusively for the terminal `SubscriberFrame::Lagged` marker
@@ -91,6 +116,7 @@ impl<E> EventSubscriptionRegistry<E> {
                     tx,
                     event_capacity: cap,
                     lagged_from_seq: None,
+                    filter,
                 },
             );
         }
@@ -160,6 +186,11 @@ impl<E> EventSubscriptionRegistry<E> {
         for (&id, slot) in map.iter_mut() {
             if slot.tx.is_disconnected() {
                 disconnected.push(id);
+                continue;
+            }
+            if let Some(filter) = slot.filter.as_ref()
+                && !filter(event)
+            {
                 continue;
             }
             if slot.lagged_from_seq.is_some() {

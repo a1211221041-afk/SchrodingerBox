@@ -1253,6 +1253,9 @@ impl WorkbenchShell {
                 peers,
             } => {
                 if revoked {
+                    if self.remote_stream_batcher.matches_host(&host_id) {
+                        self.clear_remote_stream_batch();
+                    }
                     self.remote_sync.mark_finished(&host_id);
                     let prefix = format!("remote:{host_id}:");
                     let removed =
@@ -1274,6 +1277,9 @@ impl WorkbenchShell {
                 true
             }
             CoreEvent::PairedPeerRemoved { host_id, peers } => {
+                if self.remote_stream_batcher.matches_host(&host_id) {
+                    self.clear_remote_stream_batch();
+                }
                 let was_viewing = self
                     .store
                     .active_remote_thread
@@ -1487,9 +1493,11 @@ impl WorkbenchShell {
                 host_id,
                 thread,
                 snapshot,
+                pending_interactions,
                 subscription_id,
             } => {
                 self.cold_start_ignition.interrupt();
+                self.clear_remote_stream_batch();
                 let opened_tid = thread.thread_id.clone();
                 let focus_id = self
                     .pending_remote_focus_interaction
@@ -1507,8 +1515,13 @@ impl WorkbenchShell {
                     })
                 });
                 let opened_key = crate::theme::remote_thread_pref_key(&host_id, &opened_tid);
-                self.store
-                    .apply_remote_thread_opened(host_id, thread, snapshot, subscription_id);
+                self.store.apply_remote_thread_opened_with_pending(
+                    host_id,
+                    thread,
+                    snapshot,
+                    pending_interactions,
+                    subscription_id,
+                );
                 self.mark_thread_viewed_on_switch(&opened_key, cx);
                 self.on_session_tab_opened_key(&opened_key, cx);
                 self.composer_menu = None;
@@ -1532,118 +1545,150 @@ impl WorkbenchShell {
                 update,
                 ..
             } => {
-                let prev_remote_running = self
-                    .store
-                    .active_remote_thread
-                    .as_ref()
-                    .filter(|r| r.host_id == host_id && r.summary.thread_id == thread_id)
-                    .is_some_and(|r| r.summary.state.is_running());
-                let next_remote_state = match &update {
-                    RemoteThreadViewUpdate::ThreadStateUpdated { state, .. } => Some(state.clone()),
+                // Route streaming text/reasoning/tool deltas through the independent 16 ms
+                // remote `StreamDeltaBatcher` (`WO-119B`) so rendering stays 60 Hz smooth and
+                // uses `text_views.push_stream_delta` + single-row remeasure.
+                let delta_route = match &update {
+                    RemoteThreadViewUpdate::StreamTextDelta { item_id, delta } => Some((
+                        item_id.as_str(),
+                        super::transcript::RemoteStreamDeltaKind::AssistantText,
+                        delta.as_str(),
+                    )),
+                    RemoteThreadViewUpdate::ReasoningDelta {
+                        item_id,
+                        delta,
+                        is_summary,
+                    } => Some((
+                        item_id.as_str(),
+                        if *is_summary {
+                            super::transcript::RemoteStreamDeltaKind::ReasoningSummary
+                        } else {
+                            super::transcript::RemoteStreamDeltaKind::ReasoningDetail
+                        },
+                        delta.as_str(),
+                    )),
+                    RemoteThreadViewUpdate::ToolOutputDelta { item_id, delta } => Some((
+                        item_id.as_str(),
+                        super::transcript::RemoteStreamDeltaKind::ToolOutput,
+                        delta.as_str(),
+                    )),
                     _ => None,
                 };
-                if let RemoteThreadViewUpdate::InteractionResolved { interaction_id, .. } = &update
-                {
-                    self.remove_question_inputs_for_card(interaction_id);
-                }
-                let needs_question_inputs = matches!(
-                    update,
-                    RemoteThreadViewUpdate::InteractionRequested { .. }
-                        | RemoteThreadViewUpdate::TranscriptItemAppended { .. }
-                        | RemoteThreadViewUpdate::TranscriptItemUpserted { .. }
-                );
-                if let Some(res) =
-                    self.store
-                        .apply_remote_thread_updated(&host_id, &thread_id, &update)
-                {
-                    let is_new_append = matches!(
-                        res,
-                        workbench_core::model::StreamApplyResult::AppendedNew { .. }
-                    );
-                    match &update {
-                        RemoteThreadViewUpdate::TranscriptItemAppended { item }
-                        | RemoteThreadViewUpdate::TranscriptItemUpserted { item } => {
-                            if is_new_append
-                                && matches!(
-                                    item.item,
-                                    TranscriptItem::UserMessage { .. }
-                                        | TranscriptItem::AssistantMessage { .. }
-                                )
-                            {
-                                self.transcript
-                                    .record_detached_message_appended(item.item.id());
-                            } else {
-                                self.transcript.record_detached_tail_changed(false);
-                            }
-                        }
-                        RemoteThreadViewUpdate::StreamTextDelta { item_id, .. } => {
-                            if is_new_append {
-                                self.transcript.record_detached_message_appended(item_id);
-                            } else {
-                                self.transcript.record_detached_tail_changed(false);
-                            }
-                        }
-                        RemoteThreadViewUpdate::ReasoningDelta { .. }
-                        | RemoteThreadViewUpdate::ToolOutputDelta { .. } => {
-                            self.transcript.record_detached_tail_changed(false);
-                        }
-                        _ => {}
-                    }
-                    self.transcript.apply_tail_stream_update(res);
-                    if let Some(display_thread) = self.store.active_display_thread() {
-                        self.transcript.sync_with_thread(display_thread);
-                    }
-                }
-                if needs_question_inputs {
-                    self.ensure_question_inputs_for_active_thread(window, cx);
-                }
-                if let Some(state) = next_remote_state {
-                    if prev_remote_running {
-                        let pref_key = crate::theme::remote_thread_pref_key(&host_id, &thread_id);
-                        if state == ThreadRunState::Completed {
-                            self.record_turn_finished_for_unread(
-                                pref_key,
-                                crate::theme::TurnOutcome::Done,
-                                cx,
-                            );
-                        } else if state == ThreadRunState::Idle {
-                            self.record_turn_finished_for_unread(
-                                pref_key,
-                                crate::theme::TurnOutcome::Failed,
-                                cx,
-                            );
-                        }
-                    }
-                    let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
-                    let has_queued = !self.queued_messages.is_empty_for(&remote_key);
-                    let has_pending = self
+                if let Some((item_id, kind, delta)) = delta_route {
+                    self.enqueue_remote_stream_delta(&host_id, &thread_id, item_id, kind, delta, cx)
+                } else {
+                    // Causal barrier: flush pending remote deltas before applying structural or
+                    // control updates (Append/Upsert/Status/Interaction/Title/Metrics).
+                    let _ = self.flush_remote_stream_batch(true, cx);
+                    let prev_remote_running = self
                         .store
                         .active_remote_thread
                         .as_ref()
                         .filter(|r| r.host_id == host_id && r.summary.thread_id == thread_id)
-                        .is_some_and(|r| r.thread.has_pending_interactions());
-                    if super::compose::should_auto_dequeue_after_state_transition(
-                        prev_remote_running,
-                        &state,
-                        has_queued,
-                        false,
-                        has_pending,
-                        false,
-                    ) {
-                        self.try_auto_dequeue_next_remote(&host_id, &thread_id, window, cx);
-                    } else {
-                        self.sync_composer_placeholder(window, cx);
+                        .is_some_and(|r| r.summary.state.is_running());
+                    let next_remote_state = match &update {
+                        RemoteThreadViewUpdate::ThreadStateUpdated { state, .. } => {
+                            Some(state.clone())
+                        }
+                        _ => None,
+                    };
+                    if let RemoteThreadViewUpdate::InteractionResolved { interaction_id, .. } =
+                        &update
+                    {
+                        self.remove_question_inputs_for_card(interaction_id);
                     }
+                    let needs_question_inputs = matches!(
+                        update,
+                        RemoteThreadViewUpdate::InteractionRequested { .. }
+                            | RemoteThreadViewUpdate::TranscriptItemAppended { .. }
+                            | RemoteThreadViewUpdate::TranscriptItemUpserted { .. }
+                    );
+                    if let Some(res) =
+                        self.store
+                            .apply_remote_thread_updated(&host_id, &thread_id, &update)
+                    {
+                        let is_new_append = matches!(
+                            res,
+                            workbench_core::model::StreamApplyResult::AppendedNew { .. }
+                        );
+                        match &update {
+                            RemoteThreadViewUpdate::TranscriptItemAppended { item }
+                            | RemoteThreadViewUpdate::TranscriptItemUpserted { item } => {
+                                if is_new_append
+                                    && matches!(
+                                        item.item,
+                                        TranscriptItem::UserMessage { .. }
+                                            | TranscriptItem::AssistantMessage { .. }
+                                    )
+                                {
+                                    self.transcript
+                                        .record_detached_message_appended(item.item.id());
+                                } else {
+                                    self.transcript.record_detached_tail_changed(false);
+                                }
+                            }
+                            _ => {}
+                        }
+                        self.transcript.apply_tail_stream_update(res);
+                        if let Some(display_thread) = self.store.active_display_thread() {
+                            self.transcript.sync_with_thread(display_thread);
+                        }
+                    }
+                    if needs_question_inputs {
+                        self.ensure_question_inputs_for_active_thread(window, cx);
+                    }
+                    if let Some(state) = next_remote_state {
+                        if prev_remote_running {
+                            let pref_key =
+                                crate::theme::remote_thread_pref_key(&host_id, &thread_id);
+                            if state == ThreadRunState::Completed {
+                                self.record_turn_finished_for_unread(
+                                    pref_key,
+                                    crate::theme::TurnOutcome::Done,
+                                    cx,
+                                );
+                            } else if state == ThreadRunState::Idle {
+                                self.record_turn_finished_for_unread(
+                                    pref_key,
+                                    crate::theme::TurnOutcome::Failed,
+                                    cx,
+                                );
+                            }
+                        }
+                        let remote_key = WorkbenchStore::remote_draft_key(&host_id, &thread_id);
+                        let has_queued = !self.queued_messages.is_empty_for(&remote_key);
+                        let has_pending = self
+                            .store
+                            .active_remote_thread
+                            .as_ref()
+                            .filter(|r| r.host_id == host_id && r.summary.thread_id == thread_id)
+                            .is_some_and(|r| r.thread.has_pending_interactions());
+                        if super::compose::should_auto_dequeue_after_state_transition(
+                            prev_remote_running,
+                            &state,
+                            has_queued,
+                            false,
+                            has_pending,
+                            false,
+                        ) {
+                            self.try_auto_dequeue_next_remote(&host_id, &thread_id, window, cx);
+                        } else {
+                            self.sync_composer_placeholder(window, cx);
+                        }
+                    }
+                    true
                 }
-                true
             }
             CoreEvent::RemoteThreadResynced {
                 host_id,
                 thread_id,
                 items,
+                thread,
+                pending_interactions,
                 reason,
                 ..
             } => {
+                let _ = self.flush_remote_stream_batch(true, cx);
                 let was_detached_same = self
                     .store
                     .active_remote_thread
@@ -1657,10 +1702,14 @@ impl WorkbenchShell {
                 } else {
                     None
                 };
-                if self
-                    .store
-                    .apply_remote_thread_resynced(&host_id, &thread_id, items, reason)
-                {
+                if self.store.apply_remote_thread_resynced_with_meta(
+                    &host_id,
+                    &thread_id,
+                    items,
+                    thread,
+                    Some(pending_interactions),
+                    reason,
+                ) {
                     if was_detached_same {
                         if let Some(display_thread) = self.store.active_display_thread() {
                             self.transcript.sync_with_thread(display_thread);
@@ -1677,6 +1726,9 @@ impl WorkbenchShell {
                 true
             }
             CoreEvent::RemoteThreadClosed { host_id, thread_id } => {
+                if self.remote_stream_batcher.matches_scope(&host_id, &thread_id) {
+                    self.clear_remote_stream_batch();
+                }
                 // Only clear `pending_library_asset_jump` when the closed remote thread matches it;
                 // switching Remote A -> Remote B closes A first and must preserve B's pending jump.
                 let had_pending = self.pending_library_asset_jump.is_some();
@@ -2045,6 +2097,9 @@ impl WorkbenchShell {
                 }
                 self.clear_submit_guard_timeout();
                 if let Some(host_id) = extract_remote_error_host_id(&operation) {
+                    if self.remote_stream_batcher.matches_host(&host_id) {
+                        self.clear_remote_stream_batch();
+                    }
                     self.remote_sync.mark_finished(&host_id);
                     self.store.mark_remote_host_offline(&host_id, message.clone());
                 }
@@ -2214,6 +2269,9 @@ impl WorkbenchShell {
                 false
             }
             CoreEvent::PeerGrantUpdated { grant } => {
+                if self.remote_stream_batcher.matches_host(&grant.peer_id) {
+                    self.clear_remote_stream_batch();
+                }
                 if let Some(existing) = self
                     .peer_grants
                     .iter_mut()
@@ -2226,6 +2284,9 @@ impl WorkbenchShell {
                 false
             }
             CoreEvent::PeerGrantRevoked { peer_id } => {
+                if self.remote_stream_batcher.matches_host(&peer_id) {
+                    self.clear_remote_stream_batch();
+                }
                 if let Some(existing) = self.peer_grants.iter_mut().find(|g| g.peer_id == peer_id) {
                     existing.revoked_at_ms = Some(workbench_core::store::unix_epoch_ms());
                 }

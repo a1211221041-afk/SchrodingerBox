@@ -39,6 +39,7 @@ use super::rpc::{
     read_rpc_frame, write_rpc_frame,
 };
 use super::tailnet::bind_peer_tcp_listener;
+use super::view_stream::{RemoteDeltaCoalescer, matches_remote_thread_view_filter};
 use super::PeerError;
 use crate::command::{CoreEvent, SequencedEvent};
 use crate::control::{
@@ -384,9 +385,14 @@ async fn dispatch_server_request(
                 .unwrap_or(DEFAULT_VIEW_SUBSCRIPTION_CAPACITY)
                 .clamp(1, MAX_VIEW_SUBSCRIPTION_CAPACITY);
 
-            // Register subscriber BEFORE capturing the initial snapshot so zero live updates
-            // occurring during snapshot capture are missed; client merges by `item_seq`.
-            let event_sub = backend.subscriptions.subscribe(queue_cap);
+            // Register filtered subscriber BEFORE capturing the initial snapshot so zero live
+            // updates occurring during snapshot capture are missed, while unrelated threads
+            // consume 0 queue slots and never cause `Lagged` (`WO-119B`).
+            let filter_tid = parsed.thread_id.trim().to_string();
+            let filter_caller = caller_host_id.to_string();
+            let event_sub = backend.subscriptions.subscribe_filtered(queue_cap, move |ev| {
+                matches_remote_thread_view_filter(&filter_tid, &filter_caller, ev)
+            });
 
             let auth_reply = backend
                 .call_core(
@@ -535,6 +541,33 @@ async fn dispatch_server_request(
     }
 }
 
+async fn send_thread_view_updates(
+    out_tx: &mpsc::Sender<PeerRpcFrame>,
+    subscription_id: u64,
+    host_id: &str,
+    thread_id: &str,
+    grant_expires_at_ms: Option<i64>,
+    updates: Vec<RemoteThreadViewUpdate>,
+) -> bool {
+    for update in updates {
+        if grant_expires_at_ms.is_some_and(|exp| unix_epoch_ms() >= exp) {
+            return false;
+        }
+        let push = PeerRpcFrame::Event {
+            event: PeerPushEvent::ThreadViewUpdate {
+                subscription_id,
+                host_id: host_id.to_string(),
+                thread_id: thread_id.to_string(),
+                update,
+            },
+        };
+        if out_tx.send(push).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_thread_view_forwarder(
     subscription_id: u64,
@@ -555,11 +588,14 @@ fn spawn_thread_view_forwarder(
             let remaining_ms = exp_ms.saturating_sub(unix_epoch_ms()).max(0) as u64;
             tokio::time::Instant::now() + Duration::from_millis(remaining_ms)
         });
+        let mut coalescer = RemoteDeltaCoalescer::default();
 
         loop {
             if grant_expires_at_ms.is_some_and(|exp| unix_epoch_ms() >= exp) {
+                coalescer.clear();
                 break;
             }
+            let coalesce_deadline = coalescer.deadline();
             tokio::select! {
                 biased;
                 _ = async {
@@ -569,14 +605,37 @@ fn spawn_thread_view_forwarder(
                         std::future::pending::<()>().await;
                     }
                 } => {
+                    coalescer.clear();
                     break;
                 }
                 ack = resync_rx.recv() => {
                     match ack {
                         Some(()) => {
+                            coalescer.clear();
                             subscription.ack_resync();
                         }
                         None => break,
+                    }
+                }
+                _ = async {
+                    if let Some(deadline) = coalesce_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    let ready = coalescer.flush_all();
+                    if !send_thread_view_updates(
+                        &out_tx,
+                        subscription_id,
+                        &host_id,
+                        &target_thread_id,
+                        grant_expires_at_ms,
+                        ready,
+                    )
+                    .await
+                    {
+                        break;
                     }
                 }
                 maybe_frame = subscription.recv_async() => {
@@ -584,17 +643,20 @@ fn spawn_thread_view_forwarder(
                         break;
                     };
                     if grant_expires_at_ms.is_some_and(|exp| unix_epoch_ms() >= exp) {
+                        coalescer.clear();
                         break;
                     }
                     match frame {
                         SubscriberFrame::Event(seq_ev) => {
                             match &seq_ev.event {
                                 CoreEvent::PeerGrantRevoked { peer_id } if peer_id == &caller_host_id => {
+                                    coalescer.clear();
                                     break;
                                 }
                                 CoreEvent::PeerGrantUpdated { grant }
                                     if grant.peer_id == caller_host_id =>
                                 {
+                                    coalescer.clear();
                                     break;
                                 }
                                 CoreEvent::PairedPeerRevocationUpdated {
@@ -606,6 +668,7 @@ fn spawn_thread_view_forwarder(
                                     host_id: revoked_id,
                                     ..
                                 } if revoked_id == &caller_host_id => {
+                                    coalescer.clear();
                                     break;
                                 }
                                 CoreEvent::SharedWorkspaceUpdated { workspace, .. }
@@ -616,34 +679,49 @@ fn spawn_thread_view_forwarder(
                                                 || workspace.shared_workspace_id
                                                     != target_shared_workspace_id)) =>
                                 {
+                                    coalescer.clear();
                                     break;
                                 }
                                 CoreEvent::WorkspaceRemoved { project_id, .. }
                                     if project_id == &target_project_id =>
                                 {
+                                    coalescer.clear();
                                     break;
                                 }
                                 _ => {}
                             }
                             if let Some(update) = project_event_for_thread(&target_thread_id, seq_ev.event) {
-                                if grant_expires_at_ms.is_some_and(|exp| unix_epoch_ms() >= exp) {
-                                    break;
-                                }
-                                let push = PeerRpcFrame::Event {
-                                    event: PeerPushEvent::ThreadViewUpdate {
-                                        subscription_id,
-                                        host_id: host_id.clone(),
-                                        thread_id: target_thread_id.clone(),
-                                        update,
-                                    },
-                                };
-                                if out_tx.send(push).await.is_err() {
+                                let ready = coalescer.push_update(update, tokio::time::Instant::now());
+                                if !send_thread_view_updates(
+                                    &out_tx,
+                                    subscription_id,
+                                    &host_id,
+                                    &target_thread_id,
+                                    grant_expires_at_ms,
+                                    ready,
+                                )
+                                .await
+                                {
                                     break;
                                 }
                             }
                         }
                         SubscriberFrame::Lagged { missed_from_seq } => {
                             if grant_expires_at_ms.is_some_and(|exp| unix_epoch_ms() >= exp) {
+                                coalescer.clear();
+                                break;
+                            }
+                            let flushed = coalescer.flush_all();
+                            if !send_thread_view_updates(
+                                &out_tx,
+                                subscription_id,
+                                &host_id,
+                                &target_thread_id,
+                                grant_expires_at_ms,
+                                flushed,
+                            )
+                            .await
+                            {
                                 break;
                             }
                             let push = PeerRpcFrame::Event {
