@@ -4856,3 +4856,662 @@ fn wo_057_codex_config_warning_emits_non_persisted_event_while_runtime_warning_p
     let _ = srv.join();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wo_088_codex_stage_permission_switch_turn_override_and_resume_preserves_policy() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo088-perm-{}",
+        unix_epoch_ms()
+    ));
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let db_path = dir.join("workbench.db");
+
+    let recorded = Arc::new(Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+
+    let make_factory = |rec: Arc<Mutex<Vec<(String, serde_json::Value)>>>| -> CodexClientFactory {
+        Arc::new(move || {
+            let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+            let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+            let rec_srv = Arc::clone(&rec);
+            thread::spawn(move || {
+                let mut br = BufReader::new(c2s_read);
+                let mut w = s2c_write;
+                let mut line = String::new();
+                let mut turn_n = 0u32;
+                let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                    let s = serde_json::to_string(&val).unwrap();
+                    let _ = w.write_all(s.as_bytes());
+                    let _ = w.write_all(b"\n");
+                    let _ = w.flush();
+                };
+                while br.read_line(&mut line).unwrap_or(0) > 0 {
+                    let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                    let method = msg["method"].as_str().unwrap_or("").to_string();
+                    let id = msg.get("id").cloned();
+                    let params = msg["params"].clone();
+                    if matches!(method.as_str(), "thread/start" | "thread/resume" | "turn/start") {
+                        rec_srv.lock().unwrap().push((method.clone(), params.clone()));
+                    }
+                    match method.as_str() {
+                        "initialize" => send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": {
+                                    "userAgent": "mock-codex/0.177.0",
+                                    "codexHome": "C:\\codex",
+                                    "platformFamily": "windows",
+                                    "platformOs": "windows"
+                                }
+                            }),
+                        ),
+                        "initialized" => {}
+                        "thread/start" => send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": {
+                                    "thread": { "id": "codex-wo088-1" },
+                                    "approvalPolicy": params["approvalPolicy"],
+                                    "sandbox": params["sandbox"]
+                                }
+                            }),
+                        ),
+                        "thread/resume" => send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": {
+                                    "thread": { "id": "codex-wo088-1" },
+                                    "approvalPolicy": params["approvalPolicy"],
+                                    "approvalsReviewer": params["approvalsReviewer"],
+                                    "sandbox": params["sandbox"]
+                                }
+                            }),
+                        ),
+                        "turn/start" => {
+                            turn_n += 1;
+                            let tid = format!("turn-wo088-{turn_n}");
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "result": { "turn": { "id": tid, "status": "inProgress", "items": [] } }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/completed",
+                                    "params": {
+                                        "threadId": "codex-wo088-1",
+                                        "turn": { "id": tid, "status": "completed", "items": [] }
+                                    }
+                                }),
+                            );
+                        }
+                        _ => {}
+                    }
+                    line.clear();
+                }
+            });
+            Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+        })
+    };
+
+    let (ws_id, local_tid) = {
+        let handle = CoreRuntime::spawn_file_with_codex_factory(
+            db_path.clone(),
+            CoreRuntimeConfig::default().with_control_pipe(false),
+            make_factory(Arc::clone(&recorded)),
+        );
+        let mut guard = EventSeqGuard::new();
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: ws.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+        let ws_id = match wait_event(&handle, &mut guard).event {
+            CoreEvent::WorkspaceOpened { project, .. } => project.id,
+            other => panic!("expected WorkspaceOpened, got {other:?}"),
+        };
+
+        // 1. Stage full-access before submitting brand-new Codex thread.
+        handle
+            .try_send(UiCommand::StageNewCodexThreadPermission {
+                mode_id: Some(crate::model::CODEX_MODE_FULL_ACCESS.to_string()),
+            })
+            .unwrap();
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                content: "first full-access turn".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+
+        let mut local_tid = None;
+        let dl = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < dl {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::PromptSubmitted { thread, .. } => {
+                    assert_eq!(
+                        thread.permission_mode.as_deref(),
+                        Some(crate::model::CODEX_MODE_FULL_ACCESS)
+                    );
+                    local_tid = Some(thread.id);
+                }
+                CoreEvent::ThreadStateUpdated {
+                    state: ThreadRunState::Completed,
+                    ..
+                } => break,
+                CoreEvent::Error { operation, message } => {
+                    panic!("unexpected error: {operation}: {message}");
+                }
+                _ => {}
+            }
+        }
+        let tid = local_tid.expect("local_tid");
+
+        // 2. Switch existing thread to codex-ask (DB + event only, NO RPC), then submit turn 2.
+        handle
+            .try_send(UiCommand::SetThreadPermissionMode {
+                thread_id: tid.clone(),
+                mode_id: crate::model::CODEX_MODE_ASK.to_string(),
+            })
+            .unwrap();
+        loop {
+            if let CoreEvent::SessionModeUpdated { thread_id, mode_id } =
+                wait_event(&handle, &mut guard).event
+            {
+                assert_eq!(thread_id, tid);
+                assert_eq!(mode_id, crate::model::CODEX_MODE_ASK);
+                break;
+            }
+        }
+
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: Some(tid.clone()),
+                content: "second ask turn".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+        let dl = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < dl {
+            if matches!(
+                wait_event(&handle, &mut guard).event,
+                CoreEvent::ThreadStateUpdated {
+                    state: ThreadRunState::Completed,
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+        handle.shutdown();
+        (ws_id, tid)
+    };
+
+    // 3. Cold restart on same SQLite DB: thread/resume MUST carry codex-ask policy!
+    {
+        let handle = CoreRuntime::spawn_file_with_codex_factory(
+            db_path.clone(),
+            CoreRuntimeConfig::default().with_control_pipe(false),
+            make_factory(Arc::clone(&recorded)),
+        );
+        let mut guard = EventSeqGuard::new();
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: Some(local_tid),
+                content: "third resumed ask turn".into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+        let dl = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < dl {
+            if matches!(
+                wait_event(&handle, &mut guard).event,
+                CoreEvent::ThreadStateUpdated {
+                    state: ThreadRunState::Completed,
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+        handle.shutdown();
+    }
+
+    let log = recorded.lock().unwrap().clone();
+    assert_eq!(log.len(), 5, "expected start, turn1, turn2, resume, turn3: {log:?}");
+    assert_eq!(log[0].0, "thread/start");
+    assert_eq!(log[0].1["approvalPolicy"], "never");
+    assert_eq!(log[0].1["sandbox"], "danger-full-access");
+    assert!(log[0].1.get("approvalsReviewer").is_none());
+
+    assert_eq!(log[1].0, "turn/start");
+    assert_eq!(log[1].1["approvalPolicy"], "never");
+    assert_eq!(
+        log[1].1["sandboxPolicy"],
+        serde_json::json!({ "type": "dangerFullAccess" })
+    );
+
+    assert_eq!(log[2].0, "turn/start");
+    assert_eq!(log[2].1["approvalPolicy"], "on-request");
+    assert_eq!(log[2].1["approvalsReviewer"], "user");
+    assert_eq!(
+        log[2].1["sandboxPolicy"],
+        serde_json::json!({ "type": "readOnly" })
+    );
+
+    assert_eq!(log[3].0, "thread/resume");
+    assert_eq!(log[3].1["approvalPolicy"], "on-request");
+    assert_eq!(log[3].1["approvalsReviewer"], "user");
+    assert_eq!(log[3].1["sandbox"], "read-only");
+
+    assert_eq!(log[4].0, "turn/start");
+    assert_eq!(log[4].1["approvalPolicy"], "on-request");
+    assert_eq!(log[4].1["approvalsReviewer"], "user");
+    assert_eq!(
+        log[4].1["sandboxPolicy"],
+        serde_json::json!({ "type": "readOnly" })
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo_088_codex_turn_steer_fallback_archived_resume_rate_limits_and_context_usage() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo088-p1-{}",
+        unix_epoch_ms()
+    ));
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let db_path = dir.join("workbench.db");
+
+    let steer_calls = Arc::new(AtomicUsize::new(0));
+    let unarchive_calls = Arc::new(AtomicUsize::new(0));
+    let resume_calls = Arc::new(AtomicUsize::new(0));
+    let turn_start_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let steer_c = Arc::clone(&steer_calls);
+    let unarchive_c = Arc::clone(&unarchive_calls);
+    let resume_c = Arc::clone(&resume_calls);
+    let prompts_c = Arc::clone(&turn_start_prompts);
+
+    let factory: CodexClientFactory = Arc::new(move || {
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+        let steer_srv = Arc::clone(&steer_c);
+        let unarchive_srv = Arc::clone(&unarchive_c);
+        let resume_srv = Arc::clone(&resume_c);
+        let prompts_srv = Arc::clone(&prompts_c);
+        thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut w = s2c_write;
+            let mut line = String::new();
+            let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                let s = serde_json::to_string(&val).unwrap();
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.write_all(b"\n");
+                let _ = w.flush();
+            };
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                let method = msg["method"].as_str().unwrap_or("");
+                let id = msg.get("id").cloned();
+                match method {
+                    "initialize" => send(
+                        &mut w,
+                        serde_json::json!({
+                            "id": id.unwrap(),
+                            "result": {
+                                "userAgent": "mock-codex/0.177.0",
+                                "codexHome": "C:\\codex",
+                                "platformFamily": "windows",
+                                "platformOs": "windows"
+                            }
+                        }),
+                    ),
+                    "initialized" => {}
+                    "thread/resume" => {
+                        let n = resume_srv.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "error": {
+                                        "code": -32600,
+                                        "message": "thread codex-arch-1 is archived"
+                                    }
+                                }),
+                            );
+                        } else {
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "result": { "thread": { "id": "codex-arch-1" } }
+                                }),
+                            );
+                        }
+                    }
+                    "thread/unarchive" => {
+                        unarchive_srv.fetch_add(1, Ordering::SeqCst);
+                        send(&mut w, serde_json::json!({ "id": id.unwrap(), "result": {} }));
+                    }
+                    "turn/start" => {
+                        let prompt = msg["params"]["input"][0]["text"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        prompts_srv.lock().unwrap().push(prompt.clone());
+                        if prompt == "turn-one" {
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "result": { "turn": { "id": "turn-1", "status": "inProgress", "items": [] } }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/started",
+                                    "params": { "threadId": "codex-arch-1", "turn": { "id": "turn-1", "status": "inProgress", "items": [] } }
+                                }),
+                            );
+                            // Emit rateLimits, valid context usage, then missing-window + zero-last usage.
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "account/rateLimits/updated",
+                                    "params": {
+                                        "rateLimits": {
+                                            "limitId": "codex",
+                                            "planType": "pro",
+                                            "primary": { "usedPercent": 80, "resetsAt": 1_900_000_000, "windowDurationMins": 300 }
+                                        }
+                                    }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "thread/tokenUsage/updated",
+                                    "params": {
+                                        "threadId": "codex-arch-1",
+                                        "turnId": "turn-1",
+                                        "tokenUsage": {
+                                            "total": { "totalTokens": 1200, "inputTokens": 900, "outputTokens": 300 },
+                                            "last": { "totalTokens": 1200, "inputTokens": 900, "outputTokens": 300 },
+                                            "modelContextWindow": 200000
+                                        }
+                                    }
+                                }),
+                            );
+                        } else {
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "result": { "turn": { "id": "turn-2", "status": "inProgress", "items": [] } }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "thread/tokenUsage/updated",
+                                    "params": {
+                                        "threadId": "codex-arch-1",
+                                        "turnId": "turn-2",
+                                        "tokenUsage": {
+                                            "total": { "totalTokens": 9500, "inputTokens": 7000, "outputTokens": 2500 },
+                                            "last": { "totalTokens": 0, "inputTokens": 500, "outputTokens": 0 }
+                                        }
+                                    }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "error",
+                                    "params": {
+                                        "threadId": "codex-arch-1",
+                                        "turnId": "turn-2",
+                                        "willRetry": false,
+                                        "error": {
+                                            "message": "Usage limit reached",
+                                            "codexErrorInfo": "usageLimitExceeded"
+                                        }
+                                    }
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "account/updated",
+                                    "params": {}
+                                }),
+                            );
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/completed",
+                                    "params": { "threadId": "codex-arch-1", "turn": { "id": "turn-2", "status": "completed", "items": [] } }
+                                }),
+                            );
+                        }
+                    }
+                    "turn/steer" => {
+                        let s = steer_srv.fetch_add(1, Ordering::SeqCst);
+                        if s == 0 {
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "result": { "turn": { "id": "turn-1" } }
+                                }),
+                            );
+                        } else {
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "error": {
+                                        "code": -32600,
+                                        "message": "active turn not steerable",
+                                        "data": { "codexErrorInfo": { "activeTurnNotSteerable": { "turnKind": "compact" } } }
+                                    }
+                                }),
+                            );
+                            // Finish turn-1 so the fallback queued prompt dispatches as turn-2.
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/completed",
+                                    "params": { "threadId": "codex-arch-1", "turn": { "id": "turn-1", "status": "completed", "items": [] } }
+                                }),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                line.clear();
+            }
+        });
+        Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+    });
+
+    // Pre-create thread with existing archived native_session_id in SQLite.
+    let (ws_id, tid) = {
+        let mut db = WorkbenchDb::open(&db_path).unwrap();
+        let proj = db
+            .open_or_create_project(&ws.to_string_lossy(), unix_epoch_ms())
+            .unwrap();
+        let thr = db
+            .create_thread(
+                &proj.id,
+                "Archived Codex",
+                HarnessKind::Codex,
+                None,
+                None,
+                Some("codex-arch-1"),
+                unix_epoch_ms(),
+            )
+            .unwrap();
+        (proj.id, thr.id)
+    };
+
+    let handle = CoreRuntime::spawn_file_with_codex_factory(
+        db_path.clone(),
+        CoreRuntimeConfig::default().with_control_pipe(false),
+        factory,
+    );
+    let mut guard = EventSeqGuard::new();
+
+    // Submit turn-one -> triggers archived resume -> auto unarchive -> retry resume -> turn-1 active.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: Some(tid.clone()),
+            content: "turn-one".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut saw_rate_limits_some = false;
+    let mut saw_initial_window = false;
+    let dl = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < dl && (!saw_rate_limits_some || !saw_initial_window) {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::CodexRateLimitsUpdated(Some(snap)) => {
+                assert_eq!(snap.plan_type.as_deref(), Some("pro"));
+                assert_eq!(snap.primary.as_ref().and_then(|w| w.used_percent), Some(80));
+                saw_rate_limits_some = true;
+            }
+            CoreEvent::TurnMetricsUpdated { turn_metrics, .. } => {
+                if turn_metrics.context_used_tokens == Some(1200)
+                    && turn_metrics.context_window_tokens == Some(200_000)
+                {
+                    saw_initial_window = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_rate_limits_some);
+    assert!(saw_initial_window);
+    assert_eq!(unarchive_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(resume_calls.load(Ordering::SeqCst), 2);
+
+    // First in-turn submit succeeds via turn/steer.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: Some(tid.clone()),
+            content: "steer-in-flight".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl {
+        if let CoreEvent::ThreadStateUpdated {
+            state: ThreadRunState::Running { action_summary },
+            ..
+        } = wait_event(&handle, &mut guard).event
+            && action_summary.contains("插话")
+        {
+            break;
+        }
+    }
+
+    // Second in-turn submit hits activeTurnNotSteerable (compact) -> falls back to queue -> runs as turn-2.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: Some(tid.clone()),
+            content: "queued-after-compact".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut saw_usage_limit_err = false;
+    let mut saw_rate_limits_cleared = false;
+    let mut saw_window_cleared = false;
+    let mut completed_count = 0usize;
+    let dl = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < dl && completed_count < 2 {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::Error { operation, message } if operation == "CodexUsageLimit" => {
+                assert!(message.contains("额度已达上限"));
+                saw_usage_limit_err = true;
+            }
+            CoreEvent::CodexRateLimitsUpdated(None) => {
+                saw_rate_limits_cleared = true;
+            }
+            CoreEvent::TurnMetricsUpdated { turn_metrics, .. } => {
+                if turn_metrics.context_window_tokens.is_none() {
+                    // C-06: window cleared to None and context_used NEVER fell back to 9500!
+                    assert_ne!(turn_metrics.context_used_tokens, Some(9500));
+                    saw_window_cleared = true;
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                ..
+            } => {
+                completed_count += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(completed_count, 2);
+    assert_eq!(steer_calls.load(Ordering::SeqCst), 2);
+    assert!(saw_usage_limit_err);
+    assert!(saw_rate_limits_cleared);
+    assert!(saw_window_cleared);
+    assert_eq!(
+        *turn_start_prompts.lock().unwrap(),
+        vec!["turn-one".to_string(), "queued-after-compact".to_string()]
+    );
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

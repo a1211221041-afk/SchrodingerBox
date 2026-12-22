@@ -3401,3 +3401,178 @@ fn wo026_local_delegate_start_inherits_skip_permissions_across_agy_codex_and_agy
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wo_088_codex_dirty_auto_permission_mode_never_escalates_to_full_access() {
+    use std::io::{BufRead, BufReader, Write};
+    use crate::model::AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo088-dirty-auto-{}",
+        unix_epoch_ms()
+    ));
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let db_path = dir.join("workbench.db");
+
+    let seen_starts = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let seen_turns = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let starts_c = Arc::clone(&seen_starts);
+    let turns_c = Arc::clone(&seen_turns);
+
+    let codex_factory: CodexClientFactory = Arc::new(move || {
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+        let starts_srv = Arc::clone(&starts_c);
+        let turns_srv = Arc::clone(&turns_c);
+        thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut w = s2c_write;
+            let mut line = String::new();
+            let mut seq = 0u32;
+            let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                let s = serde_json::to_string(&val).unwrap();
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.write_all(b"\n");
+                let _ = w.flush();
+            };
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                let method = msg["method"].as_str().unwrap_or("");
+                let id = msg.get("id").cloned();
+                match method {
+                    "initialize" => send(
+                        &mut w,
+                        serde_json::json!({
+                            "id": id.unwrap(),
+                            "result": {
+                                "userAgent": "mock-codex/0.177.0",
+                                "codexHome": "C:\\codex",
+                                "platformFamily": "windows",
+                                "platformOs": "windows"
+                            }
+                        }),
+                    ),
+                    "initialized" => {}
+                    "thread/start" => {
+                        seq += 1;
+                        starts_srv.lock().unwrap().push(msg["params"].clone());
+                        send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "thread": { "id": format!("codex-dirty-{seq}") } }
+                            }),
+                        );
+                    }
+                    "turn/start" => {
+                        let tid = msg["params"]["threadId"].as_str().unwrap().to_string();
+                        turns_srv.lock().unwrap().push(msg["params"].clone());
+                        send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "turn": { "id": "turn-dirty", "status": "inProgress", "items": [] } }
+                            }),
+                        );
+                        send(
+                            &mut w,
+                            serde_json::json!({
+                                "method": "turn/completed",
+                                "params": { "threadId": tid, "turn": { "id": "turn-dirty", "status": "completed", "items": [] } }
+                            }),
+                        );
+                    }
+                    _ => {}
+                }
+                line.clear();
+            }
+        });
+        Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+    });
+
+    // Seed two Codex threads: one with dirty bare `"auto"`, one with legacy `"dangerously-skip-permissions"`.
+    let (ws_id, dirty_auto_tid, legacy_skip_tid) = {
+        let mut db = WorkbenchDb::open(&db_path).unwrap();
+        let now = unix_epoch_ms();
+        let proj = db
+            .open_or_create_project(&ws.to_string_lossy(), now)
+            .unwrap();
+        let t_auto = db
+            .create_thread(&proj.id, "Dirty Auto", HarnessKind::Codex, None, None, None, now)
+            .unwrap();
+        db.update_thread_permission_mode(&t_auto.id, Some("auto"), now)
+            .unwrap();
+        let t_skip = db
+            .create_thread(&proj.id, "Legacy Skip", HarnessKind::Codex, None, None, None, now)
+            .unwrap();
+        db.update_thread_permission_mode(
+            &t_skip.id,
+            Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS),
+            now,
+        )
+        .unwrap();
+        (proj.id, t_auto.id, t_skip.id)
+    };
+
+    let handle = CoreRuntime::spawn_file_with_codex_factory(
+        db_path.clone(),
+        CoreRuntimeConfig::default().with_control_pipe(false),
+        codex_factory,
+    );
+    let mut guard = EventSeqGuard::new();
+
+    for (tid, prompt) in [
+        (&dirty_auto_tid, "run under dirty auto"),
+        (&legacy_skip_tid, "run under legacy skip"),
+    ] {
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: Some(tid.clone()),
+                content: prompt.into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+        let dl = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < dl {
+            if matches!(
+                wait_event(&handle, &mut guard).event,
+                CoreEvent::ThreadStateUpdated {
+                    state: ThreadRunState::Completed,
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+    }
+
+    handle.shutdown();
+
+    let starts = seen_starts.lock().unwrap().clone();
+    let turns = seen_turns.lock().unwrap().clone();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(turns.len(), 2);
+
+    // Dirty bare "auto" MUST NOT escalate to approvalPolicy:"never" or sandbox:"danger-full-access".
+    assert!(starts[0].get("approvalPolicy").is_none());
+    assert!(starts[0].get("sandbox").is_none());
+    assert!(turns[0].get("approvalPolicy").is_none());
+    assert!(turns[0].get("sandboxPolicy").is_none());
+
+    // Legacy "dangerously-skip-permissions" continues mapping cleanly to full-access.
+    assert_eq!(starts[1]["approvalPolicy"], "never");
+    assert_eq!(starts[1]["sandbox"], "danger-full-access");
+    assert_eq!(turns[1]["approvalPolicy"], "never");
+    assert_eq!(
+        turns[1]["sandboxPolicy"],
+        serde_json::json!({ "type": "dangerFullAccess" })
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

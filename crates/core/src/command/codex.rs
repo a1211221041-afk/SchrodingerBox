@@ -96,7 +96,21 @@ impl CoreWorker {
         self.cancelled_codex_turns.clear();
         self.codex_cancelled_unconfirmed_launches.clear();
         self.pending_server_requests.clear();
+        self.shared.clear_deferred_codex_prompts();
         self.codex_bili_fingerprint = None;
+    }
+
+    pub(super) fn resolve_codex_permission_policy(
+        &self,
+        thread: &ThreadSummary,
+    ) -> crate::model::CodexPermissionPolicy {
+        let mode = self
+            .db
+            .get_thread_permission_mode(&thread.id)
+            .ok()
+            .flatten()
+            .or_else(|| thread.permission_mode.clone());
+        crate::model::codex_permission_policy(mode.as_deref())
     }
 
     pub(super) fn dispatch_codex_prompt(
@@ -191,6 +205,106 @@ impl CoreWorker {
             }
         }
 
+        // P1-1 (`C-02`): if this Codex thread already has an active, non-interrupting turn,
+        // steer it in place via `turn/steer` (or queue cleanly while compacting / pre-turn-id).
+        if let Some((native_tid, expected_turn_id)) = self
+            .active_turns
+            .get(&thread.id)
+            .map(|active| (active.native_thread_id.clone(), active.turn_id.clone()))
+            && !self.interrupting_turns.contains_key(&thread.id)
+        {
+            if self.compacting_threads.contains(&thread.id) || expected_turn_id.trim().is_empty() {
+                self.shared.enqueue_deferred_codex_prompt(
+                    thread.id.clone(),
+                    QueuedCodexPrompt {
+                        thread: thread.clone(),
+                        content: content.to_string(),
+                        images,
+                        model_id: effective_model,
+                        thinking_level: effective_thinking,
+                        submitted_at,
+                    },
+                );
+                return;
+            }
+            let effective_content =
+                self.apply_worktree_forbid_prompt_prefix(&thread.id, &thread.workspace_id, content);
+            let local_images =
+                match resolve_validated_local_image_paths(self.db.attachments_dir(), &images) {
+                    Ok(paths) => paths,
+                    Err(err) => {
+                        self.handle_codex_dispatch_error(
+                            thread,
+                            content,
+                            &images,
+                            effective_model,
+                            effective_thinking,
+                            Some(native_tid),
+                            false,
+                            err,
+                            now,
+                        );
+                        return;
+                    }
+                };
+            let input_items = match build_codex_turn_input_items(&effective_content, &local_images) {
+                Ok(items) => items,
+                Err(err) => {
+                    self.handle_codex_dispatch_error(
+                        thread,
+                        content,
+                        &images,
+                        effective_model,
+                        effective_thinking,
+                        Some(native_tid),
+                        false,
+                        err,
+                        now,
+                    );
+                    return;
+                }
+            };
+            let rpc = match self.ensure_codex_client().and_then(CodexClient::rpc_handle) {
+                Ok(rpc) => rpc,
+                Err(err) => {
+                    self.handle_codex_dispatch_error(
+                        thread,
+                        content,
+                        &images,
+                        effective_model,
+                        effective_thinking,
+                        Some(native_tid),
+                        false,
+                        err,
+                        now,
+                    );
+                    return;
+                }
+            };
+            let result_tx = self.async_result_tx.clone();
+            let thread_owned = thread.clone();
+            let content_owned = content.to_string();
+            let handle = thread::Builder::new()
+                .name("codex-turn-steer".to_string())
+                .spawn(move || {
+                    let res = rpc.turn_steer(&native_tid, &expected_turn_id, input_items);
+                    let _ = result_tx.send(WorkerAsyncResult::CodexTurnSteered {
+                        thread: thread_owned,
+                        native_tid,
+                        expected_turn_id,
+                        content: content_owned,
+                        images,
+                        effective_model,
+                        effective_thinking,
+                        submitted_at,
+                        result: res,
+                    });
+                })
+                .expect("failed to spawn codex-turn-steer worker");
+            self.codex_dispatch_workers.push(handle);
+            return;
+        }
+
         // M4-01 guard: enforce at most 1 pending turn launch per local thread to prevent
         // cross-turn interleaving under concurrent dispatch or rapid retries.
         if self.pending_turn_launches.has_pending(&thread.id) {
@@ -280,25 +394,10 @@ impl CoreWorker {
 
         // Non-blocking Phase 1: run `thread/start` or `thread/resume` off the CoreWorker loop
         // so inbound `item/tool/call`, approvals, and control-plane `oneshot` calls never deadlock.
-        let skip_permissions = thread
-            .permission_mode
-            .as_deref()
-            .is_some_and(crate::model::AgyModeOption::is_skip_permissions_delegation_mode)
-            || self
-                .db
-                .get_thread_permission_mode(&thread.id)
-                .ok()
-                .flatten()
-                .as_deref()
-                .is_some_and(crate::model::AgyModeOption::is_skip_permissions_delegation_mode);
-        let (approval_policy, sandbox) = if skip_permissions {
-            (
-                Some("never".to_string()),
-                Some("danger-full-access".to_string()),
-            )
-        } else {
-            (None, None)
-        };
+        let policy = self.resolve_codex_permission_policy(thread);
+        let approval_policy = policy.approval_policy_owned();
+        let approvals_reviewer = policy.approvals_reviewer_owned();
+        let sandbox = policy.sandbox_start_owned();
         let result_tx = self.async_result_tx.clone();
         let thread_owned = thread.clone();
         let content_owned = effective_content;
@@ -308,26 +407,109 @@ impl CoreWorker {
             .name("codex-thread-prepare".to_string())
             .spawn(move || {
                 let res = match existing_native {
-                    Some(native_id) => rpc
-                        .thread_resume(&ThreadResumeRequest {
-                            thread_id: native_id,
+                    Some(native_id) => {
+                        let resume_req = ThreadResumeRequest {
+                            thread_id: native_id.clone(),
                             cwd: cwd_for_rpc,
                             model: model_for_rpc,
                             exclude_turns: true,
-                        })
-                        .map(|resumed| {
+                            approval_policy,
+                            approvals_reviewer,
+                            sandbox,
+                        };
+                        let resumed_res = match rpc.thread_resume(&resume_req) {
+                            Ok(resumed) => Ok(resumed),
+                            Err(err) => {
+                                let kind = classify_codex_resume_error(&err, &native_id);
+                                match kind {
+                                    CodexResumeErrorKind::Archived => {
+                                        match rpc.thread_unarchive(&native_id) {
+                                            Ok(_) => rpc.thread_resume(&resume_req).map_err(|retry_err| {
+                                                let retry_kind =
+                                                    classify_codex_resume_error(&retry_err, &native_id);
+                                                HarnessError {
+                                                    message: format_codex_resume_error_message(
+                                                        retry_kind,
+                                                        &retry_err,
+                                                    ),
+                                                    rpc_code: retry_err.rpc_code,
+                                                }
+                                            }),
+                                            Err(uerr)
+                                                if is_codex_already_unarchived_error(&uerr) =>
+                                            {
+                                                rpc.thread_resume(&resume_req).map_err(|retry_err| {
+                                                    let retry_kind = classify_codex_resume_error(
+                                                        &retry_err,
+                                                        &native_id,
+                                                    );
+                                                    HarnessError {
+                                                        message: format_codex_resume_error_message(
+                                                            retry_kind,
+                                                            &retry_err,
+                                                        ),
+                                                        rpc_code: retry_err.rpc_code,
+                                                    }
+                                                })
+                                            }
+                                            Err(uerr) => Err(HarnessError {
+                                                message: format_codex_resume_error_message(
+                                                    CodexResumeErrorKind::Archived,
+                                                    &uerr,
+                                                ),
+                                                rpc_code: uerr.rpc_code,
+                                            }),
+                                        }
+                                    }
+                                    CodexResumeErrorKind::ActiveWriter
+                                    | CodexResumeErrorKind::Closing => {
+                                        thread::sleep(Duration::from_millis(300));
+                                        rpc.thread_resume(&resume_req).map_err(|retry_err| {
+                                            let retry_kind =
+                                                classify_codex_resume_error(&retry_err, &native_id);
+                                            let effective_kind = if retry_kind
+                                                == CodexResumeErrorKind::Other
+                                            {
+                                                kind
+                                            } else {
+                                                retry_kind
+                                            };
+                                            HarnessError {
+                                                message: format_codex_resume_error_message(
+                                                    effective_kind,
+                                                    &retry_err,
+                                                ),
+                                                rpc_code: retry_err.rpc_code,
+                                            }
+                                        })
+                                    }
+                                    CodexResumeErrorKind::NoRollout => Err(HarnessError {
+                                        message: format_codex_resume_error_message(
+                                            CodexResumeErrorKind::NoRollout,
+                                            &err,
+                                        ),
+                                        rpc_code: err.rpc_code,
+                                    }),
+                                    CodexResumeErrorKind::Other => Err(err),
+                                }
+                            }
+                        };
+                        resumed_res.map(|resumed| {
                             let latency_ms = submitted_at.elapsed().as_millis() as u64;
                             CodexPreparedThread {
                                 native_tid: resumed.thread_id.clone(),
                                 cold_resume_info: Some((resumed.thread_id, latency_ms)),
                                 newly_started: false,
+                                reported_permission_mode: resumed.reported_permission_mode,
                             }
-                        }),
+                        })
+                    }
                     None => rpc
                         .thread_start(&ThreadStartRequest {
                             cwd: cwd_for_rpc,
                             model: model_for_rpc,
                             approval_policy,
+                            approvals_reviewer,
                             sandbox,
                             dynamic_tools: default_workbench_dynamic_tools(),
                         })
@@ -335,6 +517,7 @@ impl CoreWorker {
                             native_tid: started.thread_id,
                             cold_resume_info: None,
                             newly_started: true,
+                            reported_permission_mode: started.reported_permission_mode,
                         }),
                 };
                 let _ = result_tx.send(WorkerAsyncResult::CodexThreadPrepared {
@@ -440,6 +623,7 @@ impl CoreWorker {
         {
             wake.dispatch_attempted = true;
         }
+        let policy = self.resolve_codex_permission_policy(&thread);
         let req = TurnStartRequest {
             thread_id: native_tid.clone(),
             input_text: content.clone(),
@@ -447,6 +631,9 @@ impl CoreWorker {
             model: effective_model.clone(),
             effort,
             cwd,
+            approval_policy: policy.approval_policy_owned(),
+            approvals_reviewer: policy.approvals_reviewer_owned(),
+            sandbox_policy: policy.turn_sandbox_policy,
         };
         let handle = thread::Builder::new()
             .name("codex-turn-start".to_string())
@@ -1010,6 +1197,7 @@ impl CoreWorker {
         let _ = self
             .codex_lifecycle
             .remove_queued_prompts(|p| p.thread.id == local_tid);
+        let _ = self.shared.remove_deferred_codex_prompts(local_tid);
         let pending_ids: Vec<String> = self
             .pending_server_requests
             .iter()

@@ -1890,6 +1890,7 @@ impl WorkbenchShell {
                     false
                 }
             }
+            CoreEvent::CodexRateLimitsUpdated(_) => false,
             CoreEvent::Error { operation, message } => {
                 if let Some(fork_err_toast) =
                     super::finish_fork_error(&mut self.forking_in_progress, &operation, &message)

@@ -502,7 +502,18 @@ impl CoreWorker {
             &images,
             now,
         ) {
-            Ok((thread, user_item, created_new_thread)) => {
+            Ok((mut thread, user_item, created_new_thread)) => {
+                if created_new_thread
+                    && thread.harness == HarnessKind::Codex
+                    && let Some(staged_mode) = self.shared.take_staged_codex_thread_permission()
+                {
+                    let _ = self.db.update_thread_permission_mode(
+                        &thread.id,
+                        Some(&staged_mode),
+                        now,
+                    );
+                    thread.permission_mode = Some(staged_mode);
+                }
                 let submitted_thread = thread.clone();
                 let had_stale_recovery = self
                     .pending_disconnect_checks
@@ -704,7 +715,8 @@ impl CoreWorker {
                 // R-010: drop any mid-reclaim buffered prompts belonging to the stopped thread.
                 let removed_codex_queued = self
                     .codex_lifecycle
-                    .remove_queued_prompts(|p| p.thread.id == thread_id);
+                    .remove_queued_prompts(|p| p.thread.id == thread_id)
+                    + self.shared.remove_deferred_codex_prompts(&thread_id);
                 if removed_codex_queued > 0 {
                     let remaining = self.codex_lifecycle.queued_prompt_count();
                     self.emit_reclaim_report(
@@ -877,6 +889,25 @@ impl CoreWorker {
                     thread_id,
                     interaction_id,
                     InteractionResolveAction::Approval { approved, note },
+                    now,
+                );
+                return;
+            }
+            UiCommand::ResolveApprovalForSession {
+                thread_id,
+                interaction_id,
+                note,
+            } => {
+                let encoded_note =
+                    crate::model::InteractionResolution::encode_session_approval_note(note);
+                self.handle_resolve_interaction_command(
+                    op,
+                    thread_id,
+                    interaction_id,
+                    InteractionResolveAction::Approval {
+                        approved: true,
+                        note: Some(encoded_note),
+                    },
                     now,
                 );
                 return;
@@ -1243,6 +1274,87 @@ impl CoreWorker {
                         operation: op.to_string(),
                         message: err.message,
                     }),
+                }
+                return;
+            }
+            UiCommand::SetThreadPermissionMode { thread_id, mode_id } => {
+                let Some(normalized_mode) = crate::model::normalize_codex_permission_mode(&mode_id)
+                else {
+                    self.emit(CoreEvent::Error {
+                        operation: op.to_string(),
+                        message: format!("不支持的 Codex 权限模式：{mode_id}"),
+                    });
+                    return;
+                };
+                let Some(thread) = self
+                    .db
+                    .get_thread_metadata(&thread_id, now)
+                    .ok()
+                    .flatten()
+                else {
+                    self.emit(CoreEvent::Error {
+                        operation: op.to_string(),
+                        message: format!("thread '{thread_id}' not found"),
+                    });
+                    return;
+                };
+                if thread.harness != HarnessKind::Codex {
+                    self.emit(CoreEvent::Error {
+                        operation: op.to_string(),
+                        message: format!(
+                            "当前会话 Harness 为 {}，仅本地 Codex 会话支持此权限模式切换",
+                            thread.harness.label()
+                        ),
+                    });
+                    return;
+                }
+                if let Err(err) = self.db.update_thread_permission_mode(
+                    &thread.id,
+                    Some(&normalized_mode),
+                    now,
+                ) {
+                    self.emit(CoreEvent::Error {
+                        operation: op.to_string(),
+                        message: err.to_string(),
+                    });
+                    return;
+                }
+                let _ = self.db.append_journal_event(
+                    Some(&thread.id),
+                    "codex.permission.set",
+                    &serde_json::json!({ "mode_id": normalized_mode }).to_string(),
+                    now,
+                );
+                self.emit(CoreEvent::SessionModeUpdated {
+                    thread_id: thread.id.clone(),
+                    mode_id: normalized_mode,
+                });
+                if self.active_turns.contains_key(&thread.id) {
+                    self.persist_and_emit_notice(
+                        &thread.id,
+                        "codex-permission-next-turn",
+                        "Codex 权限模式已更新，将于下一条消息生效。".to_string(),
+                        now,
+                    );
+                }
+                return;
+            }
+            UiCommand::StageNewCodexThreadPermission { mode_id } => {
+                match mode_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(raw) => {
+                        let Some(normalized) = crate::model::normalize_codex_permission_mode(raw)
+                        else {
+                            self.emit(CoreEvent::Error {
+                                operation: op.to_string(),
+                                message: format!("不支持的 Codex 权限模式：{raw}"),
+                            });
+                            return;
+                        };
+                        self.shared.stage_codex_thread_permission(Some(normalized));
+                    }
+                    None => {
+                        self.shared.stage_codex_thread_permission(None);
+                    }
                 }
                 return;
             }
@@ -2249,6 +2361,7 @@ impl CoreWorker {
             | UiCommand::SubmitMediaPrompt { .. }
             | UiCommand::StopTurn { .. }
             | UiCommand::ResolveApproval { .. }
+            | UiCommand::ResolveApprovalForSession { .. }
             | UiCommand::ResolveQuestion { .. }
             | UiCommand::ResolveMultiQuestion { .. }
             | UiCommand::CancelQuestion { .. }
@@ -2258,6 +2371,8 @@ impl CoreWorker {
             | UiCommand::ReclaimIdleProcess { .. }
             | UiCommand::PreparePiSession { .. }
             | UiCommand::SetAgySessionMode { .. }
+            | UiCommand::SetThreadPermissionMode { .. }
+            | UiCommand::StageNewCodexThreadPermission { .. }
             | UiCommand::EditAndRerunAgyMessage { .. }
             | UiCommand::CheckDisconnectRecovery { .. }
             | UiCommand::ConfirmDisconnectRetry { .. }
@@ -2313,6 +2428,16 @@ impl CoreWorker {
                     self.emit(CoreEvent::SessionModeUpdated {
                         thread_id: thread_id.clone(),
                         mode_id: confirmed_mode,
+                    });
+                } else if thread.harness == HarnessKind::Codex
+                    && let Some(codex_mode) = thread
+                        .permission_mode
+                        .as_deref()
+                        .and_then(crate::model::normalize_codex_permission_mode)
+                {
+                    self.emit(CoreEvent::SessionModeUpdated {
+                        thread_id: thread_id.clone(),
+                        mode_id: codex_mode,
                     });
                 }
                 let persisted_usage = self

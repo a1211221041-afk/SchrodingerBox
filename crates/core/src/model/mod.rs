@@ -63,8 +63,9 @@ pub use cards::{
     ApprovalDetail, ApprovalTargetKind, DiffHunk, DiffLine, DiffLineKind, InteractionCard,
     InteractionPayload, InteractionResolution, MemoryReadings, PayloadBlobKind, PayloadBlobMeta,
     PayloadSlice, PayloadSliceRange, QuestionDetail, QuestionOption, QuestionPromptAnswer,
-    QuestionPromptItem, ToolCallRecord, ToolPayload, ToolStatus, UnifiedDiffFile,
-    aggregate_confirmed_file_changes, merge_confirmed_diff_files, sanitize_single_line_summary,
+    QuestionPromptItem, SESSION_APPROVAL_NOTE_MARKER, ToolCallRecord, ToolPayload, ToolStatus,
+    UnifiedDiffFile, aggregate_confirmed_file_changes, merge_confirmed_diff_files,
+    sanitize_single_line_summary,
 };
 pub use composer::{
     ComposerEnterAction, DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DraftPayload, MAX_MANUAL_EXCERPT_BYTES,
@@ -1060,6 +1061,169 @@ pub const AGY_MODE_PLAN: &str = "plan";
 /// Local launch-flag execution mode corresponding to `agy acp --stdio --dangerously-skip-permissions` (`WO-002`).
 pub const AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS: &str = "dangerously-skip-permissions";
 
+/// Canonical Codex permission mode IDs aligned with Orca (`WO-088`, `C-01`).
+pub const CODEX_MODE_ASK: &str = "codex-ask";
+pub const CODEX_MODE_AUTO: &str = "codex-auto";
+pub const CODEX_MODE_FULL_ACCESS: &str = "codex-full-access";
+
+/// Explicit Codex JSON-RPC permission parameters mapped from a normalized Codex permission mode (`WO-088`, `C-01`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CodexPermissionPolicy {
+    /// `approvalPolicy` sent on `thread/start`, `thread/resume`, `thread/fork`, and `turn/start`.
+    pub approval_policy: Option<&'static str>,
+    /// `approvalsReviewer` sent on `thread/start`, `thread/resume`, `thread/fork`, and `turn/start`.
+    /// Deliberately `None` for `codex-full-access` because `approvalPolicy: "never"` cannot pair with a managed reviewer.
+    pub approvals_reviewer: Option<&'static str>,
+    /// `sandbox` string sent on `thread/start`, `thread/resume`, and `thread/fork`.
+    pub sandbox_start: Option<&'static str>,
+    /// `sandboxPolicy` object sent on `turn/start` (`{ "type": "readOnly" }` / `{ "type": "dangerFullAccess" }`).
+    pub turn_sandbox_policy: Option<serde_json::Value>,
+}
+
+impl CodexPermissionPolicy {
+    pub fn approval_policy_owned(&self) -> Option<String> {
+        self.approval_policy.map(str::to_string)
+    }
+
+    pub fn approvals_reviewer_owned(&self) -> Option<String> {
+        self.approvals_reviewer.map(str::to_string)
+    }
+
+    pub fn sandbox_start_owned(&self) -> Option<String> {
+        self.sandbox_start.map(str::to_string)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.approval_policy.is_none()
+            && self.approvals_reviewer.is_none()
+            && self.sandbox_start.is_none()
+            && self.turn_sandbox_policy.is_none()
+    }
+}
+
+/// Canonical 3-tier Codex permission mode catalog aligned with Orca (`WO-088`, `C-01`).
+pub fn codex_permission_catalog() -> Vec<AgyModeOption> {
+    vec![
+        AgyModeOption {
+            id: CODEX_MODE_ASK.to_string(),
+            name: "Ask".to_string(),
+            description: Some("只读沙箱，每次编辑与命令均需确认".to_string()),
+        },
+        AgyModeOption {
+            id: CODEX_MODE_AUTO.to_string(),
+            name: "Auto".to_string(),
+            description: Some("工作区可写，安全操作自动审查批准".to_string()),
+        },
+        AgyModeOption {
+            id: CODEX_MODE_FULL_ACCESS.to_string(),
+            name: "完全访问".to_string(),
+            description: Some("跳过所有审批与沙箱限制，直接执行".to_string()),
+        },
+    ]
+}
+
+/// Normalizes a Codex permission mode ID (`WO-088`, `C-01`).
+///
+/// Accepts canonical `codex-ask` / `codex-auto` / `codex-full-access` and compatibility alias
+/// `dangerously-skip-permissions` -> `codex-full-access`.
+///
+/// Security invariant: bare `"auto"` is NEVER mapped to full-access (returns `None`).
+pub fn normalize_codex_permission_mode(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if AgyModeOption::is_dangerously_skip_permissions_mode_id(trimmed) {
+        return Some(CODEX_MODE_FULL_ACCESS.to_string());
+    }
+    let compact: String = trimmed
+        .bytes()
+        .filter(|b| *b != b'-' && *b != b'_' && !b.is_ascii_whitespace())
+        .map(|b| b.to_ascii_lowercase() as char)
+        .collect();
+    match compact.as_str() {
+        "codexask" | "ask" => Some(CODEX_MODE_ASK.to_string()),
+        "codexauto" => Some(CODEX_MODE_AUTO.to_string()),
+        "codexfullaccess" | "fullaccess" => Some(CODEX_MODE_FULL_ACCESS.to_string()),
+        _ => None,
+    }
+}
+
+/// Returns `true` iff `mode` resolves to Codex full-access (`codex-full-access` or `dangerously-skip-permissions`).
+pub fn is_codex_full_access_mode(mode: &str) -> bool {
+    normalize_codex_permission_mode(mode).as_deref() == Some(CODEX_MODE_FULL_ACCESS)
+}
+
+/// Resolves the explicit Codex JSON-RPC permission policy for `mode` (`WO-088`, `C-01`).
+///
+/// Unknown values (including bare `"auto"`) return an empty policy (inherit Codex config) and
+/// NEVER escalate to full-access.
+pub fn codex_permission_policy(mode: Option<&str>) -> CodexPermissionPolicy {
+    let Some(normalized) = mode.and_then(normalize_codex_permission_mode) else {
+        return CodexPermissionPolicy::default();
+    };
+    match normalized.as_str() {
+        CODEX_MODE_ASK => CodexPermissionPolicy {
+            approval_policy: Some("on-request"),
+            approvals_reviewer: Some("user"),
+            sandbox_start: Some("read-only"),
+            turn_sandbox_policy: Some(serde_json::json!({ "type": "readOnly" })),
+        },
+        CODEX_MODE_AUTO => CodexPermissionPolicy {
+            approval_policy: Some("on-request"),
+            approvals_reviewer: Some("auto_review"),
+            sandbox_start: Some("workspace-write"),
+            turn_sandbox_policy: None,
+        },
+        CODEX_MODE_FULL_ACCESS => CodexPermissionPolicy {
+            approval_policy: Some("never"),
+            approvals_reviewer: None,
+            sandbox_start: Some("danger-full-access"),
+            turn_sandbox_policy: Some(serde_json::json!({ "type": "dangerFullAccess" })),
+        },
+        _ => CodexPermissionPolicy::default(),
+    }
+}
+
+/// One sliding quota window reported by Codex `account/rateLimits/updated` (`WO-088`, `C-05`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CodexRateLimitWindow {
+    /// Percentage of window quota consumed (`0..=100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_percent: Option<u8>,
+    /// Unix epoch timestamp reported by Codex `resetsAt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<i64>,
+    /// Sliding window duration in minutes (`windowDurationMins`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_duration_mins: Option<u64>,
+}
+
+/// Authoritative Codex account rate-limit snapshot (`WO-088`, `C-05`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CodexRateLimitsSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_reached_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary: Option<CodexRateLimitWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary: Option<CodexRateLimitWindow>,
+}
+
+impl CodexRateLimitsSnapshot {
+    pub fn is_empty(&self) -> bool {
+        self.limit_id.is_none()
+            && self.plan_type.is_none()
+            && self.rate_limit_reached_type.is_none()
+            && self.primary.is_none()
+            && self.secondary.is_none()
+    }
+}
+
 /// One selectable `agy` ACP session execution mode (`V3-09`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgyModeOption {
@@ -1182,7 +1346,7 @@ impl AgyModeOption {
     }
 }
 
-/// Human-readable label for known `agy` ACP mode IDs.
+/// Human-readable label for known `agy` ACP and Codex permission mode IDs.
 pub fn agy_mode_label(mode_id: &str) -> &str {
     if AgyModeOption::is_dangerously_skip_permissions_mode_id(mode_id) {
         return "跳过权限确认";
@@ -1192,6 +1356,9 @@ pub fn agy_mode_label(mode_id: &str) -> &str {
         "accept-edits" | "accept_edits" | "acceptedits" => "Accept edits",
         "auto" => "Auto",
         "plan" => "Plan",
+        "codex-ask" | "codex_ask" | "ask" => "Ask",
+        "codex-auto" | "codex_auto" => "Auto",
+        "codex-full-access" | "codex_full_access" | "full-access" | "full_access" => "完全访问",
         _ => {
             let trimmed = mode_id.trim();
             if trimmed.is_empty() {
@@ -1915,6 +2082,8 @@ pub struct WorkbenchStore {
     pub agy_available_modes: Vec<AgyModeOption>,
     /// Safe (strictly non-`auto`) preferred initial mode for an unconfirmed new `agy` thread draft (`V3-09`).
     pub agy_new_thread_mode_pref: Option<String>,
+    /// Preferred initial Codex permission mode for a brand-new Codex thread draft (`WO-088`, `C-01`).
+    pub codex_new_thread_permission_pref: Option<String>,
     /// Workspace-scoped cached `agy` native slash commands (`app_preferences`, zero-process browse, `V3-10`).
     pub agy_workspace_commands: BTreeMap<String, Vec<AgySlashCommand>>,
     /// Live `agy` native slash commands emitted per active `agy` thread (`V3-10`).
@@ -2059,6 +2228,7 @@ impl WorkbenchStore {
             agy_session_modes: BTreeMap::new(),
             agy_available_modes: Vec::new(),
             agy_new_thread_mode_pref: None,
+            codex_new_thread_permission_pref: None,
             agy_workspace_commands: BTreeMap::new(),
             agy_thread_commands: BTreeMap::new(),
             slash_templates: Vec::new(),
@@ -2141,6 +2311,7 @@ impl WorkbenchStore {
             agy_session_modes: BTreeMap::new(),
             agy_available_modes: Vec::new(),
             agy_new_thread_mode_pref: None,
+            codex_new_thread_permission_pref: None,
             agy_workspace_commands: BTreeMap::new(),
             agy_thread_commands: BTreeMap::new(),
             slash_templates: Vec::new(),
@@ -2832,6 +3003,7 @@ impl WorkbenchStore {
             agy_session_modes: BTreeMap::new(),
             agy_available_modes: Vec::new(),
             agy_new_thread_mode_pref: None,
+            codex_new_thread_permission_pref: None,
             agy_workspace_commands: BTreeMap::new(),
             agy_thread_commands: BTreeMap::new(),
             slash_templates: Vec::new(),
@@ -6609,28 +6781,52 @@ impl WorkbenchStore {
     }
 
     /// Hydrates `self.agy_session_modes` from a persisted `ThreadSummary.permission_mode`
-    /// without overwriting a fresher live confirmation already present in memory (`WO-026`).
+    /// without overwriting a fresher live confirmation already present in memory (`WO-026`, `WO-088`).
     fn hydrate_agy_mode_from_summary(&mut self, thread: &ThreadSummary) {
-        if thread.harness != HarnessKind::Agy {
-            return;
-        }
         let Some(raw) = thread.permission_mode.as_deref() else {
             return;
         };
-        let normalized = AgyModeOption::normalize_mode_id(raw);
-        if normalized.is_empty() {
-            return;
-        }
+        let normalized = match thread.harness {
+            HarnessKind::Agy => {
+                let norm = AgyModeOption::normalize_mode_id(raw);
+                if norm.is_empty() {
+                    return;
+                }
+                norm
+            }
+            HarnessKind::Codex => {
+                let Some(norm) = normalize_codex_permission_mode(raw) else {
+                    return;
+                };
+                norm
+            }
+            HarnessKind::Pi => return,
+        };
         self.agy_session_modes
             .entry(thread.id.clone())
             .or_insert(normalized);
     }
 
-    /// Applies an authoritative ACP session mode confirmation for `thread_id` (`V3-09`).
+    /// Applies an authoritative session mode/permission confirmation for `thread_id` (`V3-09`, `WO-088`).
     ///
     /// Never leaks `auto` (or any thread-specific mode) into `agy_new_thread_mode_pref`.
     pub fn apply_session_mode_updated(&mut self, thread_id: &str, mode_id: String) -> bool {
-        let normalized = AgyModeOption::normalize_mode_id(&mode_id);
+        let is_codex = self
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .or_else(|| {
+                self.viewing_archived_thread
+                    .as_ref()
+                    .filter(|t| t.id == thread_id)
+            })
+            .is_some_and(|t| t.harness == HarnessKind::Codex);
+        let normalized = if is_codex {
+            normalize_codex_permission_mode(&mode_id)
+                .unwrap_or_else(|| AgyModeOption::normalize_mode_id(&mode_id))
+        } else {
+            AgyModeOption::normalize_mode_id(&mode_id)
+        };
         if normalized.is_empty() {
             return false;
         }
@@ -6706,6 +6902,83 @@ impl WorkbenchStore {
             .take()
             .filter(|m| AgyModeOption::is_safe_initial_mode_id(m))
             .filter(|m| !m.eq_ignore_ascii_case(AGY_MODE_DEFAULT))
+    }
+
+    /// Sets the preferred Codex permission mode for a new uncreated Codex thread draft (`WO-088`, `C-01`).
+    pub fn set_codex_new_thread_permission_pref(
+        &mut self,
+        mode_id: Option<&str>,
+    ) -> Result<(), &'static str> {
+        let Some(raw) = mode_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            self.codex_new_thread_permission_pref = None;
+            return Ok(());
+        };
+        let Some(normalized) = normalize_codex_permission_mode(raw) else {
+            return Err("不支持的 Codex 权限模式");
+        };
+        self.codex_new_thread_permission_pref = Some(normalized);
+        Ok(())
+    }
+
+    /// Consumes and returns the staged Codex new-thread permission preference, if any (`WO-088`, `C-01`).
+    pub fn take_codex_new_thread_permission_pref(&mut self) -> Option<String> {
+        self.codex_new_thread_permission_pref
+            .take()
+            .and_then(|m| normalize_codex_permission_mode(&m))
+    }
+
+    /// Resolves the composer Codex permission view model for the currently active view (`WO-088`, `C-01`).
+    ///
+    /// Strictly returns `None` for remote threads and for non-`Codex` harnesses.
+    pub fn active_codex_permission_view(&self) -> Option<AgyActiveModeView> {
+        if self.active_remote_thread.is_some() {
+            return None;
+        }
+        if self.active_harness() != HarnessKind::Codex {
+            return None;
+        }
+        let available_modes = codex_permission_catalog();
+        if let Some(tid) = self
+            .active_thread_id
+            .as_deref()
+            .filter(|tid| !Self::is_optimistic_thread_id(tid))
+        {
+            let persisted_fallback = self
+                .threads
+                .iter()
+                .find(|t| t.id == tid)
+                .or_else(|| {
+                    self.viewing_archived_thread
+                        .as_ref()
+                        .filter(|t| t.id == tid)
+                })
+                .and_then(|t| t.permission_mode.as_deref())
+                .and_then(normalize_codex_permission_mode);
+            let confirmed = self
+                .agy_confirmed_mode_for(tid)
+                .and_then(normalize_codex_permission_mode)
+                .or(persisted_fallback);
+            Some(AgyActiveModeView {
+                thread_id: Some(tid.to_string()),
+                mode_id: confirmed.clone().unwrap_or_default(),
+                is_confirmed: confirmed.is_some(),
+                allow_auto: true,
+                available_modes,
+            })
+        } else {
+            let draft_mode = self
+                .codex_new_thread_permission_pref
+                .as_deref()
+                .and_then(normalize_codex_permission_mode)
+                .unwrap_or_default();
+            Some(AgyActiveModeView {
+                thread_id: None,
+                mode_id: draft_mode,
+                is_confirmed: false,
+                allow_auto: true,
+                available_modes,
+            })
+        }
     }
 
     /// Resolves the composer `agy` execution mode view model for the currently active view (`V3-09`).

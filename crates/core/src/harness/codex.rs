@@ -27,10 +27,11 @@ use crate::harness::{
     apply_sanitized_harness_env,
 };
 use crate::model::{
-    ApprovalDetail, ApprovalTargetKind, HarnessKind, InteractionCard, InteractionPayload,
-    InteractionResolution, ModelOption, PendingInteractionKind, PendingInteractionRef,
-    QuestionDetail, QuestionOption, QuestionPromptItem, ToolCallRecord, ToolPayload, ToolStatus,
-    TranscriptItem, UnifiedDiffFile,
+    ApprovalDetail, ApprovalTargetKind, CODEX_MODE_ASK, CODEX_MODE_AUTO, CODEX_MODE_FULL_ACCESS,
+    CodexRateLimitWindow, CodexRateLimitsSnapshot, HarnessKind, InteractionCard,
+    InteractionPayload, InteractionResolution, ModelOption, PendingInteractionKind,
+    PendingInteractionRef, QuestionDetail, QuestionOption, QuestionPromptItem, ToolCallRecord,
+    ToolPayload, ToolStatus, TranscriptItem, UnifiedDiffFile,
 };
 use crate::process::{JobError, ManagedProcessTree, ProcessJob, discover_codex_binary};
 use crate::theme::ToolCategory;
@@ -436,6 +437,8 @@ pub struct ThreadStartRequest {
     pub model: Option<String>,
     #[serde(rename = "approvalPolicy", skip_serializing_if = "Option::is_none")]
     pub approval_policy: Option<String>,
+    #[serde(rename = "approvalsReviewer", skip_serializing_if = "Option::is_none")]
+    pub approvals_reviewer: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<String>,
     #[serde(rename = "dynamicTools", default, skip_serializing_if = "Vec::is_empty")]
@@ -449,16 +452,20 @@ pub struct ThreadStartResult {
     pub model: Option<String>,
     pub cwd: Option<String>,
     pub reasoning_effort: Option<String>,
+    pub reported_permission_mode: Option<String>,
     pub raw: Value,
 }
 
 /// Parameters for `thread/resume`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ThreadResumeRequest {
     pub thread_id: String,
     pub cwd: Option<String>,
     pub model: Option<String>,
     pub exclude_turns: bool,
+    pub approval_policy: Option<String>,
+    pub approvals_reviewer: Option<String>,
+    pub sandbox: Option<String>,
 }
 
 /// Response returned by `thread/resume`.
@@ -468,6 +475,7 @@ pub struct ThreadResumeResult {
     pub model: Option<String>,
     pub cwd: Option<String>,
     pub reasoning_effort: Option<String>,
+    pub reported_permission_mode: Option<String>,
     pub raw: Value,
 }
 
@@ -482,6 +490,8 @@ pub struct ThreadForkRequest {
     pub model: Option<String>,
     #[serde(rename = "approvalPolicy", skip_serializing_if = "Option::is_none")]
     pub approval_policy: Option<String>,
+    #[serde(rename = "approvalsReviewer", skip_serializing_if = "Option::is_none")]
+    pub approvals_reviewer: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<String>,
     #[serde(rename = "dynamicTools", default, skip_serializing_if = "Vec::is_empty")]
@@ -496,6 +506,225 @@ pub struct ThreadForkResult {
     pub cwd: Option<String>,
     pub reasoning_effort: Option<String>,
     pub raw: Value,
+}
+
+/// Derives the reported Codex permission mode from a `thread/start` or `thread/resume` response,
+/// aligned with Orca `reportedCodexPermissionMode` (`WO-088`, `C-01`).
+///
+/// Unrecognized combinations return `None` rather than guessing.
+pub fn reported_codex_permission_mode(reply: &Value) -> Option<String> {
+    let approval = str_field(reply, "approvalPolicy")
+        .or_else(|| str_field(reply, "approval_policy"));
+    let reviewer = str_field(reply, "approvalsReviewer")
+        .or_else(|| str_field(reply, "approvals_reviewer"));
+    let sandbox_type = reply.get("sandbox").and_then(|sb| {
+        sb.as_str()
+            .map(str::to_string)
+            .or_else(|| str_field(sb, "type"))
+    });
+    let read_only = matches!(sandbox_type.as_deref(), Some("readOnly" | "read-only"));
+    let workspace = matches!(
+        sandbox_type.as_deref(),
+        Some("workspaceWrite" | "workspace-write")
+    );
+    let full = matches!(
+        sandbox_type.as_deref(),
+        Some("dangerFullAccess" | "danger-full-access")
+    );
+    if approval.as_deref() == Some("on-request") && reviewer.as_deref() == Some("user") && read_only
+    {
+        return Some(CODEX_MODE_ASK.to_string());
+    }
+    if approval.as_deref() == Some("on-request")
+        && reviewer.as_deref() == Some("auto_review")
+        && workspace
+    {
+        return Some(CODEX_MODE_AUTO.to_string());
+    }
+    if full && approval.as_deref() == Some("never") {
+        return Some(CODEX_MODE_FULL_ACCESS.to_string());
+    }
+    if read_only {
+        return Some("read-only".to_string());
+    }
+    None
+}
+
+/// Classified `thread/resume` failure category aligned with Orca (`WO-088`, `C-04`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexResumeErrorKind {
+    /// Rollout is archived (`session/thread <id> is archived`); recoverable via `thread/unarchive`.
+    Archived,
+    /// Thread already has an active writer (`thread <id> already has an active writer`).
+    ActiveWriter,
+    /// Thread is currently closing (`thread <id> is closing`).
+    Closing,
+    /// No rollout exists on disk (`no rollout found for thread id <id>`).
+    NoRollout,
+    /// Any other unclassified error.
+    Other,
+}
+
+fn extract_thread_token_before(lower_msg: &str, suffix: &str) -> Option<String> {
+    let idx = lower_msg.find(suffix)?;
+    let prefix = lower_msg[..idx].trim_end();
+    let token = prefix.split_whitespace().last()?;
+    let preceding = prefix[..prefix.len().saturating_sub(token.len())].trim_end();
+    if preceding.ends_with("thread") || preceding.ends_with("session") {
+        Some(token.to_string())
+    } else {
+        None
+    }
+}
+
+/// Classifies a `thread/resume` error into a structured recovery category (`WO-088`, `C-04`).
+pub fn classify_codex_resume_error(err: &HarnessError, thread_id: &str) -> CodexResumeErrorKind {
+    let lower = err.message.to_ascii_lowercase();
+    let target = thread_id.trim().to_ascii_lowercase();
+
+    if let Some(pos) = lower.find("no rollout found for thread id ") {
+        let rest = lower[pos + "no rollout found for thread id ".len()..].trim();
+        if target.is_empty() || rest == target || rest.starts_with(&target) {
+            return CodexResumeErrorKind::NoRollout;
+        }
+    }
+    if let Some(tok) = extract_thread_token_before(&lower, " is archived")
+        && (target.is_empty() || tok == target)
+    {
+        return CodexResumeErrorKind::Archived;
+    }
+    if lower.contains("is archived") && (target.is_empty() || lower.contains(&target)) {
+        return CodexResumeErrorKind::Archived;
+    }
+    if let Some(tok) = extract_thread_token_before(&lower, " already has an active writer")
+        && (target.is_empty() || tok == target)
+    {
+        return CodexResumeErrorKind::ActiveWriter;
+    }
+    if lower.contains("already has an active writer")
+        && (target.is_empty() || lower.contains(&target))
+    {
+        return CodexResumeErrorKind::ActiveWriter;
+    }
+    if let Some(tok) = extract_thread_token_before(&lower, " is closing")
+        && (target.is_empty() || tok == target)
+    {
+        return CodexResumeErrorKind::Closing;
+    }
+    if lower.contains("is closing") && (target.is_empty() || lower.contains(&target)) {
+        return CodexResumeErrorKind::Closing;
+    }
+    CodexResumeErrorKind::Other
+}
+
+/// Formats a user-facing Chinese error message for a failed `thread/resume` after retries (`WO-088`, `C-04`).
+pub fn format_codex_resume_error_message(
+    kind: CodexResumeErrorKind,
+    err: &HarnessError,
+) -> String {
+    match kind {
+        CodexResumeErrorKind::Archived => {
+            format!("该 Codex 会话处于归档状态，自动取消归档重试后仍无法恢复：{}", err.message)
+        }
+        CodexResumeErrorKind::ActiveWriter => {
+            format!(
+                "该 Codex 会话正被其他进程或窗口占用（存在活跃写入者），等待重试后仍无法恢复：{}",
+                err.message
+            )
+        }
+        CodexResumeErrorKind::Closing => {
+            format!("该 Codex 会话正在关闭中，短暂等待重试后仍未就绪：{}", err.message)
+        }
+        CodexResumeErrorKind::NoRollout => {
+            format!("未找到该 Codex 会话的本地 rollout 记录，无法继续恢复：{}", err.message)
+        }
+        CodexResumeErrorKind::Other => err.message.clone(),
+    }
+}
+
+/// Returns `true` when a `thread/unarchive` failure simply indicates the rollout was already
+/// unarchived elsewhere (`WO-088`, `C-04`).
+pub fn is_codex_already_unarchived_error(err: &HarnessError) -> bool {
+    err.message
+        .to_ascii_lowercase()
+        .contains("no archived rollout found for thread id")
+}
+
+/// Returns `true` when a `turn/steer` RPC error should gracefully fall back to normal prompt
+/// queueing/dispatch (e.g. `-32601` unsupported or `activeTurnNotSteerable` during `compact`, `WO-088`, `C-02`).
+pub fn is_codex_steer_fallback_error(err: &HarnessError) -> bool {
+    if err.rpc_code == Some(JSONRPC_METHOD_NOT_FOUND) {
+        return true;
+    }
+    let lower = err.message.to_ascii_lowercase();
+    lower.contains("method not found")
+        || lower.contains("unknown method")
+        || lower.contains("activeturnnotsteerable")
+        || lower.contains("active turn not steerable")
+        || lower.contains("not steerable")
+        || lower.contains("compact")
+        || lower.contains("expectedturnid")
+        || lower.contains("no active turn")
+}
+
+/// Returns `true` when a Codex `codexErrorInfo` kind denotes `usageLimitExceeded` (`WO-088`, `C-05`).
+pub fn is_codex_usage_limit_exceeded(codex_error_info: Option<&str>) -> bool {
+    codex_error_info.is_some_and(|kind| {
+        let lower = kind.trim().to_ascii_lowercase();
+        lower == "usagelimitexceeded" || lower == "usage_limit_exceeded"
+    })
+}
+
+/// Incremental update parsed from Codex `account/rateLimits/updated` (`WO-088`, `C-05`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CodexRateLimitsUpdate {
+    pub limit_id: Option<String>,
+    pub plan_type: Option<String>,
+    /// `Some(Some(val))` updates; `Some(None)` clears; `None` leaves unchanged.
+    pub rate_limit_reached_type: Option<Option<String>>,
+    /// `Some(Some(win))` merges fields into primary; `Some(None)` clears primary; `None` unchanged.
+    pub primary: Option<Option<CodexRateLimitWindow>>,
+    /// `Some(Some(win))` merges fields into secondary; `Some(None)` clears secondary; `None` unchanged.
+    pub secondary: Option<Option<CodexRateLimitWindow>>,
+}
+
+impl CodexRateLimitsUpdate {
+    /// Merges this incremental update into `target`, preserving omitted window fields like Orca.
+    pub fn apply_to(&self, target: &mut CodexRateLimitsSnapshot) {
+        if let Some(ref limit_id) = self.limit_id {
+            target.limit_id = Some(limit_id.clone());
+        }
+        if let Some(ref plan_type) = self.plan_type {
+            target.plan_type = Some(plan_type.clone());
+        }
+        if let Some(ref reached) = self.rate_limit_reached_type {
+            target.rate_limit_reached_type = reached.clone();
+        }
+        merge_rate_limit_window(&mut target.primary, &self.primary);
+        merge_rate_limit_window(&mut target.secondary, &self.secondary);
+    }
+}
+
+fn merge_rate_limit_window(
+    slot: &mut Option<CodexRateLimitWindow>,
+    incoming: &Option<Option<CodexRateLimitWindow>>,
+) {
+    match incoming {
+        None => {}
+        Some(None) => *slot = None,
+        Some(Some(patch)) => {
+            let entry = slot.get_or_insert_with(CodexRateLimitWindow::default);
+            if patch.used_percent.is_some() {
+                entry.used_percent = patch.used_percent;
+            }
+            if patch.resets_at.is_some() {
+                entry.resets_at = patch.resets_at;
+            }
+            if patch.window_duration_mins.is_some() {
+                entry.window_duration_mins = patch.window_duration_mins;
+            }
+        }
+    }
 }
 
 /// Returns `true` when a Codex `thread/fork` error indicates the runtime lacks `thread/fork`
@@ -514,7 +743,7 @@ pub fn is_codex_fork_unsupported_error(err: &HarnessError) -> bool {
 }
 
 /// Parameters for `turn/start`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TurnStartRequest {
     pub thread_id: String,
     pub input_text: String,
@@ -523,6 +752,19 @@ pub struct TurnStartRequest {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub cwd: Option<String>,
+    /// Per-turn `approvalPolicy` override (`WO-088`, `C-01`).
+    pub approval_policy: Option<String>,
+    /// Per-turn `approvalsReviewer` override (`WO-088`, `C-01`).
+    pub approvals_reviewer: Option<String>,
+    /// Per-turn `sandboxPolicy` JSON object (`{ "type": "readOnly" }` / `{ "type": "dangerFullAccess" }`, `WO-088`, `C-01`).
+    pub sandbox_policy: Option<Value>,
+}
+
+/// Response returned by `turn/steer` (`WO-088`, `C-02`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnSteerResult {
+    pub turn_id: Option<String>,
+    pub raw: Value,
 }
 
 /// Builds the Codex `turn/start` `input` array combining optional text and `localImage` items.
@@ -1506,6 +1748,13 @@ impl CodexServerRequest {
             CodexServerRequestKind::CommandExecutionApproval { legacy, .. } => {
                 if *legacy {
                     match resolution {
+                        InteractionResolution::Approved { .. }
+                            if resolution.is_approved_for_session() =>
+                        {
+                            ServerRequestResponse::Result(json!({
+                                "decision": "approved_for_session"
+                            }))
+                        }
                         InteractionResolution::Approved { .. } => {
                             ServerRequestResponse::Result(json!({ "decision": "approved" }))
                         }
@@ -1527,6 +1776,11 @@ impl CodexServerRequest {
                     }
                 } else {
                     let decision = match resolution {
+                        InteractionResolution::Approved { .. }
+                            if resolution.is_approved_for_session() =>
+                        {
+                            "acceptForSession"
+                        }
                         InteractionResolution::Approved { .. } => "accept",
                         InteractionResolution::Rejected { .. } => "decline",
                         InteractionResolution::Cancelled
@@ -1540,6 +1794,13 @@ impl CodexServerRequest {
             CodexServerRequestKind::FileChangeApproval { legacy, .. } => {
                 if *legacy {
                     match resolution {
+                        InteractionResolution::Approved { .. }
+                            if resolution.is_approved_for_session() =>
+                        {
+                            ServerRequestResponse::Result(json!({
+                                "decision": "approved_for_session"
+                            }))
+                        }
                         InteractionResolution::Approved { .. } => {
                             ServerRequestResponse::Result(json!({ "decision": "approved" }))
                         }
@@ -1561,6 +1822,11 @@ impl CodexServerRequest {
                     }
                 } else {
                     let decision = match resolution {
+                        InteractionResolution::Approved { .. }
+                            if resolution.is_approved_for_session() =>
+                        {
+                            "acceptForSession"
+                        }
                         InteractionResolution::Approved { .. } => "accept",
                         InteractionResolution::Rejected { .. } => "decline",
                         InteractionResolution::Cancelled
@@ -1676,16 +1942,17 @@ impl CodexServerRequest {
                 ..
             } => match resolution {
                 InteractionResolution::Approved { .. } => {
-                    if mode == "url" {
-                        ServerRequestResponse::Result(json!({ "action": "accept" }))
-                    } else {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("action".to_string(), json!("accept"));
+                    if mode != "url" {
                         let content =
                             extract_elicitation_default_content(requested_schema.as_ref());
-                        ServerRequestResponse::Result(json!({
-                            "action": "accept",
-                            "content": content,
-                        }))
+                        obj.insert("content".to_string(), content);
                     }
+                    if resolution.is_approved_for_session() {
+                        obj.insert("_meta".to_string(), json!({ "persist": "session" }));
+                    }
+                    ServerRequestResponse::Result(Value::Object(obj))
                 }
                 InteractionResolution::Rejected { .. } => {
                     ServerRequestResponse::Result(json!({ "action": "decline" }))
@@ -1704,9 +1971,14 @@ impl CodexServerRequest {
                     } else {
                         json!({})
                     };
+                    let scope = if resolution.is_approved_for_session() {
+                        "session"
+                    } else {
+                        "turn"
+                    };
                     ServerRequestResponse::Result(json!({
                         "permissions": granted,
-                        "scope": "turn",
+                        "scope": scope,
                     }))
                 }
                 InteractionResolution::Rejected { .. }
@@ -2184,11 +2456,16 @@ pub enum CodexEvent {
         turn_id: String,
         message: String,
         will_retry: bool,
+        codex_error_info: Option<String>,
     },
     Warning {
         thread_id: Option<String>,
         message: String,
     },
+    /// Account rate-limit snapshot update (`account/rateLimits/updated`, `WO-088`, `C-05`).
+    RateLimitsUpdated(CodexRateLimitsUpdate),
+    /// Account state changed (`account/updated`); clears cached rate-limit snapshot (`WO-088`, `C-05`).
+    AccountUpdated,
     /// Interactive server-initiated JSON-RPC request awaiting user action and single reply.
     ServerRequestReceived(Box<CodexServerRequest>),
     /// Dynamic client tool invocation (`item/tool/call`) awaiting host dispatch and reply (`M4-03`).
@@ -2327,11 +2604,13 @@ impl CodexRpcHandle {
             .ok_or_else(|| {
                 HarnessError::new(format!("thread/start response missing thread.id: {value}"))
             })?;
+        let reported_permission_mode = reported_codex_permission_mode(&value);
         Ok(ThreadStartResult {
             thread_id,
             model: str_field(&value, "model"),
             cwd: str_field(&value, "cwd"),
             reasoning_effort: str_field(&value, "reasoningEffort"),
+            reported_permission_mode,
             raw: value,
         })
     }
@@ -2340,28 +2619,34 @@ impl CodexRpcHandle {
         &self,
         req: &ThreadResumeRequest,
     ) -> Result<ThreadResumeResult, HarnessError> {
-        let mut params = serde_json::Map::new();
-        params.insert("threadId".to_string(), Value::String(req.thread_id.clone()));
-        params.insert("excludeTurns".to_string(), Value::Bool(req.exclude_turns));
-        if let Some(ref cwd) = req.cwd {
-            params.insert("cwd".to_string(), Value::String(cwd.clone()));
-        }
-        if let Some(ref model) = req.model {
-            params.insert("model".to_string(), Value::String(model.clone()));
-        }
-
-        let value = self.request("thread/resume", Value::Object(params), DEFAULT_RPC_TIMEOUT)?;
+        let params = build_thread_resume_params(req);
+        let value = self.request("thread/resume", params, DEFAULT_RPC_TIMEOUT)?;
         let thread_id = value
             .get("thread")
             .and_then(|t| str_field(t, "id"))
             .unwrap_or_else(|| req.thread_id.clone());
+        let reported_permission_mode = reported_codex_permission_mode(&value);
         Ok(ThreadResumeResult {
             thread_id,
             model: str_field(&value, "model"),
             cwd: str_field(&value, "cwd"),
             reasoning_effort: str_field(&value, "reasoningEffort"),
+            reported_permission_mode,
             raw: value,
         })
+    }
+
+    /// Unarchives a previously archived Codex native thread (`thread/unarchive`, `WO-088`, `C-04`).
+    pub fn thread_unarchive(&self, thread_id: &str) -> Result<Value, HarnessError> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Err(HarnessError::new("thread/unarchive 需要非空的 threadId"));
+        }
+        self.request(
+            "thread/unarchive",
+            json!({ "threadId": tid }),
+            Duration::from_secs(5),
+        )
     }
 
     /// Forks an existing Codex native thread (`thread/fork`, `V3-19`), returning the newly
@@ -2389,21 +2674,8 @@ impl CodexRpcHandle {
     }
 
     pub fn turn_start(&self, req: &TurnStartRequest) -> Result<TurnStartResult, HarnessError> {
-        let input_items = build_codex_turn_input_items(&req.input_text, &req.local_images)?;
-        let mut params = serde_json::Map::new();
-        params.insert("threadId".to_string(), Value::String(req.thread_id.clone()));
-        params.insert("input".to_string(), Value::Array(input_items));
-        if let Some(ref model) = req.model {
-            params.insert("model".to_string(), Value::String(model.clone()));
-        }
-        if let Some(ref effort) = req.effort {
-            params.insert("effort".to_string(), Value::String(effort.clone()));
-        }
-        if let Some(ref cwd) = req.cwd {
-            params.insert("cwd".to_string(), Value::String(cwd.clone()));
-        }
-
-        let value = self.request("turn/start", Value::Object(params), DEFAULT_RPC_TIMEOUT)?;
+        let params = build_turn_start_params(req)?;
+        let value = self.request("turn/start", params, DEFAULT_RPC_TIMEOUT)?;
         let turn = value.get("turn").unwrap_or(&Value::Null);
         let turn_id = str_field(turn, "id").ok_or_else(|| {
             HarnessError::new(format!("turn/start response missing turn.id: {value}"))
@@ -2414,6 +2686,18 @@ impl CodexRpcHandle {
             status,
             raw: value,
         })
+    }
+
+    /// Steers an in-progress turn by injecting follow-up input (`turn/steer`, `WO-088`, `C-02`).
+    pub fn turn_steer(
+        &self,
+        thread_id: &str,
+        expected_turn_id: &str,
+        input: Vec<Value>,
+    ) -> Result<TurnSteerResult, HarnessError> {
+        let params = build_turn_steer_params(thread_id, expected_turn_id, input)?;
+        let value = self.request("turn/steer", params, DEFAULT_RPC_TIMEOUT)?;
+        Ok(parse_turn_steer_result(value))
     }
 
     pub fn turn_interrupt(&self, thread_id: &str, turn_id: &str) -> Result<(), HarnessError> {
@@ -3044,11 +3328,13 @@ impl CodexClient {
             .ok_or_else(|| {
                 HarnessError::new(format!("thread/start response missing thread.id: {value}"))
             })?;
+        let reported_permission_mode = reported_codex_permission_mode(&value);
         Ok(ThreadStartResult {
             thread_id,
             model: str_field(&value, "model"),
             cwd: str_field(&value, "cwd"),
             reasoning_effort: str_field(&value, "reasoningEffort"),
+            reported_permission_mode,
             raw: value,
         })
     }
@@ -3058,26 +3344,19 @@ impl CodexClient {
         &self,
         req: &ThreadResumeRequest,
     ) -> Result<ThreadResumeResult, HarnessError> {
-        let mut params = serde_json::Map::new();
-        params.insert("threadId".to_string(), Value::String(req.thread_id.clone()));
-        params.insert("excludeTurns".to_string(), Value::Bool(req.exclude_turns));
-        if let Some(ref cwd) = req.cwd {
-            params.insert("cwd".to_string(), Value::String(cwd.clone()));
-        }
-        if let Some(ref model) = req.model {
-            params.insert("model".to_string(), Value::String(model.clone()));
-        }
-
-        let value = self.request("thread/resume", Value::Object(params), DEFAULT_RPC_TIMEOUT)?;
+        let params = build_thread_resume_params(req);
+        let value = self.request("thread/resume", params, DEFAULT_RPC_TIMEOUT)?;
         let thread_id = value
             .get("thread")
             .and_then(|t| str_field(t, "id"))
             .unwrap_or_else(|| req.thread_id.clone());
+        let reported_permission_mode = reported_codex_permission_mode(&value);
         Ok(ThreadResumeResult {
             thread_id,
             model: str_field(&value, "model"),
             cwd: str_field(&value, "cwd"),
             reasoning_effort: str_field(&value, "reasoningEffort"),
+            reported_permission_mode,
             raw: value,
         })
     }
@@ -3158,23 +3437,11 @@ impl CodexClient {
         )
     }
 
-    /// Starts a new turn on `req.thread_id` (`turn/start`) carrying text/localImage input, model, and effort.
+    /// Starts a new turn on `req.thread_id` (`turn/start`) carrying text/localImage input, model,
+    /// effort, and per-turn permission overrides.
     pub fn turn_start(&self, req: &TurnStartRequest) -> Result<TurnStartResult, HarnessError> {
-        let input_items = build_codex_turn_input_items(&req.input_text, &req.local_images)?;
-        let mut params = serde_json::Map::new();
-        params.insert("threadId".to_string(), Value::String(req.thread_id.clone()));
-        params.insert("input".to_string(), Value::Array(input_items));
-        if let Some(ref model) = req.model {
-            params.insert("model".to_string(), Value::String(model.clone()));
-        }
-        if let Some(ref effort) = req.effort {
-            params.insert("effort".to_string(), Value::String(effort.clone()));
-        }
-        if let Some(ref cwd) = req.cwd {
-            params.insert("cwd".to_string(), Value::String(cwd.clone()));
-        }
-
-        let value = self.request("turn/start", Value::Object(params), DEFAULT_RPC_TIMEOUT)?;
+        let params = build_turn_start_params(req)?;
+        let value = self.request("turn/start", params, DEFAULT_RPC_TIMEOUT)?;
         let turn = value.get("turn").unwrap_or(&Value::Null);
         let turn_id = str_field(turn, "id").ok_or_else(|| {
             HarnessError::new(format!("turn/start response missing turn.id: {value}"))
@@ -3185,6 +3452,18 @@ impl CodexClient {
             status,
             raw: value,
         })
+    }
+
+    /// Steers an in-progress turn by injecting follow-up input (`turn/steer`, `WO-088`, `C-02`).
+    pub fn turn_steer(
+        &self,
+        thread_id: &str,
+        expected_turn_id: &str,
+        input: Vec<Value>,
+    ) -> Result<TurnSteerResult, HarnessError> {
+        let params = build_turn_steer_params(thread_id, expected_turn_id, input)?;
+        let value = self.request("turn/steer", params, DEFAULT_RPC_TIMEOUT)?;
+        Ok(parse_turn_steer_result(value))
     }
 
     /// Interrupts an in-progress turn (`turn/interrupt`).
@@ -3274,12 +3553,103 @@ fn build_thread_start_params(req: &ThreadStartRequest) -> Result<Value, HarnessE
         .map_err(|err| HarnessError::new(format!("serialize thread/start params failed: {err}")))
 }
 
+fn build_thread_resume_params(req: &ThreadResumeRequest) -> Value {
+    let mut params = serde_json::Map::new();
+    params.insert("threadId".to_string(), Value::String(req.thread_id.clone()));
+    params.insert("excludeTurns".to_string(), Value::Bool(req.exclude_turns));
+    if let Some(ref cwd) = req.cwd {
+        params.insert("cwd".to_string(), Value::String(cwd.clone()));
+    }
+    if let Some(ref model) = req.model {
+        params.insert("model".to_string(), Value::String(model.clone()));
+    }
+    if let Some(ref approval_policy) = req.approval_policy {
+        params.insert(
+            "approvalPolicy".to_string(),
+            Value::String(approval_policy.clone()),
+        );
+    }
+    if let Some(ref approvals_reviewer) = req.approvals_reviewer {
+        params.insert(
+            "approvalsReviewer".to_string(),
+            Value::String(approvals_reviewer.clone()),
+        );
+    }
+    if let Some(ref sandbox) = req.sandbox {
+        params.insert("sandbox".to_string(), Value::String(sandbox.clone()));
+    }
+    Value::Object(params)
+}
+
 fn build_thread_fork_params(req: &ThreadForkRequest) -> Result<Value, HarnessError> {
     if req.thread_id.trim().is_empty() {
         return Err(HarnessError::new("thread/fork 需要非空的源 threadId"));
     }
     serde_json::to_value(req)
         .map_err(|err| HarnessError::new(format!("serialize thread/fork params failed: {err}")))
+}
+
+fn build_turn_start_params(req: &TurnStartRequest) -> Result<Value, HarnessError> {
+    let input_items = build_codex_turn_input_items(&req.input_text, &req.local_images)?;
+    let mut params = serde_json::Map::new();
+    params.insert("threadId".to_string(), Value::String(req.thread_id.clone()));
+    params.insert("input".to_string(), Value::Array(input_items));
+    if let Some(ref model) = req.model {
+        params.insert("model".to_string(), Value::String(model.clone()));
+    }
+    if let Some(ref effort) = req.effort {
+        params.insert("effort".to_string(), Value::String(effort.clone()));
+    }
+    if let Some(ref cwd) = req.cwd {
+        params.insert("cwd".to_string(), Value::String(cwd.clone()));
+    }
+    if let Some(ref approval_policy) = req.approval_policy {
+        params.insert(
+            "approvalPolicy".to_string(),
+            Value::String(approval_policy.clone()),
+        );
+    }
+    if let Some(ref approvals_reviewer) = req.approvals_reviewer {
+        params.insert(
+            "approvalsReviewer".to_string(),
+            Value::String(approvals_reviewer.clone()),
+        );
+    }
+    if let Some(ref sandbox_policy) = req.sandbox_policy {
+        params.insert("sandboxPolicy".to_string(), sandbox_policy.clone());
+    }
+    Ok(Value::Object(params))
+}
+
+fn build_turn_steer_params(
+    thread_id: &str,
+    expected_turn_id: &str,
+    input: Vec<Value>,
+) -> Result<Value, HarnessError> {
+    if thread_id.trim().is_empty() || expected_turn_id.trim().is_empty() {
+        return Err(HarnessError::new(
+            "turn/steer 需要非空的 threadId 与 expectedTurnId",
+        ));
+    }
+    if input.is_empty() {
+        return Err(HarnessError::new("turn/steer input 不能为空"));
+    }
+    Ok(json!({
+        "threadId": thread_id,
+        "expectedTurnId": expected_turn_id,
+        "input": input,
+    }))
+}
+
+fn parse_turn_steer_result(value: Value) -> TurnSteerResult {
+    let turn_id = value
+        .get("turn")
+        .and_then(|t| str_field(t, "id"))
+        .or_else(|| str_field(&value, "turnId"));
+    TurnSteerResult {
+        turn_id,
+        raw: value,
+    }
 }
 
 fn encode_server_request_reply(
@@ -3448,11 +3818,24 @@ fn run_reader_loop<R: Read>(
             {
                 let res = if let Some(err_val) = obj.get("error").filter(|v| !v.is_null()) {
                     let code = err_val.get("code").and_then(Value::as_i64).unwrap_or(-32000);
-                    let msg = err_val
+                    let mut msg = err_val
                         .get("message")
                         .and_then(Value::as_str)
                         .unwrap_or("unknown JSON-RPC error")
                         .to_string();
+                    if let Some(info) = err_val
+                        .get("data")
+                        .and_then(|d| d.get("codexErrorInfo"))
+                        .filter(|v| !v.is_null())
+                    {
+                        let info_text = info
+                            .as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| info.to_string());
+                        if !info_text.trim().is_empty() && !msg.contains(&info_text) {
+                            msg.push_str(&format!(" (codexErrorInfo: {info_text})"));
+                        }
+                    }
                     Err(HarnessError::rpc(code, msg))
                 } else {
                     Ok(obj.get("result").cloned().unwrap_or(Value::Null))
@@ -3655,14 +4038,17 @@ pub fn parse_codex_notification(method: &str, params: &Value) -> Option<CodexEve
             let total_cached_input_tokens = opt_u64(total_obj, "cachedInputTokens");
             let total_output_tokens = opt_u64(total_obj, "outputTokens");
             let total_reasoning_output_tokens = opt_u64(total_obj, "reasoningOutputTokens");
-            let context_used_tokens = last_total
-                .filter(|&v| v > 0)
-                .or_else(|| last_input.filter(|&v| v > 0))
-                .or(total_tokens);
+            // C-06 (Orca codex-context-usage.ts):
+            // - Only `last.totalTokens > 0` measures current context usage (`0` is not a
+            //   measurement, and `total.totalTokens` is cumulative session spend).
+            // - `modelContextWindow` must be > 0; when absent/0, report `None` so downstream clears
+            //   any stale window from a previous model rather than computing a wrong percentage.
+            let context_used_tokens = last_total.filter(|&v| v > 0);
             let context_window_tokens = usage
                 .get("modelContextWindow")
                 .and_then(Value::as_i64)
-                .and_then(|v| u64::try_from(v).ok());
+                .and_then(|v| u64::try_from(v).ok())
+                .filter(|&v| v > 0);
             Some(CodexEvent::TokenUsageUpdated {
                 thread_id,
                 turn_id,
@@ -3678,6 +4064,9 @@ pub fn parse_codex_notification(method: &str, params: &Value) -> Option<CodexEve
                 last_output_tokens: last_output,
             })
         }
+        "account/rateLimits/updated" => parse_codex_rate_limits_update(params)
+            .map(CodexEvent::RateLimitsUpdated),
+        "account/updated" => Some(CodexEvent::AccountUpdated),
         "thread/status/changed" => {
             let thread_id = str_field(params, "threadId")?;
             let status_obj = params.get("status")?;
@@ -3718,11 +4107,13 @@ pub fn parse_codex_notification(method: &str, params: &Value) -> Option<CodexEve
                 .get("willRetry")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let codex_error_info = extract_codex_error_info_kind(params);
             Some(CodexEvent::Error {
                 thread_id,
                 turn_id,
                 message,
                 will_retry,
+                codex_error_info,
             })
         }
         "warning" => Some(CodexEvent::Warning {
@@ -3731,6 +4122,102 @@ pub fn parse_codex_notification(method: &str, params: &Value) -> Option<CodexEve
         }),
         _ => None,
     }
+}
+
+fn parse_rate_limit_window(val: &Value) -> CodexRateLimitWindow {
+    let used_percent = val.get("usedPercent").and_then(|v| {
+        v.as_u64()
+            .map(|n| n.min(100) as u8)
+            .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f.round().clamp(0.0, 100.0) as u8))
+    });
+    let resets_at = val.get("resetsAt").and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i64))
+    });
+    let window_duration_mins = val.get("windowDurationMins").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
+    });
+    CodexRateLimitWindow {
+        used_percent,
+        resets_at,
+        window_duration_mins,
+    }
+}
+
+fn parse_codex_rate_limits_update(params: &Value) -> Option<CodexRateLimitsUpdate> {
+    let update = params.get("rateLimits")?.as_object()?;
+    let limit_id = update
+        .get("limitId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref id) = limit_id
+        && id != "codex"
+    {
+        return None;
+    }
+    let parse_slot = |key: &str| -> Option<Option<CodexRateLimitWindow>> {
+        let val = update.get(key)?;
+        if val.is_null() {
+            Some(None)
+        } else if val.is_object() {
+            Some(Some(parse_rate_limit_window(val)))
+        } else {
+            None
+        }
+    };
+    let plan_type = update
+        .get("planType")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let rate_limit_reached_type = update.get("rateLimitReachedType").map(|v| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+    Some(CodexRateLimitsUpdate {
+        limit_id,
+        plan_type,
+        rate_limit_reached_type,
+        primary: parse_slot("primary"),
+        secondary: parse_slot("secondary"),
+    })
+}
+
+/// Extracts the error-kind identifier from `codexErrorInfo` on an `error` notification (`WO-088`, `C-05`).
+pub fn extract_codex_error_info_kind(params: &Value) -> Option<String> {
+    let info = params
+        .get("error")
+        .and_then(|e| e.get("codexErrorInfo"))
+        .or_else(|| params.get("codexErrorInfo"))
+        .filter(|v| !v.is_null())?;
+    if let Some(s) = info.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(s.to_string());
+    }
+    if let Some(obj) = info.as_object() {
+        if let Some(s) = obj
+            .get("error")
+            .or_else(|| obj.get("type"))
+            .or_else(|| obj.get("kind"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+        if obj.len() == 1
+            && let Some(key) = obj.keys().next()
+            && !key.trim().is_empty()
+        {
+            return Some(key.clone());
+        }
+    }
+    None
 }
 
 fn parse_codex_model(val: &Value) -> Option<CodexModelInfo> {
@@ -4466,6 +4953,7 @@ mod tests {
                 cwd: Some(r"D:\Projects\demo".to_string()),
                 model: Some("gpt-5.3-codex".to_string()),
                 exclude_turns: true,
+                ..Default::default()
             })
             .expect("thread/resume");
         assert_eq!(resumed.thread_id, "codex-thr-100");
@@ -4481,6 +4969,7 @@ mod tests {
                 model: Some("gpt-5.3-codex".to_string()),
                 effort: Some("high".to_string()),
                 cwd: Some(r"D:\Projects\demo".to_string()),
+                ..Default::default()
             })
             .expect("turn/start 1");
         assert_eq!(turn1.turn_id, "turn-1");
@@ -4559,6 +5048,7 @@ mod tests {
                 model: Some("gpt-5.3-codex".to_string()),
                 effort: Some("high".to_string()),
                 cwd: None,
+                ..Default::default()
             })
             .expect("turn/start 2");
         assert_eq!(turn2.turn_id, "turn-2");
@@ -5476,6 +5966,7 @@ mod tests {
                 cwd: Some(r"D:\repo".into()),
                 model: None,
                 exclude_turns: true,
+                ..Default::default()
             })
             .expect("thread_resume ok");
         assert_eq!(resumed.thread_id, "native-thr-1");
@@ -5628,6 +6119,7 @@ mod tests {
                 cwd: Some("D:\\repo".into()),
                 model: Some("gpt-6-luna".into()),
                 approval_policy: Some("on-request".into()),
+                approvals_reviewer: None,
                 sandbox: Some("workspace-write".into()),
                 dynamic_tools: default_workbench_dynamic_tools(),
             })
@@ -5817,5 +6309,444 @@ mod tests {
         assert!(!legacy.has_structured_prompts());
         assert!(legacy.has_submit_content());
         let _: Vec<QuestionPromptAnswer> = answers;
+    }
+
+    #[test]
+    fn wo_088_codex_three_tier_permission_policy_and_auto_never_escalates() {
+        use crate::model::{
+            WorkbenchStore, codex_permission_catalog, codex_permission_policy,
+            is_codex_full_access_mode, normalize_codex_permission_mode,
+        };
+
+        assert_eq!(codex_permission_catalog().len(), 3);
+        assert_eq!(
+            normalize_codex_permission_mode("codex-ask").as_deref(),
+            Some(CODEX_MODE_ASK)
+        );
+        assert_eq!(
+            normalize_codex_permission_mode("codex-auto").as_deref(),
+            Some(CODEX_MODE_AUTO)
+        );
+        assert_eq!(
+            normalize_codex_permission_mode("codex-full-access").as_deref(),
+            Some(CODEX_MODE_FULL_ACCESS)
+        );
+        assert_eq!(
+            normalize_codex_permission_mode("dangerously-skip-permissions").as_deref(),
+            Some(CODEX_MODE_FULL_ACCESS)
+        );
+        // Bare "auto" / "full-auto" MUST NEVER escalate to full-access!
+        assert_eq!(normalize_codex_permission_mode("auto"), None);
+        assert_eq!(normalize_codex_permission_mode("full-auto"), None);
+        assert!(!is_codex_full_access_mode("auto"));
+        assert!(is_codex_full_access_mode("codex-full-access"));
+        assert!(is_codex_full_access_mode("dangerously-skip-permissions"));
+
+        let ask = codex_permission_policy(Some(CODEX_MODE_ASK));
+        assert_eq!(ask.approval_policy, Some("on-request"));
+        assert_eq!(ask.approvals_reviewer, Some("user"));
+        assert_eq!(ask.sandbox_start, Some("read-only"));
+        assert_eq!(ask.turn_sandbox_policy, Some(json!({ "type": "readOnly" })));
+
+        let auto = codex_permission_policy(Some(CODEX_MODE_AUTO));
+        assert_eq!(auto.approval_policy, Some("on-request"));
+        assert_eq!(auto.approvals_reviewer, Some("auto_review"));
+        assert_eq!(auto.sandbox_start, Some("workspace-write"));
+        assert_eq!(auto.turn_sandbox_policy, None);
+
+        let full = codex_permission_policy(Some(CODEX_MODE_FULL_ACCESS));
+        assert_eq!(full.approval_policy, Some("never"));
+        assert_eq!(full.approvals_reviewer, None);
+        assert_eq!(full.sandbox_start, Some("danger-full-access"));
+        assert_eq!(
+            full.turn_sandbox_policy,
+            Some(json!({ "type": "dangerFullAccess" }))
+        );
+
+        let dirty_auto = codex_permission_policy(Some("auto"));
+        assert!(dirty_auto.is_empty());
+
+        // Verify reported_codex_permission_mode read-back.
+        assert_eq!(
+            reported_codex_permission_mode(&json!({
+                "approvalPolicy": "on-request",
+                "approvalsReviewer": "user",
+                "sandbox": { "type": "readOnly" }
+            }))
+            .as_deref(),
+            Some(CODEX_MODE_ASK)
+        );
+        assert_eq!(
+            reported_codex_permission_mode(&json!({
+                "approvalPolicy": "on-request",
+                "approvalsReviewer": "auto_review",
+                "sandbox": "workspace-write"
+            }))
+            .as_deref(),
+            Some(CODEX_MODE_AUTO)
+        );
+        assert_eq!(
+            reported_codex_permission_mode(&json!({
+                "approvalPolicy": "never",
+                "sandbox": { "type": "dangerFullAccess" }
+            }))
+            .as_deref(),
+            Some(CODEX_MODE_FULL_ACCESS)
+        );
+        assert_eq!(
+            reported_codex_permission_mode(&json!({
+                "approvalPolicy": "on-request",
+                "sandbox": "workspace-write"
+            })),
+            None
+        );
+
+        // Verify WorkbenchStore draft pref & active_codex_permission_view.
+        let mut store = WorkbenchStore::empty_state();
+        store.selected_new_thread_harness = HarnessKind::Codex;
+        assert!(store.set_codex_new_thread_permission_pref(Some("auto")).is_err());
+        assert!(
+            store
+                .set_codex_new_thread_permission_pref(Some(CODEX_MODE_FULL_ACCESS))
+                .is_ok()
+        );
+        let view = store
+            .active_codex_permission_view()
+            .expect("codex draft view");
+        assert_eq!(view.thread_id, None);
+        assert_eq!(view.mode_id, CODEX_MODE_FULL_ACCESS);
+        assert_eq!(view.available_modes.len(), 3);
+        assert_eq!(
+            store.take_codex_new_thread_permission_pref().as_deref(),
+            Some(CODEX_MODE_FULL_ACCESS)
+        );
+        store.selected_new_thread_harness = HarnessKind::Pi;
+        assert_eq!(store.active_codex_permission_view(), None);
+    }
+
+    #[test]
+    fn wo_088_codex_rpc_permission_fields_steer_and_session_approval() {
+        let recorded = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let recorded_srv = Arc::clone(&recorded);
+        let (mut client, srv) = spawn_mock_codex_pipe_server(move |reader, mut writer| {
+            let mut br = BufReader::new(reader);
+            let mut line = String::new();
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: Value = serde_json::from_str(line.trim()).unwrap();
+                let method = msg["method"].as_str().unwrap_or("").to_string();
+                let id = msg.get("id").cloned();
+                let params = msg["params"].clone();
+                recorded_srv.lock().unwrap().push((method.clone(), params.clone()));
+                match method.as_str() {
+                    "thread/start" => send_json_line(
+                        &mut writer,
+                        &json!({
+                            "id": id.unwrap(),
+                            "result": {
+                                "thread": { "id": "codex-p-1" },
+                                "approvalPolicy": "on-request",
+                                "approvalsReviewer": "auto_review",
+                                "sandbox": "workspace-write"
+                            }
+                        }),
+                    ),
+                    "thread/resume" => send_json_line(
+                        &mut writer,
+                        &json!({
+                            "id": id.unwrap(),
+                            "result": {
+                                "thread": { "id": "codex-p-1" },
+                                "approvalPolicy": "never",
+                                "sandbox": { "type": "dangerFullAccess" }
+                            }
+                        }),
+                    ),
+                    "turn/start" => send_json_line(
+                        &mut writer,
+                        &json!({
+                            "id": id.unwrap(),
+                            "result": { "turn": { "id": "turn-p-1", "status": "inProgress" } }
+                        }),
+                    ),
+                    "turn/steer" => {
+                        if params["expectedTurnId"] == "turn-compact" {
+                            send_json_line(
+                                &mut writer,
+                                &json!({
+                                    "id": id.unwrap(),
+                                    "error": {
+                                        "code": -32600,
+                                        "message": "active turn not steerable",
+                                        "data": { "codexErrorInfo": { "activeTurnNotSteerable": { "turnKind": "compact" } } }
+                                    }
+                                }),
+                            );
+                        } else {
+                            send_json_line(
+                                &mut writer,
+                                &json!({
+                                    "id": id.unwrap(),
+                                    "result": { "turn": { "id": "turn-p-1" } }
+                                }),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                line.clear();
+            }
+        });
+
+        let rpc = client.rpc_handle().expect("rpc handle");
+        let started = rpc
+            .thread_start(&ThreadStartRequest {
+                cwd: Some("D:\\repo".into()),
+                approval_policy: Some("on-request".into()),
+                approvals_reviewer: Some("auto_review".into()),
+                sandbox: Some("workspace-write".into()),
+                ..Default::default()
+            })
+            .expect("thread_start");
+        assert_eq!(
+            started.reported_permission_mode.as_deref(),
+            Some(CODEX_MODE_AUTO)
+        );
+
+        let resumed = client
+            .thread_resume(&ThreadResumeRequest {
+                thread_id: "codex-p-1".into(),
+                exclude_turns: true,
+                approval_policy: Some("never".into()),
+                sandbox: Some("danger-full-access".into()),
+                ..Default::default()
+            })
+            .expect("thread_resume");
+        assert_eq!(
+            resumed.reported_permission_mode.as_deref(),
+            Some(CODEX_MODE_FULL_ACCESS)
+        );
+
+        let _ = rpc
+            .turn_start(&TurnStartRequest {
+                thread_id: "codex-p-1".into(),
+                input_text: "hello".into(),
+                approval_policy: Some("on-request".into()),
+                approvals_reviewer: Some("user".into()),
+                sandbox_policy: Some(json!({ "type": "readOnly" })),
+                ..Default::default()
+            })
+            .expect("turn_start");
+
+        let steer_ok = client
+            .turn_steer(
+                "codex-p-1",
+                "turn-p-1",
+                build_codex_turn_input_items("steer msg", &[]).unwrap(),
+            )
+            .expect("turn_steer ok");
+        assert_eq!(steer_ok.turn_id.as_deref(), Some("turn-p-1"));
+
+        let steer_err = rpc
+            .turn_steer(
+                "codex-p-1",
+                "turn-compact",
+                build_codex_turn_input_items("during compact", &[]).unwrap(),
+            )
+            .expect_err("compact turn must reject steer");
+        assert!(is_codex_steer_fallback_error(&steer_err));
+
+        let log = recorded.lock().unwrap().clone();
+        assert_eq!(log[0].0, "thread/start");
+        assert_eq!(log[0].1["approvalsReviewer"], "auto_review");
+        assert_eq!(log[1].0, "thread/resume");
+        assert_eq!(log[1].1["approvalPolicy"], "never");
+        assert_eq!(log[1].1["sandbox"], "danger-full-access");
+        assert_eq!(log[2].0, "turn/start");
+        assert_eq!(log[2].1["approvalsReviewer"], "user");
+        assert_eq!(log[2].1["sandboxPolicy"], json!({ "type": "readOnly" }));
+        assert_eq!(log[3].0, "turn/steer");
+        assert_eq!(log[3].1["expectedTurnId"], "turn-p-1");
+
+        // Verify session-scoped approval wire replies (C-03).
+        let session_res = InteractionResolution::approved_for_session(Some("信任本会话".into()));
+        assert!(session_res.is_approved_for_session());
+        assert_eq!(session_res.badge(), "本会话已批准");
+        assert_eq!(session_res.display_note(), Some("信任本会话"));
+
+        let cmd_req = match classify_codex_server_request(
+            &json!(1),
+            "item/commandExecution/requestApproval",
+            &json!({ "threadId": "t1", "itemId": "i1", "command": "cargo test" }),
+        ) {
+            CodexServerRequestDispatch::Interactive(r) => r,
+            other => panic!("expected Interactive, got {other:?}"),
+        };
+        assert_eq!(
+            cmd_req.build_response(&session_res),
+            ServerRequestResponse::Result(json!({ "decision": "acceptForSession" }))
+        );
+
+        let file_req = match classify_codex_server_request(
+            &json!(2),
+            "item/fileChange/requestApproval",
+            &json!({ "threadId": "t1", "itemId": "i2" }),
+        ) {
+            CodexServerRequestDispatch::Interactive(r) => r,
+            other => panic!("expected Interactive, got {other:?}"),
+        };
+        assert_eq!(
+            file_req.build_response(&session_res),
+            ServerRequestResponse::Result(json!({ "decision": "acceptForSession" }))
+        );
+
+        let mcp_req = match classify_codex_server_request(
+            &json!(3),
+            "mcpServer/elicitation/request",
+            &json!({ "threadId": "t1", "serverName": "github", "mode": "url", "message": "allow?" }),
+        ) {
+            CodexServerRequestDispatch::Interactive(r) => r,
+            other => panic!("expected Interactive, got {other:?}"),
+        };
+        assert_eq!(
+            mcp_req.build_response(&session_res),
+            ServerRequestResponse::Result(json!({
+                "action": "accept",
+                "_meta": { "persist": "session" }
+            }))
+        );
+
+        let _ = client.shutdown(Duration::from_secs(2));
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn wo_088_codex_resume_error_classification_rate_limits_and_context_usage() {
+        // C-04: resume error classification
+        assert_eq!(
+            classify_codex_resume_error(
+                &HarnessError::rpc(-32600, "thread thr-1 is archived"),
+                "thr-1"
+            ),
+            CodexResumeErrorKind::Archived
+        );
+        assert_eq!(
+            classify_codex_resume_error(
+                &HarnessError::rpc(-32600, "session thr-1 is archived"),
+                "thr-1"
+            ),
+            CodexResumeErrorKind::Archived
+        );
+        assert_eq!(
+            classify_codex_resume_error(
+                &HarnessError::rpc(-32600, "thread thr-1 already has an active writer"),
+                "thr-1"
+            ),
+            CodexResumeErrorKind::ActiveWriter
+        );
+        assert_eq!(
+            classify_codex_resume_error(
+                &HarnessError::rpc(-32600, "thread thr-1 is closing"),
+                "thr-1"
+            ),
+            CodexResumeErrorKind::Closing
+        );
+        assert_eq!(
+            classify_codex_resume_error(
+                &HarnessError::rpc(-32600, "no rollout found for thread id thr-1"),
+                "thr-1"
+            ),
+            CodexResumeErrorKind::NoRollout
+        );
+        assert_eq!(
+            classify_codex_resume_error(&HarnessError::rpc(-32600, "other failure"), "thr-1"),
+            CodexResumeErrorKind::Other
+        );
+
+        // C-05: rateLimits & account/updated & usageLimitExceeded
+        let rl_ev = parse_codex_notification(
+            "account/rateLimits/updated",
+            &json!({
+                "rateLimits": {
+                    "limitId": "codex",
+                    "planType": "plus",
+                    "primary": { "usedPercent": 64, "resetsAt": 1_800_000_000, "windowDurationMins": 300 },
+                    "secondary": { "usedPercent": 22.4, "resetsAt": 1_800_500_000, "windowDurationMins": 10080 }
+                }
+            }),
+        )
+        .expect("rateLimits parsed");
+        match rl_ev {
+            CodexEvent::RateLimitsUpdated(upd) => {
+                let mut snap = CodexRateLimitsSnapshot::default();
+                upd.apply_to(&mut snap);
+                assert_eq!(snap.limit_id.as_deref(), Some("codex"));
+                assert_eq!(snap.plan_type.as_deref(), Some("plus"));
+                assert_eq!(snap.primary.as_ref().and_then(|w| w.used_percent), Some(64));
+                assert_eq!(snap.primary.as_ref().and_then(|w| w.window_duration_mins), Some(300));
+                assert_eq!(snap.secondary.as_ref().and_then(|w| w.used_percent), Some(22));
+            }
+            other => panic!("expected RateLimitsUpdated, got {other:?}"),
+        }
+        // Non-codex limitId is ignored.
+        assert_eq!(
+            parse_codex_notification(
+                "account/rateLimits/updated",
+                &json!({ "rateLimits": { "limitId": "other-product", "primary": { "usedPercent": 99 } } }),
+            ),
+            None
+        );
+        assert_eq!(
+            parse_codex_notification("account/updated", &json!({})),
+            Some(CodexEvent::AccountUpdated)
+        );
+
+        let err_ev = parse_codex_notification(
+            "error",
+            &json!({
+                "threadId": "t1",
+                "turnId": "turn-1",
+                "willRetry": false,
+                "error": {
+                    "message": "You have hit your usage limit.",
+                    "codexErrorInfo": { "error": "usageLimitExceeded" }
+                }
+            }),
+        )
+        .expect("error parsed");
+        match err_ev {
+            CodexEvent::Error {
+                codex_error_info, ..
+            } => {
+                assert!(is_codex_usage_limit_exceeded(codex_error_info.as_deref()));
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+
+        // C-06: context usage ONLY trusts last.totalTokens > 0 and never falls back to total_tokens.
+        let zero_last = parse_codex_notification(
+            "thread/tokenUsage/updated",
+            &json!({
+                "threadId": "t1",
+                "turnId": "turn-1",
+                "tokenUsage": {
+                    "total": { "totalTokens": 9500, "inputTokens": 7000, "outputTokens": 2500 },
+                    "last": { "totalTokens": 0, "inputTokens": 400, "outputTokens": 0 }
+                }
+            }),
+        )
+        .expect("tokenUsage parsed");
+        match zero_last {
+            CodexEvent::TokenUsageUpdated {
+                context_used_tokens,
+                total_tokens,
+                context_window_tokens,
+                ..
+            } => {
+                assert_eq!(context_used_tokens, None);
+                assert_eq!(total_tokens, Some(9500));
+                assert_eq!(context_window_tokens, None);
+            }
+            other => panic!("expected TokenUsageUpdated, got {other:?}"),
+        }
     }
 }
