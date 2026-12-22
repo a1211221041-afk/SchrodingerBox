@@ -1479,19 +1479,40 @@ impl CoreWorker {
                     Ok(Some(CoreEvent::WorkspaceOpened { project, projects }))
                 })
                 .map_err(|e| e.to_string()),
-            UiCommand::RemoveWorkspaceMigrateToUncategorized { project_id } => self
+            UiCommand::RemoveWorkspaceMigrateToUncategorized { project_id } => match self
                 .db
                 .remove_workspace_migrate_to_uncategorized(&project_id, now)
-                .and_then(|(migrated_threads, projects)| {
-                    let shared_workspaces = self.db.list_shared_workspaces(false)?;
-                    Ok(Some(CoreEvent::WorkspaceRemoved {
-                        project_id,
-                        migrated_threads,
-                        projects,
-                        shared_workspaces,
-                    }))
-                })
-                .map_err(|e| e.to_string()),
+            {
+                Err(e) => Err(e.to_string()),
+                Ok((migrated_threads, projects)) => {
+                    self.remote_watch_subscribers.retain(|tid, _| {
+                        self.db
+                            .get_thread_metadata(tid, now)
+                            .ok()
+                            .flatten()
+                            .and_then(|meta| {
+                                self.db
+                                    .resolve_authorized_shared_workspace_for_project(
+                                        &meta.workspace_id,
+                                    )
+                                    .ok()
+                                    .flatten()
+                            })
+                            .is_some()
+                    });
+                    self.db
+                        .list_shared_workspaces(false)
+                        .map(|shared_workspaces| {
+                            Some(CoreEvent::WorkspaceRemoved {
+                                project_id,
+                                migrated_threads,
+                                projects,
+                                shared_workspaces,
+                            })
+                        })
+                        .map_err(|e| e.to_string())
+                }
+            },
             UiCommand::SetProjectWorktreePolicy { project_id, policy } => self
                 .db
                 .set_project_worktree_policy(&project_id, policy, now)
@@ -2102,22 +2123,34 @@ impl CoreWorker {
                 project_id,
                 shared_workspace_id,
                 enabled,
-            } => self
-                .db
-                .upsert_shared_workspace(
-                    &project_id,
-                    shared_workspace_id.as_deref(),
-                    enabled,
-                    now,
-                )
-                .and_then(|workspace| {
-                    let workspaces = self.db.list_shared_workspaces(false)?;
-                    Ok(Some(CoreEvent::SharedWorkspaceUpdated {
-                        workspace,
-                        workspaces,
-                    }))
-                })
-                .map_err(|e| e.to_string()),
+            } => match self.db.upsert_shared_workspace(
+                &project_id,
+                shared_workspace_id.as_deref(),
+                enabled,
+                now,
+            ) {
+                Err(e) => Err(e.to_string()),
+                Ok(workspace) => {
+                    if !workspace.enabled {
+                        self.remote_watch_subscribers.retain(|tid, _| {
+                            self.db
+                                .get_thread_metadata(tid, now)
+                                .ok()
+                                .flatten()
+                                .is_none_or(|meta| meta.workspace_id != project_id)
+                        });
+                    }
+                    self.db
+                        .list_shared_workspaces(false)
+                        .map(|workspaces| {
+                            Some(CoreEvent::SharedWorkspaceUpdated {
+                                workspace,
+                                workspaces,
+                            })
+                        })
+                        .map_err(|e| e.to_string())
+                }
+            },
             UiCommand::ListSharedWorkspaces { only_enabled } => self
                 .db
                 .list_shared_workspaces(only_enabled)

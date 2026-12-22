@@ -141,9 +141,12 @@ fn is_windows_reserved_device_name(segment: &str) -> bool {
     matches!(
         upper.as_str(),
         "CON"
+            | "CONIN$"
+            | "CONOUT$"
             | "PRN"
             | "AUX"
             | "NUL"
+            | "COM0"
             | "COM1"
             | "COM2"
             | "COM3"
@@ -153,6 +156,7 @@ fn is_windows_reserved_device_name(segment: &str) -> bool {
             | "COM7"
             | "COM8"
             | "COM9"
+            | "LPT0"
             | "LPT1"
             | "LPT2"
             | "LPT3"

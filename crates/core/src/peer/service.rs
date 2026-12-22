@@ -18,7 +18,6 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-use super::grant::PeerCapabilityKind;
 use super::mtls::{
     AuthenticatedClientStream, AuthenticatedServerStream, PeerMtlsAcceptor, PeerMtlsConnector,
 };
@@ -47,6 +46,7 @@ use crate::control::{
     PeerRpcControlReply, SubscriberFrame,
 };
 use crate::model::TranscriptPage;
+use crate::store::unix_epoch_ms;
 
 const DEFAULT_RPC_CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_VIEW_SUBSCRIPTION_CAPACITY: usize = 64;
@@ -425,33 +425,39 @@ async fn dispatch_server_request(
             let sub_id = next_sub_id.fetch_add(1, Ordering::Relaxed);
             let target_thread_id = snapshot_bundle.thread.thread_id.clone();
             let target_shared_workspace_id = snapshot_bundle.thread.shared_workspace_id.clone();
+            let target_project_id = snapshot_bundle.project_id.clone();
+            let grant_expires_at_ms = snapshot_bundle.grant_expires_at_ms;
             let host_id = snapshot_bundle.host_id.clone();
             let (resync_tx, resync_rx) = mpsc::unbounded_channel::<()>();
 
-            let task = spawn_thread_view_forwarder(
-                sub_id,
-                caller_host_id.to_string(),
-                host_id.clone(),
-                target_thread_id,
-                target_shared_workspace_id,
-                event_sub,
-                resync_rx,
-                out_tx.clone(),
-            );
             {
                 let mut guard = active_subs
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let task = spawn_thread_view_forwarder(
+                    sub_id,
+                    caller_host_id.to_string(),
+                    host_id.clone(),
+                    target_thread_id,
+                    target_shared_workspace_id,
+                    target_project_id,
+                    grant_expires_at_ms,
+                    event_sub,
+                    resync_rx,
+                    out_tx.clone(),
+                    Arc::clone(active_subs),
+                    Arc::clone(&backend.metrics),
+                );
                 guard.insert(sub_id, ActiveRemoteViewSub { resync_tx, task });
+                backend
+                    .metrics
+                    .active_view_subscriptions
+                    .fetch_add(1, Ordering::Relaxed);
+                backend
+                    .metrics
+                    .total_view_subscribes
+                    .fetch_add(1, Ordering::Relaxed);
             }
-            backend
-                .metrics
-                .active_view_subscriptions
-                .fetch_add(1, Ordering::Relaxed);
-            backend
-                .metrics
-                .total_view_subscribes
-                .fetch_add(1, Ordering::Relaxed);
 
             let response = SubscribeThreadViewResponse {
                 host_id,
@@ -536,14 +542,35 @@ fn spawn_thread_view_forwarder(
     host_id: String,
     target_thread_id: String,
     target_shared_workspace_id: String,
+    target_project_id: String,
+    grant_expires_at_ms: Option<i64>,
     subscription: EventSubscription<SequencedEvent>,
     mut resync_rx: mpsc::UnboundedReceiver<()>,
     out_tx: mpsc::Sender<PeerRpcFrame>,
+    active_subs: Arc<Mutex<HashMap<u64, ActiveRemoteViewSub>>>,
+    metrics: Arc<PeerRpcServerMetrics>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let expiry_deadline: Option<tokio::time::Instant> = grant_expires_at_ms.map(|exp_ms| {
+            let remaining_ms = exp_ms.saturating_sub(unix_epoch_ms()).max(0) as u64;
+            tokio::time::Instant::now() + Duration::from_millis(remaining_ms)
+        });
+
         loop {
+            if grant_expires_at_ms.is_some_and(|exp| unix_epoch_ms() >= exp) {
+                break;
+            }
             tokio::select! {
                 biased;
+                _ = async {
+                    if let Some(deadline) = expiry_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    break;
+                }
                 ack = resync_rx.recv() => {
                     match ack {
                         Some(()) => {
@@ -556,6 +583,9 @@ fn spawn_thread_view_forwarder(
                     let Some(frame) = maybe_frame else {
                         break;
                     };
+                    if grant_expires_at_ms.is_some_and(|exp| unix_epoch_ms() >= exp) {
+                        break;
+                    }
                     match frame {
                         SubscriberFrame::Event(seq_ev) => {
                             match &seq_ev.event {
@@ -563,9 +593,7 @@ fn spawn_thread_view_forwarder(
                                     break;
                                 }
                                 CoreEvent::PeerGrantUpdated { grant }
-                                    if grant.peer_id == caller_host_id
-                                        && (!grant.has_capability(PeerCapabilityKind::ReadThread)
-                                            || !grant.allows_workspace(&target_shared_workspace_id)) =>
+                                    if grant.peer_id == caller_host_id =>
                                 {
                                     break;
                                 }
@@ -580,9 +608,27 @@ fn spawn_thread_view_forwarder(
                                 } if revoked_id == &caller_host_id => {
                                     break;
                                 }
+                                CoreEvent::SharedWorkspaceUpdated { workspace, .. }
+                                    if (workspace.shared_workspace_id == target_shared_workspace_id
+                                        && !workspace.enabled)
+                                        || (workspace.project_id == target_project_id
+                                            && (!workspace.enabled
+                                                || workspace.shared_workspace_id
+                                                    != target_shared_workspace_id)) =>
+                                {
+                                    break;
+                                }
+                                CoreEvent::WorkspaceRemoved { project_id, .. }
+                                    if project_id == &target_project_id =>
+                                {
+                                    break;
+                                }
                                 _ => {}
                             }
                             if let Some(update) = project_event_for_thread(&target_thread_id, seq_ev.event) {
+                                if grant_expires_at_ms.is_some_and(|exp| unix_epoch_ms() >= exp) {
+                                    break;
+                                }
                                 let push = PeerRpcFrame::Event {
                                     event: PeerPushEvent::ThreadViewUpdate {
                                         subscription_id,
@@ -597,6 +643,9 @@ fn spawn_thread_view_forwarder(
                             }
                         }
                         SubscriberFrame::Lagged { missed_from_seq } => {
+                            if grant_expires_at_ms.is_some_and(|exp| unix_epoch_ms() >= exp) {
+                                break;
+                            }
                             let push = PeerRpcFrame::Event {
                                 event: PeerPushEvent::ThreadViewLagged {
                                     subscription_id,
@@ -614,6 +663,20 @@ fn spawn_thread_view_forwarder(
             }
         }
         drop(subscription);
+        let removed_self = {
+            let mut guard = active_subs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(&subscription_id).is_some()
+        };
+        if removed_self {
+            metrics
+                .active_view_subscriptions
+                .fetch_sub(1, Ordering::Relaxed);
+            metrics
+                .total_view_unsubscribes
+                .fetch_add(1, Ordering::Relaxed);
+        }
     })
 }
 

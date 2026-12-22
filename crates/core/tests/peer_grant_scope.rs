@@ -12,15 +12,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 use workbench_core::command::{CoreEvent, CoreHandle, CoreRuntime, CoreRuntimeConfig, UiCommand};
-use workbench_core::model::HarnessKind;
+use workbench_core::model::{HarnessKind, TranscriptItem};
 use workbench_core::peer::{
     HostIdentity, PAIRING_V2_PREFIX, PeerCapabilities, PeerGrantDraft, PeerPermissionGrant,
-    PeerRpcClient, RemoteThreadCancelParams, RemoteThreadSendParams, ScopedFsError,
-    decode_pairing_v2_code, generate_pairing_v2_secret_hex, hash_pairing_secret_hex,
-    list_scoped_dir_entries, read_scoped_file_bounded, resolve_scoped_workspace_path,
+    PeerPushEvent, PeerRpcClient, RemoteThreadCancelParams, RemoteThreadSendParams, ScopedFsError,
+    SubscribeThreadViewParams, decode_pairing_v2_code, generate_pairing_v2_secret_hex,
+    hash_pairing_secret_hex, list_scoped_dir_entries, read_scoped_file_bounded,
+    resolve_scoped_workspace_path,
 };
 use workbench_core::store::{
-    CreatePeerInviteParams, PeerInviteStatus, RedeemPeerInviteParams, WorkbenchDb,
+    CreatePeerInviteParams, PeerInviteStatus, RedeemPeerInviteParams, WorkbenchDb, unix_epoch_ms,
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1066,14 +1067,18 @@ fn wo_119a_scoped_fs_adversarial_traversal_device_names_symlink_and_zero_path_le
         "src/hello.txt:hidden_ads",
         "src/hello.txt:Zone.Identifier",
         "CON",
+        "CONIN$",
+        "CONOUT$",
         "con.txt",
         "PRN",
         "prn.rs",
         "AUX",
         "NUL",
         "nul.log",
+        "COM0",
         "COM1",
         "com9.txt",
+        "LPT0",
         "LPT1",
         "lpt9.dat",
         "src/hello.txt\0.png",
@@ -1127,4 +1132,292 @@ fn wo_119a_scoped_fs_adversarial_traversal_device_names_symlink_and_zero_path_le
     }
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn wo_119a_live_subscription_breaks_on_model_shrink_unshare_and_expiry() {
+    let dir = temp_test_dir("live-sub-break");
+    let (server, server_id, server_addr) = spawn_peer_node(&dir, "server");
+    let (peer_a, peer_a_id, peer_a_addr) = spawn_peer_node(&dir, "peer-a");
+
+    mutually_pair_nodes(
+        (&server, &server_id, server_addr),
+        (&peer_a, &peer_a_id, peer_a_addr),
+    );
+
+    let proj_1 = open_and_share_workspace(&server, &dir.join("ws-sub-1"), "sws-sub-1");
+    let proj_2 = open_and_share_workspace(&server, &dir.join("ws-sub-2"), "sws-sub-2");
+    let thr_1 = create_thread_with_model(
+        &server,
+        &proj_1,
+        "Sub Thread 1",
+        HarnessKind::Codex,
+        Some("M1"),
+    );
+    let thr_2 = create_thread_with_model(
+        &server,
+        &proj_2,
+        "Sub Thread 2",
+        HarnessKind::Codex,
+        Some("M1"),
+    );
+
+    let g1 = update_grant(
+        &server,
+        &peer_a_id,
+        0,
+        make_draft(
+            &["sws-sub-1", "sws-sub-2"],
+            HarnessKind::Codex,
+            &["M1", "M2"],
+            PeerCapabilities::read_only(),
+        ),
+    );
+    assert_eq!(g1.version, 1);
+
+    let append_and_wait = |tid: &str, item_id: &str, text: &str| {
+        server
+            .try_send(UiCommand::AppendTranscriptItem {
+                thread_id: tid.to_string(),
+                item: Box::new(TranscriptItem::assistant(item_id, text, "刚刚", false)),
+            })
+            .unwrap();
+        recv_matching(&server, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::TranscriptItemAppended { thread_id, .. } if thread_id == tid => Some(()),
+            _ => None,
+        });
+    };
+
+    let wait_zero_active_subs = || {
+        let metrics = server.peer_server_metrics().expect("peer server metrics");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if metrics.active_view_subscriptions() == 0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!(
+            "expected active_view_subscriptions to drop to 0, still {}",
+            metrics.active_view_subscriptions()
+        );
+    };
+
+    let current_grant_version = || -> i64 {
+        server.try_send(UiCommand::ListPeerGrants).unwrap();
+        recv_matching(&server, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::PeerGrantsLoaded { grants } => grants
+                .into_iter()
+                .find(|g| g.peer_id == peer_a_id)
+                .map(|g| g.version),
+            _ => None,
+        })
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let client_a = PeerRpcClient::connect_tcp(
+            &peer_a.peer_mtls_connector().unwrap(),
+            &server_id,
+            &server_addr.to_string(),
+        )
+        .await
+        .expect("connect A -> Server");
+
+        // --- (a) Model shrink via UpdatePeerGrant immediately breaks active subscription ---
+        let sub_a = client_a
+            .subscribe_thread_view(&SubscribeThreadViewParams {
+                shared_workspace_id: Some("sws-sub-1".into()),
+                thread_id: thr_1.clone(),
+                tail_limit: Some(20),
+                after_seq: None,
+                queue_capacity: None,
+            })
+            .await
+            .expect("subscribe thr_1");
+        append_and_wait(&thr_1, "sub-a-1", "frame before model shrink");
+        let pushed_a = tokio::time::timeout(Duration::from_secs(3), client_a.recv_push_event())
+            .await
+            .expect("receive push frame before shrink")
+            .expect("push channel open");
+        assert!(matches!(
+            pushed_a,
+            PeerPushEvent::ThreadViewUpdate {
+                subscription_id,
+                ..
+            } if subscription_id == sub_a.subscription_id
+        ));
+
+        // Shrink allowed_models from ["M1", "M2"] to ["M2"] only (workspace & read_only unchanged).
+        let ver_before_shrink = current_grant_version();
+        update_grant(
+            &server,
+            &peer_a_id,
+            ver_before_shrink,
+            make_draft(
+                &["sws-sub-1", "sws-sub-2"],
+                HarnessKind::Codex,
+                &["M2"],
+                PeerCapabilities::read_only(),
+            ),
+        );
+        wait_zero_active_subs();
+
+        append_and_wait(&thr_1, "sub-a-2", "must NOT stream after model shrink");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), client_a.recv_push_event())
+                .await
+                .is_err(),
+            "active subscription must stop pushing after model shrink"
+        );
+        let resub_a_err = client_a
+            .subscribe_thread_view(&SubscribeThreadViewParams {
+                shared_workspace_id: Some("sws-sub-1".into()),
+                thread_id: thr_1.clone(),
+                tail_limit: Some(20),
+                after_seq: None,
+                queue_capacity: None,
+            })
+            .await
+            .expect_err("re-subscribe after model shrink must fail");
+        assert_eq!(resub_a_err.status_code, 404);
+        assert_eq!(resub_a_err.code, "not_found");
+
+        // --- (b) Unsharing workspace immediately breaks active subscription ---
+        let ver_before_restore = current_grant_version();
+        update_grant(
+            &server,
+            &peer_a_id,
+            ver_before_restore,
+            make_draft(
+                &["sws-sub-1", "sws-sub-2"],
+                HarnessKind::Codex,
+                &["M1"],
+                PeerCapabilities::read_only(),
+            ),
+        );
+        let sub_b = client_a
+            .subscribe_thread_view(&SubscribeThreadViewParams {
+                shared_workspace_id: Some("sws-sub-1".into()),
+                thread_id: thr_1.clone(),
+                tail_limit: Some(20),
+                after_seq: None,
+                queue_capacity: None,
+            })
+            .await
+            .expect("subscribe thr_1 for unshare test");
+        append_and_wait(&thr_1, "sub-b-1", "frame before unshare");
+        let pushed_b = tokio::time::timeout(Duration::from_secs(3), client_a.recv_push_event())
+            .await
+            .expect("receive push frame before unshare")
+            .expect("push channel open");
+        assert!(matches!(
+            pushed_b,
+            PeerPushEvent::ThreadViewUpdate {
+                subscription_id,
+                ..
+            } if subscription_id == sub_b.subscription_id
+        ));
+
+        server
+            .try_send(UiCommand::SetSharedWorkspaceEnabled {
+                project_id: proj_1.clone(),
+                shared_workspace_id: Some("sws-sub-1".into()),
+                enabled: false,
+            })
+            .unwrap();
+        recv_matching(&server, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::SharedWorkspaceUpdated { workspace, .. }
+                if workspace.shared_workspace_id == "sws-sub-1" && !workspace.enabled =>
+            {
+                Some(())
+            }
+            _ => None,
+        });
+        wait_zero_active_subs();
+
+        append_and_wait(&thr_1, "sub-b-2", "must NOT stream after unshare");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), client_a.recv_push_event())
+                .await
+                .is_err(),
+            "active subscription must stop pushing after workspace unshare"
+        );
+        let resub_b_err = client_a
+            .subscribe_thread_view(&SubscribeThreadViewParams {
+                shared_workspace_id: Some("sws-sub-1".into()),
+                thread_id: thr_1.clone(),
+                tail_limit: Some(20),
+                after_seq: None,
+                queue_capacity: None,
+            })
+            .await
+            .expect_err("re-subscribe after unshare must fail");
+        assert_eq!(resub_b_err.status_code, 404);
+        assert_eq!(resub_b_err.code, "not_found");
+
+        // --- (c) Grant expiry timer closes idle active subscription automatically ---
+        let ver_before_expiry = current_grant_version();
+        let mut exp_draft = make_draft(
+            &["sws-sub-2"],
+            HarnessKind::Codex,
+            &["M1"],
+            PeerCapabilities::read_only(),
+        );
+        exp_draft.expires_at_ms = Some(unix_epoch_ms() + 800);
+        update_grant(&server, &peer_a_id, ver_before_expiry, exp_draft);
+
+        let sub_c = client_a
+            .subscribe_thread_view(&SubscribeThreadViewParams {
+                shared_workspace_id: Some("sws-sub-2".into()),
+                thread_id: thr_2.clone(),
+                tail_limit: Some(20),
+                after_seq: None,
+                queue_capacity: None,
+            })
+            .await
+            .expect("subscribe thr_2 before expiry");
+        append_and_wait(&thr_2, "sub-c-1", "frame before grant expiry");
+        let pushed_c = tokio::time::timeout(Duration::from_secs(3), client_a.recv_push_event())
+            .await
+            .expect("receive push frame before expiry")
+            .expect("push channel open");
+        assert!(matches!(
+            pushed_c,
+            PeerPushEvent::ThreadViewUpdate {
+                subscription_id,
+                ..
+            } if subscription_id == sub_c.subscription_id
+        ));
+
+        // Stay completely idle while the grant expires -> forwarder timer must drop subscription.
+        wait_zero_active_subs();
+
+        append_and_wait(&thr_2, "sub-c-2", "must NOT stream after grant expiry");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), client_a.recv_push_event())
+                .await
+                .is_err(),
+            "active subscription must stop pushing after grant expiry"
+        );
+        let resub_c_err = client_a
+            .subscribe_thread_view(&SubscribeThreadViewParams {
+                shared_workspace_id: Some("sws-sub-2".into()),
+                thread_id: thr_2.clone(),
+                tail_limit: Some(20),
+                after_seq: None,
+                queue_capacity: None,
+            })
+            .await
+            .expect_err("re-subscribe after grant expiry must fail");
+        assert_eq!(resub_c_err.status_code, 403);
+        assert_eq!(resub_c_err.code, "permission_denied");
+    });
+
+    peer_a.shutdown_sync();
+    server.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
 }

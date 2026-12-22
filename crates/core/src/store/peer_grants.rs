@@ -2,6 +2,7 @@
 //! `peer_grant_workspaces` (`Schema v16`, `WO-119A-1`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -82,7 +83,7 @@ pub struct CreatePeerInviteParams {
 }
 
 /// Parameters for atomically redeeming a one-time `wbpair2:` invite into a bound peer grant.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RedeemPeerInviteParams {
     pub invite_id: String,
     pub secret: String,
@@ -92,6 +93,21 @@ pub struct RedeemPeerInviteParams {
     pub peer_fp: String,
     pub peer_endpoints: Vec<String>,
     pub peer_relay_url: Option<String>,
+}
+
+impl fmt::Debug for RedeemPeerInviteParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RedeemPeerInviteParams")
+            .field("invite_id", &self.invite_id)
+            .field("secret", &"<redacted>")
+            .field("grant_digest", &self.grant_digest)
+            .field("peer_host_id", &self.peer_host_id)
+            .field("peer_display_name", &self.peer_display_name)
+            .field("peer_fp", &self.peer_fp)
+            .field("peer_endpoints", &self.peer_endpoints)
+            .field("peer_relay_url", &self.peer_relay_url)
+            .finish()
+    }
 }
 
 struct ResolvedWorkspaceBinding {

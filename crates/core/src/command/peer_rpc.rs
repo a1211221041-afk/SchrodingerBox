@@ -1688,6 +1688,8 @@ impl CoreWorker {
                         PeerRpcControlReply::ok(
                             serde_json::to_value(AuthorizedThreadViewSnapshot {
                                 host_id: local_host_id,
+                                project_id: ws.project_id,
+                                grant_expires_at_ms: grant.expires_at_ms,
                                 thread: summary,
                                 snapshot,
                                 pending_interactions,
