@@ -1181,6 +1181,13 @@ impl CoreWorker {
         Ok(())
     }
 
+    pub(super) fn is_compact_slash_prompt(content: &str) -> bool {
+        content
+            .split_whitespace()
+            .next()
+            .is_some_and(|first| first.eq_ignore_ascii_case("/compact"))
+    }
+
     pub(super) fn dispatch_agy_prompt(
         &mut self,
         thread: &ThreadSummary,
@@ -1280,6 +1287,9 @@ impl CoreWorker {
                         turn.in_flight_text.clear();
                         turn.active_thought_item_id = None;
                         turn.in_flight_thought.clear();
+                        if Self::is_compact_slash_prompt(content) {
+                            turn.prompt_is_compact = true;
+                        }
                     }
                     let _ = self.db.append_journal_event(
                         Some(&thread.id),
@@ -1422,6 +1432,8 @@ impl CoreWorker {
                         in_flight_thought: String::new(),
                         tools_by_wire_id: HashMap::new(),
                         confirmed_file_changes: Vec::new(),
+                        prompt_is_compact: Self::is_compact_slash_prompt(content),
+                        emitted_assistant_text: false,
                     },
                 );
                 self.record_child_turn_activity(&thread.id);
@@ -1578,6 +1590,7 @@ impl CoreWorker {
             (!text.is_empty()).then_some((item_id, native_message_id, text))
         });
         if let Some((item_id, native_message_id, text)) = pending {
+            let has_visible_text = !text.trim().is_empty();
             let ts = crate::store::format_transcript_timestamp_label(now, now);
             let item = TranscriptItem::assistant(item_id.clone(), text, ts, false);
             if let Ok((seq_item, _)) = self.db.upsert_transcript_item(local_tid, &item, now) {
@@ -1588,6 +1601,9 @@ impl CoreWorker {
                 }
                 if let Some(turn) = self.active_agy_turns.get_mut(local_tid) {
                     turn.last_persisted_text_item_id = Some(item_id);
+                    if has_visible_text {
+                        turn.emitted_assistant_text = true;
+                    }
                 }
                 self.emit(CoreEvent::TranscriptItemUpserted {
                     thread_id: local_tid.to_string(),
@@ -2943,6 +2959,10 @@ impl CoreWorker {
                         usage: committed_usage.clone(),
                     });
                 }
+                let compact_context_tokens = committed_usage
+                    .context_used_tokens
+                    .or(metrics.context_used_tokens)
+                    .filter(|&v| v > 0);
                 let obs = AgyTurnObservation {
                     active_model_id,
                     acp_context_used: metrics.context_used_tokens,
@@ -2960,6 +2980,26 @@ impl CoreWorker {
 
                 let is_cancelled = stop_reason == "cancelled";
                 let had_error = error.is_some();
+                if stop_reason == "end_turn"
+                    && !had_error
+                    && finished_turn
+                        .as_ref()
+                        .is_some_and(|t| t.prompt_is_compact && !t.emitted_assistant_text)
+                {
+                    let notice_text = match compact_context_tokens {
+                        Some(tokens) => format!(
+                            "上下文压缩已完成（当前上下文约 {}）",
+                            crate::model::format_compact_tokens(tokens)
+                        ),
+                        None => "上下文压缩已完成".to_string(),
+                    };
+                    self.persist_and_emit_notice(
+                        &local_tid,
+                        "agy-compact-done",
+                        notice_text,
+                        now,
+                    );
+                }
                 let native_status = self
                     .agy_session_ids
                     .get(&local_tid)

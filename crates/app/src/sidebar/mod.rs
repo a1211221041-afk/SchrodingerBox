@@ -1890,14 +1890,15 @@ pub(crate) struct RunningBars {
 }
 
 /// Scheme B4 · 阶梯推进（Directional Scan）：
-/// 3×2px bars at x = 1.5 / 5.0 / 8.5 (gap 1.5px), height 6.6→8.0px (sy 0.66→0.80),
-/// alpha 0.30→1.0, 1500ms alternating cycle, left→right phase [0.24, 0.12, 0.0], 24 fps cap.
+/// 3×2px bars at x = 1.0 / 5.0 / 9.0 (gap 2.0px, 1px left/right margin in 12×12),
+/// height 6.6→8.0px (sy 0.66→0.80), alpha 0.30→1.0, 1500ms alternating cycle,
+/// left→right phase [0.24, 0.12, 0.0], 24 fps cap.
 pub(crate) const RUNNING_B4: RunningBars = RunningBars {
     max_fps: 24.0,
     bars: &[
         RunningBarSpec {
             svg: RUNNING_BAR_2X10_SVG,
-            x: 1.5,
+            x: 1.0,
             w: 2.0,
             h: 10.0,
             tint: 1.0,
@@ -1931,7 +1932,7 @@ pub(crate) const RUNNING_B4: RunningBars = RunningBars {
         },
         RunningBarSpec {
             svg: RUNNING_BAR_2X10_SVG,
-            x: 8.5,
+            x: 9.0,
             w: 2.0,
             h: 10.0,
             tint: 1.0,
@@ -10863,7 +10864,9 @@ mod tests {
             archived_history_pages: Vec::new(),
             total_transcript_items: 0,
             earliest_loaded_seq: None,
+            latest_loaded_seq: None,
             has_older_history: false,
+            has_newer_history: false,
             transcript_loaded: false,
             turn_changes: Vec::new(),
             has_unread_changes: false,
@@ -12438,6 +12441,7 @@ mod tests {
             latest_seq: None,
             total_items: 0,
             has_more: false,
+            has_newer: false,
             payload_blobs: Vec::new(),
         };
 
@@ -13362,6 +13366,7 @@ mod tests {
                 latest_seq: None,
                 total_items: 0,
                 has_more: false,
+                has_newer: false,
                 payload_blobs: Vec::new(),
             },
             1,
@@ -14102,8 +14107,19 @@ mod tests {
         assert_eq!(RUNNING_B4.reduce_motion.len(), 3);
         assert_eq!(
             RUNNING_B4.bars.iter().map(|b| b.x).collect::<Vec<_>>(),
-            vec![1.5, 5.0, 8.5]
+            vec![1.0, 5.0, 9.0]
         );
+        // Integer-pixel coordinates with strictly equal 2px gaps and 1px outer margins in 12×12.
+        for bar in RUNNING_B4.bars {
+            assert_eq!(bar.x.fract(), 0.0);
+        }
+        let gap_01 = RUNNING_B4.bars[1].x - (RUNNING_B4.bars[0].x + RUNNING_B4.bars[0].w);
+        let gap_12 = RUNNING_B4.bars[2].x - (RUNNING_B4.bars[1].x + RUNNING_B4.bars[1].w);
+        assert_eq!(gap_01, 2.0);
+        assert_eq!(gap_12, 2.0);
+        assert_eq!(gap_01, gap_12);
+        assert_eq!(RUNNING_B4.bars[0].x, 1.0);
+        assert_eq!(12.0 - (RUNNING_B4.bars[2].x + RUNNING_B4.bars[2].w), 1.0);
         assert_eq!(
             RUNNING_B4.bars.iter().map(|b| b.phase).collect::<Vec<_>>(),
             vec![0.24, 0.12, 0.0]

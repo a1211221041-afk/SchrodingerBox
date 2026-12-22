@@ -415,6 +415,7 @@ impl WorkbenchShell {
             .close_drawer_if_narrow(f32::from(window.viewport_size().width));
         self.flush_pending_draft_save();
         self.pending_history_anchor = None;
+        self.pending_newer_history_thread = None;
         let pending_jump_matches = self
             .pending_library_asset_jump
             .as_ref()
@@ -448,6 +449,7 @@ impl WorkbenchShell {
                 latest_seq: None,
                 total_items: summary.total_transcript_items,
                 has_more: false,
+                has_newer: false,
                 payload_blobs: Vec::new(),
             };
             let matched_pending_jump = self

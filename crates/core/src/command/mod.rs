@@ -1243,6 +1243,8 @@ struct ActiveAgyTurn {
     in_flight_thought: String,
     tools_by_wire_id: HashMap<String, ActiveAgyToolState>,
     confirmed_file_changes: Vec<UnifiedDiffFile>,
+    prompt_is_compact: bool,
+    emitted_assistant_text: bool,
 }
 
 enum PendingAgyInteractionKind {

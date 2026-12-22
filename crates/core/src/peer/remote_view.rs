@@ -503,6 +503,7 @@ mod tests {
                 latest_seq,
                 total_items: total,
                 has_more: false,
+                has_newer: false,
                 payload_blobs: Vec::new(),
             },
             pending_interactions: Vec::new(),
@@ -577,6 +578,7 @@ mod tests {
                     latest_seq: Some(5),
                     total_items: 5,
                     has_more: false,
+                    has_newer: false,
                     payload_blobs: Vec::new(),
                 },
             )

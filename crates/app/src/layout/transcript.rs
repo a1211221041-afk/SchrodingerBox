@@ -317,6 +317,7 @@ impl WorkbenchShell {
         self.editing_user_message_submitting = false;
         self.hovered_prompt_anchor_index = None;
         self.pending_prompt_anchor_jump = None;
+        self.pending_newer_history_thread = None;
         self.pending_library_asset_jump = None;
         self.anchor_jump_highlight = None;
         self.anchor_jump_highlight_task = None;
@@ -1025,6 +1026,28 @@ impl WorkbenchShell {
     }
 
     pub fn jump_transcript_to_bottom(&mut self, cx: &mut Context<Self>) {
+        let reload_tail_tid = if self.core_handle.is_some()
+            && self.store.active_remote_thread.is_none()
+        {
+            self.store
+                .active_thread()
+                .filter(|t| t.has_newer_history && !WorkbenchStore::is_optimistic_thread_id(&t.id))
+                .map(|t| t.id.clone())
+        } else {
+            None
+        };
+        if let Some(thread_id) = reload_tail_tid {
+            self.pending_prompt_anchor_jump = None;
+            self.pending_newer_history_thread = None;
+            self.pending_history_anchor = None;
+            self.store.set_active_search_jump(None);
+            self.dispatch_core_command(UiCommand::SelectThread {
+                thread_id,
+                tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+            });
+            cx.notify();
+            return;
+        }
         self.transcript.jump_to_bottom();
         cx.notify();
     }
@@ -1126,20 +1149,26 @@ impl WorkbenchShell {
         }
 
         if self.core_handle.is_some() && !is_remote {
-            let Some(before_seq) = earliest_loaded_seq else {
-                return;
-            };
-            if anchor.item_seq >= before_seq {
-                return;
-            }
             self.pending_history_anchor = None;
+            self.pending_newer_history_thread = None;
             self.pending_prompt_anchor_jump =
                 Some((thread_id.clone(), anchor.item_id.clone(), anchor.item_seq));
-            self.dispatch_core_command(UiCommand::LoadTranscriptUntilSeq {
-                thread_id,
-                target_seq: anchor.item_seq,
-                before_seq,
-            });
+            if let Some(before_seq) = earliest_loaded_seq
+                && anchor.item_seq < before_seq
+            {
+                self.dispatch_core_command(UiCommand::LoadTranscriptUntilSeq {
+                    thread_id,
+                    target_seq: anchor.item_seq,
+                    before_seq,
+                });
+            } else {
+                self.store.set_active_search_jump(None);
+                self.dispatch_core_command(UiCommand::SelectThreadAtSeq {
+                    thread_id,
+                    target_seq: anchor.item_seq,
+                    tail_limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+                });
+            }
             cx.notify();
             return;
         }
@@ -1211,17 +1240,56 @@ impl WorkbenchShell {
         let Some(thread) = self.store.active_thread() else {
             return;
         };
+        let thread_id = thread.id.clone();
+        let has_older = thread.has_more_history();
+        let has_newer = thread.has_newer_history;
         let already_loading = self
             .pending_history_anchor
             .as_ref()
-            .is_some_and(|(pending_tid, _)| pending_tid == &thread.id);
+            .is_some_and(|(pending_tid, _)| pending_tid == &thread_id);
         if should_auto_load_earlier_on_scroll(
             delta_y,
             self.transcript.is_at_top_boundary(),
-            thread.has_more_history(),
+            has_older,
             already_loading,
         ) {
             self.load_earlier_history(cx);
+            return;
+        }
+        self.maybe_auto_load_newer_on_scroll(delta_y, has_newer, cx);
+    }
+
+    pub(crate) fn maybe_auto_load_newer_on_scroll(
+        &mut self,
+        delta_y: f32,
+        has_newer_history: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.core_handle.is_none() || self.store.active_remote_thread.is_some() {
+            return;
+        }
+        let Some((thread_id, latest_loaded_seq)) = self
+            .store
+            .active_thread()
+            .and_then(|thread| Some((thread.id.clone(), thread.latest_loaded_seq?)))
+        else {
+            return;
+        };
+        let already_loading = self.pending_newer_history_thread.as_deref()
+            == Some(thread_id.as_str());
+        if should_auto_load_newer_on_scroll(
+            delta_y,
+            self.transcript.is_at_bottom_boundary(),
+            has_newer_history,
+            already_loading,
+        ) {
+            self.pending_newer_history_thread = Some(thread_id.clone());
+            self.dispatch_core_command(UiCommand::LoadNewerTranscriptPage {
+                thread_id,
+                after_seq: latest_loaded_seq,
+                limit: DEFAULT_TRANSCRIPT_PAGE_SIZE,
+            });
+            cx.notify();
         }
     }
 
@@ -2156,6 +2224,15 @@ pub(crate) fn should_auto_load_earlier_on_scroll(
     delta_y_px > 0.0 && at_top_boundary && has_more_history && !already_loading
 }
 
+pub(crate) fn should_auto_load_newer_on_scroll(
+    delta_y_px: f32,
+    at_bottom_boundary: bool,
+    has_newer_history: bool,
+    already_loading: bool,
+) -> bool {
+    delta_y_px < -0.5 && at_bottom_boundary && has_newer_history && !already_loading
+}
+
 #[cfg(test)]
 #[test]
 fn scroll_up_at_top_boundary_auto_loads_earlier_history_only_when_eligible() {
@@ -2180,4 +2257,16 @@ fn scroll_up_at_top_boundary_auto_loads_earlier_history_only_when_eligible() {
         !should_auto_load_earlier_on_scroll(24.0, true, true, true),
         "must guard against duplicate concurrent older-page loads"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn wo_115_scroll_down_at_bottom_boundary_auto_loads_newer_history_only_when_eligible() {
+    assert!(should_auto_load_newer_on_scroll(-24.0, true, true, false));
+    assert!(!should_auto_load_newer_on_scroll(-0.5, true, true, false));
+    assert!(!should_auto_load_newer_on_scroll(0.0, true, true, false));
+    assert!(!should_auto_load_newer_on_scroll(24.0, true, true, false));
+    assert!(!should_auto_load_newer_on_scroll(-24.0, false, true, false));
+    assert!(!should_auto_load_newer_on_scroll(-24.0, true, false, false));
+    assert!(!should_auto_load_newer_on_scroll(-24.0, true, true, true));
 }

@@ -366,6 +366,12 @@ pub enum UiCommand {
         before_seq: i64,
         limit: usize,
     },
+    /// Loads up to `limit` newer transcript items strictly following `after_seq` (`WO-115`).
+    LoadNewerTranscriptPage {
+        thread_id: String,
+        after_seq: i64,
+        limit: usize,
+    },
     /// Loads all transcript items in `[target_seq, before_seq)` in one batch so clicking an
     /// unloaded prompt anchor prepends the complete history cleanly (`WO-028`).
     LoadTranscriptUntilSeq {
@@ -777,6 +783,7 @@ impl UiCommand {
             Self::SelectThreadAtSeq { .. } => "SelectThreadAtSeq",
             Self::SearchThreads { .. } => "SearchThreads",
             Self::LoadOlderTranscriptPage { .. } => "LoadOlderTranscriptPage",
+            Self::LoadNewerTranscriptPage { .. } => "LoadNewerTranscriptPage",
             Self::LoadTranscriptUntilSeq { .. } => "LoadTranscriptUntilSeq",
             Self::LoadThreadPromptAnchors { .. } => "LoadThreadPromptAnchors",
             Self::LoadPayloadChunk { .. } => "LoadPayloadChunk",
@@ -891,6 +898,8 @@ pub enum CoreEvent {
     },
     SearchResults(ThreadSearchPage),
     OlderTranscriptPageLoaded(TranscriptPage),
+    /// Newer transcript page loaded via `LoadNewerTranscriptPage` (`WO-115`).
+    NewerTranscriptPageLoaded(TranscriptPage),
     /// Full lightweight list of real user-prompt navigation anchors for `thread_id` (`WO-028`).
     ThreadPromptAnchorsLoaded {
         thread_id: String,

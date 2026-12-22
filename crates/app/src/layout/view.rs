@@ -3705,7 +3705,12 @@ impl Render for WorkbenchShell {
         let is_submitting = self.submit_guard.is_submitting();
         let is_composing = composer_snapshot.is_composing();
         let open_composer_menu = self.composer_menu;
-        let show_jump_to_bottom = self.transcript.show_jump_to_bottom();
+        let active_has_newer_history = self
+            .store
+            .active_display_thread()
+            .is_some_and(|t| t.has_newer_history);
+        let show_jump_to_bottom =
+            self.transcript.show_jump_to_bottom() || active_has_newer_history;
         let jump_to_bottom_label = self
             .transcript
             .jump_to_bottom_label(self.is_active_thread_running_for_queue());
