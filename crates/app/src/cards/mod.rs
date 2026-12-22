@@ -18,9 +18,10 @@ use gpui::{
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit_assets::IconName;
 use workbench_core::model::{
-    ApprovalDetail, ApprovalTargetKind, DiffLineKind, InteractionCard, InteractionPayload,
-    InteractionResolution, QuestionDetail, QuestionOption, QuestionPromptItem, ToolCallRecord,
-    ToolPayload, ToolStatus, TranscriptItem, UnifiedDiffFile, extract_markdown_artifact_path,
+    ApprovalDetail, ApprovalTargetKind, DiffLineKind, HarnessKind, InteractionCard,
+    InteractionPayload, InteractionResolution, QuestionDetail, QuestionOption, QuestionPromptItem,
+    ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem, UnifiedDiffFile,
+    extract_markdown_artifact_path,
 };
 use workbench_core::theme::{SignalPriority, ThemeMode, ToolCategory};
 
@@ -2831,6 +2832,7 @@ impl RenderOnce for ToolBody {
 pub fn render_interaction_card(
     theme: &GpuiTheme,
     thread_id: &str,
+    harness: HarnessKind,
     card: &InteractionCard,
     is_focused: bool,
     remote_host_label: Option<&str>,
@@ -3013,6 +3015,7 @@ pub fn render_interaction_card(
                             InteractionPayload::Approval(detail) => render_approval_body(
                                 theme,
                                 thread_id,
+                                harness,
                                 card,
                                 detail,
                                 remote_host_label,
@@ -3035,16 +3038,22 @@ pub fn render_interaction_card(
         )
 }
 
-/// Returns `true` when an inline approval target supports session-scoped approval
+/// Returns `true` when an inline approval card supports session-scoped approval
 /// (`acceptForSession` / MCP `_meta.persist = "session"` / permissions `scope = "session"`, `WO-091`).
-pub fn approval_target_supports_session_allow(target: ApprovalTargetKind) -> bool {
-    matches!(
-        target,
-        ApprovalTargetKind::Command
-            | ApprovalTargetKind::FileChange
-            | ApprovalTargetKind::Elicitation
-            | ApprovalTargetKind::Permissions
-    )
+/// Strictly limited to `HarnessKind::Codex` because `agy` ACP only answers `allow_once` and
+/// ignores `SESSION_APPROVAL_NOTE_MARKER`.
+pub fn approval_target_supports_session_allow(
+    harness: HarnessKind,
+    target: ApprovalTargetKind,
+) -> bool {
+    harness == HarnessKind::Codex
+        && matches!(
+            target,
+            ApprovalTargetKind::Command
+                | ApprovalTargetKind::FileChange
+                | ApprovalTargetKind::Elicitation
+                | ApprovalTargetKind::Permissions
+        )
 }
 
 /// Encodes the session-scoped approval marker submitted through `WorkbenchShell::resolve_approval`
@@ -3054,9 +3063,11 @@ pub fn session_approval_submission_note() -> String {
     InteractionResolution::encode_session_approval_note(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_approval_body(
     theme: &GpuiTheme,
     thread_id: &str,
+    harness: HarnessKind,
     card: &InteractionCard,
     detail: &ApprovalDetail,
     remote_host_label: Option<&str>,
@@ -3068,7 +3079,8 @@ fn render_approval_body(
     let press_ink_bg = theme.press_ink_bg();
     let press_danger_bg = theme.press_danger_bg();
     let approve_metallic_shadow = theme.primary_button_metallic_shadow();
-    let show_session_allow = approval_target_supports_session_allow(detail.target);
+    let show_session_allow =
+        harness == HarnessKind::Codex && approval_target_supports_session_allow(harness, detail.target);
 
     let approve_shell = shell.clone();
     let approve_thread = thread_id.to_string();
@@ -4891,20 +4903,40 @@ mod tests {
         use workbench_core::model::SESSION_APPROVAL_NOTE_MARKER;
 
         assert!(approval_target_supports_session_allow(
+            HarnessKind::Codex,
             ApprovalTargetKind::Command
         ));
         assert!(approval_target_supports_session_allow(
+            HarnessKind::Codex,
             ApprovalTargetKind::FileChange
         ));
         assert!(approval_target_supports_session_allow(
+            HarnessKind::Codex,
             ApprovalTargetKind::Elicitation
         ));
         assert!(approval_target_supports_session_allow(
+            HarnessKind::Codex,
             ApprovalTargetKind::Permissions
         ));
         assert!(!approval_target_supports_session_allow(
+            HarnessKind::Codex,
             ApprovalTargetKind::Confirm
         ));
+
+        for non_codex in [HarnessKind::Agy, HarnessKind::Pi] {
+            for target in [
+                ApprovalTargetKind::Command,
+                ApprovalTargetKind::FileChange,
+                ApprovalTargetKind::Elicitation,
+                ApprovalTargetKind::Permissions,
+                ApprovalTargetKind::Confirm,
+            ] {
+                assert!(
+                    !approval_target_supports_session_allow(non_codex, target),
+                    "non-Codex harness {non_codex:?} must not expose session-allow for {target:?}"
+                );
+            }
+        }
 
         let encoded = session_approval_submission_note();
         assert_eq!(encoded, SESSION_APPROVAL_NOTE_MARKER);

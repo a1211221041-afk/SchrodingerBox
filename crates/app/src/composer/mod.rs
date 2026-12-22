@@ -1032,7 +1032,7 @@ fn menu_button(
     let tip = match menu {
         ComposerPopupMenu::Plus => "插入上下文与指令".to_string(),
         ComposerPopupMenu::More => "更多".to_string(),
-        ComposerPopupMenu::Usage(UsagePopoverKind::Quota) => "查看账户额度（agy）".to_string(),
+        ComposerPopupMenu::Usage(UsagePopoverKind::Quota) => "查看账户额度".to_string(),
         ComposerPopupMenu::Usage(UsagePopoverKind::Context) => {
             "查看上下文与会话明细".to_string()
         }

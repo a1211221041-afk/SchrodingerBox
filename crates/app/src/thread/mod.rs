@@ -4424,6 +4424,7 @@ fn render_thread_transcript_body(
                     },
                     TurnProcess {
                         thread_id: String,
+                        harness: HarnessKind,
                         turn_key: String,
                         summary: Box<TurnProcessSummary>,
                         expanded: bool,
@@ -4772,6 +4773,7 @@ fn render_thread_transcript_body(
                             }
                             RowRenderSnapshot::TurnProcess {
                                 thread_id: active_thread.id.clone(),
+                                harness: active_thread.harness,
                                 turn_key,
                                 summary: Box::new(summary),
                                 expanded,
@@ -4788,6 +4790,7 @@ fn render_thread_transcript_body(
                 let row = match row_snapshot {
                     RowRenderSnapshot::TurnProcess {
                         thread_id,
+                        harness,
                         turn_key,
                         summary,
                         expanded,
@@ -4896,6 +4899,7 @@ fn render_thread_transcript_body(
                                         let el = render_interaction_card(
                                             &theme,
                                             &thread_id,
+                                            harness,
                                             card,
                                             is_focused,
                                             remote_host_label.as_deref(),
@@ -5798,6 +5802,7 @@ fn render_transcript_item(
             render_interaction_card(
                 theme,
                 thread_id,
+                harness,
                 card,
                 is_focused,
                 remote_host_label,
