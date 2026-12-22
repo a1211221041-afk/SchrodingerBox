@@ -3,13 +3,15 @@
 pub mod peer_panel;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use gpui::{
     AnyElement, AppContext as _, Context, Easing as SpriteEasing, Entity, Focusable as _, Global,
-    HighlightStyle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, StyledText, TimedTransformation,
-    Transformation, Window, div, prelude::FluentBuilder as _, px, svg,
+    HighlightStyle, Image, ImageFormat, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ObjectFit, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage as _, StyledText, TimedTransformation, Transformation, Window, div, img,
+    prelude::FluentBuilder as _, px, svg,
 };
 use gpui_component::input::{Input, InputState};
 use gpui_component::tooltip::Tooltip;
@@ -758,6 +760,7 @@ pub(crate) fn parent_chip_tier(sidebar_width: f32) -> ChipTier {
 }
 
 /// Highest-priority signal bucket displayed by [`ParentChipModel`] (`WO-026` §4.2).
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ParentChipPrimary {
     Pending,
@@ -766,8 +769,9 @@ pub(crate) enum ParentChipPrimary {
     Idle,
 }
 
-/// Structured model for the Scheme A segmented descendant count chip shared by sidebar rows
-/// and top session tabs (`WO-026` §4.2, `WO-029` §5.6).
+/// Structured model for the descendant count capsule shared by sidebar rows
+/// and top session tabs (`WO-026` §4.2, `WO-029` §5.6, `WO-098`).
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ParentChipModel {
     pub pending: usize,
@@ -833,6 +837,15 @@ impl ParentChipModel {
         )
     }
 
+    pub const fn read_count(self) -> usize {
+        self.total.saturating_sub(self.unread)
+    }
+
+    pub const fn format_unread_read_counts(self) -> (usize, usize) {
+        (self.unread, self.read_count())
+    }
+
+    #[allow(dead_code)]
     pub const fn primary(self) -> ParentChipPrimary {
         if self.pending > 0 {
             ParentChipPrimary::Pending
@@ -846,65 +859,44 @@ impl ParentChipModel {
     }
 }
 
-/// Renders the shared Scheme A segmented descendant chip (`WO-026` §4.2 & `WO-029` §5.6).
+/// Renders the shared `{unread}/{read}` descendant count capsule (`WO-098`)
+/// used by both top session tabs (`session_tabs.rs`) and collapsed sidebar parent rows.
 pub(crate) fn render_parent_child_chip(
     theme: &GpuiTheme,
     model: &ParentChipModel,
     with_chevron: bool,
     dropdown_open: bool,
-    badge_ring: gpui::Hsla,
+    _badge_ring: gpui::Hsla,
     offline: bool,
 ) -> AnyElement {
-    let primary = model.primary();
+    let (unread, read) = model.format_unread_read_counts();
     let is_dark = theme.mode == ThemeMode::Dark;
-    let bg = if offline {
+    let has_unread = !offline && unread > 0;
+    let bg = if !has_unread {
         None
+    } else if model.failed_unread > 0 {
+        Some(theme.signal(SignalPriority::Error).bg)
     } else {
-        match primary {
-            ParentChipPrimary::Pending => Some(theme.signal(SignalPriority::Pending).bg),
-            ParentChipPrimary::Running => Some(theme.good.opacity(if is_dark { 0.12 } else { 0.10 })),
-            ParentChipPrimary::Failed => Some(theme.signal(SignalPriority::Error).bg),
-            ParentChipPrimary::Idle => None,
-        }
-    };
-    let pending_dot_color = if offline {
-        theme.text_ghost
-    } else {
-        theme.signal_pending
-    };
-    let pending_ink = if offline {
-        theme.text_ghost
-    } else {
-        theme.signal_pending_ink
-    };
-    let running_dot_color = if offline {
-        theme.text_ghost
-    } else {
-        theme.good
-    };
-    let running_ink = if offline {
-        theme.text_ghost
-    } else {
-        theme.good_ink
-    };
-    let failed_icon_color = if offline {
-        theme.text_ghost
-    } else {
-        theme.bad
-    };
-    let failed_ink = if offline {
-        theme.text_ghost
-    } else {
-        theme.bad_ink
+        Some(v7_blue_tint(theme.mode).opacity(if is_dark { 0.16 } else { 0.12 }))
     };
     let faint = if offline {
         theme.text_ghost
     } else {
         theme.text_faint
     };
+    let unread_ink = if offline {
+        theme.text_ghost
+    } else if unread > 0 {
+        if model.failed_unread > 0 {
+            theme.bad_ink
+        } else {
+            v7_blue_tint(theme.mode)
+        }
+    } else {
+        faint
+    };
 
     let mut chip = div()
-        .relative()
         .h(px(18.))
         .px(px(6.))
         .rounded(px(9.))
@@ -925,124 +917,20 @@ pub(crate) fn render_parent_child_chip(
             theme.panel.opacity(0.0)
         } else {
             theme.line
-        });
-
-    let push_pending = |el: gpui::Div, count: usize| -> gpui::Div {
-        el.child(
+        })
+        .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(2.))
                 .child(
                     div()
-                        .size(px(6.))
-                        .rounded(px(1.5))
-                        .bg(pending_dot_color)
-                        .flex_shrink_0(),
+                        .when(has_unread, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
+                        .text_color(unread_ink)
+                        .child(unread.to_string()),
                 )
-                .child(
-                    div()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(pending_ink)
-                        .child(count.to_string()),
-                ),
-        )
-    };
-    let push_running = |el: gpui::Div, count: usize| -> gpui::Div {
-        el.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .size(px(6.))
-                        .rounded_full()
-                        .bg(running_dot_color)
-                        .flex_shrink_0(),
-                )
-                .child(
-                    div()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(running_ink)
-                        .child(count.to_string()),
-                ),
-        )
-    };
-    let push_failed = |el: gpui::Div, count: usize| -> gpui::Div {
-        el.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(2.))
-                .child(
-                    svg()
-                        .path(IconName::CircleAlert.path())
-                        .size(px(10.))
-                        .flex_shrink_0()
-                        .text_color(failed_icon_color),
-                )
-                .child(
-                    div()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(failed_ink)
-                        .child(count.to_string()),
-                ),
-        )
-    };
-
-    match (primary, model.tier) {
-        (ParentChipPrimary::Idle, ChipTier::Minimal) => {
-            chip = chip.child(div().text_color(faint).child(model.total.to_string()));
-        }
-        (ParentChipPrimary::Idle, ChipTier::Single | ChipTier::Full) => {
-            chip = chip
-                .child(
-                    svg()
-                        .path(IconName::Layers.path())
-                        .size(px(10.))
-                        .flex_shrink_0()
-                        .text_color(faint),
-                )
-                .child(div().text_color(faint).child(model.total.to_string()));
-        }
-        (ParentChipPrimary::Pending, ChipTier::Minimal) => {
-            chip = push_pending(chip, model.pending);
-        }
-        (ParentChipPrimary::Running, ChipTier::Minimal) => {
-            chip = push_running(chip, model.running);
-        }
-        (ParentChipPrimary::Failed, ChipTier::Minimal) => {
-            chip = push_failed(chip, model.failed);
-        }
-        (_, ChipTier::Single) => {
-            chip = match primary {
-                ParentChipPrimary::Pending => push_pending(chip, model.pending),
-                ParentChipPrimary::Running => push_running(chip, model.running),
-                ParentChipPrimary::Failed => push_failed(chip, model.failed),
-                ParentChipPrimary::Idle => chip,
-            }
-            .child(div().text_color(faint).child(format!("/{}", model.total)));
-        }
-        (_, ChipTier::Full) => {
-            let mut shown = 0usize;
-            if model.pending > 0 && shown < 2 {
-                chip = push_pending(chip, model.pending);
-                shown += 1;
-            }
-            if model.running > 0 && shown < 2 {
-                chip = push_running(chip, model.running);
-                shown += 1;
-            }
-            if model.failed > 0 && shown < 2 {
-                chip = push_failed(chip, model.failed);
-            }
-            chip = chip.child(div().text_color(faint).child(format!("/{}", model.total)));
-        }
-    }
+                .child(div().text_color(faint).child(format!("/{read}"))),
+        );
 
     if with_chevron {
         chip = chip.child(
@@ -1051,27 +939,6 @@ pub(crate) fn render_parent_child_chip(
                 .size(px(10.))
                 .flex_shrink_0()
                 .text_color(faint),
-        );
-    }
-
-    if model.unread > 0 {
-        let dot_color = if offline {
-            theme.text_ghost
-        } else if model.failed_unread > 0 {
-            theme.bad
-        } else {
-            v7_blue_tint(theme.mode)
-        };
-        chip = chip.child(
-            div()
-                .absolute()
-                .top(px(-2.))
-                .right(px(-2.))
-                .size(px(7.))
-                .rounded_full()
-                .bg(dot_color)
-                .border(px(1.5))
-                .border_color(badge_ring),
         );
     }
 
@@ -1088,16 +955,14 @@ fn format_parent_chip_tooltip(
     unread: usize,
     failed_unread: usize,
 ) -> String {
-    let mut tip = format!(
-        "{action_prefix} · 共 {total} 个\n运行中 {running} · 待审批 {pending} · 失败 {failed} · 已完成 {completed}"
-    );
-    if unread > 0 {
-        if failed_unread > 0 {
-            tip.push_str(&format!("\n未读 {unread}（失败 {failed_unread}）"));
-        } else {
-            tip.push_str(&format!("\n未读 {unread}"));
-        }
+    let read = total.saturating_sub(unread);
+    let mut tip = format!("{action_prefix} · 共 {total} 个\n未读 {unread} · 已读 {read}");
+    if failed_unread > 0 {
+        tip.push_str(&format!("（失败 {failed_unread}）"));
     }
+    tip.push_str(&format!(
+        "\n运行中 {running} · 待审批 {pending} · 失败 {failed} · 已完成 {completed}"
+    ));
     tip
 }
 
@@ -1618,9 +1483,19 @@ const HARNESS_SVG_CODEX: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" wid
 
 const HARNESS_SVG_AGY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M12 0C13.2 7.6 16.4 10.8 24 12 16.4 13.2 13.2 16.4 12 24 10.8 16.4 7.6 13.2 0 12 7.6 10.8 10.8 7.6 12 0Z"/></svg>"#;
 
-const HARNESS_SVG_CLAUDE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9V1" transform="rotate(0 12 12)"/><path d="M12 9V2.3" transform="rotate(27.69 12 12)"/><path d="M12 9V2.3" transform="rotate(55.38 12 12)"/><path d="M12 9V1" transform="rotate(83.08 12 12)"/><path d="M12 9V2.3" transform="rotate(110.77 12 12)"/><path d="M12 9V2.3" transform="rotate(138.46 12 12)"/><path d="M12 9V1" transform="rotate(166.15 12 12)"/><path d="M12 9V2.3" transform="rotate(193.85 12 12)"/><path d="M12 9V2.3" transform="rotate(221.54 12 12)"/><path d="M12 9V1" transform="rotate(249.23 12 12)"/><path d="M12 9V2.3" transform="rotate(276.92 12 12)"/><path d="M12 9V2.3" transform="rotate(304.62 12 12)"/><path d="M12 9V1" transform="rotate(332.31 12 12)"/></svg>"#;
+const HARNESS_PNG_AGY: &[u8] = include_bytes!("../../assets/harness-antigravity.png");
 
-const HARNESS_SVG_PI: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 8.6Q3.8 5.8 7 5.8H22M9 6C9 12 8.4 17.8 5.8 20M16.4 6L15.7 16Q15.5 21.4 21 18.5"/></svg>"#;
+const HARNESS_SVG_CLAUDE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" stroke="none"><path fill="currentColor" fill-rule="nonzero" d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"/></svg>"#;
+
+const HARNESS_SVG_PI: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 800 800" fill="currentColor" stroke="none"><path fill="currentColor" fill-rule="evenodd" d="M165.29 165.29 H517.36 V400 H400 V517.36 H282.65 V634.72 H165.29 Z M282.65 282.65 V400 H400 V282.65 Z"/><path fill="currentColor" d="M517.36 400 H634.72 V634.72 H517.36 Z"/></svg>"#;
+
+/// Embedded full-color Google Antigravity official mark (`harness-antigravity.png`)
+/// decoded once into GPUI's image cache (`WO-098`).
+fn agy_harness_icon_image() -> Arc<Image> {
+    static ICON: LazyLock<Arc<Image>> =
+        LazyLock::new(|| Arc::new(Image::from_bytes(ImageFormat::Png, HARNESS_PNG_AGY.to_vec())));
+    ICON.clone()
+}
 
 /// Refined Harness vector identity rendered across active, child, remote, and recent sidebar rows
 /// matching `.workorders/047/v7-graphite-medium.html` (`WO-049` AC-3).
@@ -7626,12 +7501,20 @@ pub(crate) fn render_harness_icon(
     theme: &GpuiTheme,
     icon: SidebarHarnessIcon,
     size_px: f32,
-) -> impl IntoElement {
+) -> AnyElement {
+    if icon == SidebarHarnessIcon::AgyGemini {
+        return img(agy_harness_icon_image())
+            .size(px(size_px))
+            .flex_shrink_0()
+            .object_fit(ObjectFit::Contain)
+            .into_any_element();
+    }
     svg()
         .data(icon.svg_bytes())
         .size(px(size_px))
         .flex_shrink_0()
         .text_color(icon.color(theme.mode))
+        .into_any_element()
 }
 
 pub(crate) fn render_engine_badge(theme: &GpuiTheme, harness: HarnessKind) -> impl IntoElement {
@@ -8288,7 +8171,6 @@ fn render_local_child_row(
     let weak_shell = cx.weak_entity();
     let trailing_status = render_status_slot(theme, row_status, false);
     let is_hover_only_done = row_status == SidebarRowStatus::ReadDoneChild;
-    let engine_color = harness_icon.color(theme.mode);
     let geometry = compute_descendant_row_geometry(node.depth, &node.ancestor_continuations);
 
     let chevron_slot: AnyElement = if node.child_count > 0 {
@@ -8422,20 +8304,11 @@ fn render_local_child_row(
             }
         }))
         .child(chevron_slot)
-        .child(
-            svg()
-                .data(harness_icon.svg_bytes())
-                .size(px(DESCENDANT_ICON_SIZE_PX))
-                .flex_shrink_0()
-                .text_color(if is_selected {
-                    engine_color
-                } else {
-                    theme.text_ghost
-                })
-                .when(!is_selected, |el| {
-                    el.group_hover(row_group.clone(), |s| s.text_color(engine_color))
-                }),
-        )
+        .child(render_harness_icon(
+            theme,
+            harness_icon,
+            DESCENDANT_ICON_SIZE_PX,
+        ))
         .when_some(geometry.depth_badge.clone(), |row, badge| {
             row.child(render_descendant_depth_badge(theme, badge, false))
         })
@@ -8641,7 +8514,6 @@ fn render_remote_child_row(
     let weak_shell = cx.weak_entity();
     let trailing_status = render_status_slot(theme, row_status, is_offline);
     let is_hover_only_done = row_status == SidebarRowStatus::ReadDoneChild;
-    let engine_color = harness_icon.color(theme.mode);
     let geometry = compute_descendant_row_geometry(node.depth, &node.ancestor_continuations);
 
     let chevron_slot: AnyElement = if node.child_count > 0 {
@@ -8793,22 +8665,11 @@ fn render_remote_child_row(
             }
         }))
         .child(chevron_slot)
-        .child(
-            svg()
-                .data(harness_icon.svg_bytes())
-                .size(px(DESCENDANT_ICON_SIZE_PX))
-                .flex_shrink_0()
-                .text_color(if is_offline {
-                    theme.text_ghost
-                } else if is_selected {
-                    engine_color
-                } else {
-                    theme.text_ghost
-                })
-                .when(!is_offline && !is_selected, |el| {
-                    el.group_hover(row_group.clone(), |s| s.text_color(engine_color))
-                }),
-        )
+        .child(render_harness_icon(
+            theme,
+            harness_icon,
+            DESCENDANT_ICON_SIZE_PX,
+        ))
         .when_some(geometry.depth_badge.clone(), |row, badge| {
             row.child(render_descendant_depth_badge(theme, badge, is_offline))
         })
@@ -11775,7 +11636,14 @@ mod tests {
             assert!(!icon.label().is_empty());
             let markup = std::str::from_utf8(icon.svg_bytes()).expect("valid utf8 svg");
             assert!(markup.starts_with("<svg "));
-            assert!(markup.contains("viewBox=\"0 0 24 24\""));
+            let expected_viewbox = match icon {
+                SidebarHarnessIcon::Pi => "viewBox=\"0 0 800 800\"",
+                _ => "viewBox=\"0 0 24 24\"",
+            };
+            assert!(
+                markup.contains(expected_viewbox),
+                "{icon:?} SVG must contain {expected_viewbox}"
+            );
             assert!(markup.ends_with("</svg>"));
             // Dark and light polarity colors must differ for balanced contrast.
             assert_ne!(icon.color(ThemeMode::Dark), icon.color(ThemeMode::Light));
@@ -14115,5 +13983,93 @@ mod tests {
             "expected definition plus local & remote descendant row callers"
         );
         assert!(!prod_src.contains(") * 14.0;"));
+    }
+
+    #[test]
+    fn wo_098_parent_chip_unread_read_counts_tooltip_and_no_redundant_dot() {
+        let all_read = ParentChipModel::from_counts(0, 0, 0, 5, 0, 0, ChipTier::Single).unwrap();
+        assert_eq!(all_read.read_count(), 5);
+        assert_eq!(all_read.format_unread_read_counts(), (0, 5));
+
+        let mixed = ParentChipModel::from_counts(1, 1, 0, 5, 2, 0, ChipTier::Full).unwrap();
+        assert_eq!(mixed.read_count(), 3);
+        assert_eq!(mixed.format_unread_read_counts(), (2, 3));
+
+        let all_unread = ParentChipModel::from_counts(0, 0, 1, 3, 3, 1, ChipTier::Minimal).unwrap();
+        assert_eq!(all_unread.read_count(), 0);
+        assert_eq!(all_unread.format_unread_read_counts(), (3, 0));
+
+        // Defensive clamp: unread exceeding total never underflows read_count.
+        let clamped = ParentChipModel::from_counts(0, 0, 0, 2, 5, 0, ChipTier::Single).unwrap();
+        assert_eq!(clamped.read_count(), 0);
+        assert_eq!(clamped.format_unread_read_counts(), (5, 0));
+
+        // Tooltip clearly surfaces `未读 {unread} · 已读 {read}` alongside runtime detail counts.
+        let tip_all_read = format_parent_chip_tooltip("展开子会话", 5, 1, 0, 0, 4, 0, 0);
+        assert!(tip_all_read.contains("未读 0 · 已读 5"));
+        assert!(tip_all_read.contains("运行中 1 · 待审批 0 · 失败 0 · 已完成 4"));
+
+        let tip_failed = format_parent_chip_tooltip("展开远端子会话", 5, 0, 1, 1, 3, 2, 1);
+        assert!(tip_failed.contains("未读 2 · 已读 3"));
+        assert!(tip_failed.contains("失败 1"));
+        assert!(tip_failed.contains("运行中 0 · 待审批 1 · 失败 1 · 已完成 3"));
+
+        // Source guard on `render_parent_child_chip`: renders `{unread}/{read}`, keeps chevron,
+        // removes the redundant 7px top-right dot.
+        let src = include_str!("mod.rs").replace("\r\n", "\n");
+        let (prod_src, _) = src
+            .split_once("\nmod tests {")
+            .expect("sidebar/mod.rs must contain top-level `mod tests {`");
+        let chip_fn_start = prod_src
+            .find("pub(crate) fn render_parent_child_chip(")
+            .expect("render_parent_child_chip must exist");
+        let chip_fn_end = prod_src[chip_fn_start..]
+            .find("\nfn format_parent_chip_tooltip(")
+            .map(|off| chip_fn_start + off)
+            .expect("format_parent_chip_tooltip follows render_parent_child_chip");
+        let chip_fn_src = &prod_src[chip_fn_start..chip_fn_end];
+        assert!(chip_fn_src.contains("model.format_unread_read_counts()"));
+        assert!(chip_fn_src.contains("format!(\"/{read}\")"));
+        assert!(chip_fn_src.contains("IconName::ChevronDown"));
+        assert!(!chip_fn_src.contains("size(px(7.))"));
+    }
+
+    #[test]
+    fn wo_098_official_orca_harness_icons_and_non_greyed_child_rows() {
+        // Embedded official Google Antigravity PNG asset starts with valid PNG magic bytes.
+        assert!(HARNESS_PNG_AGY.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoded = agy_harness_icon_image();
+        assert_eq!(decoded.format(), ImageFormat::Png);
+        assert_eq!(decoded.bytes(), HARNESS_PNG_AGY);
+
+        // Codex retains the official OpenAI knot; Pi & Claude match Orca official paths.
+        let codex_svg = std::str::from_utf8(SidebarHarnessIcon::Codex.svg_bytes()).unwrap();
+        assert!(codex_svg.contains("M11.217 19.384"));
+
+        let pi_svg = std::str::from_utf8(SidebarHarnessIcon::Pi.svg_bytes()).unwrap();
+        assert!(pi_svg.contains("viewBox=\"0 0 800 800\""));
+        assert!(pi_svg.contains("M165.29 165.29"));
+
+        let claude_svg = std::str::from_utf8(SidebarHarnessIcon::Claude.svg_bytes()).unwrap();
+        assert!(claude_svg.contains("M4.709 15.955"));
+        assert!(claude_svg.contains("fill-rule=\"nonzero\""));
+
+        // Source guard: `render_harness_icon` uses full-color Antigravity PNG, and child rows
+        // reuse `render_harness_icon` instead of greying out icons via direct `svg_bytes()`.
+        let src = include_str!("mod.rs").replace("\r\n", "\n");
+        let (prod_src, _) = src
+            .split_once("\nmod tests {")
+            .expect("sidebar/mod.rs must contain top-level `mod tests {`");
+        assert!(prod_src.contains("agy_harness_icon_image()"));
+        assert!(!prod_src.contains("harness_icon.svg_bytes()"));
+        assert_eq!(
+            prod_src
+                .matches(
+                    "render_harness_icon(\n            theme,\n            harness_icon,\n            DESCENDANT_ICON_SIZE_PX,"
+                )
+                .count(),
+            2,
+            "both local and remote descendant rows must render full-color icons via render_harness_icon"
+        );
     }
 }
