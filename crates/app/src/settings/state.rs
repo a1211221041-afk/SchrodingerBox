@@ -5,8 +5,9 @@ use gpui_kit_assets::IconName;
 use workbench_core::command::CoreEvent;
 use workbench_core::lifecycle::ProcessReclaimReport;
 use workbench_core::model::{
-    ArchivedThreadRecord, HarnessKind, MemoryReadings, ModelOption, PeerConnectionStatus,
-    PeerTransportKind, SlashPromptTemplate, WorkbenchStore, WorkspaceProject,
+    AgyQuotaSnapshot, ArchivedThreadRecord, CodexRateLimitsSnapshot, HarnessKind, MemoryReadings,
+    ModelOption, PeerConnectionStatus, PeerTransportKind, SlashPromptTemplate, WorkbenchStore,
+    WorkspaceProject,
 };
 use workbench_core::peer::{
     HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, SharedWorkspaceRecord,
@@ -463,6 +464,8 @@ pub struct SettingsSnapshot {
     pub memory_readings: MemoryReadings,
     pub process_reclaim: BTreeMap<HarnessKind, ProcessReclaimReport>,
     pub archived_threads: Vec<ArchivedThreadRecord>,
+    pub agy_quota: Option<AgyQuotaSnapshot>,
+    pub codex_rate_limits: Option<CodexRateLimitsSnapshot>,
 }
 
 impl SettingsSnapshot {
@@ -487,6 +490,8 @@ impl SettingsSnapshot {
             memory_readings: MemoryReadings::unmeasured(),
             process_reclaim: BTreeMap::new(),
             archived_threads: Vec::new(),
+            agy_quota: None,
+            codex_rate_limits: None,
         }
     }
 
@@ -533,6 +538,8 @@ impl SettingsSnapshot {
             memory_readings: store.memory_readings.clone(),
             process_reclaim,
             archived_threads: store.archived_threads.clone(),
+            agy_quota: store.agy_quota.clone(),
+            codex_rate_limits: None,
         }
     }
 
@@ -734,6 +741,18 @@ impl SettingsSnapshot {
                     out.changed = true;
                 }
             }
+            SettingsEvent::AgyQuotaUpdated(quota) => {
+                if self.agy_quota != quota {
+                    self.agy_quota = quota;
+                    out.changed = true;
+                }
+            }
+            SettingsEvent::CodexRateLimitsUpdated(snapshot) => {
+                if self.codex_rate_limits != snapshot {
+                    self.codex_rate_limits = snapshot;
+                    out.changed = true;
+                }
+            }
             SettingsEvent::OperationError { operation, message } => {
                 out.failed_relay_submit = operation == "SetPeerRelayUrl";
                 out.feedback = Some((true, format!("{operation}: {message}")));
@@ -809,6 +828,8 @@ pub enum SettingsEvent {
     MemoryTelemetryUpdated(MemoryReadings),
     ProcessReclaimUpdated(ProcessReclaimReport),
     ArchivedThreadsUpdated(Vec<ArchivedThreadRecord>),
+    AgyQuotaUpdated(Option<AgyQuotaSnapshot>),
+    CodexRateLimitsUpdated(Option<CodexRateLimitsSnapshot>),
     OperationError {
         operation: String,
         message: String,
@@ -823,6 +844,7 @@ pub fn should_forward_core_event(event: &CoreEvent) -> bool {
     match event {
         CoreEvent::InitialStateLoaded(_)
         | CoreEvent::WorkspaceOpened { .. }
+        | CoreEvent::WorkspaceRemoved { .. }
         | CoreEvent::ProjectWorktreePolicyUpdated { .. }
         | CoreEvent::MemoryTelemetryUpdated(_)
         | CoreEvent::ProcessReclaimUpdated(_)
@@ -844,12 +866,16 @@ pub fn should_forward_core_event(event: &CoreEvent) -> bool {
         | CoreEvent::PeerRelayStatusUpdated { .. }
         | CoreEvent::ThreadArchived { .. }
         | CoreEvent::ThreadUnarchived { .. }
-        | CoreEvent::ArchivedThreadsLoaded(_) => true,
+        | CoreEvent::ArchivedThreadsLoaded(_)
+        | CoreEvent::ArchivedThreadsPurged { .. }
+        | CoreEvent::AgyQuotaUpdated { .. }
+        | CoreEvent::CodexRateLimitsUpdated(_) => true,
         CoreEvent::Error { operation, .. } => {
             matches!(
                 operation.as_str(),
                 "OpenWorkspace"
                     | "OpenUncategorizedWorkspace"
+                    | "RemoveWorkspaceMigrateToUncategorized"
                     | "SetProjectWorktreePolicy"
                     | "SetBackgroundHostMode"
                     | "GeneratePairingCode"
@@ -867,6 +893,7 @@ pub fn should_forward_core_event(event: &CoreEvent) -> bool {
                     | "ArchiveThread"
                     | "UnarchiveThread"
                     | "ListArchivedThreads"
+                    | "PurgeAllArchivedThreads"
             ) || extract_remote_error_host_id(operation).is_some()
         }
         _ => false,
@@ -888,6 +915,7 @@ pub fn filter_core_event_for_settings(
             SettingsSnapshot::from_store(store, theme_mode),
         ))),
         CoreEvent::WorkspaceOpened { projects, .. }
+        | CoreEvent::WorkspaceRemoved { projects, .. }
         | CoreEvent::ProjectWorktreePolicyUpdated { projects, .. } => {
             Some(SettingsEvent::WorkspacesUpdated {
                 projects: projects.clone(),
@@ -972,10 +1000,17 @@ pub fn filter_core_event_for_settings(
         | CoreEvent::ThreadUnarchived {
             archived_threads, ..
         }
-        | CoreEvent::ArchivedThreadsLoaded(archived_threads) => {
-            Some(SettingsEvent::ArchivedThreadsUpdated(
-                archived_threads.clone(),
-            ))
+        | CoreEvent::ArchivedThreadsLoaded(archived_threads)
+        | CoreEvent::ArchivedThreadsPurged {
+            archived_threads, ..
+        } => Some(SettingsEvent::ArchivedThreadsUpdated(
+            archived_threads.clone(),
+        )),
+        CoreEvent::AgyQuotaUpdated { quota, .. } => {
+            Some(SettingsEvent::AgyQuotaUpdated(quota.clone()))
+        }
+        CoreEvent::CodexRateLimitsUpdated(snapshot) => {
+            Some(SettingsEvent::CodexRateLimitsUpdated(snapshot.clone()))
         }
         CoreEvent::Error { operation, message } => {
             if let Some(host_id) = extract_remote_error_host_id(operation) {
@@ -1800,5 +1835,52 @@ mod tests {
         let res = snap.apply_event(mapped_unarch);
         assert!(res.changed);
         assert!(snap.archived_threads.is_empty());
+    }
+
+    #[test]
+    fn wo_118_settings_event_routing_covers_workspace_removal_archive_purge_and_quota() {
+        let store = WorkbenchStore::with_demo_data();
+        let mut snap = SettingsSnapshot::from_store(&store, ThemeMode::Dark);
+
+        let removed_ev = CoreEvent::WorkspaceRemoved {
+            project_id: "ws-old".into(),
+            migrated_threads: 3,
+            projects: Vec::new(),
+            shared_workspaces: Vec::new(),
+        };
+        assert!(should_forward_core_event(&removed_ev));
+        let forwarded = filter_core_event_for_settings(&removed_ev, &store, ThemeMode::Dark)
+            .expect("WorkspaceRemoved must forward to Settings");
+        assert!(snap.apply_event(forwarded).changed);
+        assert!(snap.workspaces.is_empty());
+
+        let purged_ev = CoreEvent::ArchivedThreadsPurged {
+            deleted_count: 2,
+            archived_threads: Vec::new(),
+        };
+        assert!(should_forward_core_event(&purged_ev));
+        assert!(matches!(
+            filter_core_event_for_settings(&purged_ev, &store, ThemeMode::Dark),
+            Some(SettingsEvent::ArchivedThreadsUpdated(ref list)) if list.is_empty()
+        ));
+
+        let codex_rl = CodexRateLimitsSnapshot {
+            limit_id: Some("codex".into()),
+            ..Default::default()
+        };
+        let rl_ev = CoreEvent::CodexRateLimitsUpdated(Some(codex_rl.clone()));
+        assert!(should_forward_core_event(&rl_ev));
+        let mapped_rl = filter_core_event_for_settings(&rl_ev, &store, ThemeMode::Dark)
+            .expect("CodexRateLimitsUpdated must forward to Settings");
+        assert!(snap.apply_event(mapped_rl).changed);
+        assert_eq!(snap.codex_rate_limits, Some(codex_rl));
+
+        for op in ["RemoveWorkspaceMigrateToUncategorized", "PurgeAllArchivedThreads"] {
+            let err_ev = CoreEvent::Error {
+                operation: op.into(),
+                message: "simulated".into(),
+            };
+            assert!(should_forward_core_event(&err_ev));
+        }
     }
 }

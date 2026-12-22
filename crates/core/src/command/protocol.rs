@@ -331,6 +331,11 @@ pub enum UiCommand {
     },
     /// Opens or creates the built-in「未分类」default workspace (`WO-113`).
     OpenUncategorizedWorkspace,
+    /// Atomically migrates all threads (active & archived) under `project_id` to
+    /// `ws-uncategorized` and removes the workspace row without deleting history (`WO-118`).
+    RemoveWorkspaceMigrateToUncategorized {
+        project_id: String,
+    },
     /// Updates a local project's `worktree_policy` (`allow` / `prefer` / `forbid`) in SQLite (`V3-07`).
     SetProjectWorktreePolicy {
         project_id: String,
@@ -729,6 +734,9 @@ pub enum UiCommand {
     },
     /// Loads all persisted archived local threads for the Settings "已归档" view (`WO-007`).
     ListArchivedThreads,
+    /// Permanently deletes all archived local threads (`archived_at_ms IS NOT NULL`) inside a
+    /// single SQLite transaction, leaving active threads untouched (`WO-118`).
+    PurgeAllArchivedThreads,
     /// Read-only scan of external local Harness sessions (Codex / Antigravity `agy` / Pi).
     ScanLocalSessions {
         roots: Option<LocalSessionScanRoots>,
@@ -777,6 +785,9 @@ impl UiCommand {
             Self::HydratePinnedThreads { .. } => "HydratePinnedThreads",
             Self::OpenWorkspace { .. } => "OpenWorkspace",
             Self::OpenUncategorizedWorkspace => "OpenUncategorizedWorkspace",
+            Self::RemoveWorkspaceMigrateToUncategorized { .. } => {
+                "RemoveWorkspaceMigrateToUncategorized"
+            }
             Self::SetProjectWorktreePolicy { .. } => "SetProjectWorktreePolicy",
             Self::CreateThread { .. } => "CreateThread",
             Self::SelectThread { .. } => "SelectThread",
@@ -850,6 +861,7 @@ impl UiCommand {
             Self::ArchiveThread { .. } => "ArchiveThread",
             Self::UnarchiveThread { .. } => "UnarchiveThread",
             Self::ListArchivedThreads => "ListArchivedThreads",
+            Self::PurgeAllArchivedThreads => "PurgeAllArchivedThreads",
             Self::ScanLocalSessions { .. } => "ScanLocalSessions",
             Self::ImportLocalSessions { .. } => "ImportLocalSessions",
             Self::RefreshAgyQuota { .. } => "RefreshAgyQuota",
@@ -880,6 +892,14 @@ pub enum CoreEvent {
     WorkspaceOpened {
         project: WorkspaceProject,
         projects: Vec<WorkspaceProject>,
+    },
+    /// A local workspace was removed after atomically migrating all its threads to
+    /// `ws-uncategorized` (`WO-118`).
+    WorkspaceRemoved {
+        project_id: String,
+        migrated_threads: usize,
+        projects: Vec<WorkspaceProject>,
+        shared_workspaces: Vec<SharedWorkspaceRecord>,
     },
     ThreadCreated {
         thread: ThreadSummary,
@@ -1248,6 +1268,11 @@ pub enum CoreEvent {
     },
     /// Snapshot of all archived local threads for the Settings "已归档" page (`WO-007`).
     ArchivedThreadsLoaded(Vec<ArchivedThreadRecord>),
+    /// All archived local threads were permanently deleted (`WO-118`).
+    ArchivedThreadsPurged {
+        deleted_count: usize,
+        archived_threads: Vec<ArchivedThreadRecord>,
+    },
     /// Result of a read-only local external session scan (`WO-006`).
     LocalSessionsScanned(LocalSessionScanSummary),
     /// Result of a batch idempotent local external session import (`WO-006`).

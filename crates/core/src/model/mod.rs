@@ -5564,6 +5564,48 @@ impl WorkbenchStore {
         self.active_workspace_id = project.id;
     }
 
+    /// Applies workspace removal after all threads were migrated to `ws-uncategorized` (`WO-118`).
+    pub fn apply_workspace_removed(
+        &mut self,
+        removed_project_id: &str,
+        projects: Vec<WorkspaceProject>,
+        shared_workspaces: Vec<crate::peer::SharedWorkspaceRecord>,
+    ) {
+        self.workspaces = projects;
+        self.shared_workspaces = shared_workspaces;
+        for thread in &mut self.threads {
+            if thread.workspace_id == removed_project_id {
+                thread.workspace_id = UNCATEGORIZED_WORKSPACE_ID.to_string();
+            }
+        }
+        for rec in &mut self.archived_threads {
+            if rec.thread.workspace_id == removed_project_id {
+                rec.thread.workspace_id = UNCATEGORIZED_WORKSPACE_ID.to_string();
+                rec.workspace_name = UNCATEGORIZED_WORKSPACE_NAME.to_string();
+            }
+        }
+        if let Some(ref mut viewing) = self.viewing_archived_thread
+            && viewing.workspace_id == removed_project_id
+        {
+            viewing.workspace_id = UNCATEGORIZED_WORKSPACE_ID.to_string();
+        }
+        if self.active_workspace_id == removed_project_id {
+            if self
+                .workspaces
+                .iter()
+                .any(|w| is_uncategorized_workspace_id(&w.id))
+            {
+                self.active_workspace_id = UNCATEGORIZED_WORKSPACE_ID.to_string();
+            } else {
+                self.active_workspace_id = self
+                    .workspaces
+                    .first()
+                    .map(|w| w.id.clone())
+                    .unwrap_or_default();
+            }
+        }
+    }
+
     /// Merges newly imported local sessions and refreshed workspaces into the sidebar model,
     /// immediately exposing new threads in persistence-backed sidebar search views when no
     /// restrictive sidebar filter is active.

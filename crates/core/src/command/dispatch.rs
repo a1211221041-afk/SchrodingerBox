@@ -1479,6 +1479,19 @@ impl CoreWorker {
                     Ok(Some(CoreEvent::WorkspaceOpened { project, projects }))
                 })
                 .map_err(|e| e.to_string()),
+            UiCommand::RemoveWorkspaceMigrateToUncategorized { project_id } => self
+                .db
+                .remove_workspace_migrate_to_uncategorized(&project_id, now)
+                .and_then(|(migrated_threads, projects)| {
+                    let shared_workspaces = self.db.list_shared_workspaces(false)?;
+                    Ok(Some(CoreEvent::WorkspaceRemoved {
+                        project_id,
+                        migrated_threads,
+                        projects,
+                        shared_workspaces,
+                    }))
+                })
+                .map_err(|e| e.to_string()),
             UiCommand::SetProjectWorktreePolicy { project_id, policy } => self
                 .db
                 .set_project_worktree_policy(&project_id, policy, now)
@@ -2274,6 +2287,17 @@ impl CoreWorker {
                 .db
                 .list_archived_threads(now)
                 .map(|list| Some(CoreEvent::ArchivedThreadsLoaded(list)))
+                .map_err(|e| e.to_string()),
+            UiCommand::PurgeAllArchivedThreads => self
+                .db
+                .purge_all_archived_threads()
+                .and_then(|deleted_count| {
+                    let archived_threads = self.db.list_archived_threads(now)?;
+                    Ok(Some(CoreEvent::ArchivedThreadsPurged {
+                        deleted_count,
+                        archived_threads,
+                    }))
+                })
                 .map_err(|e| e.to_string()),
             UiCommand::ScanLocalSessions { roots } => {
                 match self.db.list_imported_native_session_map() {

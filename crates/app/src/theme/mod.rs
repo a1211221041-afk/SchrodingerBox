@@ -26,8 +26,9 @@ use workbench_core::layout::{
     normalize_main_content_desired_width, normalize_sidebar_desired_width,
 };
 use workbench_core::model::{
-    AGY_MODE_ACCEPT_EDITS, AGY_MODE_DEFAULT, AGY_MODE_PLAN, AgyModeOption, BiliConfig, BiliRunMode,
-    CODEX_MODE_AUTO, DEFAULT_BILI_EXTERNAL_ENDPOINT, HarnessDefaultConfig, HarnessKind,
+    AGY_MODE_ACCEPT_EDITS, AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS, AGY_MODE_DEFAULT, AGY_MODE_PLAN,
+    AgyModeOption, BiliConfig, BiliRunMode, CODEX_MODE_ASK, CODEX_MODE_AUTO,
+    CODEX_MODE_FULL_ACCESS, DEFAULT_BILI_EXTERNAL_ENDPOINT, HarnessDefaultConfig, HarnessKind,
     ThinkingLevel, ThreadReference, is_codex_full_access_mode, normalize_codex_permission_mode,
 };
 use workbench_core::theme::{
@@ -147,6 +148,145 @@ fn resolve_stack(
     let primary = SharedString::from(matched[0].clone());
     let fallbacks = FontFallbacks::from_fonts(matched[1..].to_vec());
     (primary, fallbacks)
+}
+
+/// Valid numeric input bounds for custom prose and code font sizes (`WO-118`).
+pub const PROSE_FONT_SIZE_MIN_PX: f32 = MIN_FONT_SIZE_DIP;
+pub const PROSE_FONT_SIZE_MAX_PX: f32 = 24.0;
+pub const CODE_FONT_SIZE_MIN_PX: f32 = MIN_CODE_DIP;
+pub const CODE_FONT_SIZE_MAX_PX: f32 = 22.0;
+
+/// Parses and validates a direct numeric font size input string within `[min_px, max_px]` (`WO-118`).
+///
+/// Accepts optional trailing `px`, snaps valid finite values to `0.5 px` increments, and rejects
+/// empty, non-numeric, non-finite, or out-of-range inputs with a clear user-facing message.
+pub fn parse_font_size_input(raw: &str, min_px: f32, max_px: f32) -> Result<f32, String> {
+    let trimmed = raw
+        .trim()
+        .trim_end_matches("px")
+        .trim_end_matches("PX")
+        .trim();
+    if trimmed.is_empty() {
+        return Err(format!("请输入 {min_px:.0}–{max_px:.0} 之间的数字"));
+    }
+    let val = trimmed
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| format!("无效数字「{trimmed}」，请输入 {min_px:.0}–{max_px:.0}"))?;
+    let snapped = (val * 2.0).round() / 2.0;
+    if snapped < min_px || snapped > max_px {
+        return Err(format!("合法区间为 {min_px:.0}–{max_px:.0} px"));
+    }
+    Ok(snapped)
+}
+
+/// Formats a font size in pixels without redundant `.0` for whole numbers (`16` / `17.5`).
+pub fn format_font_size_px(px_val: f32) -> String {
+    let rounded = (px_val * 2.0).round() / 2.0;
+    if (rounded.fract()).abs() < 0.01 {
+        format!("{:.0}", rounded)
+    } else {
+        format!("{:.1}", rounded)
+    }
+}
+
+/// Default approval / execution mode for newly created sessions across engines (`WO-118`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DefaultApprovalMode {
+    /// Ask on edits & commands (`codex-ask` / `agy: default`).
+    #[default]
+    OnRequest,
+    /// Auto-approve safe workspace edits/actions (`codex-auto` / `agy: accept-edits`).
+    AutoWorkspace,
+    /// Plan / read-only first (`codex-ask` / `agy: plan`).
+    PlanOnly,
+    /// Dangerous full-auto: skips ALL permission & sandbox confirmations
+    /// (`codex-full-access` / `agy: dangerously-skip-permissions`).
+    FullAutoDangerous,
+}
+
+impl DefaultApprovalMode {
+    pub const ALL: [Self; 4] = [
+        Self::OnRequest,
+        Self::AutoWorkspace,
+        Self::PlanOnly,
+        Self::FullAutoDangerous,
+    ];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::OnRequest => "on_request",
+            Self::AutoWorkspace => "auto_workspace",
+            Self::PlanOnly => "plan_only",
+            Self::FullAutoDangerous => "dangerously_skip_permissions",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "on_request" | "on-request" | "ask" | "default" => Some(Self::OnRequest),
+            "auto_workspace" | "auto-workspace" | "accept-edits" | "codex-auto" => {
+                Some(Self::AutoWorkspace)
+            }
+            "plan_only" | "plan-only" | "plan" | "read-only" => Some(Self::PlanOnly),
+            "dangerously_skip_permissions"
+            | "dangerously-skip-permissions"
+            | "full_auto_dangerous"
+            | "full-auto-dangerous"
+            | "codex-full-access" => Some(Self::FullAutoDangerous),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OnRequest => "按需审批（推荐）",
+            Self::AutoWorkspace => "工作区自动",
+            Self::PlanOnly => "计划优先",
+            Self::FullAutoDangerous => "完全自动（危险）",
+        }
+    }
+
+    pub const fn desc(self) -> &'static str {
+        match self {
+            Self::OnRequest => "默认安全档位：编辑与命令按权限策略请求确认（Codex: Ask / agy: default）",
+            Self::AutoWorkspace => "工作区内安全修改自动放行（Codex: Auto / agy: accept-edits）",
+            Self::PlanOnly => "先只读分析或制定计划后再执行（Codex: Ask / agy: plan）",
+            Self::FullAutoDangerous => {
+                "跳过所有权限与沙箱确认，直接执行命令与修改（agy: dangerously-skip-permissions / Codex: codex-full-access）"
+            }
+        }
+    }
+
+    pub const fn is_dangerous(self) -> bool {
+        matches!(self, Self::FullAutoDangerous)
+    }
+
+    pub const fn codex_mode_id(self) -> &'static str {
+        match self {
+            Self::OnRequest | Self::PlanOnly => CODEX_MODE_ASK,
+            Self::AutoWorkspace => CODEX_MODE_AUTO,
+            Self::FullAutoDangerous => CODEX_MODE_FULL_ACCESS,
+        }
+    }
+
+    pub const fn agy_mode_id(self) -> &'static str {
+        match self {
+            Self::OnRequest => AGY_MODE_DEFAULT,
+            Self::AutoWorkspace => AGY_MODE_ACCEPT_EDITS,
+            Self::PlanOnly => AGY_MODE_PLAN,
+            Self::FullAutoDangerous => AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS,
+        }
+    }
+
+    pub const fn mode_id_for_harness(self, harness: HarnessKind) -> Option<&'static str> {
+        match harness {
+            HarnessKind::Codex => Some(self.codex_mode_id()),
+            HarnessKind::Agy => Some(self.agy_mode_id()),
+            HarnessKind::Pi => None,
+        }
+    }
 }
 
 /// Preferred prose font size preset (`V4-27`).
@@ -367,6 +507,27 @@ impl UiDensity {
         }
         .clamped()
     }
+
+    pub fn typography_scale_with_custom(
+        self,
+        prose: ProseFontSize,
+        code: CodeFontSize,
+        custom_prose_x10: Option<u16>,
+        custom_code_x10: Option<u16>,
+    ) -> TypographyScale {
+        let mut scale = self.typography_scale(prose, code);
+        if let Some(x10) = custom_prose_x10 {
+            let px_val = (f32::from(x10) / 10.0).clamp(PROSE_FONT_SIZE_MIN_PX, PROSE_FONT_SIZE_MAX_PX);
+            scale.prose_size = px_val;
+            scale.prose_line_height_ratio = TypographyScale::DEFAULT.prose_line_height_ratio;
+        }
+        if let Some(x10) = custom_code_x10 {
+            let px_val = (f32::from(x10) / 10.0).clamp(CODE_FONT_SIZE_MIN_PX, CODE_FONT_SIZE_MAX_PX);
+            scale.code_size = px_val;
+            scale.code_line_height = (px_val * 1.5).round().max(px_val + 4.0);
+        }
+        scale.clamped()
+    }
 }
 
 /// Reduced-motion policy synchronized with `gpui_base::ReduceMotionPreference` (`V4-27`).
@@ -557,6 +718,10 @@ impl TurnOutcome {
 pub struct UiPreferences {
     pub prose_size: ProseFontSize,
     pub code_size: CodeFontSize,
+    /// Optional custom numeric prose font size in tenths of a px (`150..=240`, `WO-118`).
+    pub prose_size_px_x10: Option<u16>,
+    /// Optional custom numeric code font size in tenths of a px (`130..=220`, `WO-118`).
+    pub code_size_px_x10: Option<u16>,
     pub density: UiDensity,
     pub motion: MotionPreference,
     pub humorous_process_copy: bool,
@@ -566,6 +731,8 @@ pub struct UiPreferences {
     pub watchdog_judge_model: Option<String>,
     pub watchdog_auto_wake_parent: bool,
     pub default_harness: HarnessKind,
+    /// Default approval / execution mode applied to newly created sessions (`WO-118`).
+    pub default_approval_mode: DefaultApprovalMode,
     pub codex_path: Option<String>,
     pub pi_path: Option<String>,
     pub agy_path: Option<String>,
@@ -602,6 +769,8 @@ impl Default for UiPreferences {
         Self {
             prose_size: ProseFontSize::Standard,
             code_size: CodeFontSize::Standard,
+            prose_size_px_x10: None,
+            code_size_px_x10: None,
             density: UiDensity::Standard,
             motion: MotionPreference::System,
             humorous_process_copy: true,
@@ -611,6 +780,7 @@ impl Default for UiPreferences {
             watchdog_judge_model: None,
             watchdog_auto_wake_parent: true,
             default_harness: HarnessKind::Codex,
+            default_approval_mode: DefaultApprovalMode::OnRequest,
             codex_path: None,
             pi_path: None,
             agy_path: None,
@@ -796,9 +966,70 @@ impl UiPreferences {
         }
     }
 
-    /// Resolves the desired initial permission/execution mode for a new session on `harness` (`WO-017`).
+    /// Resolves the active prose font size in px (`custom` override if set, else preset) (`WO-118`).
+    pub fn effective_prose_size_px(&self) -> f32 {
+        self.prose_size_px_x10
+            .map(|v| (f32::from(v) / 10.0).clamp(PROSE_FONT_SIZE_MIN_PX, PROSE_FONT_SIZE_MAX_PX))
+            .unwrap_or_else(|| self.prose_size.px_size())
+    }
+
+    /// Resolves the active code font size in px (`custom` override if set, else preset) (`WO-118`).
+    pub fn effective_code_size_px(&self) -> f32 {
+        self.code_size_px_x10
+            .map(|v| (f32::from(v) / 10.0).clamp(CODE_FONT_SIZE_MIN_PX, CODE_FONT_SIZE_MAX_PX))
+            .unwrap_or_else(|| self.code_size.px_size())
+    }
+
+    /// Applies a validated custom numeric prose font size in px (`WO-118`).
+    pub fn set_prose_size_px(&mut self, px_val: f32) -> bool {
+        if !px_val.is_finite() {
+            return false;
+        }
+        let snapped = ((px_val * 2.0).round() / 2.0).clamp(PROSE_FONT_SIZE_MIN_PX, PROSE_FONT_SIZE_MAX_PX);
+        let x10 = (snapped * 10.0).round() as u16;
+        if self.prose_size_px_x10 == Some(x10) {
+            return false;
+        }
+        self.prose_size_px_x10 = Some(x10);
+        true
+    }
+
+    /// Applies a validated custom numeric code font size in px (`WO-118`).
+    pub fn set_code_size_px(&mut self, px_val: f32) -> bool {
+        if !px_val.is_finite() {
+            return false;
+        }
+        let snapped = ((px_val * 2.0).round() / 2.0).clamp(CODE_FONT_SIZE_MIN_PX, CODE_FONT_SIZE_MAX_PX);
+        let x10 = (snapped * 10.0).round() as u16;
+        if self.code_size_px_x10 == Some(x10) {
+            return false;
+        }
+        self.code_size_px_x10 = Some(x10);
+        true
+    }
+
+    /// Updates the default approval mode and synchronizes per-harness initial modes for Codex & agy (`WO-118`).
+    pub fn set_default_approval_mode(&mut self, mode: DefaultApprovalMode) -> bool {
+        let mut changed = self.default_approval_mode != mode;
+        self.default_approval_mode = mode;
+        if self.set_last_new_session_mode(HarnessKind::Codex, Some(mode.codex_mode_id().to_string())) {
+            changed = true;
+        }
+        if self.set_last_new_session_mode(HarnessKind::Agy, Some(mode.agy_mode_id().to_string())) {
+            changed = true;
+        }
+        changed
+    }
+
+    /// Resolves the desired initial permission/execution mode for a new session on `harness` (`WO-017`, `WO-118`).
     pub fn desired_new_session_mode(&self, harness: HarnessKind) -> Option<&str> {
-        self.last_new_session_mode(harness)
+        self.last_new_session_mode(harness).or_else(|| {
+            if self.default_approval_mode != DefaultApprovalMode::OnRequest {
+                self.default_approval_mode.mode_id_for_harness(harness)
+            } else {
+                None
+            }
+        })
     }
 
     /// Returns the normalized user-preferred centered conversation width in DIP (`None` = default).
@@ -1350,6 +1581,17 @@ impl UiPreferences {
                 out.push('\n');
             }
         }
+        if let Some(x10) = self.prose_size_px_x10 {
+            out.push_str(&format!("prose_size_px={}\n", format_font_size_px(f32::from(x10) / 10.0)));
+        }
+        if let Some(x10) = self.code_size_px_x10 {
+            out.push_str(&format!("code_size_px={}\n", format_font_size_px(f32::from(x10) / 10.0)));
+        }
+        if self.default_approval_mode != DefaultApprovalMode::OnRequest {
+            out.push_str("default_approval_mode=");
+            out.push_str(self.default_approval_mode.key());
+            out.push('\n');
+        }
         out
     }
 
@@ -1377,6 +1619,21 @@ impl UiPreferences {
                 "code_size" => {
                     if let Some(v) = CodeFontSize::from_key(val) {
                         prefs.code_size = v;
+                    }
+                }
+                "prose_size_px" => {
+                    if let Ok(px_val) = parse_font_size_input(val, PROSE_FONT_SIZE_MIN_PX, PROSE_FONT_SIZE_MAX_PX) {
+                        prefs.set_prose_size_px(px_val);
+                    }
+                }
+                "code_size_px" => {
+                    if let Ok(px_val) = parse_font_size_input(val, CODE_FONT_SIZE_MIN_PX, CODE_FONT_SIZE_MAX_PX) {
+                        prefs.set_code_size_px(px_val);
+                    }
+                }
+                "default_approval_mode" => {
+                    if let Some(mode) = DefaultApprovalMode::from_key(val) {
+                        prefs.default_approval_mode = mode;
                     }
                 }
                 "density" => {
@@ -1900,9 +2157,12 @@ impl GpuiTheme {
             sh_dock,
             sh_overlay,
             sh_drawer,
-            typo: prefs
-                .density
-                .typography_scale(prefs.prose_size, prefs.code_size),
+            typo: prefs.density.typography_scale_with_custom(
+                prefs.prose_size,
+                prefs.code_size,
+                prefs.prose_size_px_x10,
+                prefs.code_size_px_x10,
+            ),
             fonts,
             density: prefs.density,
             density_scale: prefs.density.scale(),
@@ -2601,11 +2861,33 @@ fn update_ui_preferences(cx: &mut App, mutate: impl FnOnce(&mut UiPreferences, &
 }
 
 pub fn set_prose_font_size(size: ProseFontSize, cx: &mut App) {
-    update_ui_preferences(cx, |prefs, _| prefs.prose_size = size);
+    update_ui_preferences(cx, |prefs, _| {
+        prefs.prose_size = size;
+        prefs.prose_size_px_x10 = None;
+    });
 }
 
 pub fn set_code_font_size(size: CodeFontSize, cx: &mut App) {
-    update_ui_preferences(cx, |prefs, _| prefs.code_size = size);
+    update_ui_preferences(cx, |prefs, _| {
+        prefs.code_size = size;
+        prefs.code_size_px_x10 = None;
+    });
+}
+
+pub fn set_prose_font_size_px(px_val: f32, cx: &mut App) {
+    update_ui_preferences(cx, |prefs, _| {
+        prefs.set_prose_size_px(px_val);
+    });
+}
+
+pub fn set_code_font_size_px(px_val: f32, cx: &mut App) {
+    update_ui_preferences(cx, |prefs, _| {
+        prefs.set_code_size_px(px_val);
+    });
+}
+
+pub fn set_default_approval_mode_preference(mode: DefaultApprovalMode, cx: &mut App) -> bool {
+    update_ui_preferences_if_changed(cx, |prefs| prefs.set_default_approval_mode(mode))
 }
 
 pub fn set_ui_density(density: UiDensity, cx: &mut App) {

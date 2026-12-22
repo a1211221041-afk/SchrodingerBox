@@ -8,9 +8,12 @@ use workbench_core::model::{HarnessKind, ThinkingLevel};
 use workbench_core::theme::SignalPriority;
 
 use crate::settings::SettingsWindow;
-use crate::theme::{GpuiTheme, NewSessionModelPolicy, current_ui_preferences};
+use crate::theme::{DefaultApprovalMode, GpuiTheme, NewSessionModelPolicy, current_ui_preferences};
 
-use super::{render_choice_pill, render_field_label, render_kv_row, render_section_card};
+use super::{
+    render_choice_pill, render_field_label, render_inspector_row, render_inspector_section,
+    render_kv_row, render_section_card, render_segmented_tray,
+};
 
 pub fn render_page(
     theme: &GpuiTheme,
@@ -21,7 +24,6 @@ pub fn render_page(
     let snap = window_view.snapshot();
     let prefs = current_ui_preferences(cx);
     let default_harness = prefs.default_harness;
-    let info_sig = theme.signal(SignalPriority::Pending);
 
     let mut engine_cards = render_section_card(theme, "引擎发现状态与自定义可执行路径")
         .child(
@@ -84,57 +86,160 @@ pub fn render_page(
     div()
         .flex()
         .flex_col()
-        .gap(px(14.))
+        .gap(px(18.))
         .child(
-            render_section_card(theme, "新会话默认引擎")
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(6.))
-                        .children(
-                            [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy]
-                                .into_iter()
-                                .enumerate()
-                                .map(|(idx, harness)| {
-                                    let selected = default_harness == harness;
-                                    render_choice_pill(
-                                        ("settings-default-harness", idx),
-                                        harness.label(),
-                                        selected,
-                                        theme,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.select_default_harness(harness, cx);
-                                        },
-                                    ))
-                                }),
-                        ),
-                )
-                .child(render_kv_row(
-                    theme,
-                    "当前主窗选中/会话引擎",
-                    snap.active_harness.label(),
-                    false,
-                ))
-                .child(
-                    div()
-                        .px(px(10.))
-                        .py(px(7.))
-                        .rounded(theme.r_control)
-                        .bg(info_sig.bg)
-                        .border_1()
-                        .border_color(info_sig.border)
-                        .text_size(px(theme.typo.caption_size))
-                        .text_color(info_sig.ink)
-                        .child("生效时机说明：默认引擎与自定义可执行路径仅对后续新建任务生效，不影响当前运行中任务。"),
+            render_inspector_section(
+                theme,
+                "新会话默认引擎",
+                Some("仅对后续新建任务生效，不影响当前运行中任务"),
+            )
+            .child(render_inspector_row(
+                theme,
+                "默认新建会话引擎",
+                Some(SharedString::from(format!(
+                    "当前主窗选中引擎：{}",
+                    snap.active_harness.label()
+                ))),
+                render_segmented_tray(theme).children(
+                    [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Agy]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, harness)| {
+                            render_choice_pill(
+                                ("settings-default-harness", idx),
+                                harness.label(),
+                                default_harness == harness,
+                                theme,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_default_harness(harness, cx);
+                            }))
+                        }),
                 ),
+                true,
+            )),
         )
+        .child(render_default_approval_mode_section(theme, cx))
         .child(render_new_session_default_model_card(theme, window_view, cx))
         .child(engine_cards)
         .child(render_slash_template_manager_card(theme, window_view, cx))
+}
+
+fn render_default_approval_mode_section(
+    theme: &GpuiTheme,
+    cx: &mut Context<SettingsWindow>,
+) -> impl IntoElement {
+    let prefs = current_ui_preferences(cx);
+    let active_mode = prefs.default_approval_mode;
+    let err_sig = theme.signal(SignalPriority::Error);
+
+    render_inspector_section(
+        theme,
+        "权限与审批（新会话默认）",
+        Some("统一映射至 Codex 权限策略与 agy ACP 执行模式，下次新建会话生效"),
+    )
+    .child(render_inspector_row(
+        theme,
+        "默认审批 / 执行模式",
+        Some(SharedString::from(active_mode.desc())),
+        render_segmented_tray(theme).children(
+            DefaultApprovalMode::ALL.into_iter().enumerate().map(|(idx, mode)| {
+                let selected = active_mode == mode;
+                if mode.is_dangerous() {
+                    div()
+                        .id(("settings-approval-mode", idx))
+                        .h(theme.space_control_h)
+                        .px(px(10.))
+                        .rounded(theme.r_chip)
+                        .cursor_pointer()
+                        .bg(if selected {
+                            err_sig.bg
+                        } else {
+                            theme.signal_error.opacity(0.08)
+                        })
+                        .border_1()
+                        .border_color(if selected {
+                            err_sig.dot
+                        } else {
+                            err_sig.border
+                        })
+                        .hover(|s| s.bg(err_sig.bg))
+                        .active(|s| s.bg(theme.press_danger_bg()))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_default_approval_mode(mode, cx);
+                        }))
+                        .child(
+                            div()
+                                .w(px(5.))
+                                .h(px(5.))
+                                .rounded_full()
+                                .bg(err_sig.dot)
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .font_weight(if selected {
+                                    gpui::FontWeight::SEMIBOLD
+                                } else {
+                                    gpui::FontWeight::MEDIUM
+                                })
+                                .text_color(err_sig.ink)
+                                .child(mode.label()),
+                        )
+                        .into_any_element()
+                } else {
+                    render_choice_pill(
+                        ("settings-approval-mode", idx),
+                        mode.label(),
+                        selected,
+                        theme,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_default_approval_mode(mode, cx);
+                    }))
+                    .into_any_element()
+                }
+            }),
+        ),
+        !active_mode.is_dangerous(),
+    ))
+    .when(active_mode.is_dangerous(), |sec| {
+        sec.child(
+            div()
+                .mt(px(8.))
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(theme.r_control)
+                .bg(err_sig.bg)
+                .border_1()
+                .border_color(err_sig.border)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    svg()
+                        .path(IconName::ShieldAlert.path())
+                        .size(px(14.))
+                        .flex_shrink_0()
+                        .text_color(err_sig.ink),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(err_sig.ink)
+                        .child("高危警告：完全自动（危险）将跳过所有权限与沙箱确认（agy 使用 dangerously-skip-permissions，Codex 使用 codex-full-access），命令与文件写入将直接执行。"),
+                ),
+        )
+    })
 }
 
 fn render_new_session_default_model_card(
