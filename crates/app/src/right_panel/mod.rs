@@ -10,8 +10,7 @@ pub mod context_offload;
 pub mod files;
 
 pub use btw::{
-    BTW_CONCLUSION_TARGET_ID, BtwChatMessage, BtwMessageRole, BtwPanelMode, BtwSessionState,
-    build_main_thread_context_snapshot,
+    BTW_CONCLUSION_TARGET_ID, BtwPanelMode, BtwSessionState, build_main_thread_context_snapshot,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
