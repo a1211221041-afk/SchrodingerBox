@@ -2,13 +2,17 @@
 
 [简体中文](./README.md) · [English](./README.en.md) · [GitHub Releases](https://github.com/biground/SchrodingerBox/releases)
 
-## 未发布 · Unreleased
+## [v0.1.6](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.6)
 
 | 简体中文 | English |
 | --- | --- |
-| **命令统一** — 桌面端、CLI 与中继分别更名为 `sb`、`sb-cli` 和 `sb-relay`。 | **Unified binaries** — Renamed the desktop app, CLI, and relay executables to `sb`, `sb-cli`, and `sb-relay`. |
-| **环境变量** — 会话控制优先读取 `SB_CLI_PATH`、`SB_CONTROL_PIPE`、`SB_SESSION_TOKEN` 和 `SB_PARENT_PID`，同时保留旧变量兼容。 | **Environment variables** — Session control now prefers `SB_CLI_PATH`, `SB_CONTROL_PIPE`, `SB_SESSION_TOKEN`, and `SB_PARENT_PID`, while keeping legacy variables working. |
-| **Toast 布局** — 顶部会话标签模式下，主窗口 Toast 下移至标签栏下方，不再遮挡标签页。 | **Toast placement** — In top-tab mode, notifications now render below the session tab bar so they no longer obscure tabs. |
+| **命令与安装包** — 桌面端、CLI 和中继分别更名为 `sb`、`sb-cli` 和 `sb-relay`，发布包统一使用 `sb` 前缀。Windows 安装程序自动清理安装目录中的旧版 `workbench*.exe`。 | **Binaries & packages** — Renamed the desktop app, CLI, and relay to `sb`, `sb-cli`, and `sb-relay`. Release packages use the `sb` prefix. The Windows installer removes legacy `workbench*.exe` files from the installation directory. |
+| **会话控制** — 优先使用 `SB_CLI_PATH`、`SB_CONTROL_PIPE`、`SB_SESSION_TOKEN` 和 `SB_PARENT_PID`。本地会话 URI 改用 `sb://local/threads/` 前缀，继续兼容 `WORKBENCH_*` 变量和 `workbench://`、`thread://` 链接。 | **Session control** — Managed sessions now prefer `SB_CLI_PATH`, `SB_CONTROL_PIPE`, `SB_SESSION_TOKEN`, and `SB_PARENT_PID`. Local session URIs now start with `sb://local/threads/`. Legacy `WORKBENCH_*` variables still work, as do `workbench://` and `thread://` links. |
+| **按工作区分页** — 侧栏移除全局「加载更多会话」按钮。每个工作区默认显示最近 5 条根会话，选中、运行中或待审批的会话始终可见。点击工作区末行即可一次加载或收起该工作区的全部历史会话。 | **Per-workspace pagination** — Removed the global Load more sessions button. Each workspace shows its five most recent root sessions by default. Sessions that are selected, running, or awaiting approval stay visible. Click the row at the bottom of a workspace to load its entire history or collapse it. |
+| **不使用工作区** — 侧栏「添加工作区」（`+`）、工作区快捷切换菜单和无工作区时的起始页均可选择「不使用工作区」。新会话自动归入侧栏置顶的内置工作区「未分类」，使用独立目录 `~/.sb/uncategorized`，避免在项目仓库中生成文件。 | **No workspace** — Choose **No workspace** from **Add workspace** (`+`) in the sidebar, the workspace switcher, or the start page when no workspaces exist. New sessions go to **Uncategorized**, a built-in workspace pinned to the top of the sidebar. It uses `~/.sb/uncategorized` to keep session files out of project repositories. |
+| **通知位置** — 主窗口启用顶部会话标签时，Toast 浮层距窗口顶部 `92px`，避免遮挡标签栏。 | **Toast placement** — With session tabs enabled, toasts appear `92px` below the top of the main window, clear of the tab bar. |
+| **双语文档** — 补齐中英文 README 和更新日志，新增双语标语与 3200×1800 全景演示图。 | **Bilingual documentation** — Added matching Chinese and English READMEs, a bilingual changelog, taglines in both languages, and a 3200×1800 desktop screenshot. |
+| **三端发布** — CI 与 Release 工作流的 macOS 构建环境升级至 `macos-15`。Windows x64、Linux x64 和 macOS Apple Silicon (arm64) 现可同步打包发布。 | **Cross-platform releases** — CI and release workflows now use `macos-15`. Each release can build and publish packages for Windows x64, Linux x64, and macOS Apple Silicon (arm64) together. |
 
 ## [v0.1.5](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.5)
 
