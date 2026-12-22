@@ -29,8 +29,12 @@ use crate::process::{
 const BTW_EXPLAIN_TIMEOUT: Duration = Duration::from_secs(180);
 /// Maximum stdout bytes accepted per `/btw` side-explain turn (4 MiB).
 const MAX_BTW_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum single stdout line bytes accepted before rejecting oversized output (512 KiB).
+const MAX_BTW_LINE_BYTES: usize = 512 * 1024;
 /// Maximum stderr bytes retained for diagnostic error reporting (64 KiB).
 const MAX_BTW_STDERR_BYTES: usize = 64 * 1024;
+/// Maximum UTF-8 byte length passed inline via `agy --print <prompt>` (safely under Windows 32K CreateProcess limit).
+const MAX_AGY_CLI_PROMPT_BYTES: usize = 24 * 1024;
 
 /// One collected excerpt item passed into [`build_btw_explain_prompt`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,17 +140,33 @@ struct BtwCliSpec {
     program: PathBuf,
     args: Vec<String>,
     extra_env: Vec<(String, String)>,
+    prompt_via_stdin: bool,
     parse_agy_stream_json: bool,
+}
+
+/// Validates an optional CLI `--model` identifier against option/shell injection characters
+/// (aligned with `watch.rs` watchdog judge guardrails).
+fn validate_btw_model_id(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(model) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if model.starts_with('-')
+        || model.contains(['\0', '\r', '\n', '&', '|', '<', '>', '%', '^', '!', '"'])
+    {
+        return Err("无效的模型标识（不能以 - 开头或包含特殊控制字符）".to_string());
+    }
+    Ok(Some(model.to_string()))
 }
 
 fn resolve_btw_cli_spec(
     harness: HarnessKind,
     model_id: Option<&str>,
+    prompt: &str,
     codex_mode: &CoreCodexMode,
     pi_mode: &CorePiMode,
     agy_mode: &CoreAgyMode,
 ) -> Result<BtwCliSpec, String> {
-    let model = model_id.map(str::trim).filter(|s| !s.is_empty());
+    let model = validate_btw_model_id(model_id)?;
     match harness {
         HarnessKind::Codex => {
             let (program, extra_env) = match codex_mode {
@@ -164,21 +184,24 @@ fn resolve_btw_cli_spec(
             let mut args = vec![
                 "exec".to_string(),
                 "--ephemeral".to_string(),
+                "--skip-git-repo-check".to_string(),
                 "--sandbox".to_string(),
                 "read-only".to_string(),
-                "--skip-git-repo-check".to_string(),
+                "-c".to_string(),
+                "mcp_servers={}".to_string(),
                 "--color".to_string(),
                 "never".to_string(),
             ];
             if let Some(m) = model {
                 args.push("--model".to_string());
-                args.push(m.to_string());
+                args.push(m);
             }
             args.push("-".to_string());
             Ok(BtwCliSpec {
                 program,
                 args,
                 extra_env,
+                prompt_via_stdin: true,
                 parse_agy_stream_json: false,
             })
         }
@@ -205,15 +228,21 @@ fn resolve_btw_cli_spec(
                 "--print".to_string(),
                 "--no-session".to_string(),
                 "--no-tools".to_string(),
+                "--no-mcp".to_string(),
+                "--no-extensions".to_string(),
+                "--no-skills".to_string(),
+                "--no-context-files".to_string(),
+                "--no-prompt-templates".to_string(),
             ];
             if let Some(m) = model {
                 args.push("--model".to_string());
-                args.push(m.to_string());
+                args.push(m);
             }
             Ok(BtwCliSpec {
                 program,
                 args,
                 extra_env,
+                prompt_via_stdin: true,
                 parse_agy_stream_json: false,
             })
         }
@@ -240,18 +269,30 @@ fn resolve_btw_cli_spec(
                 ));
             }
             let mut args = vec![
-                "--print".to_string(),
+                "--mode".to_string(),
+                "plan".to_string(),
+                "--sandbox".to_string(),
+                "--no-server".to_string(),
+                "--disable-slash-commands".to_string(),
+                "--print-timeout".to_string(),
+                "170s".to_string(),
                 "--output-format".to_string(),
                 "stream-json".to_string(),
             ];
             if let Some(m) = model {
                 args.push("--model".to_string());
-                args.push(m.to_string());
+                args.push(m);
             }
+            let bounded_prompt = truncate_utf8_bytes(prompt, MAX_AGY_CLI_PROMPT_BYTES)
+                .0
+                .to_string();
+            args.push("--print".to_string());
+            args.push(bounded_prompt);
             Ok(BtwCliSpec {
                 program,
                 args,
                 extra_env,
+                prompt_via_stdin: false,
                 parse_agy_stream_json: true,
             })
         }
@@ -289,13 +330,28 @@ fn build_btw_command(spec: &BtwCliSpec, cwd: Option<&Path>) -> Command {
         c
     };
 
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    if spec.prompt_via_stdin {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(dir) = cwd.filter(|p| p.is_dir()) {
         cmd.current_dir(dir);
+    } else {
+        cmd.current_dir(std::env::temp_dir());
     }
     apply_sanitized_harness_env(&mut cmd, &spec.extra_env);
+    // Explicitly scrub all session-control environment variables after `extra_env` so isolated
+    // `/btw` processes can never access main-session control pipes or bearer tokens.
+    cmd.env_remove(ENV_SB_CONTROL_PIPE)
+        .env_remove(ENV_SB_SESSION_TOKEN)
+        .env_remove(ENV_SB_CLI_PATH)
+        .env_remove(ENV_SB_PARENT_PID)
+        .env_remove(ENV_WORKBENCH_CONTROL_PIPE)
+        .env_remove(ENV_WORKBENCH_SESSION_TOKEN)
+        .env_remove(ENV_WORKBENCH_CLI_PATH)
+        .env_remove(ENV_WORKBENCH_PARENT_PID);
     cmd
 }
 
@@ -463,6 +519,7 @@ fn run_btw_side_explain_worker(
     let spec = match resolve_btw_cli_spec(
         harness,
         model_id.as_deref(),
+        &prompt,
         &codex_mode,
         &pi_mode,
         &agy_mode,
@@ -493,7 +550,9 @@ fn run_btw_side_explain_worker(
     };
 
     let (stdin_pipe, stdout_pipe, stderr_pipe) = tree.take_stdio();
-    if let Some(mut stdin) = stdin_pipe {
+    if spec.prompt_via_stdin
+        && let Some(mut stdin) = stdin_pipe
+    {
         let prompt_bytes = prompt.into_bytes();
         let _ = thread::Builder::new()
             .name("btw-explain-stdin".to_string())
@@ -514,18 +573,19 @@ fn run_btw_side_explain_worker(
             };
             let mut reader = BufReader::new(pipe.take((MAX_BTW_STDOUT_BYTES + 1) as u64));
             let mut total = 0usize;
-            let mut line = String::new();
+            let mut raw_buf = Vec::new();
             loop {
-                line.clear();
-                match reader.read_line(&mut line) {
+                raw_buf.clear();
+                match reader.read_until(b'\n', &mut raw_buf) {
                     Ok(0) => break,
                     Ok(n) => {
                         total = total.saturating_add(n);
-                        if total > MAX_BTW_STDOUT_BYTES {
+                        if n > MAX_BTW_LINE_BYTES || total > MAX_BTW_STDOUT_BYTES {
                             let _ = stdout_tx.send(BtwStdoutChunk::LimitExceeded);
                             return;
                         }
-                        if stdout_tx.send(BtwStdoutChunk::Text(line.clone())).is_err() {
+                        let text = String::from_utf8_lossy(&raw_buf).into_owned();
+                        if stdout_tx.send(BtwStdoutChunk::Text(text)).is_err() {
                             return;
                         }
                     }
@@ -580,7 +640,9 @@ fn run_btw_side_explain_worker(
                 if let Some(delta) = delta_opt
                     && !delta.is_empty()
                 {
-                    emitted_any_delta = true;
+                    if !delta.trim().is_empty() {
+                        emitted_any_delta = true;
+                    }
                     if async_tx
                         .send_timeout(
                             WorkerAsyncResult::BtwExplainDelta {
@@ -664,7 +726,7 @@ fn run_btw_side_explain_worker(
         return;
     }
 
-    if exit_success || emitted_any_delta {
+    if exit_success && emitted_any_delta {
         emit_finished(true, None);
     } else {
         let stderr_text = stderr_rx
@@ -676,18 +738,22 @@ fn run_btw_side_explain_worker(
             .find(|l| !l.trim().is_empty())
             .map(|l| truncate_utf8_bytes(l.trim(), 200).0.to_string())
             .filter(|s| !s.is_empty());
-        let err_msg = match (exit_code, detail) {
-            (Some(code), Some(msg)) => {
-                format!("{} 旁白解释失败（退出码 {code}）：{msg}", harness.label())
+        let err_msg = if exit_success {
+            format!("{} 侧边解释未返回有效内容，请重试", harness.label())
+        } else {
+            match (exit_code, detail) {
+                (Some(code), Some(msg)) => {
+                    format!("{} 旁白解释失败（退出码 {code}）：{msg}", harness.label())
+                }
+                (None, Some(msg)) => format!("{} 旁白解释失败：{msg}", harness.label()),
+                (Some(code), None) => {
+                    format!(
+                        "{} 旁白解释异常退出（退出码 {code}），请重试",
+                        harness.label()
+                    )
+                }
+                (None, None) => format!("{} 旁白解释异常退出，请重试", harness.label()),
             }
-            (None, Some(msg)) => format!("{} 旁白解释失败：{msg}", harness.label()),
-            (Some(code), None) => {
-                format!(
-                    "{} 旁白解释异常退出（退出码 {code}）且未返回内容",
-                    harness.label()
-                )
-            }
-            (None, None) => format!("{} 旁白解释未返回有效内容", harness.label()),
         };
         emit_finished(false, Some(err_msg));
     }
@@ -971,5 +1037,130 @@ mod tests {
         };
         assert_eq!(after.threads_page.threads.len(), initial_thread_count);
         rt.shutdown();
+    }
+
+    #[test]
+    fn wo_120b_btw_cli_specs_enforce_readonly_guardrails_and_reject_model_injection() {
+        let codex_mode = CoreCodexMode::CustomLaunch(CodexLaunchConfig::for_binary(PathBuf::from(
+            "codex.exe",
+        )));
+        let pi_mode =
+            CorePiMode::CustomLaunch(PiLaunchConfig::for_binary(PathBuf::from("pi.cmd")));
+        let agy_mode =
+            CoreAgyMode::CustomLaunch(AgyLaunchConfig::for_binary(PathBuf::from("agy.EXE")));
+
+        // B-1: agy passes strict plan/sandbox/no-server/disable-slash-commands/--print-timeout/--print <prompt> with stdin null.
+        let agy_spec = resolve_btw_cli_spec(
+            HarnessKind::Agy,
+            Some("gemini-3-flash"),
+            "explain snippet",
+            &codex_mode,
+            &pi_mode,
+            &agy_mode,
+        )
+        .expect("agy spec");
+        assert!(!agy_spec.prompt_via_stdin);
+        assert!(agy_spec.parse_agy_stream_json);
+        assert!(agy_spec.args.windows(2).any(|w| w == ["--mode", "plan"]));
+        assert!(agy_spec.args.iter().any(|a| a == "--sandbox"));
+        assert!(agy_spec.args.iter().any(|a| a == "--no-server"));
+        assert!(agy_spec.args.iter().any(|a| a == "--disable-slash-commands"));
+        assert!(
+            agy_spec
+                .args
+                .windows(2)
+                .any(|w| w == ["--print-timeout", "170s"])
+        );
+        assert!(
+            agy_spec
+                .args
+                .windows(2)
+                .any(|w| w == ["--output-format", "stream-json"])
+        );
+        assert!(
+            agy_spec
+                .args
+                .windows(2)
+                .any(|w| w == ["--print", "explain snippet"])
+        );
+
+        // B-2: codex disables MCP servers; pi disables tools/mcp/extensions/skills/context-files/prompt-templates.
+        let codex_spec = resolve_btw_cli_spec(
+            HarnessKind::Codex,
+            Some("gpt-5.3-codex"),
+            "explain snippet",
+            &codex_mode,
+            &pi_mode,
+            &agy_mode,
+        )
+        .expect("codex spec");
+        assert!(codex_spec.prompt_via_stdin);
+        assert!(
+            codex_spec
+                .args
+                .windows(2)
+                .any(|w| w == ["-c", "mcp_servers={}"])
+        );
+        assert!(
+            codex_spec
+                .args
+                .windows(2)
+                .any(|w| w == ["--sandbox", "read-only"])
+        );
+
+        let pi_spec = resolve_btw_cli_spec(
+            HarnessKind::Pi,
+            Some("claude-sonnet-4-5"),
+            "explain snippet",
+            &codex_mode,
+            &pi_mode,
+            &agy_mode,
+        )
+        .expect("pi spec");
+        assert!(pi_spec.prompt_via_stdin);
+        for flag in [
+            "--print",
+            "--no-session",
+            "--no-tools",
+            "--no-mcp",
+            "--no-extensions",
+            "--no-skills",
+            "--no-context-files",
+            "--no-prompt-templates",
+        ] {
+            assert!(
+                pi_spec.args.iter().any(|a| a == flag),
+                "pi spec missing {flag}"
+            );
+        }
+
+        // B-4: reject option injection and shell metacharacters in model_id.
+        for bad_model in [
+            "-c",
+            "--dangerously-skip-permissions",
+            "gpt&whoami",
+            "gpt|calc",
+            "gpt>out",
+            "gpt<in",
+            "gpt%PATH%",
+            "gpt^x",
+            "gpt!x",
+            "gpt\"x",
+            "gpt\nnext",
+            "gpt\rnext",
+        ] {
+            assert!(
+                resolve_btw_cli_spec(
+                    HarnessKind::Codex,
+                    Some(bad_model),
+                    "p",
+                    &codex_mode,
+                    &pi_mode,
+                    &agy_mode,
+                )
+                .is_err(),
+                "must reject injected model_id: {bad_model:?}"
+            );
+        }
     }
 }
