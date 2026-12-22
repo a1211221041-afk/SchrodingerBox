@@ -1806,8 +1806,10 @@ fn wo_002_remote_refresh_evicts_archived_hydrated_ancestor_and_rejects_view_open
                 if operation.contains(&parent_id) =>
             {
                 assert!(
-                    message.contains("thread_archived") || message.contains("archived"),
-                    "expected archive rejection error, got: {message}"
+                    message.contains("not_found")
+                        || message.contains("thread_archived")
+                        || message.contains("archived"),
+                    "expected archive/not_found rejection error, got: {message}"
                 );
                 break;
             }

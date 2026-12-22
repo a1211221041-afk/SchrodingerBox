@@ -735,7 +735,8 @@ mod tests {
     fn wo_119a_permission_grant_predicates_enforce_fp_expiry_revocation_and_model_id() {
         let fp = "a".repeat(64);
         let other_fp = "b".repeat(64);
-        let draft = sample_draft();
+        let mut draft = sample_draft();
+        draft.expires_at_ms = Some(2_000);
         let grant = PeerPermissionGrant {
             peer_id: "wb-peer-1".into(),
             grant_id: "pgr-1".into(),
@@ -746,7 +747,7 @@ mod tests {
             allowed_harnesses: draft.allowed_harnesses.clone(),
             allowed_models: draft.allowed_models.clone(),
             capabilities: draft.capabilities.clone(),
-            expires_at_ms: Some(2_000),
+            expires_at_ms: draft.expires_at_ms,
             revoked_at_ms: None,
             updated_at_ms: 1_000,
         };

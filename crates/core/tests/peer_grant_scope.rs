@@ -58,9 +58,12 @@ where
 }
 
 fn spawn_peer_node(dir: &Path, name: &str) -> (CoreHandle, String, SocketAddr) {
-    let db_path = dir.join(format!("{name}.sqlite"));
+    let node_dir = dir.join(name);
+    std::fs::create_dir_all(&node_dir).expect("create per-node dir");
+    let db_path = node_dir.join(format!("{name}.sqlite"));
     let cfg = CoreRuntimeConfig::default()
         .with_control_pipe(false)
+        .with_peer_identity_dir(Some(node_dir.join("peer_identity")))
         .with_peer_listen_addr(
             Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
             true,
@@ -80,6 +83,7 @@ fn mutually_pair_nodes(
     a: (&CoreHandle, &str, SocketAddr),
     b: (&CoreHandle, &str, SocketAddr),
 ) {
+    assert_ne!(a.1, b.1, "paired nodes must have distinct host_ids");
     a.0.try_send(UiCommand::GeneratePairingCode {
         display_name: format!("Node {}", a.1),
         endpoints: vec![a.2.to_string()],
