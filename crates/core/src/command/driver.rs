@@ -730,6 +730,68 @@ impl CoreWorker {
                     });
                 }
             },
+            WorkerAsyncResult::RemoteWorkspaceDirLoaded {
+                host_id,
+                shared_workspace_id,
+                result,
+            } => match result {
+                Ok(resp) => {
+                    self.emit(CoreEvent::RemoteWorkspaceDirLoaded {
+                        host_id: resp.host_id,
+                        shared_workspace_id: resp.shared_workspace_id,
+                        relative_path: resp.relative_path,
+                        entries: resp.entries,
+                    });
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::Error {
+                        operation: format!("LoadRemoteWorkspaceDir({host_id}/{shared_workspace_id})"),
+                        message: err.to_string(),
+                    });
+                }
+            },
+            WorkerAsyncResult::RemoteWorkspaceFileLoaded {
+                host_id,
+                shared_workspace_id,
+                result,
+            } => match result {
+                Ok(resp) => {
+                    self.emit(CoreEvent::RemoteWorkspaceFileLoaded {
+                        host_id: resp.host_id,
+                        shared_workspace_id: resp.shared_workspace_id,
+                        relative_path: resp.relative_path,
+                        content: resp.content,
+                        total_bytes: resp.total_bytes,
+                        truncated: resp.truncated,
+                        is_binary: resp.is_binary,
+                    });
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::Error {
+                        operation: format!("ReadRemoteWorkspaceFile({host_id}/{shared_workspace_id})"),
+                        message: err.to_string(),
+                    });
+                }
+            },
+            WorkerAsyncResult::RemoteThreadChangesLoaded {
+                host_id,
+                thread_id,
+                result,
+            } => match result {
+                Ok(resp) => {
+                    self.emit(CoreEvent::RemoteThreadChangesLoaded {
+                        host_id: resp.host_id,
+                        thread_id: resp.thread_id,
+                        changes: resp.changes,
+                    });
+                }
+                Err(err) => {
+                    self.emit(CoreEvent::Error {
+                        operation: format!("LoadRemoteThreadChanges({host_id}/{thread_id})"),
+                        message: err.to_string(),
+                    });
+                }
+            },
             WorkerAsyncResult::RemoteViewStream(signal) => {
                 self.handle_remote_view_stream_signal(signal);
             }

@@ -7764,3 +7764,204 @@ fn wo_119c1_remote_composer_stop_config_routing_and_blocks_local_paths() {
         "select_workspace must clear remote_new_thread_draft"
     );
 }
+
+#[test]
+fn wo_119c2_remote_file_browser_state_isolates_hosts_and_clears_on_switch() {
+    use crate::right_panel::files::{
+        REMOTE_FILES_PERMISSION_DENIED_MESSAGE, RemoteFileBrowserState,
+    };
+    use workbench_core::model::{HarnessKind, ThreadRunState, TranscriptPage, WorkbenchStore};
+    use workbench_core::peer::{RemoteChangeSummary, RemoteDirEntry, RemoteThreadSummary};
+
+    let mut browser = RemoteFileBrowserState::default();
+
+    // 1. Bind to (host-a, sws-1) and populate directory listing + file preview.
+    assert!(browser.sync_scope(Some(("host-a".into(), "sws-1".into()))));
+    assert!(browser.apply_dir_loaded(
+        "host-a",
+        "sws-1",
+        String::new(),
+        vec![
+            RemoteDirEntry {
+                name: "src".into(),
+                relative_path: "src".into(),
+                is_dir: true,
+                size_bytes: None,
+            },
+            RemoteDirEntry {
+                name: "README.md".into(),
+                relative_path: "README.md".into(),
+                is_dir: false,
+                size_bytes: Some(128),
+            },
+        ],
+    ));
+    assert!(browser.apply_file_loaded(
+        "host-a",
+        "sws-1",
+        "README.md".into(),
+        "# Host A".into(),
+        8,
+        false,
+        false,
+    ));
+    assert_eq!(browser.current_entries().len(), 2);
+    assert_eq!(
+        browser
+            .preview_file
+            .as_ref()
+            .map(|p| p.relative_path.as_str()),
+        Some("README.md")
+    );
+
+    // 2. Cross-host or cross-workspace late replies MUST be ignored without bleeding into host-a/sws-1.
+    assert!(!browser.apply_dir_loaded(
+        "host-b",
+        "sws-1",
+        String::new(),
+        vec![RemoteDirEntry {
+            name: "secret.txt".into(),
+            relative_path: "secret.txt".into(),
+            is_dir: false,
+            size_bytes: Some(42),
+        }],
+    ));
+    assert!(!browser.apply_file_loaded(
+        "host-a",
+        "sws-2",
+        "other.rs".into(),
+        "wrong workspace".into(),
+        15,
+        false,
+        false,
+    ));
+    assert_eq!(browser.current_entries().len(), 2);
+    assert_eq!(
+        browser
+            .preview_file
+            .as_ref()
+            .map(|p| p.content.as_str()),
+        Some("# Host A")
+    );
+
+    // 3. Switching workspace on same host clears all directory & preview caches immediately.
+    assert!(browser.sync_scope(Some(("host-a".into(), "sws-2".into()))));
+    assert!(browser.loaded_dirs.is_empty());
+    assert!(browser.current_dir.is_empty());
+    assert!(browser.preview_file.is_none());
+    assert!(browser.selected_file_path.is_none());
+
+    // 4. 403 permission_denied displays the clean Chinese message & sets permission_denied flag.
+    assert!(browser.apply_dir_error(
+        "host-a",
+        "sws-2",
+        "[403 permission_denied] caller peer grant lacks required capability 'allow_read_files'",
+    ));
+    assert!(browser.permission_denied);
+    assert_eq!(
+        browser.dir_error.as_deref(),
+        Some(REMOTE_FILES_PERMISSION_DENIED_MESSAGE)
+    );
+
+    // 5. Switching host clears caches and permission_denied flag immediately.
+    assert!(browser.sync_scope(Some(("host-b".into(), "sws-9".into()))));
+    assert!(!browser.permission_denied);
+    assert!(browser.dir_error.is_none());
+    assert!(browser.loaded_dirs.is_empty());
+
+    // Parent directory navigation helper works cleanly.
+    assert!(browser.apply_dir_loaded("host-b", "sws-9", "src/peer".into(), vec![]));
+    assert_eq!(browser.parent_dir().as_deref(), Some("src"));
+    assert!(browser.apply_dir_loaded("host-b", "sws-9", "src".into(), vec![]));
+    assert_eq!(browser.parent_dir().as_deref(), Some(""));
+    assert!(browser.apply_dir_loaded("host-b", "sws-9", String::new(), vec![]));
+    assert_eq!(browser.parent_dir(), None);
+
+    // 6. Revocation / unpair clears only when host matches.
+    assert!(!browser.clear_if_host("host-a"));
+    assert_eq!(browser.scope, Some(("host-b".into(), "sws-9".into())));
+    assert!(browser.clear_if_host("host-b"));
+    assert!(browser.scope.is_none());
+    assert!(browser.loaded_dirs.is_empty());
+
+    // 7. Switching back to local (`None`) clears remote browser state completely.
+    assert!(browser.sync_scope(Some(("host-c".into(), "sws-c".into()))));
+    assert!(browser.apply_dir_loaded("host-c", "sws-c", String::new(), vec![]));
+    assert!(browser.sync_scope(None));
+    assert!(browser.scope.is_none());
+    assert!(browser.loaded_dirs.is_empty());
+    assert!(browser.preview_file.is_none());
+
+    // 8. Remote confirmed changes sync isolates by (host_id, thread_id).
+    let mut store = WorkbenchStore::with_demo_data();
+    let summary = RemoteThreadSummary {
+        host_id: "host-a".into(),
+        shared_workspace_id: "sws-1".into(),
+        thread_id: "rthr-diff-1".into(),
+        title: "Remote Diff Thread".into(),
+        harness: HarnessKind::Codex,
+        model_id: Some("M1".into()),
+        thinking_level: None,
+        state: ThreadRunState::Completed,
+        updated_label: "刚刚".into(),
+        updated_at_ms: 1000,
+        total_transcript_items: 0,
+        parent_thread_id: None,
+        delegation_request_id: None,
+        delegation_phase: None,
+        pending_interaction_count: 0,
+    };
+    store.apply_remote_thread_opened(
+        "host-a".into(),
+        summary,
+        TranscriptPage {
+            thread_id: "rthr-diff-1".into(),
+            items: Vec::new(),
+            earliest_seq: None,
+            latest_seq: None,
+            total_items: 0,
+            has_more: false,
+            has_newer: false,
+            payload_blobs: Vec::new(),
+        },
+        1,
+    );
+    let sample_changes = vec![RemoteChangeSummary {
+        relative_path: "src/lib.rs".into(),
+        additions: 2,
+        deletions: 1,
+        diff_preview: Some("@@ -1,1 +1,2 @@\n-old\n+new\n+line2".into()),
+    }];
+    // Wrong host or wrong thread is strictly ignored.
+    assert!(!store.apply_remote_thread_changes_loaded(
+        "host-b",
+        "rthr-diff-1",
+        sample_changes.clone(),
+    ));
+    assert!(!store.apply_remote_thread_changes_loaded(
+        "host-a",
+        "rthr-other",
+        sample_changes.clone(),
+    ));
+    assert!(
+        store
+            .active_display_thread()
+            .unwrap()
+            .confirmed_file_changes()
+            .is_empty()
+    );
+    // Matching (host-a, rthr-diff-1) populates confirmed file changes cleanly.
+    assert!(store.apply_remote_thread_changes_loaded(
+        "host-a",
+        "rthr-diff-1",
+        sample_changes,
+    ));
+    let confirmed = store
+        .active_display_thread()
+        .unwrap()
+        .confirmed_file_changes();
+    assert_eq!(confirmed.len(), 1);
+    assert_eq!(confirmed[0].path, "src/lib.rs");
+    assert_eq!(confirmed[0].additions, 2);
+    assert_eq!(confirmed[0].deletions, 1);
+}

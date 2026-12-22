@@ -708,6 +708,7 @@ impl WorkbenchShell {
                 .as_ref()
                 .is_some_and(|d| d.host_id == peer_id);
         self.remote_sync.mark_finished(peer_id);
+        self.right_files.clear_remote_for_host(peer_id);
         self.peer_host_groups.remove_remote_host(peer_id);
         let collapse_prefix =
             format!("{}{peer_id}:", crate::sidebar::REMOTE_COLLAPSE_KEY_PREFIX);

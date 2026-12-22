@@ -39,9 +39,9 @@ use crate::model::{
 };
 use crate::peer::{
     HostIdentitySummary, IssuedPairingCode, PairedPeerRecord, PeerGrantDraft, PeerPermissionGrant,
-    RelayTlsConfig, RemoteCapabilitiesResponse, RemoteHostThreadsPage, RemoteInteractionAction,
-    RemotePendingInteraction, RemoteResyncReason, RemoteThreadSummary, RemoteThreadViewUpdate,
-    SharedWorkspaceRecord,
+    RelayTlsConfig, RemoteCapabilitiesResponse, RemoteChangeSummary, RemoteDirEntry,
+    RemoteHostThreadsPage, RemoteInteractionAction, RemotePendingInteraction, RemoteResyncReason,
+    RemoteThreadSummary, RemoteThreadViewUpdate, SharedWorkspaceRecord,
 };
 use crate::process::ProcessTreeTelemetry;
 
@@ -714,6 +714,24 @@ pub enum UiCommand {
         after_seq: Option<i64>,
         limit: usize,
     },
+    /// Lists direct entries of a scoped directory inside an authorized remote shared workspace (`WO-119C-2`).
+    LoadRemoteWorkspaceDir {
+        host_id: String,
+        shared_workspace_id: String,
+        relative_path: Option<String>,
+    },
+    /// Reads a bounded read-only file preview inside an authorized remote shared workspace (`WO-119C-2`).
+    ReadRemoteWorkspaceFile {
+        host_id: String,
+        shared_workspace_id: String,
+        relative_path: String,
+    },
+    /// Loads confirmed file change summaries & diff previews for a remote thread (`WO-119C-2`).
+    LoadRemoteThreadChanges {
+        host_id: String,
+        thread_id: String,
+        shared_workspace_id: Option<String>,
+    },
     /// Closes the active remote thread view, unsubscribes on the peer, and evicts its cache (`M6-05`).
     CloseRemoteThread,
     /// Sends a follow-up user prompt (with optional cross-host thread references) to an open remote
@@ -930,6 +948,9 @@ impl UiCommand {
             Self::LoadRemoteCapabilities { .. } => "LoadRemoteCapabilities",
             Self::UpdateRemoteThreadConfig { .. } => "UpdateRemoteThreadConfig",
             Self::LoadRemoteTranscriptPage { .. } => "LoadRemoteTranscriptPage",
+            Self::LoadRemoteWorkspaceDir { .. } => "LoadRemoteWorkspaceDir",
+            Self::ReadRemoteWorkspaceFile { .. } => "ReadRemoteWorkspaceFile",
+            Self::LoadRemoteThreadChanges { .. } => "LoadRemoteThreadChanges",
             Self::CloseRemoteThread => "CloseRemoteThread",
             Self::SendRemoteThreadPrompt { .. }
             | Self::SendRemoteAnnotatedPrompt { .. }
@@ -1343,6 +1364,29 @@ pub enum CoreEvent {
         thread_id: String,
         model_id: Option<String>,
         thinking_level: Option<ThinkingLevel>,
+    },
+    /// Scoped directory listing loaded from an authorized remote shared workspace (`WO-119C-2`).
+    RemoteWorkspaceDirLoaded {
+        host_id: String,
+        shared_workspace_id: String,
+        relative_path: String,
+        entries: Vec<RemoteDirEntry>,
+    },
+    /// Bounded read-only file preview loaded from an authorized remote shared workspace (`WO-119C-2`).
+    RemoteWorkspaceFileLoaded {
+        host_id: String,
+        shared_workspace_id: String,
+        relative_path: String,
+        content: String,
+        total_bytes: u64,
+        truncated: bool,
+        is_binary: bool,
+    },
+    /// Confirmed file change summaries loaded for a remote thread (`WO-119C-2`).
+    RemoteThreadChangesLoaded {
+        host_id: String,
+        thread_id: String,
+        changes: Vec<RemoteChangeSummary>,
     },
     /// Pending approvals/questions synced from a paired remote host for local sidebar inbox (`V3-06`).
     RemoteHostPendingInteractionsSynced {

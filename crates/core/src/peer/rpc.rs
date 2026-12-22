@@ -38,6 +38,12 @@ pub const METHOD_WATCH_TERMINAL_CALLBACK: &str = "watch_terminal_callback";
 pub const METHOD_SUBSCRIBE_THREAD_VIEW: &str = "subscribe_thread_view";
 pub const METHOD_UNSUBSCRIBE_THREAD_VIEW: &str = "unsubscribe_thread_view";
 pub const METHOD_THREAD_TRANSCRIPT_SNAPSHOT: &str = "thread_transcript_snapshot";
+/// Read-only scoped workspace directory listing RPC (`WO-119C-2`).
+pub const METHOD_LIST_DIR: &str = "list_dir";
+/// Read-only bounded workspace file preview RPC (`WO-119C-2`).
+pub const METHOD_READ_FILE: &str = "read_file";
+/// Read-only confirmed thread change summary & diff preview RPC (`WO-119C-2`).
+pub const METHOD_LIST_CHANGES: &str = "list_changes";
 /// Manual desktop UI-only Peer RPC method resolving a pending approval or question on a remote
 /// shared-workspace thread (`V3-06`). NEVER exposed to Codex `dynamicTools` or `workbench-cli`.
 pub const METHOD_RESOLVE_INTERACTION: &str = "resolve_interaction";
@@ -445,6 +451,117 @@ pub struct RemoteUpdateThreadConfigResponse {
     pub model_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<ThinkingLevel>,
+}
+
+/// Request payload for Peer RPC `list_dir` (`WO-119C-2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteListDirParams {
+    pub shared_workspace_id: String,
+    #[serde(default)]
+    pub relative_path: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// Single sanitized workspace directory entry returned by `list_dir` (never contains host paths).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteDirEntry {
+    pub name: String,
+    pub relative_path: String,
+    pub is_dir: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+}
+
+/// Response returned by Peer RPC `list_dir` (`WO-119C-2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteListDirResponse {
+    pub host_id: String,
+    pub shared_workspace_id: String,
+    pub relative_path: String,
+    pub entries: Vec<RemoteDirEntry>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Request payload for Peer RPC `read_file` (`WO-119C-2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteReadFileParams {
+    pub shared_workspace_id: String,
+    pub relative_path: String,
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
+}
+
+/// Bounded read-only text preview returned by Peer RPC `read_file` (never contains host paths).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteReadFileResponse {
+    pub host_id: String,
+    pub shared_workspace_id: String,
+    pub relative_path: String,
+    pub content: String,
+    pub total_bytes: u64,
+    pub truncated: bool,
+    pub is_binary: bool,
+}
+
+/// Request payload for Peer RPC `list_changes` (`WO-119C-2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteListChangesParams {
+    pub thread_id: String,
+    #[serde(default)]
+    pub shared_workspace_id: Option<String>,
+}
+
+/// Sanitized confirmed file-change summary returned by Peer RPC `list_changes` (never contains host paths).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteChangeSummary {
+    pub relative_path: String,
+    pub additions: usize,
+    pub deletions: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_preview: Option<String>,
+}
+
+impl RemoteChangeSummary {
+    /// Converts this sanitized remote change entry into a confirmed [`crate::model::UnifiedDiffFile`]
+    /// for right-panel Diff rendering.
+    pub fn to_unified_diff_file(&self) -> crate::model::UnifiedDiffFile {
+        if let Some(ref preview) = self.diff_preview
+            && !preview.trim().is_empty()
+        {
+            let mut parsed = crate::model::UnifiedDiffFile::from_unified_diff(
+                self.relative_path.clone(),
+                preview,
+                true,
+            );
+            if parsed.additions == 0 && parsed.deletions == 0 {
+                parsed.additions = self.additions;
+                parsed.deletions = self.deletions;
+            }
+            parsed
+        } else {
+            crate::model::UnifiedDiffFile {
+                path: self.relative_path.clone(),
+                hunks: Vec::new(),
+                additions: self.additions,
+                deletions: self.deletions,
+                confirmed: true,
+            }
+        }
+    }
+}
+
+/// Response returned by Peer RPC `list_changes` (`WO-119C-2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteListChangesResponse {
+    pub host_id: String,
+    pub shared_workspace_id: String,
+    pub thread_id: String,
+    pub changes: Vec<RemoteChangeSummary>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

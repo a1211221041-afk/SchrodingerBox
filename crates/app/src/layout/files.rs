@@ -10,24 +10,39 @@ use std::path::PathBuf;
 
 use gpui::{Context, Window};
 use gpui_base::TextSelection;
+use workbench_core::command::UiCommand;
 use workbench_core::layout::RightPanelTab;
 use workbench_core::model::{
     DEFAULT_MAX_FILE_PREVIEW_BYTES, FileBrowseError, format_file_mention_token,
     list_workspace_dir_children, read_artifact_markdown_preview, read_workspace_file_preview,
 };
 
-use crate::right_panel::RightPanelViewTab;
-use crate::right_panel::files::{CachedFilePreview, RightPanelFilesState};
+use crate::right_panel::{InspectorPage, RightPanelViewTab};
+use crate::right_panel::files::{
+    CachedFilePreview, REMOTE_FILES_PERMISSION_DENIED_MESSAGE, RightPanelFilesState,
+};
 
 use super::WorkbenchShell;
 
 impl WorkbenchShell {
     /// Returns the active local workspace root eligible for file browsing, or `None` when a remote
-    /// host thread is open or no local workspace is selected.
+    /// host thread or remote new-thread draft is active or no local workspace is selected.
     pub(super) fn eligible_local_files_root(&self) -> Option<String> {
-        let is_remote = self.store.active_remote_thread.is_some();
+        let is_remote = self.store.is_remote_context();
         let ws_path = self.store.active_thread_workspace().map(|w| w.path.as_str());
         RightPanelFilesState::eligible_local_root(is_remote, ws_path)
+    }
+
+    /// Returns the active `(host_id, shared_workspace_id)` scope when viewing a remote thread or
+    /// remote new-thread draft (`WO-119C-2`).
+    pub(super) fn active_remote_files_scope(&self) -> Option<(String, String)> {
+        if let Some(remote) = self.store.active_remote_thread.as_ref() {
+            return Some((remote.host_id.clone(), remote.shared_workspace_id.clone()));
+        }
+        if let Some(draft) = self.store.remote_new_thread_draft.as_ref() {
+            return Some((draft.host_id.clone(), draft.shared_workspace_id.clone()));
+        }
+        None
     }
 
     /// Applies the smart default right-panel tab (`Changes` > local `Files` / remote `Session`)
@@ -53,23 +68,36 @@ impl WorkbenchShell {
     }
 
     /// Synchronizes right-panel file tree & preview caches against the current local workspace /
-    /// remote-session state. Releases cached `Entity<TextViewState>` whenever switching workspace
-    /// or entering a remote session (`V3-17`).
+    /// remote-session state. Releases cached `Entity<TextViewState>` whenever switching workspace,
+    /// switching remote host/workspace, or returning to local (`V3-17` / `WO-119C-2`).
     pub(super) fn sync_right_files_workspace_state(&mut self, cx: &mut Context<Self>) {
         self.sync_smart_default_right_panel_tab();
+        let next_remote_scope = self.active_remote_files_scope();
+        let _ = self.right_files.sync_remote_scope(next_remote_scope.clone());
         let next_root = self.eligible_local_files_root();
         let prev_root = self.right_files.workspace_root.clone();
         if prev_root != next_root {
             self.right_files.reset_for_workspace_or_remote(next_root, cx);
         }
-        if self.right_panel_tab == RightPanelViewTab::Files {
-            self.ensure_right_files_root_loaded(cx);
+        if self.inspector_page == InspectorPage::Library
+            || self.right_panel_tab == RightPanelViewTab::Files
+        {
+            if next_remote_scope.is_some() {
+                self.ensure_remote_files_root_loaded(cx);
+            } else {
+                self.ensure_right_files_root_loaded(cx);
+            }
         }
     }
 
     /// Lazily loads ONLY the workspace root's direct children once the user switches to "文件".
-    /// Strictly no-op for remote sessions and never reads nested subdirectories ahead of time.
+    /// Routes to remote `list_dir` RPC when in a remote context and never reads local disk for remote hosts.
     pub(super) fn ensure_right_files_root_loaded(&mut self, cx: &mut Context<Self>) {
+        if self.active_remote_files_scope().is_some() {
+            self.right_files.reset_for_workspace_or_remote(None, cx);
+            self.ensure_remote_files_root_loaded(cx);
+            return;
+        }
         let Some(root) = self.eligible_local_files_root() else {
             self.right_files.reset_for_workspace_or_remote(None, cx);
             return;
@@ -84,6 +112,147 @@ impl WorkbenchShell {
             return;
         }
         self.spawn_right_files_dir_load(root, String::new(), cx);
+    }
+
+    /// Lazily loads the remote authorized workspace root via `UiCommand::LoadRemoteWorkspaceDir` (`WO-119C-2`).
+    pub(super) fn ensure_remote_files_root_loaded(&mut self, cx: &mut Context<Self>) {
+        let Some((host_id, shared_workspace_id)) = self.active_remote_files_scope() else {
+            self.right_files.sync_remote_scope(None);
+            return;
+        };
+        self.right_files
+            .sync_remote_scope(Some((host_id.clone(), shared_workspace_id.clone())));
+        if let Some(caps) = self
+            .store
+            .remote_capabilities_for(&host_id, Some(&shared_workspace_id))
+            && !caps.capabilities.allow_read_files
+        {
+            self.right_files.remote_files.permission_denied = true;
+            self.right_files.remote_files.dir_error =
+                Some(REMOTE_FILES_PERMISSION_DENIED_MESSAGE.to_string());
+            self.right_files.remote_files.loaded_dirs.clear();
+            self.right_files.clear_remote_preview();
+            return;
+        }
+        if self.right_files.remote_files.loaded_dirs.contains_key("")
+            || self.right_files.remote_files.loading_dir.is_some()
+            || self.right_files.remote_files.permission_denied
+        {
+            return;
+        }
+        self.load_remote_workspace_dir(String::new(), cx);
+    }
+
+    /// Navigates into `relative_path` inside the active remote shared workspace (`""` for root).
+    pub fn load_remote_workspace_dir(&mut self, relative_path: String, cx: &mut Context<Self>) {
+        let Some((host_id, shared_workspace_id)) = self.active_remote_files_scope() else {
+            self.right_files.sync_remote_scope(None);
+            cx.notify();
+            return;
+        };
+        self.right_files
+            .sync_remote_scope(Some((host_id.clone(), shared_workspace_id.clone())));
+        self.right_files.remote_files.current_dir = relative_path.clone();
+        self.right_files.remote_files.dir_error = None;
+        if self
+            .right_files
+            .remote_files
+            .loaded_dirs
+            .contains_key(&relative_path)
+        {
+            cx.notify();
+            return;
+        }
+        self.right_files.remote_files.loading_dir = Some(relative_path.clone());
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::LoadRemoteWorkspaceDir {
+                host_id,
+                shared_workspace_id,
+                relative_path: (!relative_path.is_empty()).then_some(relative_path),
+            });
+        }
+        cx.notify();
+    }
+
+    /// Refreshes the currently visible directory in the active remote shared workspace.
+    pub fn refresh_remote_workspace_dir(&mut self, cx: &mut Context<Self>) {
+        let Some((host_id, shared_workspace_id)) = self.active_remote_files_scope() else {
+            self.right_files.sync_remote_scope(None);
+            cx.notify();
+            return;
+        };
+        self.right_files
+            .sync_remote_scope(Some((host_id.clone(), shared_workspace_id.clone())));
+        let cur = self.right_files.remote_files.current_dir.clone();
+        self.right_files.remote_files.loaded_dirs.remove(&cur);
+        self.right_files.remote_files.permission_denied = false;
+        self.right_files.remote_files.dir_error = None;
+        self.right_files.remote_files.loading_dir = Some(cur.clone());
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::LoadRemoteWorkspaceDir {
+                host_id,
+                shared_workspace_id,
+                relative_path: (!cur.is_empty()).then_some(cur),
+            });
+        }
+        cx.notify();
+    }
+
+    /// Dispatches `UiCommand::ReadRemoteWorkspaceFile` to preview a single remote file read-only (`WO-119C-2`).
+    pub fn open_remote_workspace_file_preview(
+        &mut self,
+        relative_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((host_id, shared_workspace_id)) = self.active_remote_files_scope() else {
+            self.right_files.sync_remote_scope(None);
+            cx.notify();
+            return;
+        };
+        self.right_files
+            .sync_remote_scope(Some((host_id.clone(), shared_workspace_id.clone())));
+        self.right_files.remote_files.selected_file_path = Some(relative_path.clone());
+        self.right_files.remote_files.preview_loading_path = Some(relative_path.clone());
+        self.right_files.remote_files.preview_error = None;
+        self.right_files.remote_files.preview_file = None;
+        self.right_files.remote_preview = None;
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::ReadRemoteWorkspaceFile {
+                host_id,
+                shared_workspace_id,
+                relative_path,
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn close_remote_file_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.right_files.clear_remote_preview();
+        TextSelection::clear(window, cx);
+        cx.notify();
+    }
+
+    /// Requests confirmed remote file changes for the active remote thread when permitted (`WO-119C-2`).
+    pub(super) fn request_remote_thread_changes_if_eligible(&mut self) {
+        let Some(remote) = self.store.active_remote_thread.as_ref() else {
+            return;
+        };
+        let host_id = remote.host_id.clone();
+        let thread_id = remote.summary.thread_id.clone();
+        let sw_id = remote.shared_workspace_id.clone();
+        if let Some(caps) = self.store.remote_capabilities_for(&host_id, Some(&sw_id))
+            && !caps.capabilities.allow_read_diff
+        {
+            self.right_files.panel.remote_changes_denied = Some((host_id, thread_id));
+            return;
+        }
+        if self.core_handle.is_some() {
+            self.dispatch_core_command(UiCommand::LoadRemoteThreadChanges {
+                host_id,
+                thread_id,
+                shared_workspace_id: Some(sw_id),
+            });
+        }
     }
 
     /// Manually refreshes the workspace root and currently expanded directories (on-demand only,

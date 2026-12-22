@@ -1,4 +1,4 @@
-//! Integration & adversarial tests for WO-119A-1:
+﻿//! Integration & adversarial tests for WO-119A-1:
 //! - Multi-peer workspace / harness / model / capability isolation & strict default-deny
 //! - `wbpair2:` single-use invite redemption, replay/race rejection, tamper/expiry/fingerprint guards
 //! - `UpdatePeerGrant` optimistic lock, permission shrink & revocation isolation, shared-workspace cascade
@@ -1180,7 +1180,7 @@ fn wo_119a_live_subscription_breaks_on_model_shrink_unshare_and_expiry() {
         server
             .try_send(UiCommand::AppendTranscriptItem {
                 thread_id: tid.to_string(),
-                item: Box::new(TranscriptItem::assistant(item_id, text, "刚刚", false)),
+                item: Box::new(TranscriptItem::assistant(item_id, text, "鍒氬垰", false)),
             })
             .unwrap();
         recv_matching(&server, Duration::from_secs(5), |ev| match ev {
@@ -1560,7 +1560,7 @@ fn wo_119c1_remote_create_thread_update_config_and_stop_enforce_grants() {
                 harness: HarnessKind::Codex,
                 model_id: None,
                 thinking_level: Some(ThinkingLevel::High),
-                first_prompt: "远端新建普通会话首条消息".into(),
+                first_prompt: "杩滅鏂板缓鏅€氫細璇濋鏉℃秷鎭?.into(),
                 client_op_id: Some("op-create-ok".into()),
                 annotations: Vec::new(),
             })
@@ -1715,7 +1715,7 @@ fn wo_119c1_remote_create_thread_update_config_and_stop_enforce_grants() {
             harness: HarnessKind::Codex,
             model_id: None,
             thinking_level: Some(ThinkingLevel::Low),
-            first_prompt: "通过 UiCommand::CreateRemoteThread 新建远端会话".into(),
+            first_prompt: "閫氳繃 UiCommand::CreateRemoteThread 鏂板缓杩滅浼氳瘽".into(),
             annotations: Vec::new(),
         })
         .unwrap();
@@ -1792,6 +1792,420 @@ fn wo_119c1_remote_create_thread_update_config_and_stop_enforce_grants() {
         resync_reason,
         RemoteResyncReason::OlderHistoryPage { .. }
     ));
+
+    peer_a.shutdown_sync();
+    server.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo_119c2_remote_list_dir_read_file_and_list_changes_enforce_grants_and_sandbox() {
+    use workbench_core::model::{ToolCallRecord, ToolPayload, ToolStatus, UnifiedDiffFile};
+    use workbench_core::peer::{
+        RemoteListChangesParams, RemoteListDirParams, RemoteReadFileParams,
+    };
+    use workbench_core::theme::ToolCategory;
+
+    let dir = temp_test_dir("wo119c2-files-diff");
+    let (server, server_id, server_addr) = spawn_peer_node(&dir, "server");
+    let (peer_a, peer_a_id, peer_a_addr) = spawn_peer_node(&dir, "peer-a");
+
+    mutually_pair_nodes(
+        (&server, &server_id, server_addr),
+        (&peer_a, &peer_a_id, peer_a_addr),
+    );
+
+    // Prepare authorized workspace A, unauthorized workspace B, and an outside secret file.
+    let ws_a_dir = dir.join("ws-files-a");
+    let ws_b_dir = dir.join("ws-files-b");
+    std::fs::create_dir_all(ws_a_dir.join("src")).unwrap();
+    std::fs::create_dir_all(ws_a_dir.join("bin")).unwrap();
+    std::fs::create_dir_all(&ws_b_dir).unwrap();
+    std::fs::write(
+        ws_a_dir.join("src").join("lib.rs"),
+        "pub fn greet() -> &'static str {\n    \"hello remote\"\n}\n",
+    )
+    .unwrap();
+    std::fs::write(ws_a_dir.join("README.md"), "# Remote Workspace\n").unwrap();
+    std::fs::write(
+        ws_a_dir.join("bin").join("sample.bin"),
+        [0x89, 0x50, 0x4E, 0x47, 0x00, 0x01, 0x02, 0x03],
+    )
+    .unwrap();
+    std::fs::write(ws_b_dir.join("other.txt"), "OTHER WORKSPACE").unwrap();
+    std::fs::write(dir.join("secret.txt"), "TOP SECRET OUTSIDE ROOT").unwrap();
+
+    let ws_a_str = ws_a_dir.to_string_lossy().to_string();
+    let dir_str = dir.to_string_lossy().to_string();
+
+    let proj_a = open_and_share_workspace(&server, &ws_a_dir, "sws-files-a");
+    let _proj_b = open_and_share_workspace(&server, &ws_b_dir, "sws-files-b");
+
+    let thr_a = create_thread_with_model(
+        &server,
+        &proj_a,
+        "Files & Diff Thread",
+        HarnessKind::Codex,
+        Some("M1"),
+    );
+
+    // Append persisted confirmed diff (using a host absolute path inside ws_a_dir to verify
+    // sanitization strips it to `src/lib.rs`), an unconfirmed diff, and a failed tool call diff.
+    let confirmed_host_path = ws_a_dir.join("src").join("lib.rs");
+    let confirmed_diff = UnifiedDiffFile::from_unified_diff(
+        confirmed_host_path.to_string_lossy().to_string(),
+        "@@ -1,2 +1,3 @@\n pub fn greet() -> &'static str {\n-    \"old\"\n+    \"hello remote\"\n }\n",
+        true,
+    );
+    let unconfirmed_diff = UnifiedDiffFile::from_unified_diff(
+        "src/unconfirmed.rs",
+        "@@ -1,1 +1,1 @@\n-a\n+b\n",
+        false,
+    );
+    let succeeded_tool = ToolCallRecord {
+        id: "tool-diff-ok".into(),
+        category: ToolCategory::Edit,
+        tool_name: "apply_patch".into(),
+        summary: "edit src/lib.rs".into(),
+        status: ToolStatus::Succeeded,
+        line_count: Some(3),
+        duration_ms: Some(25),
+        payload: ToolPayload::Diff {
+            files: vec![confirmed_diff, unconfirmed_diff],
+        },
+        expanded: false,
+    };
+    server
+        .try_send(UiCommand::AppendTranscriptItem {
+            thread_id: thr_a.clone(),
+            item: Box::new(TranscriptItem::ToolCall(succeeded_tool)),
+        })
+        .unwrap();
+    recv_matching(&server, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::TranscriptItemAppended { thread_id, item }
+            if thread_id == thr_a && item.item.id() == "tool-diff-ok" =>
+        {
+            Some(())
+        }
+        _ => None,
+    });
+
+    let failed_tool = ToolCallRecord {
+        id: "tool-diff-failed".into(),
+        category: ToolCategory::Edit,
+        tool_name: "apply_patch".into(),
+        summary: "failed edit".into(),
+        status: ToolStatus::Failed,
+        line_count: Some(1),
+        duration_ms: Some(10),
+        payload: ToolPayload::Diff {
+            files: vec![UnifiedDiffFile::from_unified_diff(
+                "src/failed.rs",
+                "@@ -1,1 +1,1 @@\n-x\n+y\n",
+                true,
+            )],
+        },
+        expanded: false,
+    };
+    server
+        .try_send(UiCommand::AppendTranscriptItem {
+            thread_id: thr_a.clone(),
+            item: Box::new(TranscriptItem::ToolCall(failed_tool)),
+        })
+        .unwrap();
+    recv_matching(&server, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::TranscriptItemAppended { thread_id, item }
+            if thread_id == thr_a && item.item.id() == "tool-diff-failed" =>
+        {
+            Some(())
+        }
+        _ => None,
+    });
+
+    // Grant v1: sws-files-a with list/read threads ONLY (allow_read_files=false, allow_read_diff=false).
+    let mut caps_v1 = PeerCapabilities::none();
+    caps_v1.allow_list_threads = true;
+    caps_v1.allow_read_thread = true;
+    let grant_v1 = update_grant(
+        &server,
+        &peer_a_id,
+        0,
+        make_draft(&["sws-files-a"], HarnessKind::Codex, &["M1"], caps_v1),
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let client_a = PeerRpcClient::connect_tcp(
+            &peer_a.peer_mtls_connector().unwrap(),
+            &server_id,
+            &server_addr.to_string(),
+        )
+        .await
+        .expect("connect A -> Server");
+
+        // 1. Without allow_read_files / allow_read_diff, all three RPCs return 403 permission_denied.
+        let denied_dir = client_a
+            .list_dir(&RemoteListDirParams {
+                shared_workspace_id: "sws-files-a".into(),
+                relative_path: None,
+                limit: None,
+            })
+            .await
+            .expect_err("list_dir without allow_read_files must be denied");
+        assert_eq!(denied_dir.status_code, 403);
+        assert_eq!(denied_dir.code, "permission_denied");
+
+        let denied_read = client_a
+            .read_file(&RemoteReadFileParams {
+                shared_workspace_id: "sws-files-a".into(),
+                relative_path: "src/lib.rs".into(),
+                max_bytes: None,
+            })
+            .await
+            .expect_err("read_file without allow_read_files must be denied");
+        assert_eq!(denied_read.status_code, 403);
+        assert_eq!(denied_read.code, "permission_denied");
+
+        let denied_changes = client_a
+            .list_changes(&RemoteListChangesParams {
+                thread_id: thr_a.clone(),
+                shared_workspace_id: Some("sws-files-a".into()),
+            })
+            .await
+            .expect_err("list_changes without allow_read_diff must be denied");
+        assert_eq!(denied_changes.status_code, 403);
+        assert_eq!(denied_changes.code, "permission_denied");
+
+        // 2. Grant v2: enable allow_read_files ONLY (keep allow_read_diff=false).
+        let mut caps_v2 = PeerCapabilities::none();
+        caps_v2.allow_list_threads = true;
+        caps_v2.allow_read_thread = true;
+        caps_v2.allow_read_files = true;
+        let grant_v2 = update_grant(
+            &server,
+            &peer_a_id,
+            grant_v1.version,
+            make_draft(&["sws-files-a"], HarnessKind::Codex, &["M1"], caps_v2),
+        );
+
+        let root_listing = client_a
+            .list_dir(&RemoteListDirParams {
+                shared_workspace_id: "sws-files-a".into(),
+                relative_path: None,
+                limit: Some(50),
+            })
+            .await
+            .expect("list_dir root succeeds with allow_read_files");
+        let root_json = serde_json::to_string(&root_listing).unwrap();
+        assert!(!root_json.contains(&ws_a_str) && !root_json.contains(&dir_str));
+        let names: Vec<&str> = root_listing
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["bin", "src", "README.md"]);
+
+        let src_listing = client_a
+            .list_dir(&RemoteListDirParams {
+                shared_workspace_id: "sws-files-a".into(),
+                relative_path: Some("src".into()),
+                limit: Some(50),
+            })
+            .await
+            .expect("list_dir src succeeds");
+        assert_eq!(src_listing.relative_path, "src");
+        assert_eq!(src_listing.entries.len(), 1);
+        assert_eq!(src_listing.entries[0].relative_path, "src/lib.rs");
+        assert!(!src_listing.entries[0].is_dir);
+
+        let file_resp = client_a
+            .read_file(&RemoteReadFileParams {
+                shared_workspace_id: "sws-files-a".into(),
+                relative_path: "src/lib.rs".into(),
+                max_bytes: None,
+            })
+            .await
+            .expect("read_file inside workspace succeeds");
+        let file_json = serde_json::to_string(&file_resp).unwrap();
+        assert!(!file_json.contains(&ws_a_str) && !file_json.contains(&dir_str));
+        assert_eq!(file_resp.relative_path, "src/lib.rs");
+        assert!(file_resp.content.contains("hello remote"));
+        assert!(!file_resp.truncated);
+        assert!(!file_resp.is_binary);
+
+        // Bounded truncation & binary detection.
+        let trunc_resp = client_a
+            .read_file(&RemoteReadFileParams {
+                shared_workspace_id: "sws-files-a".into(),
+                relative_path: "src/lib.rs".into(),
+                max_bytes: Some(12),
+            })
+            .await
+            .expect("bounded read_file succeeds");
+        assert!(trunc_resp.truncated);
+        assert_eq!(trunc_resp.content.len(), 12);
+        assert!(trunc_resp.total_bytes > 12);
+
+        let bin_resp = client_a
+            .read_file(&RemoteReadFileParams {
+                shared_workspace_id: "sws-files-a".into(),
+                relative_path: "bin/sample.bin".into(),
+                max_bytes: None,
+            })
+            .await
+            .expect("binary read_file marks is_binary");
+        assert!(bin_resp.is_binary);
+        assert!(bin_resp.content.is_empty());
+
+        // Traversal, absolute path, reserved device name, and cross-workspace ID all rejected with zero path leakage.
+        let bad_paths = [
+            "../secret.txt".to_string(),
+            ws_a_dir.join("src").join("lib.rs").to_string_lossy().to_string(),
+            "CON".to_string(),
+        ];
+        for bad in &bad_paths {
+            let err = client_a
+                .read_file(&RemoteReadFileParams {
+                    shared_workspace_id: "sws-files-a".into(),
+                    relative_path: bad.clone(),
+                    max_bytes: None,
+                })
+                .await
+                .expect_err(&format!("adversarial path '{bad}' must be rejected"));
+            assert!(
+                !err.message.contains(&ws_a_str) && !err.message.contains(&dir_str),
+                "error leaked host path: {}",
+                err.message
+            );
+        }
+
+        let cross_ws_err = client_a
+            .list_dir(&RemoteListDirParams {
+                shared_workspace_id: "sws-files-b".into(),
+                relative_path: None,
+                limit: None,
+            })
+            .await
+            .expect_err("cross-workspace list_dir must be rejected");
+        assert_eq!(cross_ws_err.status_code, 404);
+        assert!(!cross_ws_err.message.contains(&ws_a_str) && !cross_ws_err.message.contains(&dir_str));
+
+        // list_changes is still denied until allow_read_diff is granted.
+        let still_denied_changes = client_a
+            .list_changes(&RemoteListChangesParams {
+                thread_id: thr_a.clone(),
+                shared_workspace_id: Some("sws-files-a".into()),
+            })
+            .await
+            .expect_err("list_changes still denied without allow_read_diff");
+        assert_eq!(still_denied_changes.status_code, 403);
+        assert_eq!(still_denied_changes.code, "permission_denied");
+
+        // 3. Grant v3: enable allow_read_diff as well.
+        let mut caps_v3 = PeerCapabilities::none();
+        caps_v3.allow_list_threads = true;
+        caps_v3.allow_read_thread = true;
+        caps_v3.allow_read_files = true;
+        caps_v3.allow_read_diff = true;
+        update_grant(
+            &server,
+            &peer_a_id,
+            grant_v2.version,
+            make_draft(&["sws-files-a"], HarnessKind::Codex, &["M1"], caps_v3),
+        );
+
+        let changes_resp = client_a
+            .list_changes(&RemoteListChangesParams {
+                thread_id: thr_a.clone(),
+                shared_workspace_id: Some("sws-files-a".into()),
+            })
+            .await
+            .expect("list_changes succeeds with allow_read_diff");
+        let changes_json = serde_json::to_string(&changes_resp).unwrap();
+        assert!(!changes_json.contains(&ws_a_str) && !changes_json.contains(&dir_str));
+        assert_eq!(changes_resp.changes.len(), 1);
+        assert_eq!(changes_resp.changes[0].relative_path, "src/lib.rs");
+        assert_eq!(changes_resp.changes[0].additions, 1);
+        assert_eq!(changes_resp.changes[0].deletions, 1);
+        assert!(
+            changes_resp.changes[0]
+                .diff_preview
+                .as_deref()
+                .is_some_and(|p| p.contains("hello remote"))
+        );
+    });
+
+    // 4. End-to-end local UiCommand -> CoreEvent roundtrips from peer_a.
+    peer_a
+        .try_send(UiCommand::LoadRemoteWorkspaceDir {
+            host_id: server_id.clone(),
+            shared_workspace_id: "sws-files-a".into(),
+            relative_path: Some("src".into()),
+        })
+        .unwrap();
+    let dir_entries = recv_matching(&peer_a, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::RemoteWorkspaceDirLoaded {
+            host_id,
+            shared_workspace_id,
+            relative_path,
+            entries,
+        } if host_id == server_id
+            && shared_workspace_id == "sws-files-a"
+            && relative_path == "src" =>
+        {
+            Some(entries)
+        }
+        _ => None,
+    });
+    assert_eq!(dir_entries.len(), 1);
+    assert_eq!(dir_entries[0].relative_path, "src/lib.rs");
+
+    peer_a
+        .try_send(UiCommand::ReadRemoteWorkspaceFile {
+            host_id: server_id.clone(),
+            shared_workspace_id: "sws-files-a".into(),
+            relative_path: "src/lib.rs".into(),
+        })
+        .unwrap();
+    let (file_content, file_is_bin) = recv_matching(&peer_a, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::RemoteWorkspaceFileLoaded {
+            host_id,
+            shared_workspace_id,
+            relative_path,
+            content,
+            is_binary,
+            ..
+        } if host_id == server_id
+            && shared_workspace_id == "sws-files-a"
+            && relative_path == "src/lib.rs" =>
+        {
+            Some((content, is_binary))
+        }
+        _ => None,
+    });
+    assert!(!file_is_bin);
+    assert!(file_content.contains("hello remote"));
+
+    peer_a
+        .try_send(UiCommand::LoadRemoteThreadChanges {
+            host_id: server_id.clone(),
+            thread_id: thr_a.clone(),
+            shared_workspace_id: Some("sws-files-a".into()),
+        })
+        .unwrap();
+    let loaded_changes = recv_matching(&peer_a, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::RemoteThreadChangesLoaded {
+            host_id,
+            thread_id,
+            changes,
+        } if host_id == server_id && thread_id == thr_a => Some(changes),
+        _ => None,
+    });
+    assert_eq!(loaded_changes.len(), 1);
+    assert_eq!(loaded_changes[0].relative_path, "src/lib.rs");
 
     peer_a.shutdown_sync();
     server.shutdown_sync();

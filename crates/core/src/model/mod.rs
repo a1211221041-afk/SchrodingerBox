@@ -23,9 +23,10 @@ use serde::{Deserialize, Serialize};
 use crate::delegation::DelegationPhase;
 use crate::lifecycle::{DisconnectBannerState, ProcessReclaimReport};
 use crate::peer::{
-    HostIdentitySummary, PairedPeerRecord, RemoteCapabilitiesResponse, RemoteHostThreadsPage,
-    RemotePendingInteraction, RemoteResyncReason, RemoteSharedWorkspaceInfo, RemoteThreadSummary,
-    RemoteThreadViewUpdate, SharedWorkspaceRecord, is_tailnet_ip,
+    HostIdentitySummary, PairedPeerRecord, RemoteCapabilitiesResponse, RemoteChangeSummary,
+    RemoteHostThreadsPage, RemotePendingInteraction, RemoteResyncReason,
+    RemoteSharedWorkspaceInfo, RemoteThreadSummary, RemoteThreadViewUpdate, SharedWorkspaceRecord,
+    is_tailnet_ip,
 };
 use crate::process::LifecycleMode;
 use crate::store::truncate_utf8_bytes;
@@ -5614,6 +5615,27 @@ impl WorkbenchStore {
 
     pub fn clear_remote_new_thread_draft(&mut self) -> bool {
         self.remote_new_thread_draft.take().is_some()
+    }
+
+    /// Applies sanitized confirmed file changes loaded from `list_changes` onto the matching
+    /// active remote thread view without ever touching local disk (`WO-119C-2`).
+    pub fn apply_remote_thread_changes_loaded(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        changes: Vec<RemoteChangeSummary>,
+    ) -> bool {
+        let Some(view) = self.active_remote_thread.as_mut() else {
+            return false;
+        };
+        if view.host_id != host_id || view.summary.thread_id != thread_id {
+            return false;
+        }
+        view.thread.turn_changes = changes
+            .iter()
+            .map(RemoteChangeSummary::to_unified_diff_file)
+            .collect();
+        true
     }
 
     /// Updates a remote thread's effective `model_id` / `thinking_level` in `active_remote_thread`,

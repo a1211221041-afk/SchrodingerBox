@@ -168,6 +168,57 @@ impl FilePreviewDocument {
             FilePreviewContent::Binary { .. } => "二进制".to_string(),
         }
     }
+
+    /// Constructs a read-only preview document directly from remote Peer RPC text without ever
+    /// accessing the controller's local filesystem (`WO-119C-2`).
+    pub fn from_remote_preview(
+        relative_path: String,
+        content: String,
+        total_bytes: u64,
+        truncated: bool,
+        is_binary: bool,
+    ) -> Self {
+        let display_name = Path::new(&relative_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| relative_path.clone());
+        let preview_content = if is_binary {
+            FilePreviewContent::Binary {
+                reason: format!(
+                    "远端二进制文件，不支持只读文本预览（{}）",
+                    format_file_size_label(total_bytes)
+                ),
+            }
+        } else if is_markdown_path(&relative_path) {
+            FilePreviewContent::Markdown {
+                raw_markdown: content,
+            }
+        } else if let Some(lang) = infer_syntect_language_for_path(&relative_path) {
+            let fenced_markdown = wrap_code_as_markdown_fence(lang, &content);
+            FilePreviewContent::Code {
+                language: lang.to_string(),
+                raw_code: content,
+                fenced_markdown,
+            }
+        } else {
+            let fenced_markdown = wrap_code_as_markdown_fence("text", &content);
+            FilePreviewContent::PlainText {
+                raw_text: content,
+                fenced_markdown,
+            }
+        };
+        Self {
+            workspace_root: String::new(),
+            relative_path,
+            display_name,
+            is_workspace_relative: true,
+            total_bytes,
+            truncated,
+            content: preview_content,
+        }
+    }
 }
 
 /// Extracts the previewed file path from a `file-preview:<path>` annotation target ID.
@@ -568,7 +619,7 @@ fn strip_windows_verbatim_prefix(path: &str) -> String {
         .replace('\\', "/")
 }
 
-fn is_known_binary_extension(path: &Path) -> bool {
+pub(crate) fn is_known_binary_extension(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
@@ -577,7 +628,7 @@ fn is_known_binary_extension(path: &Path) -> bool {
         .any(|bin| bin.eq_ignore_ascii_case(ext))
 }
 
-fn looks_like_binary_bytes(bytes: &[u8]) -> bool {
+pub(crate) fn looks_like_binary_bytes(bytes: &[u8]) -> bool {
     let probe = &bytes[..bytes.len().min(8192)];
     if probe.is_empty() {
         return false;
@@ -592,7 +643,7 @@ fn looks_like_binary_bytes(bytes: &[u8]) -> bool {
     suspicious * 10 > probe.len()
 }
 
-fn decode_bounded_utf8(bytes: &[u8]) -> Option<String> {
+pub(crate) fn decode_bounded_utf8(bytes: &[u8]) -> Option<String> {
     if let Ok(valid) = std::str::from_utf8(bytes) {
         return Some(valid.to_string());
     }

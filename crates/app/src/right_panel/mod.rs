@@ -248,6 +248,8 @@ pub(crate) struct PanelState {
     pub watching: Option<String>,
     pub checking: Option<Task<()>>,
     pub current_lines: BTreeMap<String, Option<DiffAnchor>>,
+    /// Set when the remote host denied `list_changes` (`403 permission_denied`) for `(host_id, thread_id)` (`WO-119C-2`).
+    pub remote_changes_denied: Option<(String, String)>,
 }
 
 impl PanelState {
@@ -1554,7 +1556,14 @@ pub fn render_right_panel(
     // 3. Body: strictly `Library` ("文件库") or `Context` ("上下文").
     match props.inspector_page {
         InspectorPage::Library => {
-            let ws = store.active_thread_workspace().filter(|_| remote.is_none());
+            let is_remote_ctx = store.is_remote_context();
+            let remote_host_label = remote.map(|r| r.host_display_name.as_str()).or_else(|| {
+                store
+                    .remote_new_thread_draft
+                    .as_ref()
+                    .map(|d| d.host_display_name.as_str())
+            });
+            let ws = store.active_thread_workspace().filter(|_| !is_remote_ctx);
             panel = panel.child(
                 div()
                     .flex_1()
@@ -1566,8 +1575,8 @@ pub fn render_right_panel(
                         theme,
                         LibraryTabRenderProps {
                             store,
-                            is_remote: remote.is_some(),
-                            remote_host_label: remote.map(|r| r.host_display_name.as_str()),
+                            is_remote: is_remote_ctx,
+                            remote_host_label,
                             workspace_path: ws.map(|w| w.path.as_str()),
                             panel_width: props.metrics.right_panel_width,
                             files: props.files,
@@ -1957,6 +1966,17 @@ fn render_changes_page(
                 );
             }
             if confirmed_files.is_empty() {
+                let remote_diff_denied = store.active_remote_thread().is_some_and(|r| {
+                    props
+                        .files
+                        .panel
+                        .remote_changes_denied
+                        .as_ref()
+                        .is_some_and(|(h, t)| h == &r.host_id && t == &r.summary.thread_id)
+                        || store
+                            .remote_capabilities_for(&r.host_id, Some(&r.shared_workspace_id))
+                            .is_some_and(|caps| !caps.capabilities.allow_read_diff)
+                });
                 list = list.child(
                     div()
                         .py(px(20.))
@@ -1968,7 +1988,11 @@ fn render_changes_page(
                             div()
                                 .text_size(theme.fonts.caption())
                                 .text_color(theme.text_muted)
-                                .child("当前会话暂无已确认改动"),
+                                .child(if is_remote && remote_diff_denied {
+                                    "当前远端授权未开放改动与 Diff 查看"
+                                } else {
+                                    "当前会话暂无已确认改动"
+                                }),
                         )
                         .when(!is_remote, |col| {
                             col.child(
