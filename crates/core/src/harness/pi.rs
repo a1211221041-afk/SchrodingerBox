@@ -1471,50 +1471,6 @@ struct PiRpcCore {
 }
 
 impl PiRpcCore {
-    /// Spawns a non-blocking `get_session_stats` refresh on a background thread with a short
-    /// timeout (3s), guarded by `turn_revision` and `shutdown_flag` so slow/unresponsive Pi
-    /// runtimes never stall the `CoreWorker` main loop (`WO-093`, `B7`).
-    pub(crate) fn schedule_session_stats_refresh(
-        &self,
-        revision: u64,
-        fallback_usage_tokens: Option<u64>,
-        fallback_window_tokens: Option<u64>,
-        fallback_context_usage: Option<PiContextUsage>,
-    ) {
-        let rpc = self.rpc.clone();
-        let event_tx = self.event_tx.clone();
-        let turn_revision = Arc::clone(&self.turn_revision);
-        let shutdown_flag = Arc::clone(&self.shutdown_flag);
-
-        let _ = thread::Builder::new()
-            .name("pi-session-stats".to_string())
-            .spawn(move || {
-                let is_still_current = || {
-                    !shutdown_flag.load(Ordering::SeqCst)
-                        && turn_revision.load(Ordering::SeqCst) == revision
-                };
-                if !is_still_current() {
-                    return;
-                }
-                let stats = rpc
-                    .get_session_stats_with_timeout(PI_SESSION_STATS_TIMEOUT)
-                    .ok();
-                if !is_still_current() {
-                    return;
-                }
-                push_event(
-                    &event_tx,
-                    PiEvent::SessionStatsResolved {
-                        revision,
-                        stats,
-                        fallback_usage_tokens,
-                        fallback_window_tokens,
-                        fallback_context_usage,
-                    },
-                );
-            });
-    }
-
     fn send_raw_line(&self, line: String) -> Result<(), HarnessError> {
         let tx = self
             .writer_tx
