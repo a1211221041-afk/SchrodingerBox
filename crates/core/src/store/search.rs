@@ -1823,10 +1823,40 @@ mod tests {
         let meta = db.get_thread_metadata(&thr.id, t0 + 1000).unwrap().unwrap();
         store.apply_thread_tail_page(meta, window_page, None);
 
+        let initial_len = {
+            let active = store.active_thread().expect("active thread");
+            assert!(active.has_newer_history);
+            assert_eq!(active.latest_loaded_seq, Some(initial_latest));
+            active.transcript.len()
+        };
+
+        // Regression (`WO-115` R-1): a live upserted item arriving far beyond the bounded window
+        // must NOT be pushed into `thread.transcript` or advance `latest_loaded_seq`, preserving
+        // window contiguity so downward pagination backfills intermediate items cleanly.
+        let live_item = TranscriptItem::assistant("m-261", "实时流式新回复", "10:05", false);
+        let live_seq = db
+            .append_transcript_item(&thr.id, &live_item, t0 + 10 + total + 1)
+            .unwrap();
+        assert_eq!(live_seq, total + 1);
+        assert!(
+            store
+                .apply_transcript_item_upserted(
+                    &thr.id,
+                    SequencedTranscriptItem {
+                        item_seq: live_seq,
+                        item: live_item,
+                    },
+                )
+                .is_none(),
+            "live upsert beyond bounded window must be deferred instead of creating a gap"
+        );
         {
             let active = store.active_thread().expect("active thread");
             assert!(active.has_newer_history);
             assert_eq!(active.latest_loaded_seq, Some(initial_latest));
+            assert_eq!(active.transcript.len(), initial_len);
+            assert!(!active.transcript.iter().any(|it| it.id() == "m-261"));
+            assert!(active.total_transcript_items >= live_seq as usize);
         }
 
         // Repeatedly load newer pages via `load_transcript_after` + `apply_newer_transcript_page`
@@ -1839,6 +1869,12 @@ mod tests {
                 .latest_loaded_seq
                 .expect("latest_loaded_seq present");
             let newer_page = db.load_transcript_after(&thr.id, after_seq, 50).unwrap();
+            let first_page_seq = newer_page.earliest_seq.expect("non-empty newer page");
+            assert_eq!(
+                first_page_seq,
+                after_seq + 1,
+                "downward pagination must continue contiguously from previous latest_loaded_seq"
+            );
             let appended = store.apply_newer_transcript_page(newer_page);
             assert!(appended > 0, "each newer page must append new items");
             pages_loaded += 1;
@@ -1847,11 +1883,19 @@ mod tests {
 
         let active = store.active_thread().expect("active thread");
         assert!(!active.has_newer_history);
-        assert_eq!(active.latest_loaded_seq, Some(total));
+        assert_eq!(active.latest_loaded_seq, Some(live_seq));
         assert_eq!(
             active.transcript.last().map(|it| it.id()),
-            Some("m-260")
+            Some("m-261")
         );
+        // Intermediate items between the bounded window and the live item must all be present.
+        assert!(
+            active
+                .transcript
+                .iter()
+                .any(|it| it.id() == format!("m-{}", initial_latest + 1))
+        );
+        assert!(active.transcript.iter().any(|it| it.id() == "m-260"));
         // No duplicate IDs across all appended pages.
         let unique_ids: std::collections::BTreeSet<&str> =
             active.transcript.iter().map(|it| it.id()).collect();

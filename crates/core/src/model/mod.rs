@@ -7415,7 +7415,7 @@ impl WorkbenchStore {
         let item_id = seq_item.item.id().to_string();
         let item_seq = seq_item.item_seq;
         let thread = self.threads.iter_mut().find(|t| t.id == thread_id)?;
-        if !thread.transcript_loaded {
+        if !thread.transcript_loaded || thread.has_newer_history {
             thread.total_transcript_items = thread.total_transcript_items.max(item_seq.max(0) as usize);
             thread.updated_label = "刚刚".into();
             return None;
