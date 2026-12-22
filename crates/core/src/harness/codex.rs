@@ -6352,7 +6352,10 @@ mod tests {
         assert_eq!(auto.approval_policy, Some("on-request"));
         assert_eq!(auto.approvals_reviewer, Some("auto_review"));
         assert_eq!(auto.sandbox_start, Some("workspace-write"));
-        assert_eq!(auto.turn_sandbox_policy, None);
+        assert_eq!(
+            auto.turn_sandbox_policy,
+            Some(json!({ "type": "workspaceWrite" }))
+        );
 
         let full = codex_permission_policy(Some(CODEX_MODE_FULL_ACCESS));
         assert_eq!(full.approval_policy, Some("never"));

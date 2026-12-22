@@ -537,30 +537,66 @@ impl CoreWorker {
             None
         };
 
-        let parent_permission_mode = self
-            .agy_current_modes
-            .get(&caller.thread_id)
-            .cloned()
-            .or_else(|| {
-                self.db
+        let parent_meta = self
+            .db
+            .get_thread_metadata(&caller.thread_id, now)
+            .ok()
+            .flatten();
+        let parent_harness = parent_meta.as_ref().map(|m| m.harness);
+        let inherited_permission_mode = match parent_harness {
+            Some(HarnessKind::Codex) => {
+                let parent_mode = self
+                    .db
                     .get_thread_permission_mode(&caller.thread_id)
                     .ok()
                     .flatten()
-            })
-            .map(|m| crate::model::AgyModeOption::normalize_mode_id(&m))
-            .filter(|m| !m.is_empty());
-        let inherited_permission_mode = parent_permission_mode.as_deref().and_then(|mode| {
-            if !crate::model::AgyModeOption::is_skip_permissions_delegation_mode(mode) {
-                return None;
+                    .or_else(|| parent_meta.and_then(|m| m.permission_mode));
+                parent_mode.as_deref().and_then(|mode| {
+                    // B3: Codex parent inherits ONLY on canonical/legacy full-access;
+                    // dirty bare `"auto"` or `"codex-auto"` MUST NEVER escalate.
+                    if !crate::model::is_codex_full_access_mode(mode) {
+                        return None;
+                    }
+                    match target_harness {
+                        HarnessKind::Codex => {
+                            Some(crate::model::CODEX_MODE_FULL_ACCESS.to_string())
+                        }
+                        HarnessKind::Agy => {
+                            Some(crate::model::AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.to_string())
+                        }
+                        HarnessKind::Pi => None,
+                    }
+                })
             }
-            match target_harness {
-                HarnessKind::Codex => {
-                    Some(crate::model::AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.to_string())
-                }
-                HarnessKind::Agy => Some(mode.to_string()),
-                HarnessKind::Pi => None,
+            Some(HarnessKind::Agy) => {
+                let parent_mode = self
+                    .agy_current_modes
+                    .get(&caller.thread_id)
+                    .cloned()
+                    .or_else(|| {
+                        self.db
+                            .get_thread_permission_mode(&caller.thread_id)
+                            .ok()
+                            .flatten()
+                    })
+                    .or_else(|| parent_meta.and_then(|m| m.permission_mode))
+                    .map(|m| crate::model::AgyModeOption::normalize_mode_id(&m))
+                    .filter(|m| !m.is_empty());
+                parent_mode.as_deref().and_then(|mode| {
+                    if !crate::model::AgyModeOption::is_skip_permissions_delegation_mode(mode) {
+                        return None;
+                    }
+                    match target_harness {
+                        HarnessKind::Codex => {
+                            Some(crate::model::CODEX_MODE_FULL_ACCESS.to_string())
+                        }
+                        HarnessKind::Agy => Some(mode.to_string()),
+                        HarnessKind::Pi => None,
+                    }
+                })
             }
-        });
+            Some(HarnessKind::Pi) | None => None,
+        };
 
         let origin = SubmitOrigin::Delegation {
             request_id: delegation_id.clone(),

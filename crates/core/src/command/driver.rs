@@ -433,81 +433,115 @@ impl CoreWorker {
                 effective_thinking,
                 submitted_at,
                 result,
-            } => match result {
-                Ok(steered) => {
-                    self.record_child_turn_activity(&thread.id);
-                    let _ = self.db.append_journal_event(
-                        Some(&thread.id),
-                        "codex.turn.steered",
-                        &serde_json::json!({
-                            "native_session_id": native_tid,
-                            "expected_turn_id": expected_turn_id,
-                            "turn_id": steered.turn_id,
-                        })
-                        .to_string(),
-                        now,
-                    );
-                    self.update_running_action_summary(
-                        &thread.id,
-                        "Codex 正在处理插话指令…".to_string(),
-                        now,
-                    );
-                }
-                Err(err) if is_codex_steer_fallback_error(&err) => {
-                    let _ = self.db.append_journal_event(
-                        Some(&thread.id),
-                        "codex.turn.steer_fallback",
-                        &serde_json::json!({
-                            "native_session_id": native_tid,
-                            "expected_turn_id": expected_turn_id,
-                            "reason": err.message,
-                        })
-                        .to_string(),
-                        now,
-                    );
-                    if self.active_turns.contains_key(&thread.id) {
-                        self.shared.enqueue_deferred_codex_prompt(
-                            thread.id.clone(),
-                            QueuedCodexPrompt {
-                                thread,
-                                content,
-                                images,
-                                model_id: effective_model,
-                                thinking_level: effective_thinking,
-                                submitted_at,
-                            },
+            } => {
+                // B4: Never let an in-flight `turn/steer` reply resurrect or mutate a turn
+                // that has already been interrupted or cancelled via `StopTurn`.
+                let turn_cancelled = self.interrupting_turns.contains_key(&thread.id)
+                    || self
+                        .cancelled_codex_turns
+                        .get(&thread.id)
+                        .is_some_and(|s| s.contains(&expected_turn_id));
+                match result {
+                    Ok(steered) => {
+                        if turn_cancelled || !self.active_turns.contains_key(&thread.id) {
+                            return;
+                        }
+                        self.record_child_turn_activity(&thread.id);
+                        let _ = self.db.append_journal_event(
+                            Some(&thread.id),
+                            "codex.turn.steered",
+                            &serde_json::json!({
+                                "native_session_id": native_tid,
+                                "expected_turn_id": expected_turn_id,
+                                "turn_id": steered.turn_id,
+                            })
+                            .to_string(),
+                            now,
                         );
-                    } else {
-                        let fresh_thread = self
-                            .db
-                            .get_thread_metadata(&thread.id, now)
-                            .ok()
-                            .flatten()
-                            .unwrap_or(thread);
-                        self.dispatch_codex_prompt(
-                            &fresh_thread,
-                            &content,
-                            images,
-                            effective_model,
-                            effective_thinking,
-                            submitted_at,
+                        self.update_running_action_summary(
+                            &thread.id,
+                            "Codex 正在处理插话指令…".to_string(),
+                            now,
                         );
                     }
+                    Err(err) if is_codex_steer_fallback_error(&err) => {
+                        if turn_cancelled {
+                            let _ = self.db.append_journal_event(
+                                Some(&thread.id),
+                                "codex.turn.steer_fallback_dropped_cancelled",
+                                &serde_json::json!({
+                                    "native_session_id": native_tid,
+                                    "expected_turn_id": expected_turn_id,
+                                    "reason": err.message,
+                                })
+                                .to_string(),
+                                now,
+                            );
+                            return;
+                        }
+                        let _ = self.db.append_journal_event(
+                            Some(&thread.id),
+                            "codex.turn.steer_fallback",
+                            &serde_json::json!({
+                                "native_session_id": native_tid,
+                                "expected_turn_id": expected_turn_id,
+                                "reason": err.message,
+                            })
+                            .to_string(),
+                            now,
+                        );
+                        if self.active_turns.contains_key(&thread.id) {
+                            self.shared.enqueue_deferred_codex_prompt(
+                                thread.id.clone(),
+                                QueuedCodexPrompt {
+                                    thread,
+                                    content,
+                                    images,
+                                    model_id: effective_model,
+                                    thinking_level: effective_thinking,
+                                    submitted_at,
+                                },
+                            );
+                        } else {
+                            let fresh_thread = self
+                                .db
+                                .get_thread_metadata(&thread.id, now)
+                                .ok()
+                                .flatten()
+                                .unwrap_or(thread);
+                            self.dispatch_codex_prompt(
+                                &fresh_thread,
+                                &content,
+                                images,
+                                effective_model,
+                                effective_thinking,
+                                submitted_at,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if self.active_turns.contains_key(&thread.id)
+                            && !is_transport_disconnect_error(&err)
+                        {
+                            self.handle_codex_steer_error(&thread, err, now);
+                        } else if turn_cancelled && !is_transport_disconnect_error(&err) {
+                            return;
+                        } else {
+                            self.handle_codex_dispatch_error(
+                                &thread,
+                                &content,
+                                &images,
+                                effective_model,
+                                effective_thinking,
+                                Some(native_tid),
+                                true,
+                                err,
+                                now,
+                            );
+                        }
+                    }
                 }
-                Err(err) => {
-                    self.handle_codex_dispatch_error(
-                        &thread,
-                        &content,
-                        &images,
-                        effective_model,
-                        effective_thinking,
-                        Some(native_tid),
-                        true,
-                        err,
-                        now,
-                    );
-                }
-            },
+            }
             WorkerAsyncResult::RemoteHostThreadsLoaded {
                 host_id,
                 shared_workspace_id,

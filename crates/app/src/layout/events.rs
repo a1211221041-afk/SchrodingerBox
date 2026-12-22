@@ -1960,7 +1960,10 @@ impl WorkbenchShell {
                 ) {
                     self.peer_modal_feedback = Some(PeerModalFeedback::Error(message.clone()));
                 }
-                if operation == "SetAgySessionMode" {
+                if matches!(
+                    operation.as_str(),
+                    "SetAgySessionMode" | "SetThreadPermissionMode"
+                ) {
                     self.pending_agy_mode_switch = None;
                 }
                 if operation == "RefreshModels" {

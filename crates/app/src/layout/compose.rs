@@ -2215,12 +2215,10 @@ impl WorkbenchShell {
                     .update(cx, |textarea, cx| textarea.set_value("", window, cx));
 
                 let origin_scope = contextual_error_scope_for(None, &workspace_id);
-                if harness == HarnessKind::Codex
-                    && let Some(ref mode_id) = new_session_mode
-                {
+                if harness == HarnessKind::Codex {
                     let _ = self.try_dispatch_core_command(
                         UiCommand::StageNewCodexThreadPermission {
-                            mode_id: Some(mode_id.clone()),
+                            mode_id: new_session_mode.clone(),
                         },
                     );
                 }
@@ -2268,6 +2266,11 @@ impl WorkbenchShell {
                         self.arm_submit_guard_timeout(guard_id, window, cx);
                     }
                     Err(err) => {
+                        if harness == HarnessKind::Codex {
+                            let _ = self.try_dispatch_core_command(
+                                UiCommand::StageNewCodexThreadPermission { mode_id: None },
+                            );
+                        }
                         if let Some(PendingSubmitGuard {
                             kind:
                                 PendingSubmitKind::OptimisticNewLocal {

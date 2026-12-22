@@ -64,6 +64,8 @@ pub const PI_NOT_SIGNED_IN_PREFIX: &str = "[pi-not-signed-in]";
 pub const PI_IDLE_CHECK_MAX_RETRIES: usize = 2;
 /// Default delay between retries for post-`AgentEnd` `get_state` idle verification (`P-02`).
 pub const PI_IDLE_CHECK_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// Short timeout for non-blocking background `get_session_stats` refreshes (`WO-093`, `B7`).
+pub const PI_SESSION_STATS_TIMEOUT: Duration = Duration::from_secs(3);
 /// Number of recent stderr lines retained for diagnostics without risking pipe deadlock.
 const MAX_STDERR_LINES: usize = 32;
 
@@ -1294,6 +1296,14 @@ pub enum PiEvent {
         revision: u64,
         outcome: PiIdleCheckOutcome,
     },
+    /// Result of a non-blocking background `get_session_stats` refresh (`WO-093`, `B7`).
+    SessionStatsResolved {
+        revision: u64,
+        stats: Option<PiSessionStats>,
+        fallback_usage_tokens: Option<u64>,
+        fallback_window_tokens: Option<u64>,
+        fallback_context_usage: Option<PiContextUsage>,
+    },
     ExtensionUiRequest(PiExtensionUiRequest),
     ExtensionUiNotify {
         message: String,
@@ -1523,6 +1533,22 @@ impl PiRpcCore {
     fn get_state_with_timeout(&self, timeout: Duration) -> Result<PiSessionState, HarnessError> {
         let data = self.request("get_state", serde_json::Map::new(), timeout)?;
         Ok(parse_pi_session_state(data))
+    }
+
+    fn get_session_stats_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<PiSessionStats, HarnessError> {
+        let data = self.request("get_session_stats", serde_json::Map::new(), timeout)?;
+        let context_usage = data
+            .get("contextUsage")
+            .or_else(|| data.get("context_usage"))
+            .and_then(parse_context_usage)
+            .or_else(|| parse_context_usage(&data));
+        Ok(PiSessionStats {
+            context_usage,
+            raw: data,
+        })
     }
 }
 
@@ -1894,6 +1920,50 @@ impl PiClient {
             });
     }
 
+    /// Spawns a non-blocking `get_session_stats` refresh on a background thread with a short
+    /// timeout (3s), guarded by `turn_revision` and `shutdown_flag` so slow/unresponsive Pi
+    /// runtimes never stall the `CoreWorker` main loop (`WO-093`, `B7`).
+    pub(crate) fn schedule_session_stats_refresh(
+        &self,
+        revision: u64,
+        fallback_usage_tokens: Option<u64>,
+        fallback_window_tokens: Option<u64>,
+        fallback_context_usage: Option<PiContextUsage>,
+    ) {
+        let rpc = self.rpc.clone();
+        let event_tx = self.event_tx.clone();
+        let turn_revision = Arc::clone(&self.turn_revision);
+        let shutdown_flag = Arc::clone(&self.shutdown_flag);
+
+        let _ = thread::Builder::new()
+            .name("pi-session-stats".to_string())
+            .spawn(move || {
+                let is_still_current = || {
+                    !shutdown_flag.load(Ordering::SeqCst)
+                        && turn_revision.load(Ordering::SeqCst) == revision
+                };
+                if !is_still_current() {
+                    return;
+                }
+                let stats = rpc
+                    .get_session_stats_with_timeout(PI_SESSION_STATS_TIMEOUT)
+                    .ok();
+                if !is_still_current() {
+                    return;
+                }
+                push_event(
+                    &event_tx,
+                    PiEvent::SessionStatsResolved {
+                        revision,
+                        stats,
+                        fallback_usage_tokens,
+                        fallback_window_tokens,
+                        fallback_context_usage,
+                    },
+                );
+            });
+    }
+
     fn send_raw_line(&self, line: String) -> Result<(), HarnessError> {
         self.rpc.send_raw_line(line)
     }
@@ -1916,20 +1986,8 @@ impl PiClient {
 
     /// Queries live session statistics (`get_session_stats`) including context-window usage (`P-03`).
     pub fn get_session_stats(&self) -> Result<PiSessionStats, HarnessError> {
-        let data = self.request(
-            "get_session_stats",
-            serde_json::Map::new(),
-            DEFAULT_RPC_TIMEOUT,
-        )?;
-        let context_usage = data
-            .get("contextUsage")
-            .or_else(|| data.get("context_usage"))
-            .and_then(parse_context_usage)
-            .or_else(|| parse_context_usage(&data));
-        Ok(PiSessionStats {
-            context_usage,
-            raw: data,
-        })
+        self.rpc
+            .get_session_stats_with_timeout(DEFAULT_RPC_TIMEOUT)
     }
 
     /// Fetches all models exposed by the Pi runtime (`get_available_models`).

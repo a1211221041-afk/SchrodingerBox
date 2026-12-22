@@ -5515,3 +5515,775 @@ fn wo_088_codex_turn_steer_fallback_archived_resume_rate_limits_and_context_usag
     handle.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wo_093_b1_codex_auto_switch_overrides_turn_sandbox_policy_both_directions() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo093-b1-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let db_path = dir.join("workbench.db");
+
+    let recorded = Arc::new(Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+    let rec_c = Arc::clone(&recorded);
+
+    let factory: CodexClientFactory = Arc::new(move || {
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+        let rec_srv = Arc::clone(&rec_c);
+        thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut w = s2c_write;
+            let mut line = String::new();
+            let mut turn_n = 0u32;
+            let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                let s = serde_json::to_string(&val).unwrap();
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.write_all(b"\n");
+                let _ = w.flush();
+            };
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                let method = msg["method"].as_str().unwrap_or("").to_string();
+                let id = msg.get("id").cloned();
+                let params = msg["params"].clone();
+                if matches!(method.as_str(), "thread/start" | "turn/start") {
+                    rec_srv.lock().unwrap().push((method.clone(), params.clone()));
+                }
+                match method.as_str() {
+                    "initialize" => send(
+                        &mut w,
+                        serde_json::json!({
+                            "id": id.unwrap(),
+                            "result": {
+                                "userAgent": "mock-codex/0.177.0",
+                                "codexHome": "C:\\codex",
+                                "platformFamily": "windows",
+                                "platformOs": "windows"
+                            }
+                        }),
+                    ),
+                    "initialized" => {}
+                    "thread/start" => send(
+                        &mut w,
+                        serde_json::json!({
+                            "id": id.unwrap(),
+                            "result": {
+                                "thread": { "id": "codex-b1-1" },
+                                "approvalPolicy": params["approvalPolicy"],
+                                "sandbox": params["sandbox"]
+                            }
+                        }),
+                    ),
+                    "turn/start" => {
+                        turn_n += 1;
+                        let tid = format!("turn-b1-{turn_n}");
+                        send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "turn": { "id": tid, "status": "inProgress", "items": [] } }
+                            }),
+                        );
+                        send(
+                            &mut w,
+                            serde_json::json!({
+                                "method": "turn/completed",
+                                "params": {
+                                    "threadId": "codex-b1-1",
+                                    "turn": { "id": tid, "status": "completed", "items": [] }
+                                }
+                            }),
+                        );
+                    }
+                    _ => {}
+                }
+                line.clear();
+            }
+        });
+        Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+    });
+
+    let handle = CoreRuntime::spawn_file_with_codex_factory(
+        db_path,
+        CoreRuntimeConfig::default().with_control_pipe(false),
+        factory,
+    );
+    let mut guard = EventSeqGuard::new();
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: ws.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    // Turn 1: full-access
+    handle
+        .try_send(UiCommand::StageNewCodexThreadPermission {
+            mode_id: Some(crate::model::CODEX_MODE_FULL_ACCESS.to_string()),
+        })
+        .unwrap();
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "turn-full".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut local_tid = None;
+    let dl = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < dl {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } => local_tid = Some(thread.id),
+            CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                ..
+            } => break,
+            CoreEvent::Error { operation, message } => {
+                panic!("unexpected error: {operation}: {message}");
+            }
+            _ => {}
+        }
+    }
+    let tid = local_tid.expect("local_tid");
+
+    // Switch full-access -> codex-auto -> codex-ask -> codex-auto on the same attached thread.
+    for (mode, prompt) in [
+        (crate::model::CODEX_MODE_AUTO, "turn-auto-from-full"),
+        (crate::model::CODEX_MODE_ASK, "turn-ask"),
+        (crate::model::CODEX_MODE_AUTO, "turn-auto-from-ask"),
+    ] {
+        handle
+            .try_send(UiCommand::SetThreadPermissionMode {
+                thread_id: tid.clone(),
+                mode_id: mode.to_string(),
+            })
+            .unwrap();
+        let dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl {
+            if let CoreEvent::SessionModeUpdated { thread_id, mode_id } =
+                wait_event(&handle, &mut guard).event
+                && thread_id == tid
+            {
+                assert_eq!(mode_id, mode);
+                break;
+            }
+        }
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id.clone(),
+                thread_id: Some(tid.clone()),
+                content: prompt.into(),
+                harness: HarnessKind::Codex,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+        let dl = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < dl {
+            if matches!(
+                wait_event(&handle, &mut guard).event,
+                CoreEvent::ThreadStateUpdated {
+                    state: ThreadRunState::Completed,
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+    }
+
+    handle.shutdown();
+
+    let log = recorded.lock().unwrap().clone();
+    assert_eq!(log.len(), 5, "expected thread/start + 4 turn/start: {log:?}");
+    assert_eq!(log[0].0, "thread/start");
+    assert_eq!(
+        log[1].1["sandboxPolicy"],
+        serde_json::json!({ "type": "dangerFullAccess" })
+    );
+    // full-access -> codex-auto MUST explicitly override sandboxPolicy to workspaceWrite.
+    assert_eq!(log[2].0, "turn/start");
+    assert_eq!(log[2].1["approvalPolicy"], "on-request");
+    assert_eq!(log[2].1["approvalsReviewer"], "auto_review");
+    assert_eq!(
+        log[2].1["sandboxPolicy"],
+        serde_json::json!({ "type": "workspaceWrite" })
+    );
+    // codex-ask -> readOnly.
+    assert_eq!(log[3].0, "turn/start");
+    assert_eq!(
+        log[3].1["sandboxPolicy"],
+        serde_json::json!({ "type": "readOnly" })
+    );
+    // codex-ask -> codex-auto MUST explicitly override sandboxPolicy back to workspaceWrite.
+    assert_eq!(log[4].0, "turn/start");
+    assert_eq!(log[4].1["approvalPolicy"], "on-request");
+    assert_eq!(log[4].1["approvalsReviewer"], "auto_review");
+    assert_eq!(
+        log[4].1["sandboxPolicy"],
+        serde_json::json!({ "type": "workspaceWrite" })
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo_093_b2_staged_codex_permission_is_drained_on_failed_or_non_user_submit() {
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo093-b2-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let db_path = dir.join("workbench.db");
+
+    let handle = CoreRuntime::spawn_file_with_factories(
+        db_path,
+        CoreRuntimeConfig::default().with_control_pipe(false),
+        None,
+        None,
+    );
+    let mut guard = EventSeqGuard::new();
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: ws.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    // 1. Stage full-access, then trigger a failed new-thread submit (invalid workspace_id).
+    handle
+        .try_send(UiCommand::StageNewCodexThreadPermission {
+            mode_id: Some(crate::model::CODEX_MODE_FULL_ACCESS.to_string()),
+        })
+        .unwrap();
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: "ws-does-not-exist".into(),
+            thread_id: None,
+            content: "will fail db insert".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let dl = Instant::now() + Duration::from_secs(5);
+    let mut saw_err = false;
+    while Instant::now() < dl {
+        if let CoreEvent::Error { operation, .. } = wait_event(&handle, &mut guard).event
+            && operation == "SubmitPrompt"
+        {
+            saw_err = true;
+            break;
+        }
+    }
+    assert!(saw_err, "expected SubmitPrompt failure for nonexistent workspace");
+
+    // Subsequent normal user submit WITHOUT staging MUST NOT inherit leaked full-access.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "clean user thread after failure".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let dl = Instant::now() + Duration::from_secs(5);
+    let mut clean_thread_id = String::new();
+    let mut clean_perm = Some("unexpected".to_string());
+    while Instant::now() < dl {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } => {
+                clean_thread_id = thread.id;
+                clean_perm = thread.permission_mode;
+                break;
+            }
+            CoreEvent::Error { operation, message } => {
+                panic!("unexpected error creating clean user thread: {operation}: {message}");
+            }
+            _ => {}
+        }
+    }
+    assert!(!clean_thread_id.is_empty());
+    assert_eq!(
+        clean_perm, None,
+        "staged permission must be drained on failed submit with zero residue"
+    );
+
+    // 2. Stage full-access, then submit with a non-user origin (Delegation referencing a valid
+    //    existing parent thread so the SQLite FK succeeds): must neither apply to the non-user
+    //    thread nor leak to a subsequent user thread.
+    handle
+        .try_send(UiCommand::StageNewCodexThreadPermission {
+            mode_id: Some(crate::model::CODEX_MODE_FULL_ACCESS.to_string()),
+        })
+        .unwrap();
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "non-user origin submit".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::Delegation {
+                request_id: "req-b2".into(),
+                parent_thread_id: clean_thread_id,
+            },
+            references: Vec::new(),
+        })
+        .unwrap();
+    let dl = Instant::now() + Duration::from_secs(5);
+    let mut non_user_perm = Some("unexpected".to_string());
+    while Instant::now() < dl {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } => {
+                non_user_perm = thread.permission_mode;
+                break;
+            }
+            CoreEvent::Error { operation, message } => {
+                panic!("unexpected error on non-user submit: {operation}: {message}");
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        non_user_perm, None,
+        "non-user origin must never inherit staged Codex permission"
+    );
+
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: None,
+            content: "user thread after non-user submit".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let dl = Instant::now() + Duration::from_secs(5);
+    let mut followup_perm = Some("unexpected".to_string());
+    while Instant::now() < dl {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } => {
+                followup_perm = thread.permission_mode;
+                break;
+            }
+            CoreEvent::Error { operation, message } => {
+                panic!("unexpected error on followup user submit: {operation}: {message}");
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        followup_perm, None,
+        "staged permission must not leak after non-user submit"
+    );
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo_093_b4_steer_stop_no_ghost_restart_and_non_fallback_error_keeps_turn_alive() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo093-b4-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let db_path = dir.join("workbench.db");
+
+    let turn_start_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let steer_seen = Arc::new(AtomicUsize::new(0));
+    let prompts_c = Arc::clone(&turn_start_prompts);
+    let steer_c = Arc::clone(&steer_seen);
+
+    let factory: CodexClientFactory = Arc::new(move || {
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+        let prompts_srv = Arc::clone(&prompts_c);
+        let steer_srv = Arc::clone(&steer_c);
+        thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut w = s2c_write;
+            let mut line = String::new();
+            let mut pending_stop_steer_id: Option<serde_json::Value> = None;
+            let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                let s = serde_json::to_string(&val).unwrap();
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.write_all(b"\n");
+                let _ = w.flush();
+            };
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                let method = msg["method"].as_str().unwrap_or("");
+                let id = msg.get("id").cloned();
+                match method {
+                    "initialize" => send(
+                        &mut w,
+                        serde_json::json!({
+                            "id": id.unwrap(),
+                            "result": {
+                                "userAgent": "mock-codex/0.177.0",
+                                "codexHome": "C:\\codex",
+                                "platformFamily": "windows",
+                                "platformOs": "windows"
+                            }
+                        }),
+                    ),
+                    "initialized" => {}
+                    "thread/start" => send(
+                        &mut w,
+                        serde_json::json!({
+                            "id": id.unwrap(),
+                            "result": { "thread": { "id": "codex-b4-1" } }
+                        }),
+                    ),
+                    "turn/start" => {
+                        let prompt = msg["params"]["input"][0]["text"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        prompts_srv.lock().unwrap().push(prompt.clone());
+                        let tid = format!("turn-b4-{}", prompts_srv.lock().unwrap().len());
+                        send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "turn": { "id": tid, "status": "inProgress", "items": [] } }
+                            }),
+                        );
+                        send(
+                            &mut w,
+                            serde_json::json!({
+                                "method": "turn/started",
+                                "params": { "threadId": "codex-b4-1", "turn": { "id": tid, "status": "inProgress", "items": [] } }
+                            }),
+                        );
+                    }
+                    "turn/steer" => {
+                        let idx = steer_srv.fetch_add(1, Ordering::SeqCst);
+                        if idx == 0 {
+                            // Part A: non-fallback RPC error while active turn is alive.
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "error": { "code": -32602, "message": "invalid steer payload" }
+                                }),
+                            );
+                            // Wait briefly then finish turn-1 normally so we can assert it stayed active.
+                            thread::sleep(Duration::from_millis(60));
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/completed",
+                                    "params": { "threadId": "codex-b4-1", "turn": { "id": "turn-b4-1", "status": "completed", "items": [] } }
+                                }),
+                            );
+                        } else if idx == 1 {
+                            // Part B: hold steer reply until `turn/interrupt` arrives, then return
+                            // fallback error (`activeTurnNotSteerable`).
+                            pending_stop_steer_id = id;
+                        } else {
+                            // Part C: return fallback error -> enqueues deferred prompt, then fail turn-3.
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": id.unwrap(),
+                                    "error": {
+                                        "code": -32600,
+                                        "message": "active turn not steerable",
+                                        "data": { "codexErrorInfo": { "activeTurnNotSteerable": { "turnKind": "compact" } } }
+                                    }
+                                }),
+                            );
+                            thread::sleep(Duration::from_millis(40));
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "method": "turn/completed",
+                                    "params": {
+                                        "threadId": "codex-b4-1",
+                                        "turn": {
+                                            "id": "turn-b4-3",
+                                            "status": "failed",
+                                            "items": [],
+                                            "error": { "message": "simulated failure" }
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                    }
+                    "turn/interrupt" => {
+                        send(&mut w, serde_json::json!({ "id": id.unwrap(), "result": {} }));
+                        if let Some(steer_id) = pending_stop_steer_id.take() {
+                            thread::sleep(Duration::from_millis(30));
+                            send(
+                                &mut w,
+                                serde_json::json!({
+                                    "id": steer_id,
+                                    "error": {
+                                        "code": -32600,
+                                        "message": "active turn not steerable",
+                                        "data": { "codexErrorInfo": { "activeTurnNotSteerable": { "turnKind": "compact" } } }
+                                    }
+                                }),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                line.clear();
+            }
+        });
+        Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+    });
+
+    let handle = CoreRuntime::spawn_file_with_codex_factory(
+        db_path,
+        CoreRuntimeConfig::default().with_control_pipe(false),
+        factory,
+    );
+    let mut guard = EventSeqGuard::new();
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: ws.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    // Part A: Start turn-1, wait for Running, send non-fallback steer error.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "turn-1".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut tid = String::new();
+    let dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } => tid = thread.id,
+            CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Running { .. },
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    assert!(!tid.is_empty());
+
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: Some(tid.clone()),
+            content: "steer-non-fallback".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut saw_steer_err = false;
+    let mut saw_idle_during_turn1 = false;
+    let dl = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < dl {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::Error { operation, .. } if operation == "CodexTurnSteer" => {
+                saw_steer_err = true;
+            }
+            CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Idle,
+                ..
+            } => {
+                saw_idle_during_turn1 = true;
+            }
+            CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    assert!(saw_steer_err, "expected CoreEvent::Error with operation=CodexTurnSteer");
+    assert!(
+        !saw_idle_during_turn1,
+        "non-fallback steer error MUST NOT flip an active turn to Idle"
+    );
+
+    // Part B: Start turn-2, send steer, immediately StopTurn -> delayed fallback MUST NOT ghost-restart.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: Some(tid.clone()),
+            content: "turn-2".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl {
+        if matches!(
+            wait_event(&handle, &mut guard).event,
+            CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Running { .. },
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: Some(tid.clone()),
+            content: "steer-before-stop".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    // Wait until mock server received the steer request before issuing StopTurn.
+    let wait_steer_dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < wait_steer_dl && steer_seen.load(Ordering::SeqCst) < 2 {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(steer_seen.load(Ordering::SeqCst), 2);
+
+    handle
+        .try_send(UiCommand::StopTurn {
+            thread_id: tid.clone(),
+        })
+        .unwrap();
+    let dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl {
+        if matches!(
+            wait_event(&handle, &mut guard).event,
+            CoreEvent::TurnStopped { .. }
+        ) {
+            break;
+        }
+    }
+    // Give delayed steer fallback reply time to reach CoreWorker and verify no ghost turn started.
+    thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        *turn_start_prompts.lock().unwrap(),
+        vec!["turn-1".to_string(), "turn-2".to_string()],
+        "delayed steer fallback after StopTurn must NEVER ghost-restart a new turn"
+    );
+
+    // Part C: Start turn-3, trigger deferred steer prompt, then fail turn-3 -> deferred prompt cleared.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: Some(tid.clone()),
+            content: "turn-3".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl {
+        if matches!(
+            wait_event(&handle, &mut guard).event,
+            CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Running { .. },
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: Some(tid),
+            content: "steer-deferred-should-clear".into(),
+            harness: HarnessKind::Codex,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let dl = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < dl {
+        if matches!(
+            wait_event(&handle, &mut guard).event,
+            CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Idle,
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        *turn_start_prompts.lock().unwrap(),
+        vec![
+            "turn-1".to_string(),
+            "turn-2".to_string(),
+            "turn-3".to_string(),
+        ],
+        "Failed TurnCompleted must clear deferred Codex prompts without auto-draining them"
+    );
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1503,12 +1503,10 @@ impl CoreWorker {
                 );
                 self.persist_and_emit_notice(&local_tid, "pi-compaction", text, now);
 
-                if outcome == PiCompactionOutcome::Completed {
-                    if let Some(client) = self.pi_clients.get(&local_tid) {
-                        client.set_compacted_tokens_after(estimated_tokens_after.filter(|&v| v > 0));
-                    }
-                    let _ =
-                        self.refresh_pi_usage_from_stats(&local_tid, None, None, None, true, now);
+                if outcome == PiCompactionOutcome::Completed
+                    && let Some(client) = self.pi_clients.get(&local_tid)
+                {
+                    client.set_compacted_tokens_after(estimated_tokens_after.filter(|&v| v > 0));
                 }
 
                 // P-02: if `AgentEnd` arrived while compaction was active, re-schedule `get_state`
@@ -1521,6 +1519,11 @@ impl CoreWorker {
                         PI_IDLE_CHECK_MAX_RETRIES,
                         PI_IDLE_CHECK_RETRY_DELAY,
                     );
+                }
+
+                if outcome == PiCompactionOutcome::Completed {
+                    let _ =
+                        self.refresh_pi_usage_from_stats(&local_tid, None, None, None, true, now);
                 }
             }
             PiEvent::TurnEnd { usage_tokens } => {
@@ -1794,6 +1797,106 @@ impl CoreWorker {
                     }
                 }
             }
+            PiEvent::SessionStatsResolved {
+                revision,
+                stats,
+                fallback_usage_tokens,
+                fallback_window_tokens,
+                fallback_context_usage,
+            } => {
+                let Some((is_current, compacted_after)) =
+                    self.pi_clients.get(&local_tid).map(|client| {
+                        (
+                            client.current_revision() == revision,
+                            client.compacted_tokens_after(),
+                        )
+                    })
+                else {
+                    return;
+                };
+                if !is_current {
+                    return;
+                }
+
+                let stats_usage = stats.and_then(|s| s.context_usage);
+                let stats_valid = stats_usage
+                    .as_ref()
+                    .filter(|u| !u.is_all_zero_measurement());
+                let state_valid = fallback_context_usage
+                    .as_ref()
+                    .filter(|u| !u.is_all_zero_measurement());
+
+                let measured_tokens = stats_valid
+                    .and_then(PiContextUsage::measured_tokens)
+                    .or_else(|| state_valid.and_then(PiContextUsage::measured_tokens));
+
+                if measured_tokens.is_some()
+                    && let Some(client) = self.pi_clients.get(&local_tid)
+                {
+                    let _ = client.take_compacted_tokens_after();
+                }
+
+                let resolved_used = measured_tokens
+                    .or_else(|| compacted_after.filter(|&v| v > 0))
+                    .or_else(|| fallback_usage_tokens.filter(|&v| v > 0));
+
+                let resolved_window = stats_valid
+                    .and_then(PiContextUsage::measured_window)
+                    .or_else(|| state_valid.and_then(PiContextUsage::measured_window))
+                    .or_else(|| fallback_window_tokens.filter(|&w| w > 0));
+
+                if resolved_used.is_some() || resolved_window.is_some() {
+                    let metrics = if let Some(turn) = self.active_pi_turns.get_mut(&local_tid) {
+                        if let Some(used) = resolved_used {
+                            turn.turn_metrics.context_used_tokens = Some(used);
+                        }
+                        if let Some(win) = resolved_window {
+                            turn.turn_metrics.context_window_tokens = Some(win);
+                        }
+                        turn.turn_metrics.clone()
+                    } else {
+                        let mut existing = self
+                            .db
+                            .get_thread_metadata(&local_tid, now)
+                            .ok()
+                            .flatten()
+                            .map(|m| m.turn_metrics)
+                            .unwrap_or_else(TurnMetrics::empty);
+                        if let Some(used) = resolved_used {
+                            existing.context_used_tokens = Some(used);
+                        }
+                        if let Some(win) = resolved_window {
+                            existing.context_window_tokens = Some(win);
+                        }
+                        existing
+                    };
+                    let _ = self.db.update_thread_turn_metrics(&local_tid, &metrics, now);
+                    self.emit(CoreEvent::TurnMetricsUpdated {
+                        thread_id: local_tid.clone(),
+                        turn_metrics: metrics,
+                    });
+
+                    let mut snap = self
+                        .db
+                        .load_thread_usage_metrics(&local_tid)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    if let Some(used) = resolved_used {
+                        snap.context_used_tokens = Some(used);
+                    }
+                    if let Some(win) = resolved_window {
+                        snap.context_window_tokens = Some(win);
+                    }
+                    snap.recompute_context_permille();
+                    snap.data_source = Some("Pi get_session_stats".to_string());
+                    let _ = self.db.update_thread_usage_metrics(&local_tid, &snap);
+                    self.emit(CoreEvent::ThreadUsageUpdated {
+                        thread_id: local_tid,
+                        usage: snap,
+                    });
+                }
+            }
             PiEvent::TransportClosed {
                 reason,
                 recent_stderr,
@@ -1803,105 +1906,43 @@ impl CoreWorker {
         }
     }
 
-    /// Reads `get_session_stats` from the live Pi client and merges valid context-window / usage
-    /// measurements into SQLite + active turn metrics (`P-03`).
+    /// Schedules a non-blocking `get_session_stats` refresh on the live Pi client (`WO-093`, `B7`)
+    /// so slow or unresponsive Pi runtimes never stall the `CoreWorker` main loop.
     ///
-    /// All-zero usage frames are never treated as valid measurements and never overwrite prior
-    /// values; right after compaction, when `get_session_stats` lacks positive `tokens`, the
-    /// cached `estimated_tokens_after` bridges until a real measurement arrives.
+    /// Returns immediate non-blocking fallback measurements (`fallback_state_usage`, post-compaction
+    /// `estimated_tokens_after`, `fallback_usage_tokens`, `fallback_window_tokens`) while the
+    /// authoritative `get_session_stats` response resolves asynchronously via
+    /// [`PiEvent::SessionStatsResolved`].
     pub(super) fn refresh_pi_usage_from_stats(
         &mut self,
         local_tid: &str,
         fallback_window_tokens: Option<u64>,
         fallback_state_usage: Option<&PiContextUsage>,
         fallback_usage_tokens: Option<u64>,
-        emit_events: bool,
-        now: i64,
+        _emit_events: bool,
+        _now: i64,
     ) -> (Option<u64>, Option<u64>) {
-        let (stats_usage, compacted_after) = match self.pi_clients.get(local_tid) {
-            Some(client) => {
-                let stats = client.get_session_stats().ok().and_then(|s| s.context_usage);
-                let compacted = client.compacted_tokens_after();
-                (stats, compacted)
-            }
-            None => (None, None),
+        let compacted_after = if let Some(client) = self.pi_clients.get(local_tid) {
+            let revision = client.current_revision();
+            client.schedule_session_stats_refresh(
+                revision,
+                fallback_usage_tokens,
+                fallback_window_tokens,
+                fallback_state_usage.cloned(),
+            );
+            client.compacted_tokens_after()
+        } else {
+            None
         };
 
-        let stats_valid = stats_usage
-            .as_ref()
-            .filter(|u| !u.is_all_zero_measurement());
         let state_valid = fallback_state_usage.filter(|u| !u.is_all_zero_measurement());
-
-        let measured_tokens = stats_valid
+        let resolved_used = state_valid
             .and_then(PiContextUsage::measured_tokens)
-            .or_else(|| state_valid.and_then(PiContextUsage::measured_tokens));
-
-        if measured_tokens.is_some()
-            && let Some(client) = self.pi_clients.get(local_tid)
-        {
-            let _ = client.take_compacted_tokens_after();
-        }
-
-        let resolved_used = measured_tokens
             .or_else(|| compacted_after.filter(|&v| v > 0))
             .or_else(|| fallback_usage_tokens.filter(|&v| v > 0));
-
-        let resolved_window = stats_valid
+        let resolved_window = state_valid
             .and_then(PiContextUsage::measured_window)
-            .or_else(|| state_valid.and_then(PiContextUsage::measured_window))
             .or_else(|| fallback_window_tokens.filter(|&w| w > 0));
-
-        if emit_events && (resolved_used.is_some() || resolved_window.is_some()) {
-            let metrics = if let Some(turn) = self.active_pi_turns.get_mut(local_tid) {
-                if let Some(used) = resolved_used {
-                    turn.turn_metrics.context_used_tokens = Some(used);
-                }
-                if let Some(win) = resolved_window {
-                    turn.turn_metrics.context_window_tokens = Some(win);
-                }
-                turn.turn_metrics.clone()
-            } else {
-                let mut existing = self
-                    .db
-                    .get_thread_metadata(local_tid, now)
-                    .ok()
-                    .flatten()
-                    .map(|m| m.turn_metrics)
-                    .unwrap_or_else(TurnMetrics::empty);
-                if let Some(used) = resolved_used {
-                    existing.context_used_tokens = Some(used);
-                }
-                if let Some(win) = resolved_window {
-                    existing.context_window_tokens = Some(win);
-                }
-                existing
-            };
-            let _ = self.db.update_thread_turn_metrics(local_tid, &metrics, now);
-            self.emit(CoreEvent::TurnMetricsUpdated {
-                thread_id: local_tid.to_string(),
-                turn_metrics: metrics,
-            });
-
-            let mut snap = self
-                .db
-                .load_thread_usage_metrics(local_tid)
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            if let Some(used) = resolved_used {
-                snap.context_used_tokens = Some(used);
-            }
-            if let Some(win) = resolved_window {
-                snap.context_window_tokens = Some(win);
-            }
-            snap.recompute_context_permille();
-            snap.data_source = Some("Pi get_session_stats".to_string());
-            let _ = self.db.update_thread_usage_metrics(local_tid, &snap);
-            self.emit(CoreEvent::ThreadUsageUpdated {
-                thread_id: local_tid.to_string(),
-                usage: snap,
-            });
-        }
 
         (resolved_used, resolved_window)
     }

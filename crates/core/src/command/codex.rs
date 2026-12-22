@@ -127,18 +127,24 @@ impl CoreWorker {
         }
         self.prune_finished_dispatch_workers();
         let now = unix_epoch_ms();
+        let has_active_turn = self.active_turns.contains_key(&thread.id);
         if content.trim().is_empty() && images.is_empty() {
-            self.handle_codex_dispatch_error(
-                thread,
-                content,
-                &images,
-                model_id.or_else(|| thread.model_id.clone()),
-                thinking_level.or(thread.thinking_level),
-                thread.native_session_id.clone(),
-                false,
-                HarnessError::new("Codex prompt 不能为空（既无正文也无图片附件）"),
-                now,
-            );
+            let err = HarnessError::new("Codex prompt 不能为空（既无正文也无图片附件）");
+            if has_active_turn {
+                self.handle_codex_steer_error(thread, err, now);
+            } else {
+                self.handle_codex_dispatch_error(
+                    thread,
+                    content,
+                    &images,
+                    model_id.or_else(|| thread.model_id.clone()),
+                    thinking_level.or(thread.thinking_level),
+                    thread.native_session_id.clone(),
+                    false,
+                    err,
+                    now,
+                );
+            }
             return;
         }
         let cwd = self
@@ -156,17 +162,21 @@ impl CoreWorker {
         ) {
             Ok(pair) => pair,
             Err(err) => {
-                self.handle_codex_dispatch_error(
-                    thread,
-                    content,
-                    &images,
-                    requested_model,
-                    effective_thinking,
-                    thread.native_session_id.clone(),
-                    false,
-                    err,
-                    now,
-                );
+                if has_active_turn {
+                    self.handle_codex_steer_error(thread, err, now);
+                } else {
+                    self.handle_codex_dispatch_error(
+                        thread,
+                        content,
+                        &images,
+                        requested_model,
+                        effective_thinking,
+                        thread.native_session_id.clone(),
+                        false,
+                        err,
+                        now,
+                    );
+                }
                 return;
             }
         };
@@ -175,34 +185,66 @@ impl CoreWorker {
                 &self.codex_catalog,
                 effective_model.as_deref(),
             ) {
-                self.handle_codex_dispatch_error(
-                    thread,
-                    content,
-                    &images,
-                    effective_model,
-                    effective_thinking,
-                    thread.native_session_id.clone(),
-                    false,
-                    err,
-                    now,
-                );
+                if has_active_turn {
+                    self.handle_codex_steer_error(thread, err, now);
+                } else {
+                    self.handle_codex_dispatch_error(
+                        thread,
+                        content,
+                        &images,
+                        effective_model,
+                        effective_thinking,
+                        thread.native_session_id.clone(),
+                        false,
+                        err,
+                        now,
+                    );
+                }
                 return;
             }
             if let Err(err) = resolve_validated_local_image_paths(self.db.attachments_dir(), &images)
             {
-                self.handle_codex_dispatch_error(
-                    thread,
-                    content,
-                    &images,
-                    effective_model,
-                    effective_thinking,
-                    thread.native_session_id.clone(),
-                    false,
-                    err,
-                    now,
-                );
+                if has_active_turn {
+                    self.handle_codex_steer_error(thread, err, now);
+                } else {
+                    self.handle_codex_dispatch_error(
+                        thread,
+                        content,
+                        &images,
+                        effective_model,
+                        effective_thinking,
+                        thread.native_session_id.clone(),
+                        false,
+                        err,
+                        now,
+                    );
+                }
                 return;
             }
+        }
+
+        // M4-01 guard: enforce at most 1 pending turn launch per local thread before the active
+        // turn's `turn_id` is confirmed, preventing cross-turn interleaving under concurrent
+        // dispatch or rapid retries (must run before the pre-turn-id steer fallback).
+        let has_confirmed_active_turn = self
+            .active_turns
+            .get(&thread.id)
+            .is_some_and(|active| !active.turn_id.trim().is_empty());
+        if !has_confirmed_active_turn && self.pending_turn_launches.has_pending(&thread.id) {
+            let watch_failure_action = self.revert_in_flight_watch_wake_to_pending(
+                &thread.id,
+                "父会话已有正在启动的 Codex 回合",
+                now,
+            );
+            if watch_failure_action == WatchWakeFailureAction::NotAWatchWake {
+                self.persist_and_emit_notice(
+                    &thread.id,
+                    "codex-launch-guard",
+                    "当前会话已有正在启动的 Codex 回合，已拒绝并发重复启动以防串轮。".to_string(),
+                    now,
+                );
+            }
+            return;
         }
 
         // P1-1 (`C-02`): if this Codex thread already has an active, non-interrupting turn,
@@ -233,6 +275,21 @@ impl CoreWorker {
                 match resolve_validated_local_image_paths(self.db.attachments_dir(), &images) {
                     Ok(paths) => paths,
                     Err(err) => {
+                        self.handle_codex_steer_error(thread, err, now);
+                        return;
+                    }
+                };
+            let input_items = match build_codex_turn_input_items(&effective_content, &local_images) {
+                Ok(items) => items,
+                Err(err) => {
+                    self.handle_codex_steer_error(thread, err, now);
+                    return;
+                }
+            };
+            let rpc = match self.ensure_codex_client().and_then(CodexClient::rpc_handle) {
+                Ok(rpc) => rpc,
+                Err(err) => {
+                    if is_transport_disconnect_error(&err) {
                         self.handle_codex_dispatch_error(
                             thread,
                             content,
@@ -244,40 +301,9 @@ impl CoreWorker {
                             err,
                             now,
                         );
-                        return;
+                    } else {
+                        self.handle_codex_steer_error(thread, err, now);
                     }
-                };
-            let input_items = match build_codex_turn_input_items(&effective_content, &local_images) {
-                Ok(items) => items,
-                Err(err) => {
-                    self.handle_codex_dispatch_error(
-                        thread,
-                        content,
-                        &images,
-                        effective_model,
-                        effective_thinking,
-                        Some(native_tid),
-                        false,
-                        err,
-                        now,
-                    );
-                    return;
-                }
-            };
-            let rpc = match self.ensure_codex_client().and_then(CodexClient::rpc_handle) {
-                Ok(rpc) => rpc,
-                Err(err) => {
-                    self.handle_codex_dispatch_error(
-                        thread,
-                        content,
-                        &images,
-                        effective_model,
-                        effective_thinking,
-                        Some(native_tid),
-                        false,
-                        err,
-                        now,
-                    );
                     return;
                 }
             };
@@ -652,6 +678,32 @@ impl CoreWorker {
             })
             .expect("failed to spawn codex-turn-start worker");
         self.codex_dispatch_workers.push(handle);
+    }
+
+    /// Records a non-fatal `turn/steer` error while an active Codex turn is still running
+    /// without marking the thread `Idle` or terminating any active delegation (`WO-093`, `B4`).
+    pub(super) fn handle_codex_steer_error(
+        &mut self,
+        thread: &ThreadSummary,
+        err: HarnessError,
+        now: i64,
+    ) {
+        let _ = self.db.append_journal_event(
+            Some(&thread.id),
+            "codex.turn.steer_error",
+            &serde_json::json!({ "message": err.message }).to_string(),
+            now,
+        );
+        self.persist_and_emit_notice(
+            &thread.id,
+            "codex-steer-err",
+            format!("Codex 插话失败（当前回合继续执行）：{}", err.message),
+            now,
+        );
+        self.emit(CoreEvent::Error {
+            operation: "CodexTurnSteer".into(),
+            message: err.message,
+        });
     }
 
     #[allow(clippy::too_many_arguments)]

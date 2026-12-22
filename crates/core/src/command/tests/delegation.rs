@@ -3066,7 +3066,9 @@ fn wo026_local_delegate_start_inherits_skip_permissions_across_agy_codex_and_agy
     use std::sync::atomic::AtomicUsize;
 
     use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
-    use crate::model::{AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS, AGY_MODE_DEFAULT};
+    use crate::model::{
+        AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS, AGY_MODE_DEFAULT, CODEX_MODE_FULL_ACCESS,
+    };
 
     let dir = std::env::temp_dir().join(format!(
         "gpui-workbench-wo026-delegate-inherit-{}-{}",
@@ -3307,7 +3309,7 @@ fn wo026_local_delegate_start_inherits_skip_permissions_across_agy_codex_and_agy
     };
 
     // 1. agy parent (`dangerously-skip-permissions`) -> codex child:
-    //    persists `dangerously-skip-permissions` and passes `approvalPolicy: "never"`, `sandbox: "danger-full-access"`.
+    //    persists canonical `codex-full-access` and passes `approvalPolicy: "never"`, `sandbox: "danger-full-access"`.
     let codex_skip_tid = call_delegate(
         &parent_skip_tid,
         serde_json::json!({
@@ -3319,7 +3321,7 @@ fn wo026_local_delegate_start_inherits_skip_permissions_across_agy_codex_and_agy
     let (codex_skip_summary, _) = wait_child_done(&codex_skip_tid, &mut guard);
     assert_eq!(
         codex_skip_summary.permission_mode.as_deref(),
-        Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+        Some(CODEX_MODE_FULL_ACCESS)
     );
     assert_eq!(
         seen_codex_starts.lock().unwrap().last(),
@@ -3388,7 +3390,7 @@ fn wo026_local_delegate_start_inherits_skip_permissions_across_agy_codex_and_agy
             db.get_thread_permission_mode(&codex_skip_tid)
                 .unwrap()
                 .as_deref(),
-            Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+            Some(CODEX_MODE_FULL_ACCESS)
         );
         assert_eq!(db.get_thread_permission_mode(&codex_default_tid).unwrap(), None);
         assert_eq!(
@@ -3574,5 +3576,294 @@ fn wo_088_codex_dirty_auto_permission_mode_never_escalates_to_full_access() {
         serde_json::json!({ "type": "dangerFullAccess" })
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo_093_b3_codex_parent_delegation_blocks_dirty_auto_and_propagates_canonical_full_access() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+    use crate::model::{
+        AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS, CODEX_MODE_AUTO, CODEX_MODE_FULL_ACCESS,
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo093-b3-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-wo093-b3");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+    let agy_dir = dir.join("agy-state");
+
+    let seen_codex_starts = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>)>::new()));
+    let seen_codex_starts_c = Arc::clone(&seen_codex_starts);
+    let codex_seq = Arc::new(AtomicUsize::new(1));
+    let codex_factory: CodexClientFactory = Arc::new(move || {
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, s2c_write) = std::io::pipe().unwrap();
+        let seen = Arc::clone(&seen_codex_starts_c);
+        let counter = Arc::clone(&codex_seq);
+        thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut w = s2c_write;
+            let mut line = String::new();
+            let send = |w: &mut std::io::PipeWriter, val: serde_json::Value| {
+                let s = serde_json::to_string(&val).unwrap();
+                let _ = w.write_all(s.as_bytes());
+                let _ = w.write_all(b"\n");
+                let _ = w.flush();
+            };
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                let method = msg["method"].as_str().unwrap_or("");
+                let id = msg.get("id").cloned();
+                match method {
+                    "initialize" => send(
+                        &mut w,
+                        serde_json::json!({
+                            "id": id.unwrap(),
+                            "result": {
+                                "userAgent": "mock-codex/wo093",
+                                "codexHome": "C:\\mock",
+                                "platformFamily": "windows",
+                                "platformOs": "windows"
+                            }
+                        }),
+                    ),
+                    "thread/start" => {
+                        let approval = msg["params"]["approvalPolicy"].as_str().map(str::to_string);
+                        let sandbox = msg["params"]["sandbox"].as_str().map(str::to_string);
+                        seen.lock().unwrap().push((approval, sandbox));
+                        let seq = counter.fetch_add(1, Ordering::Relaxed);
+                        send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "thread": { "id": format!("native-wo093-codex-{seq}") } }
+                            }),
+                        );
+                    }
+                    "turn/start" => {
+                        let tid = msg["params"]["threadId"].as_str().unwrap().to_string();
+                        send(
+                            &mut w,
+                            serde_json::json!({
+                                "id": id.unwrap(),
+                                "result": { "turn": { "id": "turn-wo093", "status": "inProgress", "items": [] } }
+                            }),
+                        );
+                        send(
+                            &mut w,
+                            serde_json::json!({
+                                "method": "turn/completed",
+                                "params": { "threadId": tid, "turn": { "id": "turn-wo093", "status": "completed", "items": [] } }
+                            }),
+                        );
+                    }
+                    _ => {}
+                }
+                line.clear();
+            }
+        });
+        Ok(CodexClient::from_io(s2c_read, c2s_write, None))
+    });
+
+    let seen_agy_launches = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+    let seen_agy_launches_c = Arc::clone(&seen_agy_launches);
+    let agy_dir_c = agy_dir.clone();
+    let ws_c = workspace.clone();
+    let agy_factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+        seen_agy_launches_c
+            .lock()
+            .unwrap()
+            .push((req.local_thread_id.clone(), req.require_skip_permissions));
+        let (cfg, _) = create_fake_agy_launch_config(
+            &agy_dir_c,
+            req.cwd.as_deref().unwrap_or(&ws_c),
+            false,
+        );
+        let cfg = cfg.with_skip_permissions(req.require_skip_permissions);
+        AgyClient::spawn(&cfg)
+    });
+
+    // Seed three Codex parent threads directly in SQLite:
+    // dirty bare `"auto"`, canonical `"codex-auto"`, and canonical `"codex-full-access"`.
+    let (parent_dirty_auto, parent_codex_auto, parent_codex_full) = {
+        let mut db = WorkbenchDb::open(&db_path).unwrap();
+        let now = unix_epoch_ms();
+        let proj = db
+            .open_or_create_project(&workspace.to_string_lossy(), now)
+            .unwrap();
+        let p1 = db
+            .create_thread(&proj.id, "Codex Dirty Auto", HarnessKind::Codex, None, None, None, now)
+            .unwrap();
+        db.update_thread_permission_mode(&p1.id, Some("auto"), now)
+            .unwrap();
+        let p2 = db
+            .create_thread(&proj.id, "Codex Auto", HarnessKind::Codex, None, None, None, now)
+            .unwrap();
+        db.update_thread_permission_mode(&p2.id, Some(CODEX_MODE_AUTO), now)
+            .unwrap();
+        let p3 = db
+            .create_thread(&proj.id, "Codex Full", HarnessKind::Codex, None, None, None, now)
+            .unwrap();
+        db.update_thread_permission_mode(&p3.id, Some(CODEX_MODE_FULL_ACCESS), now)
+            .unwrap();
+        (p1.id, p2.id, p3.id)
+    };
+
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path.clone(),
+        CoreRuntimeConfig::default(),
+        Some(codex_factory),
+        None,
+        Some(agy_factory),
+    );
+    let mut guard = EventSeqGuard::new();
+
+    let call_delegate = |caller_tid: &str, args: serde_json::Value| -> String {
+        let reply = match handle
+            .control()
+            .call(
+                ControlRequest::ExecuteSessionTool {
+                    caller_thread_id: caller_tid.to_string(),
+                    harness: HarnessKind::Codex,
+                    caller_principal: format!("codex:{caller_tid}"),
+                    command: SessionControlCommand::DelegateStart,
+                    arguments: args,
+                },
+                Duration::from_secs(10),
+            )
+            .expect("call DelegateStart")
+        {
+            ControlResponse::SessionToolResult(r) => r,
+            other => panic!("expected SessionToolResult, got {other:?}"),
+        };
+        assert!(reply.ok, "DelegateStart failed: {:?}", reply.body);
+        reply.body["delegation"]["child_thread_id"]
+            .as_str()
+            .expect("child_thread_id")
+            .to_string()
+    };
+
+    let wait_child_done = |child_tid: &str, guard: &mut EventSeqGuard| -> ThreadSummary {
+        let mut submitted: Option<ThreadSummary> = None;
+        let mut completed = false;
+        let dl = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < dl && (submitted.is_none() || !completed) {
+            match wait_event(&handle, guard).event {
+                CoreEvent::PromptSubmitted { thread, .. } if thread.id == child_tid => {
+                    submitted = Some(thread);
+                }
+                CoreEvent::ThreadStateUpdated {
+                    thread_id,
+                    state: ThreadRunState::Completed,
+                    ..
+                } if thread_id == child_tid => {
+                    completed = true;
+                }
+                CoreEvent::Error { operation, message } => {
+                    panic!("child dispatch error: {operation}: {message}");
+                }
+                _ => {}
+            }
+        }
+        assert!(completed, "child thread {child_tid} did not complete in time");
+        submitted.expect("child PromptSubmitted")
+    };
+
+    // 1. Codex parent with dirty bare `"auto"` MUST NOT escalate Codex or Agy child.
+    let child_from_dirty_codex = call_delegate(
+        &parent_dirty_auto,
+        serde_json::json!({
+            "request_id": "req-wo093-dirty-to-codex",
+            "prompt": "dirty auto to codex",
+            "harness": "codex"
+        }),
+    );
+    let summary_dirty_codex = wait_child_done(&child_from_dirty_codex, &mut guard);
+    assert_eq!(summary_dirty_codex.permission_mode, None);
+    assert_eq!(seen_codex_starts.lock().unwrap().last(), Some(&(None, None)));
+
+    let child_from_dirty_agy = call_delegate(
+        &parent_dirty_auto,
+        serde_json::json!({
+            "request_id": "req-wo093-dirty-to-agy",
+            "prompt": "dirty auto to agy",
+            "harness": "agy"
+        }),
+    );
+    let summary_dirty_agy = wait_child_done(&child_from_dirty_agy, &mut guard);
+    assert_eq!(summary_dirty_agy.permission_mode, None);
+    assert!(
+        seen_agy_launches
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(tid, req_skip)| tid == &child_from_dirty_agy && !*req_skip),
+        "Codex dirty bare auto parent must NOT launch Agy child with skip-permissions"
+    );
+
+    // 2. Codex parent with `"codex-auto"` MUST NOT escalate child to full-access.
+    let child_from_codex_auto = call_delegate(
+        &parent_codex_auto,
+        serde_json::json!({
+            "request_id": "req-wo093-auto-to-codex",
+            "prompt": "codex-auto to codex",
+            "harness": "codex"
+        }),
+    );
+    let summary_codex_auto = wait_child_done(&child_from_codex_auto, &mut guard);
+    assert_eq!(summary_codex_auto.permission_mode, None);
+
+    // 3. Codex parent with canonical `"codex-full-access"` propagates to Codex & Agy children.
+    let child_from_full_codex = call_delegate(
+        &parent_codex_full,
+        serde_json::json!({
+            "request_id": "req-wo093-full-to-codex",
+            "prompt": "codex-full-access to codex",
+            "harness": "codex"
+        }),
+    );
+    let summary_full_codex = wait_child_done(&child_from_full_codex, &mut guard);
+    assert_eq!(
+        summary_full_codex.permission_mode.as_deref(),
+        Some(CODEX_MODE_FULL_ACCESS)
+    );
+    assert_eq!(
+        seen_codex_starts.lock().unwrap().last(),
+        Some(&(
+            Some("never".to_string()),
+            Some("danger-full-access".to_string())
+        ))
+    );
+
+    let child_from_full_agy = call_delegate(
+        &parent_codex_full,
+        serde_json::json!({
+            "request_id": "req-wo093-full-to-agy",
+            "prompt": "codex-full-access to agy",
+            "harness": "agy"
+        }),
+    );
+    let summary_full_agy = wait_child_done(&child_from_full_agy, &mut guard);
+    assert_eq!(
+        summary_full_agy.permission_mode.as_deref(),
+        Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS)
+    );
+    assert!(
+        seen_agy_launches
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(tid, req_skip)| tid == &child_from_full_agy && *req_skip),
+        "Codex full-access parent must propagate skip-permissions to Agy child"
+    );
+
+    handle.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
