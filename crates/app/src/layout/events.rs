@@ -2209,11 +2209,30 @@ impl WorkbenchShell {
                 }
                 applied
             }
+            CoreEvent::PeerGrantsLoaded { grants } => {
+                self.peer_grants = grants;
+                false
+            }
+            CoreEvent::PeerGrantUpdated { grant } => {
+                if let Some(existing) = self
+                    .peer_grants
+                    .iter_mut()
+                    .find(|g| g.peer_id == grant.peer_id)
+                {
+                    *existing = grant;
+                } else {
+                    self.peer_grants.push(grant);
+                }
+                false
+            }
+            CoreEvent::PeerGrantRevoked { peer_id } => {
+                if let Some(existing) = self.peer_grants.iter_mut().find(|g| g.peer_id == peer_id) {
+                    existing.revoked_at_ms = Some(workbench_core::store::unix_epoch_ms());
+                }
+                false
+            }
             CoreEvent::PermissionedPairingCodeGenerated { .. }
             | CoreEvent::PeerInviteCancelled { .. }
-            | CoreEvent::PeerGrantUpdated { .. }
-            | CoreEvent::PeerGrantRevoked { .. }
-            | CoreEvent::PeerGrantsLoaded { .. }
             | CoreEvent::ShutdownComplete => false,
         }
     }
