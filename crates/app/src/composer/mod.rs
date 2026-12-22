@@ -2672,9 +2672,7 @@ pub fn render_composer_card(
                                                     .when(has_model_seg, |pill| {
                                                         pill.child(
                                                             div()
-                                                                .max_w(px(
-                                                                    COMPOSER_MODEL_CAPSULE_MAX_WIDTH,
-                                                                ))
+                                                                .max_w(px(COMPOSER_MODEL_CAPSULE_MAX_WIDTH))
                                                                 .flex_shrink_0()
                                                                 .overflow_hidden()
                                                                 .child(model_menu_button(
