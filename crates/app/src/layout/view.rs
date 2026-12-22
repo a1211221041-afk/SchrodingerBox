@@ -36,9 +36,10 @@ use crate::right_panel::{
 use crate::settings::SettingsSection;
 use crate::settings::updater::{format_update_pill_label, update_status};
 use crate::sidebar::{
-    SidebarRenderProps, SidebarRowPressTarget, render_archive_thread_confirm_modal,
-    render_new_thread_harness_menu, render_rename_thread_modal, render_sidebar,
-    render_thread_context_menu, render_workspace_context_menu,
+    SidebarRenderProps, SidebarRowPressTarget, render_add_workspace_menu,
+    render_archive_thread_confirm_modal, render_new_thread_harness_menu,
+    render_rename_thread_modal, render_sidebar, render_thread_context_menu,
+    render_workspace_context_menu,
 };
 use crate::theme::{
     GpuiTheme, SessionNavMode, TOAST_TOP_OFFSET_BELOW_TABS_PX, TOAST_TOP_OFFSET_DEFAULT_PX,
@@ -308,6 +309,7 @@ pub enum MainWindowEscAction {
     DismissHeaderMoreMenu,
     DismissWorkspaceQuickMenu,
     DismissNewThreadMenu,
+    DismissAddWorkspaceMenu,
     DismissWorkspaceContextMenu,
     DismissThreadContextMenu,
     DismissComposerMenu,
@@ -330,6 +332,7 @@ pub fn decide_main_window_esc_action(
     header_more_menu_open: bool,
     workspace_quick_menu_open: bool,
     new_thread_menu_open: bool,
+    add_workspace_menu_open: bool,
     workspace_context_menu_open: bool,
     thread_context_menu_open: bool,
     composer_menu_open: bool,
@@ -361,6 +364,9 @@ pub fn decide_main_window_esc_action(
     }
     if new_thread_menu_open {
         return MainWindowEscAction::DismissNewThreadMenu;
+    }
+    if add_workspace_menu_open {
+        return MainWindowEscAction::DismissAddWorkspaceMenu;
     }
     if workspace_context_menu_open {
         return MainWindowEscAction::DismissWorkspaceContextMenu;
@@ -619,6 +625,7 @@ impl WorkbenchShell {
 
     pub fn toggle_sidebar(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.new_thread_menu_open = false;
+        self.add_workspace_menu_open = false;
         self.workspace_quick_menu = None;
         self.header_more_menu_open = false;
         let vw = f32::from(window.viewport_size().width);
@@ -654,6 +661,7 @@ impl WorkbenchShell {
         self.cold_start_ignition.interrupt();
         self.header_more_menu_open = false;
         self.new_thread_menu_open = false;
+        self.add_workspace_menu_open = false;
         self.composer_menu = None;
         self.thread_context_menu = None;
         self.workspace_context_menu = None;
@@ -676,6 +684,7 @@ impl WorkbenchShell {
         self.cold_start_ignition.interrupt();
         self.workspace_quick_menu = None;
         self.new_thread_menu_open = false;
+        self.add_workspace_menu_open = false;
         self.composer_menu = None;
         self.thread_context_menu = None;
         self.workspace_context_menu = None;
@@ -722,16 +731,20 @@ impl WorkbenchShell {
             cx.notify();
             return;
         }
+        let is_uncategorized =
+            workbench_core::model::is_uncategorized_workspace_id(&workspace_id);
         let target_path = self
             .store
             .workspace_by_id(&workspace_id)
             .map(|w| w.path.clone());
         self.start_new_thread(Some(workspace_id), window, cx);
         self.sync_right_files_workspace_state(cx);
-        if self.core_handle.is_some()
-            && let Some(path) = target_path
-        {
-            self.dispatch_core_command(UiCommand::OpenWorkspace { path });
+        if self.core_handle.is_some() {
+            if is_uncategorized {
+                self.dispatch_core_command(UiCommand::OpenUncategorizedWorkspace);
+            } else if let Some(path) = target_path {
+                self.dispatch_core_command(UiCommand::OpenWorkspace { path });
+            }
         }
     }
 
@@ -1206,6 +1219,7 @@ impl WorkbenchShell {
                 self.header_more_menu_open,
                 self.workspace_quick_menu.is_some(),
                 self.new_thread_menu_open,
+                self.add_workspace_menu_open,
                 self.workspace_context_menu.is_some(),
                 self.thread_context_menu.is_some(),
                 self.composer_menu.is_some(),
@@ -1242,6 +1256,11 @@ impl WorkbenchShell {
                 }
                 MainWindowEscAction::DismissNewThreadMenu => {
                     self.new_thread_menu_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                MainWindowEscAction::DismissAddWorkspaceMenu => {
+                    self.add_workspace_menu_open = false;
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -3807,6 +3826,7 @@ impl Render for WorkbenchShell {
         let default_new_thread_harness =
             self.resolved_default_harness_for(&self.store.active_workspace_id, cx);
         let new_thread_menu_open = self.new_thread_menu_open;
+        let add_workspace_menu_open = self.add_workspace_menu_open;
         let workspace_quick_menu = self.workspace_quick_menu;
         let header_more_menu_open = self.header_more_menu_open;
         let inline_workspace_path_open = self.inline_workspace_path_open;
@@ -4454,6 +4474,20 @@ impl Render for WorkbenchShell {
                     default_new_thread_harness,
                     store.active_remote_thread.is_some(),
                     cx,
+                ))
+            })
+            // Root-level floating add-workspace chooser (`WO-113`: pick local folder vs. no workspace)
+            .when(add_workspace_menu_open && metrics.sidebar_visible, |root| {
+                let menu_x = metrics.outer_gap + 10.0;
+                let menu_y = TOPBAR_HEIGHT + 86.0;
+                let active_sidebar_w = if tree_overlay {
+                    overlay_sidebar_width
+                } else {
+                    metrics.sidebar_width
+                };
+                let menu_w = (active_sidebar_w - 20.).max(220.);
+                root.child(render_add_workspace_menu(
+                    &theme, menu_x, menu_y, menu_w, cx,
                 ))
             })
             // Root-level floating recent-workspaces quick switcher (`V4-19`)

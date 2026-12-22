@@ -352,7 +352,7 @@ pub fn sidebar_workspace_groups<'a>(store: &'a WorkbenchStore) -> Vec<SidebarWor
         inbox_only: false,
     };
 
-    store
+    let mut groups: Vec<SidebarWorkspaceGroup<'a>> = store
         .workspaces
         .iter()
         .filter_map(|workspace| {
@@ -408,7 +408,21 @@ pub fn sidebar_workspace_groups<'a>(store: &'a WorkbenchStore) -> Vec<SidebarWor
                 None
             }
         })
-        .collect()
+        .collect();
+    // WO-113: Always pin the built-in「未分类」default workspace to the top of local workspaces.
+    groups.sort_by_key(|g| !workbench_core::model::is_uncategorized_workspace_id(&g.workspace.id));
+    groups
+}
+
+/// Resolves the sidebar workspace header icon (`WO-113`: built-in「未分类」uses `IconName::Inbox`).
+pub(crate) fn local_workspace_row_icon(workspace_id: &str, collapsed: bool) -> IconName {
+    if workbench_core::model::is_uncategorized_workspace_id(workspace_id) {
+        IconName::Inbox
+    } else if collapsed {
+        IconName::Folder
+    } else {
+        IconName::FolderOpen
+    }
 }
 
 /// Source target of a global "需要你" pending item (`V4-18`).
@@ -4510,8 +4524,8 @@ pub fn render_sidebar(
                                 .hover(|s| s.bg(theme.ghost_hover()))
                                 .active(|s| s.bg(theme.active))
                                 .tooltip(|window, cx| Tooltip::new("添加工作区").build(window, cx))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.prompt_open_local_workspace(window, cx);
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_add_workspace_menu(cx);
                                 }))
                                 .child(
                                     svg()
@@ -5797,10 +5811,10 @@ fn render_threads_body(
                                         .hover(|s| s.bg(theme.active))
                                         .active(|s| s.bg(theme.active))
                                         .tooltip(|window, cx| {
-                                            Tooltip::new("添加本地工作区目录").build(window, cx)
+                                            Tooltip::new("添加工作区").build(window, cx)
                                         })
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.prompt_open_local_workspace(window, cx);
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_add_workspace_menu(cx);
                                         }))
                                         .child(
                                             svg()
@@ -5917,12 +5931,22 @@ fn render_local_workspace_section(
     let ws_id = ws.id.clone();
     let ws_id_new = ws.id.clone();
     let ws_id_empty_new = ws.id.clone();
+    let is_uncategorized = workbench_core::model::is_uncategorized_workspace_id(&ws.id);
+    let display_name = if is_uncategorized {
+        workbench_core::model::UNCATEGORIZED_WORKSPACE_NAME
+    } else {
+        ws.name.as_str()
+    };
     let ws_id_remove = ws.id.clone();
     let ws_id_ctx = ws.id.clone();
-    let ws_name_ctx = ws.name.clone();
+    let ws_name_ctx = display_name.to_string();
     let ws_path_ctx = ws.path.clone();
     let ws_path_open = ws.path.clone();
-    let ws_path_tooltip = format!("{}\n{}", ws.name, ws.path);
+    let ws_path_tooltip = if is_uncategorized {
+        format!("{display_name}（默认工作区）\n{}", ws.path)
+    } else {
+        format!("{display_name}\n{}", ws.path)
+    };
     let is_ws_collapsed = collapsed_workspaces.contains(&ws.id);
     let has_stashed_draft = stashed_empty_draft_workspaces.contains(&ws.id);
     let bypass_truncation = !store.filter.search_query.trim().is_empty() || store.filter.inbox_only;
@@ -5959,11 +5983,7 @@ fn render_local_workspace_section(
     let unread_keys = section.unread_thread_keys;
     let unread_count = unread_keys.len();
     let group_name = SharedString::from(format!("ws-hdr-{}", ws.id));
-    let folder_icon = if is_ws_collapsed {
-        IconName::Folder
-    } else {
-        IconName::FolderOpen
-    };
+    let folder_icon = local_workspace_row_icon(&ws.id, is_ws_collapsed);
     let chevron_icon = if is_ws_collapsed {
         IconName::ChevronRight
     } else {
@@ -6030,8 +6050,26 @@ fn render_local_workspace_section(
                         .flex_1()
                         .min_w(px(0.))
                         .truncate()
-                        .child(ws.name.clone()),
+                        .child(display_name.to_string()),
                 )
+                .when(is_uncategorized, |row| {
+                    row.child(
+                        div()
+                            .h(px(16.))
+                            .px(px(5.))
+                            .rounded(px(4.))
+                            .bg(theme.subtle_fill())
+                            .border_1()
+                            .border_color(theme.line)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .text_size(theme.fonts.micro_label())
+                            .text_color(theme.text_ghost)
+                            .child("默认"),
+                    )
+                })
                 .when(has_stashed_draft, |row| {
                     row.child(div().size(px(5.)).rounded_full().bg(theme.brand).flex_shrink_0())
                 })
@@ -10194,8 +10232,8 @@ fn render_empty_filter_notice(
                     .gap(px(5.))
                     .hover(|s| s.bg(theme.hover))
                     .active(|s| s.bg(theme.active))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.prompt_open_local_workspace(window, cx);
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_add_workspace_menu(cx);
                     }))
                     .child(
                         svg()
@@ -10238,6 +10276,143 @@ fn render_empty_filter_notice(
                     ),
             )
         })
+}
+
+/// Lightweight floating chooser triggered by sidebar "添加工作区" / `+` buttons (`WO-113`),
+/// offering local folder selection alongside "不使用工作区" (归入「未分类」).
+pub fn render_add_workspace_menu(
+    theme: &GpuiTheme,
+    left_x: f32,
+    top_y: f32,
+    width: f32,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    div()
+        .id("add-workspace-menu-backdrop")
+        .absolute()
+        .inset_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.dismiss_add_workspace_menu(cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| {
+                this.dismiss_add_workspace_menu(cx);
+            }),
+        )
+        .child(
+            div()
+                .id("add-workspace-menu-card")
+                .absolute()
+                .left(px(left_x))
+                .top(px(top_y))
+                .w(px(width))
+                .p(px(5.))
+                .rounded(theme.r_shell)
+                .bg(theme.floating)
+                .border_1()
+                .border_color(theme.line_strong)
+                .shadow(theme.sh_floating.clone())
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .text_size(px(theme.typo.caption_size))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text_faint)
+                        .child("新建工作区"),
+                )
+                .child(
+                    div()
+                        .id("btn-add-ws-pick-local")
+                        .h(px(32.))
+                        .px(px(8.))
+                        .rounded(theme.r_control)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.dismiss_add_workspace_menu(cx);
+                            this.prompt_open_local_workspace(window, cx);
+                        }))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            svg()
+                                .path(IconName::FolderPlus.path())
+                                .size(px(14.))
+                                .flex_shrink_0()
+                                .text_color(theme.text_muted),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .child("选择本地文件夹…"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("btn-add-ws-uncategorized")
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(theme.r_control)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.select_uncategorized_workspace(window, cx);
+                        }))
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(8.))
+                        .child(
+                            div().pt(px(2.)).flex_shrink_0().child(
+                                svg()
+                                    .path(IconName::Inbox.path())
+                                    .size(px(14.))
+                                    .text_color(theme.text_muted),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.ui_sm_size))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text)
+                                        .child("不使用工作区"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typo.caption_size))
+                                        .text_color(theme.text_faint)
+                                        .child("新建会话归入「未分类」"),
+                                ),
+                        ),
+                ),
+        )
 }
 
 /// Engine selection remains available via Ctrl+Shift+N.
@@ -15100,5 +15275,109 @@ mod tests {
         // 3. WorkbenchShell tracks per-workspace expanded state.
         let layout_src = include_str!("../layout/mod.rs");
         assert!(layout_src.contains("expanded_workspace_threads: HashSet<String>"));
+    }
+
+    #[test]
+    fn wo_113_uncategorized_workspace_sorting_icon_and_entry_guards() {
+        use workbench_core::model::{
+            UNCATEGORIZED_WORKSPACE_ID, UNCATEGORIZED_WORKSPACE_NAME,
+            is_uncategorized_workspace_id,
+        };
+
+        // 1. Built-in「未分类」workspace always sorts first among local workspaces regardless
+        //    of insertion order, while ordinary workspaces preserve their relative order.
+        let mut store = WorkbenchStore::empty_state();
+        store.workspaces = vec![
+            WorkspaceProject::from_local_path("ws-alpha", r"C:\Work\alpha"),
+            WorkspaceProject::from_local_path("ws-beta", r"C:\Work\beta"),
+            WorkspaceProject::uncategorized_at(r"C:\Users\demo\.sb\uncategorized"),
+        ];
+        store.active_workspace_id = "ws-alpha".into();
+
+        let groups = sidebar_workspace_groups(&store);
+        let ids: Vec<&str> = groups.iter().map(|g| g.workspace.id.as_str()).collect();
+        assert_eq!(ids, vec![UNCATEGORIZED_WORKSPACE_ID, "ws-alpha", "ws-beta"]);
+
+        // 2. Projection & WO-112 5-root pagination apply cleanly to「未分类」.
+        store.threads = (0..8)
+            .map(|i| {
+                let mut t = make_thread(&format!("uncat-{i}"), None, None);
+                t.workspace_id = UNCATEGORIZED_WORKSPACE_ID.into();
+                t.state = ThreadRunState::Completed;
+                t.updated_at_ms = 20_000 - (i as i64) * 100;
+                t
+            })
+            .collect();
+        let empty = BTreeSet::new();
+        let proj = build_sidebar_projection(
+            &store,
+            &empty,
+            &SidebarHostFilter::Local,
+            &empty,
+            &empty,
+            &empty,
+        );
+        let SidebarWorkspaceSection::Local(first_ws) = &proj.workspaces[0] else {
+            panic!("expected local uncategorized workspace at index 0");
+        };
+        assert!(is_uncategorized_workspace_id(&first_ws.workspace.id));
+        assert_eq!(first_ws.workspace.name, UNCATEGORIZED_WORKSPACE_NAME);
+        assert_eq!(first_ws.families.len(), 8);
+        let calm = vec![false; first_ws.families.len()];
+        let folded = select_visible_workspace_roots(&calm, 0, false, false);
+        assert_eq!(folded.visible_indices, vec![0, 1, 2, 3, 4]);
+        assert_eq!(folded.hidden_count, 3);
+
+        // 3. Offline store activation is idempotent and always activates `ws-uncategorized`.
+        let mut offline_store = WorkbenchStore::empty_state();
+        let id1 = offline_store.open_uncategorized_workspace();
+        let id2 = offline_store.open_uncategorized_workspace();
+        assert_eq!(id1, UNCATEGORIZED_WORKSPACE_ID);
+        assert_eq!(id2, UNCATEGORIZED_WORKSPACE_ID);
+        assert_eq!(offline_store.active_workspace_id, UNCATEGORIZED_WORKSPACE_ID);
+        assert_eq!(
+            offline_store
+                .workspaces
+                .iter()
+                .filter(|w| is_uncategorized_workspace_id(&w.id))
+                .count(),
+            1
+        );
+
+        // 4. Icon helper maps「未分类」to `IconName::Inbox` in both collapsed & expanded states.
+        assert_eq!(
+            local_workspace_row_icon(UNCATEGORIZED_WORKSPACE_ID, true).path(),
+            IconName::Inbox.path()
+        );
+        assert_eq!(
+            local_workspace_row_icon(UNCATEGORIZED_WORKSPACE_ID, false).path(),
+            IconName::Inbox.path()
+        );
+        assert_eq!(
+            local_workspace_row_icon("ws-alpha", true).path(),
+            IconName::Folder.path()
+        );
+        assert_eq!(
+            local_workspace_row_icon("ws-alpha", false).path(),
+            IconName::FolderOpen.path()
+        );
+
+        // 5. Source guards confirm all three "不使用工作区" entry points exist in production code.
+        let sidebar_src = include_str!("mod.rs").replace("\r\n", "\n");
+        let (sidebar_prod, _) = sidebar_src
+            .split_once("\nmod tests {")
+            .expect("sidebar/mod.rs must contain top-level `mod tests {`");
+        assert!(sidebar_prod.contains("\"add-workspace-menu-card\""));
+        assert!(sidebar_prod.contains("\"btn-add-ws-pick-local\""));
+        assert!(sidebar_prod.contains("\"btn-add-ws-uncategorized\""));
+        assert!(sidebar_prod.contains("新建会话归入「未分类」"));
+
+        let thread_src = include_str!("../thread/mod.rs").replace("\r\n", "\n");
+        let (thread_prod, _) = thread_src
+            .split_once("\n#[cfg(test)]")
+            .expect("thread/mod.rs must contain test module at bottom");
+        assert!(thread_prod.contains("\"btn-quick-ws-uncategorized\""));
+        assert!(thread_prod.contains("\"btn-empty-no-workspace\""));
+        assert!(thread_prod.contains("归入未分类"));
     }
 }

@@ -1374,6 +1374,7 @@ pub struct WorkbenchShell {
     pending_archive_confirm: Option<(String, String)>,
     archive_thread_confirm: Option<ArchiveThreadConfirmState>,
     new_thread_menu_open: bool,
+    add_workspace_menu_open: bool,
     workspace_quick_menu: Option<WorkspaceQuickMenuTarget>,
     header_more_menu_open: bool,
     needs_you_expanded: bool,
@@ -2401,6 +2402,7 @@ impl WorkbenchShell {
             pending_archive_confirm: None,
             archive_thread_confirm: None,
             new_thread_menu_open: false,
+            add_workspace_menu_open: false,
             workspace_quick_menu: None,
             header_more_menu_open: false,
             needs_you_expanded: false,
@@ -2947,6 +2949,7 @@ impl WorkbenchShell {
         self.workspace_quick_menu = None;
         self.header_more_menu_open = false;
         self.new_thread_menu_open = false;
+        self.add_workspace_menu_open = false;
         self.composer_menu = None;
         self.thread_context_menu = None;
         self.workspace_context_menu = None;
@@ -3242,6 +3245,7 @@ impl WorkbenchShell {
     pub fn select_new_thread_harness(&mut self, harness: HarnessKind, cx: &mut Context<Self>) {
         self.composer_menu = None;
         self.new_thread_menu_open = false;
+        self.add_workspace_menu_open = false;
         self.workspace_quick_menu = None;
         self.header_more_menu_open = false;
         if self.is_new_session_draft() {

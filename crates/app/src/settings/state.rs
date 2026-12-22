@@ -849,6 +849,7 @@ pub fn should_forward_core_event(event: &CoreEvent) -> bool {
             matches!(
                 operation.as_str(),
                 "OpenWorkspace"
+                    | "OpenUncategorizedWorkspace"
                     | "SetProjectWorktreePolicy"
                     | "SetBackgroundHostMode"
                     | "GeneratePairingCode"
