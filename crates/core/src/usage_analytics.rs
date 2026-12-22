@@ -1,14 +1,15 @@
 //! Read-only native log ingestion and fixed-offset, half-open usage reports.
 //! Only the workbench connection is written. Times (including hour_utc) are UTC milliseconds.
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use rusqlite::Connection;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -16,11 +17,16 @@ use crate::harness::local_sessions::{
     MAX_JSONL_LINE_BYTES, MAX_SCAN_DEPTH, MAX_SESSION_FILE_BYTES, ResolvedLocalScanRoots,
     parse_timestamp_to_ms,
 };
-use crate::harness::pricing::{ModelPriceCatalog, PricedUsageRequest, normalize_usage_model};
+use crate::harness::pricing::{
+    ModelPriceCatalog, PricedUsageRequest, ensure_public_pricing_catalog_cached,
+    normalize_usage_model,
+};
 use crate::model::HarnessKind;
 
 const HOUR: i64 = 3_600_000;
 const DAY: i64 = 24 * HOUR;
+const SCAN_BATCH_SIZE: usize = 64;
+const MAX_SCAN_WORKERS: usize = 4;
 
 // SQLite INTEGER is signed. Clamp out-of-range counters instead of wrapping.
 fn u64_to_i64(value: u64) -> i64 {
@@ -309,7 +315,7 @@ impl Tokens {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 struct Checkpoint {
     session: String,
     project: String,
@@ -485,14 +491,12 @@ impl Checkpoint {
         })
     }
 
-    fn insert(
+    fn prepare_event(
         &self,
-        stmt: &mut rusqlite::Statement<'_>,
         catalog: &ModelPriceCatalog,
-        source: i64,
         kind: HarnessKind,
         req: Request,
-    ) -> rusqlite::Result<usize> {
+    ) -> PreparedEvent {
         let t = req.tokens;
         let (model, inferred) = normalize_usage_model(&self.model);
         let request = PricedUsageRequest {
@@ -514,33 +518,143 @@ impl Checkpoint {
         } else {
             0
         };
-        stmt.execute(params![
-            source,
-            self.session,
-            req.seq,
-            req.ts,
-            kind.code(),
-            self.project,
-            self.model,
+        PreparedEvent {
+            session: self.session.clone(),
+            seq: req.seq,
+            ts_ms: req.ts,
+            harness: kind.code(),
+            project: self.project.clone(),
+            raw_model: self.model.clone(),
             model,
-            u64_to_i64(t.input),
-            u64_to_i64(t.read),
-            u64_to_i64(t.write),
-            u64_to_i64(t.output),
-            u64_to_i64(req.duration),
-            price.total_cost_micros.map(u64_to_i64),
-            self.price_rev,
-            u64_to_i64(price.input_cost_micros.unwrap_or(0)),
-            u64_to_i64(
+            input_uncached: u64_to_i64(t.input),
+            cache_read: u64_to_i64(t.read),
+            cache_write: u64_to_i64(t.write),
+            output: u64_to_i64(t.output),
+            duration_ms: u64_to_i64(req.duration),
+            cost_micros: price.total_cost_micros.map(u64_to_i64),
+            price_rev: self.price_rev.clone(),
+            cost_in: u64_to_i64(price.input_cost_micros.unwrap_or(0)),
+            cost_cache: u64_to_i64(
                 price
                     .cache_read_cost_micros
                     .unwrap_or(0)
-                    .saturating_add(price.cache_write_cost_micros.unwrap_or(0))
+                    .saturating_add(price.cache_write_cost_micros.unwrap_or(0)),
             ),
-            u64_to_i64(price.output_cost_micros.unwrap_or(0)),
-            u64_to_i64(saved)
-        ])
+            cost_out: u64_to_i64(price.output_cost_micros.unwrap_or(0)),
+            cache_saved: u64_to_i64(saved),
+        }
     }
+}
+
+struct CachedSource {
+    id: i64,
+    size: u64,
+    mtime_ms: i64,
+    byte_offset: u64,
+    last_seq: i64,
+    checkpoint: Option<Checkpoint>,
+}
+
+struct FileScanTask {
+    kind: HarnessKind,
+    path: PathBuf,
+    path_str: String,
+    size: u64,
+    mtime_ms: i64,
+    source_id: i64,
+    reset: bool,
+    start_offset: u64,
+    start_seq: i64,
+    state: Checkpoint,
+}
+
+struct PreparedEvent {
+    session: String,
+    seq: i64,
+    ts_ms: i64,
+    harness: &'static str,
+    project: String,
+    raw_model: String,
+    model: String,
+    input_uncached: i64,
+    cache_read: i64,
+    cache_write: i64,
+    output: i64,
+    duration_ms: i64,
+    cost_micros: Option<i64>,
+    price_rev: String,
+    cost_in: i64,
+    cost_cache: i64,
+    cost_out: i64,
+    cache_saved: i64,
+}
+
+struct FileScanOutcome {
+    kind: HarnessKind,
+    path_str: String,
+    size: u64,
+    mtime_ms: i64,
+    source_id: i64,
+    reset: bool,
+    end_offset: u64,
+    end_seq: i64,
+    truncated: bool,
+    state: Checkpoint,
+    checkpoint_json: String,
+    events: Vec<PreparedEvent>,
+}
+
+/// Zero-allocation single-pass ASCII byte pre-filter run before `serde_json::from_slice`.
+/// Must never drop any line that updates `Checkpoint` (`session`/`session_meta`, `cwd`, `model`,
+/// `modelId`, `provider`, `model_provider`) or emits usage tokens for the given `HarnessKind`.
+fn line_may_be_relevant(kind: HarnessKind, line: &[u8]) -> bool {
+    let len = line.len();
+    let mut i = 0;
+    while i < len {
+        if line[i] == b'"' {
+            let rest = &line[i + 1..];
+            if rest.starts_with(b"model")
+                || rest.starts_with(b"cwd\"")
+                || rest.starts_with(b"provider\"")
+                || rest.starts_with(b"session")
+            {
+                return true;
+            }
+            match kind {
+                HarnessKind::Codex => {
+                    if rest.starts_with(b"token_count") {
+                        return true;
+                    }
+                }
+                HarnessKind::Pi => {
+                    if rest.starts_with(b"usage\"") {
+                        return true;
+                    }
+                }
+                HarnessKind::Agy => {
+                    if rest.starts_with(b"usage")
+                        || rest.starts_with(b"input")
+                        || rest.starts_with(b"output")
+                        || rest.starts_with(b"cache")
+                        || rest.starts_with(b"promptTokenCount\"")
+                        || rest.starts_with(b"candidatesTokenCount\"")
+                    {
+                        return true;
+                    }
+                }
+            }
+            if rest.first().is_some_and(u8::is_ascii_whitespace) {
+                let trimmed = rest.trim_ascii_start();
+                if trimmed.starts_with(b"session")
+                    || (kind == HarnessKind::Codex && trimmed.starts_with(b"token_count"))
+                {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn is_link(meta: &fs::Metadata) -> bool {
@@ -616,13 +730,47 @@ pub fn scan_local_usage_sources(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(UsageScanProgress),
 ) -> Result<UsageScanSummary, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(UsageScanSummary::default());
+    }
+    let fetched_catalog = if price_catalog.is_builtin() {
+        ensure_public_pricing_catalog_cached()
+    } else {
+        None
+    };
+    let active_catalog = fetched_catalog.as_ref().unwrap_or(price_catalog);
     scan_roots(
         conn,
         &ResolvedLocalScanRoots::resolve(None),
-        price_catalog,
+        active_catalog,
         cancel,
         on_progress,
     )
+}
+
+fn preload_cached_sources(conn: &Connection) -> rusqlite::Result<HashMap<String, CachedSource>> {
+    let mut stmt = conn.prepare(
+        "SELECT path,id,size,mtime_ms,byte_offset,last_seq,checkpoint FROM usage_sources",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut map = HashMap::new();
+    while let Some(r) = rows.next()? {
+        let path: String = r.get(0)?;
+        let json: Option<String> = r.get(6)?;
+        let checkpoint = json.and_then(|s| serde_json::from_str::<Checkpoint>(&s).ok());
+        map.insert(
+            path,
+            CachedSource {
+                id: r.get(1)?,
+                size: read_u64(r, 2)?,
+                mtime_ms: r.get(3)?,
+                byte_offset: read_u64(r, 4)?,
+                last_seq: r.get(5)?,
+                checkpoint,
+            },
+        );
+    }
+    Ok(map)
 }
 
 fn scan_roots(
@@ -645,26 +793,120 @@ fn scan_roots(
     ] {
         discover(&dir, kind, 0, cancel, &mut files);
     }
+    let mut seen_paths = HashSet::with_capacity(files.len());
+    files.retain(|(_, path)| seen_paths.insert(path.clone()));
+
+    let mut cached_sources = preload_cached_sources(conn).map_err(|e| e.to_string())?;
     let total = files.len();
     let mut result = UsageScanSummary::default();
-    for (index, (kind, path)) in files.into_iter().enumerate() {
+    let mut done = 0usize;
+    let mut pending_batch = Vec::with_capacity(SCAN_BATCH_SIZE);
+
+    for (kind, path) in files {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        match scan_file(conn, &path, kind, catalog, cancel) {
-            Ok(Some(count)) => {
-                result.scanned_files += 1;
-                result.new_events += count;
-            }
-            Ok(None) => result.skipped_files += 1,
-            Err(e) => return Err(format!("读取用量 {} 失败: {e}", path.display())),
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            result.skipped_files += 1;
+            done += 1;
+            on_progress(UsageScanProgress {
+                done,
+                total,
+                new_events: result.new_events,
+            });
+            continue;
+        };
+        if is_link(&meta) || !meta.is_file() {
+            result.skipped_files += 1;
+            done += 1;
+            on_progress(UsageScanProgress {
+                done,
+                total,
+                new_events: result.new_events,
+            });
+            continue;
         }
-        on_progress(UsageScanProgress {
-            done: index + 1,
-            total,
-            new_events: result.new_events,
+        let size = meta.len();
+        let mtime_ms = millis(
+            meta.modified()
+                .map_err(|e| format!("读取用量 {} 失败: {e}", path.display()))?,
+        );
+        let path_str = path.to_string_lossy().into_owned();
+        let (source_id, old_size, old_mtime, old_offset, old_seq, checkpoint) =
+            match cached_sources.get(&path_str) {
+                Some(cached) => (
+                    cached.id,
+                    cached.size,
+                    cached.mtime_ms,
+                    cached.byte_offset,
+                    cached.last_seq,
+                    cached.checkpoint.as_ref(),
+                ),
+                None => (0, 0, 0, 0, 0, None),
+            };
+        let reset = size < old_size
+            || old_offset > size
+            || (size == old_size && mtime_ms != old_mtime)
+            || checkpoint.is_none_or(|c| c.price_rev != catalog.source_label());
+        if !reset && size == old_size && old_offset == size {
+            result.skipped_files += 1;
+            done += 1;
+            on_progress(UsageScanProgress {
+                done,
+                total,
+                new_events: result.new_events,
+            });
+            continue;
+        }
+
+        let (start_offset, start_seq, state) = if reset {
+            (0, 0, Checkpoint::new(kind, &path, catalog))
+        } else {
+            (old_offset, old_seq, checkpoint.cloned().unwrap())
+        };
+        pending_batch.push(FileScanTask {
+            kind,
+            path,
+            path_str,
+            size,
+            mtime_ms,
+            source_id,
+            reset,
+            start_offset,
+            start_seq,
+            state,
         });
+
+        if pending_batch.len() >= SCAN_BATCH_SIZE {
+            let batch = std::mem::replace(&mut pending_batch, Vec::with_capacity(SCAN_BATCH_SIZE));
+            let outcomes = parse_batch(batch, catalog, cancel);
+            commit_batch(
+                conn,
+                outcomes,
+                &mut cached_sources,
+                cancel,
+                &mut result,
+                &mut done,
+                total,
+                on_progress,
+            )?;
+        }
     }
+
+    if !pending_batch.is_empty() && !cancel.load(Ordering::Relaxed) {
+        let outcomes = parse_batch(pending_batch, catalog, cancel);
+        commit_batch(
+            conn,
+            outcomes,
+            &mut cached_sources,
+            cancel,
+            &mut result,
+            &mut done,
+            total,
+            on_progress,
+        )?;
+    }
+
     Ok(result)
 }
 
@@ -674,83 +916,80 @@ fn millis(time: SystemTime) -> i64 {
         .as_millis() as i64
 }
 
-fn scan_file(
-    conn: &mut Connection,
-    path: &Path,
-    kind: HarnessKind,
+fn parse_batch(
+    tasks: Vec<FileScanTask>,
     catalog: &ModelPriceCatalog,
     cancel: &AtomicBool,
-) -> Result<Option<usize>, Box<dyn std::error::Error>> {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return Ok(None);
-    };
-    if is_link(&meta) || !meta.is_file() {
-        return Ok(None);
+) -> Vec<Result<Option<FileScanOutcome>, String>> {
+    let len = tasks.len();
+    if len <= 1 {
+        return tasks
+            .into_iter()
+            .map(|task| parse_file_task(task, catalog, cancel))
+            .collect();
     }
-    let size = meta.len();
-    let mtime = millis(meta.modified()?);
-    let path_str = path.to_string_lossy();
-    let cached = conn
-        .prepare(
-            "SELECT id,size,mtime_ms,byte_offset,last_seq,checkpoint
-        FROM usage_sources WHERE path=?",
-        )?
-        .query_row([path_str.as_ref()], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                read_u64(r, 1)?,
-                r.get::<_, i64>(2)?,
-                read_u64(r, 3)?,
-                r.get::<_, i64>(4)?,
-                r.get::<_, Option<String>>(5)?,
-            ))
-        })
-        .optional()?;
-    let (id, old_size, old_mtime, mut offset, mut seq, json) = cached.unwrap_or_default();
-    let checkpoint = json.and_then(|s| serde_json::from_str::<Checkpoint>(&s).ok());
-    let reset = size < old_size
-        || (size == old_size && mtime != old_mtime)
-        || checkpoint
-            .as_ref()
-            .is_none_or(|c| c.price_rev != catalog.source_label());
-    if !reset && size == old_size && offset == size {
-        return Ok(None);
-    }
-    let Ok(mut file) = File::open(path) else {
-        return Ok(None);
-    };
-    let tx = conn.transaction()?;
-    let source = if id == 0 {
-        tx.execute(
-            "INSERT INTO usage_sources(harness,path) VALUES (?,?)",
-            params![kind.code(), path_str.as_ref()],
-        )?;
-        tx.last_insert_rowid()
-    } else {
-        id
-    };
-    let mut state = if reset {
-        if id != 0 {
-            tx.execute("DELETE FROM usage_events WHERE source_id=?", [id])?;
+    let worker_count = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(2)
+        .clamp(2, MAX_SCAN_WORKERS)
+        .min(len);
+    let slots: Vec<Mutex<Option<FileScanTask>>> =
+        tasks.into_iter().map(|t| Mutex::new(Some(t))).collect();
+    let results: Vec<Mutex<Option<Result<Option<FileScanOutcome>, String>>>> =
+        (0..len).map(|_| Mutex::new(None)).collect();
+    let next_idx = AtomicUsize::new(0);
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let slots = &slots;
+            let results = &results;
+            let next_idx = &next_idx;
+            scope.spawn(move || {
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= len {
+                        break;
+                    }
+                    let Some(task) = slots[idx].lock().unwrap().take() else {
+                        continue;
+                    };
+                    let outcome = parse_file_task(task, catalog, cancel);
+                    *results[idx].lock().unwrap() = Some(outcome);
+                }
+            });
         }
-        offset = 0;
-        seq = 0;
-        Checkpoint::new(kind, path, catalog)
-    } else {
-        checkpoint.unwrap()
+    });
+
+    results
+        .into_iter()
+        .map(|slot| slot.into_inner().unwrap().unwrap_or(Ok(None)))
+        .collect()
+}
+
+fn parse_file_task(
+    mut task: FileScanTask,
+    catalog: &ModelPriceCatalog,
+    cancel: &AtomicBool,
+) -> Result<Option<FileScanOutcome>, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let Ok(mut file) = File::open(&task.path) else {
+        return Ok(None);
     };
-    file.seek(SeekFrom::Start(offset))?;
-    let mut reader = BufReader::new(file.take(size - offset));
+    let mut offset = task.start_offset;
+    let mut seq = task.start_seq;
+    let size = task.size;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("读取用量 {} 失败: {e}", task.path.display()))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take(size.saturating_sub(offset)));
     let mut line = Vec::new();
-    let mut count = 0;
+    let mut events = Vec::new();
     let limit = offset.saturating_add(MAX_SESSION_FILE_BYTES);
-    let mut stmt = tx.prepare(
-        "INSERT INTO usage_events
-        (source_id,native_session,seq,ts_ms,harness,project,raw_model,model,
-        input_uncached,cache_read,cache_write,output,duration_ms,cost_micros,price_rev,
-        cost_in,cost_cache,cost_out,cache_saved)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
-    )?;
+
     while offset < size && offset < limit {
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
@@ -759,15 +998,16 @@ fn scan_file(
         let n = reader
             .by_ref()
             .take(MAX_JSONL_LINE_BYTES as u64 + 1)
-            .read_until(b'\n', &mut line)?;
+            .read_until(b'\n', &mut line)
+            .map_err(|e| format!("读取用量 {} 失败: {e}", task.path.display()))?;
         if n == 0 {
             break;
         }
-        if n > MAX_JSONL_LINE_BYTES || state.discarding_line {
-            state.skipped_line = true;
-            state.discarding_line = !line.ends_with(b"\n");
+        if n > MAX_JSONL_LINE_BYTES || task.state.discarding_line {
+            task.state.skipped_line = true;
+            task.state.discarding_line = !line.ends_with(b"\n");
             offset += n as u64;
-            if !state.discarding_line {
+            if !task.state.discarding_line {
                 seq += 1;
             }
             continue;
@@ -778,33 +1018,176 @@ fn scan_file(
         }
         offset += n as u64;
         seq += 1;
-        if let Ok(v) = serde_json::from_slice::<Value>(&line)
-            && let Some(req) = state.parse(kind, &v, seq)
+        if line_may_be_relevant(task.kind, &line)
+            && let Ok(v) = serde_json::from_slice::<Value>(&line)
+            && let Some(req) = task.state.parse(task.kind, &v, seq)
         {
-            count += state.insert(&mut stmt, catalog, source, kind, req)?;
+            events.push(task.state.prepare_event(catalog, task.kind, req));
         }
     }
-    drop(stmt);
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
     }
     let capped = offset < size && offset >= limit;
-    tx.execute(
-        "UPDATE usage_sources SET size=?,mtime_ms=?,byte_offset=?,last_seq=?,truncated=?,
-        scanned_at_ms=?,checkpoint=? WHERE id=?",
-        params![
-            u64_to_i64(size),
-            mtime,
-            u64_to_i64(offset),
-            seq,
-            state.skipped_line || capped,
-            millis(SystemTime::now()),
-            serde_json::to_string(&state)?,
-            source
-        ],
-    )?;
-    tx.commit()?;
-    Ok(Some(count))
+    let checkpoint_json = serde_json::to_string(&task.state)
+        .map_err(|e| format!("读取用量 {} 失败: {e}", task.path.display()))?;
+    Ok(Some(FileScanOutcome {
+        kind: task.kind,
+        path_str: task.path_str,
+        size,
+        mtime_ms: task.mtime_ms,
+        source_id: task.source_id,
+        reset: task.reset,
+        end_offset: offset,
+        end_seq: seq,
+        truncated: task.state.skipped_line || capped,
+        state: task.state,
+        checkpoint_json,
+        events,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_batch(
+    conn: &mut Connection,
+    outcomes: Vec<Result<Option<FileScanOutcome>, String>>,
+    cached_sources: &mut HashMap<String, CachedSource>,
+    cancel: &AtomicBool,
+    result: &mut UsageScanSummary,
+    done: &mut usize,
+    total: usize,
+    on_progress: &mut dyn FnMut(UsageScanProgress),
+) -> Result<(), String> {
+    if outcomes.is_empty() {
+        return Ok(());
+    }
+    let mut parsed = Vec::with_capacity(outcomes.len());
+    for item in outcomes {
+        parsed.push(item?);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+
+    let now_ms = millis(SystemTime::now());
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let mut batch_counts = Vec::with_capacity(parsed.len());
+    {
+        let mut insert_source_stmt = tx
+            .prepare("INSERT INTO usage_sources(harness,path) VALUES (?,?)")
+            .map_err(|e| e.to_string())?;
+        let mut delete_events_stmt = tx
+            .prepare("DELETE FROM usage_events WHERE source_id=?")
+            .map_err(|e| e.to_string())?;
+        let mut insert_event_stmt = tx
+            .prepare(
+                "INSERT INTO usage_events
+                (source_id,native_session,seq,ts_ms,harness,project,raw_model,model,
+                input_uncached,cache_read,cache_write,output,duration_ms,cost_micros,price_rev,
+                cost_in,cost_cache,cost_out,cache_saved)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut update_source_stmt = tx
+            .prepare(
+                "UPDATE usage_sources SET size=?,mtime_ms=?,byte_offset=?,last_seq=?,truncated=?,
+                scanned_at_ms=?,checkpoint=? WHERE id=?",
+            )
+            .map_err(|e| e.to_string())?;
+
+        for outcome in parsed {
+            let Some(outcome) = outcome else {
+                batch_counts.push(None);
+                continue;
+            };
+            let source_id = if outcome.source_id == 0 {
+                insert_source_stmt
+                    .execute(params![outcome.kind.code(), outcome.path_str])
+                    .map_err(|e| format!("读取用量 {} 失败: {e}", outcome.path_str))?;
+                tx.last_insert_rowid()
+            } else {
+                if outcome.reset {
+                    delete_events_stmt
+                        .execute([outcome.source_id])
+                        .map_err(|e| format!("读取用量 {} 失败: {e}", outcome.path_str))?;
+                }
+                outcome.source_id
+            };
+
+            let mut count = 0usize;
+            for ev in &outcome.events {
+                count += insert_event_stmt
+                    .execute(params![
+                        source_id,
+                        ev.session,
+                        ev.seq,
+                        ev.ts_ms,
+                        ev.harness,
+                        ev.project,
+                        ev.raw_model,
+                        ev.model,
+                        ev.input_uncached,
+                        ev.cache_read,
+                        ev.cache_write,
+                        ev.output,
+                        ev.duration_ms,
+                        ev.cost_micros,
+                        ev.price_rev,
+                        ev.cost_in,
+                        ev.cost_cache,
+                        ev.cost_out,
+                        ev.cache_saved,
+                    ])
+                    .map_err(|e| format!("读取用量 {} 失败: {e}", outcome.path_str))?;
+            }
+
+            update_source_stmt
+                .execute(params![
+                    u64_to_i64(outcome.size),
+                    outcome.mtime_ms,
+                    u64_to_i64(outcome.end_offset),
+                    outcome.end_seq,
+                    outcome.truncated,
+                    now_ms,
+                    outcome.checkpoint_json,
+                    source_id,
+                ])
+                .map_err(|e| format!("读取用量 {} 失败: {e}", outcome.path_str))?;
+
+            cached_sources.insert(
+                outcome.path_str,
+                CachedSource {
+                    id: source_id,
+                    size: outcome.size,
+                    mtime_ms: outcome.mtime_ms,
+                    byte_offset: outcome.end_offset,
+                    last_seq: outcome.end_seq,
+                    checkpoint: Some(outcome.state),
+                },
+            );
+            batch_counts.push(Some(count));
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+
+    for item in batch_counts {
+        match item {
+            Some(count) => {
+                result.scanned_files += 1;
+                result.new_events += count;
+            }
+            None => {
+                result.skipped_files += 1;
+            }
+        }
+        *done += 1;
+        on_progress(UsageScanProgress {
+            done: *done,
+            total,
+            new_events: result.new_events,
+        });
+    }
+    Ok(())
 }
 
 // Use SQLite's Gregorian calendar on shifted UTC seconds. Never depend on the
@@ -1313,6 +1696,13 @@ mod tests {
             path
         }
         fn scan(&self, conn: &mut Connection) -> UsageScanSummary {
+            self.scan_with_catalog(conn, &ModelPriceCatalog::builtin())
+        }
+        fn scan_with_catalog(
+            &self,
+            conn: &mut Connection,
+            catalog: &ModelPriceCatalog,
+        ) -> UsageScanSummary {
             let roots = ResolvedLocalScanRoots {
                 codex_home: self.0.join("codex"),
                 pi_sessions_dir: self.0.join("pi"),
@@ -1322,7 +1712,7 @@ mod tests {
             let summary = scan_roots(
                 conn,
                 &roots,
-                &ModelPriceCatalog::builtin(),
+                catalog,
                 &AtomicBool::new(false),
                 &mut |p| progress.push(p),
             )
@@ -1491,5 +1881,213 @@ mod tests {
         assert!(csv.contains("未定价请求数"));
         assert!(csv.contains("\"m,\"\"abc\"\"\r\nx\""));
         assert!(csv.contains("0.0001"));
+    }
+
+    #[test]
+    fn batched_parallel_scan_matches_incremental_truncation_and_price_rev_recalculation() {
+        let logs = Logs::new("batch_parallel");
+        let mut codex_append_path = PathBuf::new();
+        let mut pi_truncate_path = PathBuf::new();
+
+        // Create 70 files (> SCAN_BATCH_SIZE = 64) across all three harnesses to exercise
+        // multi-batch commits and parallel worker threads.
+        for i in 0..70usize {
+            match i % 3 {
+                0 => {
+                    let p = logs.write(
+                        &format!("codex/sessions/2026/rollout-{i:03}.jsonl"),
+                        &format!(
+                            concat!(
+                                r#"{{"type":"session_meta","payload":{{"id":"codex-{i}","cwd":"C:\\work\\proj-a"}}}}"#,
+                                "\n",
+                                r#"{{"type":"response_item","payload":{{"text":"irrelevant noise payload without keywords"}}}}"#,
+                                "\n",
+                                r#"{{"type":"turn_context","payload":{{"model":"gpt-5.4"}}}}"#,
+                                "\n",
+                                r#"{{"timestamp":1000,"payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":100,"cached_input_tokens":20,"output_tokens":10}}}}}}}}"#,
+                                "\n"
+                            ),
+                            i = i,
+                        ),
+                    );
+                    if i == 0 {
+                        codex_append_path = p;
+                    }
+                }
+                1 => {
+                    let p = logs.write(
+                        &format!("pi/--work-proj-b--/s-{i:03}.jsonl"),
+                        concat!(
+                            r#"{"type":"assistant_chunk","text":"noise line"}"#,
+                            "\n",
+                            r#"{"timestamp":2000,"message":{"model":"mystery-batch-model","usage":{"input":40,"output":20,"cacheRead":10,"cacheWrite":0}}}"#,
+                            "\n"
+                        ),
+                    );
+                    if i == 1 {
+                        pi_truncate_path = p;
+                    }
+                }
+                _ => {
+                    logs.write(
+                        &format!("agy/brain/sid-{i:03}/.system_generated/logs/transcript.jsonl"),
+                        concat!(
+                            r#"{"type":"UI_EVENT","note":"noise"}"#,
+                            "\n",
+                            r#"{"timestamp":3000,"step_index":1,"model":"gpt-5.4","promptTokenCount":60,"cachedContentTokenCount":10,"candidatesTokenCount":15}"#,
+                            "\n"
+                        ),
+                    );
+                }
+            }
+        }
+
+        let mut conn = db();
+        let first = logs.scan(&mut conn);
+        assert_eq!(first.scanned_files, 70);
+        assert_eq!(first.skipped_files, 0);
+        assert_eq!(first.new_events, 70);
+
+        // Second scan must O(1) skip every unchanged file.
+        let second = logs.scan(&mut conn);
+        assert_eq!(second.scanned_files, 0);
+        assert_eq!(second.skipped_files, 70);
+        assert_eq!(second.new_events, 0);
+
+        let before = query_usage_analytics(&conn, &query(0, HOUR, BucketPrecision::Hour), HOUR)
+            .unwrap();
+        assert_eq!(before.totals.requests, 70);
+        assert_eq!(before.unpriced_models, vec!["mystery-batch-model"]);
+
+        // Append to one Codex file and truncate one Pi file.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&codex_append_path)
+            .unwrap()
+            .write_all(
+                br#"{"timestamp":4000,"payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":150,"cached_input_tokens":30,"output_tokens":20}}}}
+"#,
+            )
+            .unwrap();
+        fs::write(&pi_truncate_path, "").unwrap();
+
+        let third = logs.scan(&mut conn);
+        assert_eq!(third.scanned_files, 2);
+        assert_eq!(third.skipped_files, 68);
+        assert_eq!(third.new_events, 1);
+
+        // Compare incremental result against a fresh full scan into a brand-new DB.
+        let mut fresh = db();
+        logs.scan(&mut fresh);
+        let inc_report =
+            query_usage_analytics(&conn, &query(0, HOUR, BucketPrecision::Hour), HOUR).unwrap();
+        let fresh_report =
+            query_usage_analytics(&fresh, &query(0, HOUR, BucketPrecision::Hour), HOUR).unwrap();
+        assert_eq!(inc_report, fresh_report);
+        assert_eq!(inc_report.totals.requests, 70);
+
+        // Changing price_rev must trigger full repricing and price previously unpriced models.
+        let updated_catalog = ModelPriceCatalog::from_models_dev_json(
+            r#"{
+                "providers": {
+                    "custom": {
+                        "mystery-batch-model": [2.0, 8.0, 0.2, null, true]
+                    }
+                }
+            }"#,
+            "models-dev.json",
+        )
+        .unwrap();
+        let repriced_scan = logs.scan_with_catalog(&mut conn, &updated_catalog);
+        assert_eq!(repriced_scan.scanned_files, 70);
+        assert_eq!(repriced_scan.skipped_files, 0);
+        assert_eq!(repriced_scan.new_events, 70);
+
+        let repriced_report =
+            query_usage_analytics(&conn, &query(0, HOUR, BucketPrecision::Hour), HOUR).unwrap();
+        assert!(repriced_report.unpriced_models.is_empty());
+        assert_eq!(repriced_report.totals.unpriced_requests, 0);
+        assert!(repriced_report.totals.cost_micros > inc_report.totals.cost_micros);
+
+        // Re-scanning with the same updated catalog must O(1) skip all 70 files again.
+        let stable = logs.scan_with_catalog(&mut conn, &updated_catalog);
+        assert_eq!(stable.scanned_files, 0);
+        assert_eq!(stable.skipped_files, 70);
+    }
+
+    #[test]
+    fn byte_prefilter_retains_all_codex_pi_and_agy_relevant_lines() {
+        for line in [
+            br#"{"type":"session_meta","payload":{"id":"s1"}}"#.as_slice(),
+            br#"{"type":"session","id":"s2"}"#.as_slice(),
+            br#"{"payload":{"cwd":"C:\\repo\\demo"}}"#.as_slice(),
+            br#"{"payload":{"model":"gpt-5.4"}}"#.as_slice(),
+            br#"{"payload":{"modelId":"gpt-5.4"}}"#.as_slice(),
+            br#"{"payload":{"provider":"openai"}}"#.as_slice(),
+            br#"{"payload":{"model_provider":"openai"}}"#.as_slice(),
+            br#"{"payload":{"type":"token_count","info":{"usage":{"input_tokens":1}}}}"#.as_slice(),
+            br#"{"payload":{"type":" token_count ","info":{}}}"#.as_slice(),
+        ] {
+            assert!(
+                line_may_be_relevant(HarnessKind::Codex, line),
+                "codex prefilter missed: {}",
+                String::from_utf8_lossy(line)
+            );
+        }
+        assert!(!line_may_be_relevant(
+            HarnessKind::Codex,
+            br#"{"type":"response_item","payload":{"text":"hello world 12345"}}"#
+        ));
+
+        for line in [
+            br#"{"type":"session","id":"p1"}"#.as_slice(),
+            br#"{"cwd":"/home/dev/app"}"#.as_slice(),
+            br#"{"message":{"model":"claude-sonnet-4-6"}}"#.as_slice(),
+            br#"{"message":{"provider":"anthropic"}}"#.as_slice(),
+            br#"{"timestamp":1000,"message":{"usage":{"input":1,"output":2}}}"#.as_slice(),
+        ] {
+            assert!(
+                line_may_be_relevant(HarnessKind::Pi, line),
+                "pi prefilter missed: {}",
+                String::from_utf8_lossy(line)
+            );
+        }
+        assert!(!line_may_be_relevant(
+            HarnessKind::Pi,
+            br#"{"type":"message_delta","text":"plain text"}"#
+        ));
+
+        for line in [
+            br#"{"type":"session","id":"a1"}"#.as_slice(),
+            br#"{"cwd":"/tmp/agy"}"#.as_slice(),
+            br#"{"model":"gemini-2.5-pro"}"#.as_slice(),
+            br#"{"provider":"google"}"#.as_slice(),
+            br#"{"usage":{"input":1}}"#.as_slice(),
+            br#"{"usageMetadata":{"promptTokenCount":5}}"#.as_slice(),
+            br#"{"timestamp":1,"input_tokens":1}"#.as_slice(),
+            br#"{"timestamp":1,"input":1}"#.as_slice(),
+            br#"{"timestamp":1,"inputTokens":1}"#.as_slice(),
+            br#"{"timestamp":1,"promptTokenCount":1}"#.as_slice(),
+            br#"{"timestamp":1,"output_tokens":1}"#.as_slice(),
+            br#"{"timestamp":1,"output":1}"#.as_slice(),
+            br#"{"timestamp":1,"outputTokens":1}"#.as_slice(),
+            br#"{"timestamp":1,"candidatesTokenCount":1}"#.as_slice(),
+            br#"{"timestamp":1,"cached_input_tokens":1}"#.as_slice(),
+            br#"{"timestamp":1,"cache_read_tokens":1}"#.as_slice(),
+            br#"{"timestamp":1,"cacheRead":1}"#.as_slice(),
+            br#"{"timestamp":1,"cachedContentTokenCount":1}"#.as_slice(),
+            br#"{"timestamp":1,"cache_write_tokens":1}"#.as_slice(),
+            br#"{"timestamp":1,"cacheWrite":1}"#.as_slice(),
+        ] {
+            assert!(
+                line_may_be_relevant(HarnessKind::Agy, line),
+                "agy prefilter missed: {}",
+                String::from_utf8_lossy(line)
+            );
+        }
+        assert!(!line_may_be_relevant(
+            HarnessKind::Agy,
+            br#"{"type":"TOOL_STDOUT","content":"ok"}"#
+        ));
     }
 }
