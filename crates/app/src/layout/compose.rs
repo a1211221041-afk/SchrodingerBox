@@ -4085,6 +4085,7 @@ impl WorkbenchShell {
                         let vw = f32::from(window.viewport_size().width);
                         self.layout.ensure_sidebar_visible(vw);
                         self.new_thread_menu_open = true;
+                        self.add_workspace_menu_open = false;
                         self.workspace_quick_menu = None;
                         self.header_more_menu_open = false;
                         self.composer_menu = None;
