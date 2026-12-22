@@ -23,7 +23,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -50,6 +50,20 @@ pub const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 1024;
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum byte length permitted for the JSONL v3 session header line (64 KiB cap).
 pub const MAX_SESSION_HEADER_BYTES: usize = 64 * 1024;
+/// Maximum byte length permitted for a single inbound Pi RPC NDJSON frame (4 MiB cap, `P-01`).
+pub const MAX_NDJSON_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum prefix bytes retained from an oversized NDJSON frame for lifecycle header salvage (`P-01`).
+pub const MAX_OVERSIZED_PREFIX_BYTES: usize = 4096;
+/// Maximum number of concurrent pending `extension_ui_request` dialogs per Pi session (`P-01`).
+pub const MAX_PENDING_DIALOGS: usize = 32;
+/// Maximum single-dialog and aggregate pending byte budget for `extension_ui_request` dialogs (512 KiB, `P-01`).
+pub const MAX_PENDING_DIALOG_BYTES: usize = 512 * 1024;
+/// Stable diagnostic prefix emitted when Pi reports an unauthenticated/unknown model provider (`P-04`).
+pub const PI_NOT_SIGNED_IN_PREFIX: &str = "[pi-not-signed-in]";
+/// Default retry budget for post-`AgentEnd` `get_state` idle verification (`P-02`).
+pub const PI_IDLE_CHECK_MAX_RETRIES: usize = 2;
+/// Default delay between retries for post-`AgentEnd` `get_state` idle verification (`P-02`).
+pub const PI_IDLE_CHECK_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// Number of recent stderr lines retained for diagnostics without risking pipe deadlock.
 const MAX_STDERR_LINES: usize = 32;
 
@@ -724,12 +738,39 @@ pub fn validate_pi_thinking_level(
     Ok(crate::harness::pi_thinking_level_str(level))
 }
 
-/// Optional context-window telemetry reported inside Pi `get_state`.
+/// Optional context-window telemetry reported inside Pi `get_state` or `get_session_stats`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PiContextUsage {
     pub tokens: Option<u64>,
     pub context_window: Option<u64>,
     pub percent: Option<u8>,
+}
+
+impl PiContextUsage {
+    /// Returns `true` when every reported numeric measurement is zero or absent
+    /// (an unmeasured zero-usage payload that must not overwrite prior valid metrics, `P-03`).
+    pub fn is_all_zero_measurement(&self) -> bool {
+        self.tokens.unwrap_or(0) == 0
+            && self.context_window.unwrap_or(0) == 0
+            && self.percent.unwrap_or(0) == 0
+    }
+
+    /// Returns a positive (`> 0`) measured token count, ignoring zero/absent placeholders.
+    pub fn measured_tokens(&self) -> Option<u64> {
+        self.tokens.filter(|&t| t > 0)
+    }
+
+    /// Returns a positive (`> 0`) measured context window size, ignoring zero/absent placeholders.
+    pub fn measured_window(&self) -> Option<u64> {
+        self.context_window.filter(|&w| w > 0)
+    }
+}
+
+/// Snapshot returned by Pi `get_session_stats` (`P-03`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PiSessionStats {
+    pub context_usage: Option<PiContextUsage>,
+    pub raw: Value,
 }
 
 /// Snapshot returned by Pi `get_state`.
@@ -741,9 +782,73 @@ pub struct PiSessionState {
     pub thinking_level: Option<String>,
     pub is_streaming: bool,
     pub is_compacting: bool,
+    pub pending_message_count: usize,
     pub message_count: Option<u64>,
     pub context_usage: Option<PiContextUsage>,
     pub raw: Value,
+}
+
+impl PiSessionState {
+    /// Returns `true` when Pi reports no active streaming, no active compaction,
+    /// and zero pending queued messages (`P-02`).
+    pub fn is_idle(&self) -> bool {
+        !self.is_streaming && !self.is_compacting && self.pending_message_count == 0
+    }
+
+    /// Returns `true` when Pi `get_state` indicates no authenticated model provider is active:
+    /// `state.model.provider` is `"unknown"` (ASCII case-insensitive) or empty, or raw
+    /// `state.raw["model"]` is an object whose `provider` is `"unknown"` / empty / missing (`P-04`).
+    ///
+    /// When `model` is completely omitted from `get_state`, minimal/legacy responses are not
+    /// misclassified as unauthenticated.
+    pub fn is_not_signed_in(&self) -> bool {
+        if let Some(ref model) = self.model {
+            let provider = model.provider.trim();
+            return provider.is_empty() || provider.eq_ignore_ascii_case("unknown");
+        }
+        if let Some(raw_model) = self.raw.get("model").and_then(Value::as_object) {
+            let provider = raw_model
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            return provider.is_empty() || provider.eq_ignore_ascii_case("unknown");
+        }
+        false
+    }
+}
+
+/// Outcome of a bounded `get_state` idle verification scheduled after `AgentEnd` (`P-02`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PiIdleCheckOutcome {
+    /// Pi confirmed `!is_streaming && !is_compacting && pending_message_count == 0`.
+    Idle(PiSessionState),
+    /// Pi reported `is_compacting == true`; caller must wait for `CompactionCompleted`.
+    Compacting(PiSessionState),
+    /// Pi remained busy (`is_streaming` or `pending_message_count > 0`) after bounded retries.
+    StillBusy(PiSessionState),
+    /// `get_state` failed after bounded retries.
+    Failed(String),
+}
+
+/// Per-session pending turn settlement metadata awaiting `get_state` idle confirmation (`P-02`).
+#[derive(Debug, Clone)]
+pub(crate) struct PiSettlingTurn {
+    pub revision: u64,
+    pub turn_token: Option<u64>,
+    pub stop_reason: Option<String>,
+    pub error_message: Option<String>,
+    pub authoritative_text: Option<String>,
+    pub authoritative_thinking: Option<String>,
+    pub waiting_compaction: bool,
+}
+
+/// Result of attempting to salvage lifecycle headers from an oversized NDJSON frame prefix (`P-01`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OversizedFrameSalvage {
+    pub frame_type: Option<String>,
+    pub head: Option<Value>,
+    pub content_lost: bool,
 }
 
 /// Snapshot returned by Pi `get_entries`.
@@ -1157,6 +1262,37 @@ pub enum PiEvent {
         outcome: PiCompactionOutcome,
         summary: Option<String>,
         error_message: Option<String>,
+        tokens_before: Option<u64>,
+        estimated_tokens_after: Option<u64>,
+    },
+    /// Turn-level boundary emitted on `turn_end` carrying optional non-zero usage tokens (`P-03`).
+    TurnEnd {
+        usage_tokens: Option<u64>,
+    },
+    /// Internal signal emitted after `set_model` succeeds so the command worker can read back
+    /// `get_session_stats` and refresh the active context window (`P-03`).
+    ModelChanged {
+        provider: String,
+        model_id: String,
+        model: Option<PiNativeModel>,
+    },
+    /// Emitted when an inbound NDJSON frame exceeded [`MAX_NDJSON_FRAME_BYTES`] and its body had
+    /// to be discarded after best-effort lifecycle header salvage (`P-01`).
+    OversizedFrameSkipped {
+        frame_type: Option<String>,
+        total_bytes: usize,
+        content_lost: bool,
+    },
+    /// One-shot per-turn warning emitted when an `extension_ui_request` exceeded dialog count or
+    /// byte quotas and was immediately auto-cancelled (`P-01`).
+    ExtensionUiLimitExceeded {
+        dialog_id: String,
+        reason: String,
+    },
+    /// Result of a bounded `get_state` idle verification scheduled after `AgentEnd` (`P-02`).
+    IdleCheckResolved {
+        revision: u64,
+        outcome: PiIdleCheckOutcome,
     },
     ExtensionUiRequest(PiExtensionUiRequest),
     ExtensionUiNotify {
@@ -1302,21 +1438,105 @@ pub fn build_pi_tool_call_record(
 }
 
 type PendingRpcMap = Arc<Mutex<HashMap<String, Sender<Result<Value, HarnessError>>>>>;
-type PendingExtensionUiMap = Arc<Mutex<HashMap<String, PiExtensionUiRequest>>>;
+
+#[derive(Default)]
+struct PendingExtensionUiState {
+    entries: HashMap<String, (PiExtensionUiRequest, usize)>,
+    total_bytes: usize,
+    limit_warned_in_turn: bool,
+}
+
+type PendingExtensionUiMap = Arc<Mutex<PendingExtensionUiState>>;
 
 enum WriterCommand {
     Line(String),
     Shutdown,
 }
 
+#[derive(Clone)]
+struct PiRpcCore {
+    writer_tx: Arc<Mutex<Option<Sender<WriterCommand>>>>,
+    pending_rpc: PendingRpcMap,
+    next_id: Arc<AtomicI64>,
+}
+
+impl PiRpcCore {
+    fn send_raw_line(&self, line: String) -> Result<(), HarnessError> {
+        let tx = self
+            .writer_tx
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| HarnessError::new("Pi RPC 写入通道已关闭"))?;
+        tx.send_timeout(WriterCommand::Line(line), Duration::from_secs(5))
+            .map_err(|err| HarnessError::new(format!("写入 Pi RPC 指令失败：{err}")))
+    }
+
+    fn try_send_raw_line(&self, line: String) {
+        if let Some(tx) = self.writer_tx.lock().ok().and_then(|g| g.clone()) {
+            let _ = tx.send_timeout(WriterCommand::Line(line), Duration::from_millis(100));
+        }
+    }
+
+    fn request(
+        &self,
+        command: &str,
+        mut payload: serde_json::Map<String, Value>,
+        timeout: Duration,
+    ) -> Result<Value, HarnessError> {
+        let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = format!("wb-pi-{seq}");
+        let (resp_tx, resp_rx) = flume::bounded::<Result<Value, HarnessError>>(1);
+        {
+            let mut map = self
+                .pending_rpc
+                .lock()
+                .map_err(|_| HarnessError::new("Pi RPC pending map poisoned"))?;
+            map.insert(id.clone(), resp_tx);
+        }
+
+        payload.insert("id".to_string(), Value::String(id.clone()));
+        payload.insert("type".to_string(), Value::String(command.to_string()));
+        let serialized = serde_json::to_string(&Value::Object(payload))
+            .map_err(|err| HarnessError::new(format!("序列化 Pi RPC 指令失败：{err}")))?;
+
+        if let Err(err) = self.send_raw_line(serialized) {
+            if let Ok(mut map) = self.pending_rpc.lock() {
+                map.remove(&id);
+            }
+            return Err(err);
+        }
+
+        match resp_rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(err) => {
+                if let Ok(mut map) = self.pending_rpc.lock() {
+                    map.remove(&id);
+                }
+                Err(HarnessError::new(format!(
+                    "Pi RPC 指令 `{command}` 等待响应超时或连接中断：{err}"
+                )))
+            }
+        }
+    }
+
+    fn get_state_with_timeout(&self, timeout: Duration) -> Result<PiSessionState, HarnessError> {
+        let data = self.request("get_state", serde_json::Map::new(), timeout)?;
+        Ok(parse_pi_session_state(data))
+    }
+}
+
 /// Non-blocking line-delimited NDJSON RPC stdio client for one `pi --mode rpc` session.
 pub struct PiClient {
     process: Option<ManagedProcessTree>,
-    writer_tx: Option<Sender<WriterCommand>>,
+    rpc: PiRpcCore,
+    event_tx: Sender<PiEvent>,
     event_rx: Receiver<PiEvent>,
-    pending_rpc: PendingRpcMap,
     pending_extension_ui: PendingExtensionUiMap,
-    next_id: AtomicI64,
+    turn_revision: Arc<AtomicU64>,
+    settling_state: Arc<Mutex<Option<PiSettlingTurn>>>,
+    compacted_tokens_after: Arc<Mutex<Option<u64>>>,
+    shutdown_flag: Arc<AtomicBool>,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
     reader_thread: Option<JoinHandle<()>>,
     writer_thread: Option<JoinHandle<()>>,
@@ -1364,8 +1584,14 @@ impl PiClient {
         let (writer_tx, writer_rx) = flume::bounded::<WriterCommand>(DEFAULT_WRITER_QUEUE_CAPACITY);
         let (event_tx, event_rx) = flume::bounded::<PiEvent>(DEFAULT_EVENT_QUEUE_CAPACITY);
         let pending_rpc: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
-        let pending_extension_ui: PendingExtensionUiMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending_extension_ui: PendingExtensionUiMap =
+            Arc::new(Mutex::new(PendingExtensionUiState::default()));
         let stderr_lines = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_LINES)));
+        let rpc = PiRpcCore {
+            writer_tx: Arc::new(Mutex::new(Some(writer_tx))),
+            pending_rpc: Arc::clone(&pending_rpc),
+            next_id: Arc::new(AtomicI64::new(1)),
+        };
 
         let stderr_thread = stderr.map(|err_stream| {
             let buf_ref = Arc::clone(&stderr_lines);
@@ -1415,17 +1641,18 @@ impl PiClient {
             })
             .expect("failed to spawn pi-rpc-writer thread");
 
-        let reader_pending_rpc = Arc::clone(&pending_rpc);
+        let reader_rpc = rpc.clone();
         let reader_pending_ui = Arc::clone(&pending_extension_ui);
+        let reader_event_tx = event_tx.clone();
         let reader_stderr = Arc::clone(&stderr_lines);
         let reader_thread = thread::Builder::new()
             .name("pi-rpc-reader".to_string())
             .spawn(move || {
                 run_reader_loop(
                     reader,
-                    reader_pending_rpc,
+                    reader_rpc,
                     reader_pending_ui,
-                    event_tx,
+                    reader_event_tx,
                     reader_stderr,
                 );
             })
@@ -1433,11 +1660,14 @@ impl PiClient {
 
         Self {
             process,
-            writer_tx: Some(writer_tx),
+            rpc,
+            event_tx,
             event_rx,
-            pending_rpc,
             pending_extension_ui,
-            next_id: AtomicI64::new(1),
+            turn_revision: Arc::new(AtomicU64::new(1)),
+            settling_state: Arc::new(Mutex::new(None)),
+            compacted_tokens_after: Arc::new(Mutex::new(None)),
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
             stderr_lines,
             reader_thread: Some(reader_thread),
             writer_thread: Some(writer_thread),
@@ -1481,24 +1711,191 @@ impl PiClient {
     pub fn pending_interaction_count(&self) -> usize {
         self.pending_extension_ui
             .lock()
-            .map(|g| g.len())
+            .map(|g| g.entries.len())
+            .unwrap_or(0)
+    }
+
+    pub fn pending_interaction_bytes(&self) -> usize {
+        self.pending_extension_ui
+            .lock()
+            .map(|g| g.total_bytes)
             .unwrap_or(0)
     }
 
     pub fn pending_interaction_ids(&self) -> Vec<String> {
         self.pending_extension_ui
             .lock()
-            .map(|g| g.keys().cloned().collect())
+            .map(|g| g.entries.keys().cloned().collect())
             .unwrap_or_default()
     }
 
+    pub(crate) fn current_revision(&self) -> u64 {
+        self.turn_revision.load(Ordering::SeqCst)
+    }
+
+    /// Advances the turn revision and drops any pending settling state so stale idle-check
+    /// callbacks cannot clobber a newly started or aborted turn (`P-02`).
+    pub(crate) fn bump_revision(&self) -> u64 {
+        let rev = self.turn_revision.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut slot) = self.settling_state.lock() {
+            *slot = None;
+        }
+        rev
+    }
+
+    /// Advances the turn revision while retaining any active settling state (used when compaction
+    /// starts or completes during settling so older in-flight `get_state` replies are invalidated).
+    pub(crate) fn bump_revision_keeping_settling(&self, waiting_compaction: bool) -> Option<u64> {
+        let mut slot = self.settling_state.lock().ok()?;
+        let settling = slot.as_mut()?;
+        let rev = self.turn_revision.fetch_add(1, Ordering::SeqCst) + 1;
+        settling.revision = rev;
+        settling.waiting_compaction = waiting_compaction;
+        Some(rev)
+    }
+
+    pub(crate) fn begin_settling(&self, mut settling: PiSettlingTurn) -> u64 {
+        let rev = self.turn_revision.fetch_add(1, Ordering::SeqCst) + 1;
+        settling.revision = rev;
+        if let Ok(mut slot) = self.settling_state.lock() {
+            *slot = Some(settling);
+        }
+        rev
+    }
+
+    pub(crate) fn settling_state(&self) -> Option<PiSettlingTurn> {
+        self.settling_state.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub(crate) fn take_settling_if_revision(&self, revision: u64) -> Option<PiSettlingTurn> {
+        if self.current_revision() != revision {
+            return None;
+        }
+        let mut slot = self.settling_state.lock().ok()?;
+        if slot.as_ref().is_some_and(|s| s.revision == revision) {
+            slot.take()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn mark_settling_waiting_compaction(&self, revision: u64) {
+        if let Ok(mut slot) = self.settling_state.lock()
+            && let Some(ref mut settling) = *slot
+            && settling.revision == revision
+        {
+            settling.waiting_compaction = true;
+        }
+    }
+
+    pub(crate) fn set_compacted_tokens_after(&self, tokens: Option<u64>) {
+        if let Ok(mut slot) = self.compacted_tokens_after.lock() {
+            *slot = tokens;
+        }
+    }
+
+    pub(crate) fn compacted_tokens_after(&self) -> Option<u64> {
+        self.compacted_tokens_after.lock().ok().and_then(|g| *g)
+    }
+
+    pub(crate) fn take_compacted_tokens_after(&self) -> Option<u64> {
+        self.compacted_tokens_after
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+    }
+
+    /// Spawns a non-blocking bounded `get_state` idle verification task that retries up to
+    /// `max_retries` times with `retry_delay` spacing and self-cancels whenever `turn_revision`
+    /// advances or the client shuts down (`P-02`).
+    pub(crate) fn schedule_idle_check(
+        &self,
+        revision: u64,
+        max_retries: usize,
+        retry_delay: Duration,
+    ) {
+        let rpc = self.rpc.clone();
+        let event_tx = self.event_tx.clone();
+        let turn_revision = Arc::clone(&self.turn_revision);
+        let shutdown_flag = Arc::clone(&self.shutdown_flag);
+
+        let _ = thread::Builder::new()
+            .name("pi-idle-check".to_string())
+            .spawn(move || {
+                let is_still_current = || {
+                    !shutdown_flag.load(Ordering::SeqCst)
+                        && turn_revision.load(Ordering::SeqCst) == revision
+                };
+
+                for attempt in 0..=max_retries {
+                    if !is_still_current() {
+                        return;
+                    }
+                    let res = rpc.get_state_with_timeout(Duration::from_secs(5));
+                    if !is_still_current() {
+                        return;
+                    }
+                    match res {
+                        Ok(state) if state.is_idle() => {
+                            push_event(
+                                &event_tx,
+                                PiEvent::IdleCheckResolved {
+                                    revision,
+                                    outcome: PiIdleCheckOutcome::Idle(state),
+                                },
+                            );
+                            return;
+                        }
+                        Ok(state) if state.is_compacting => {
+                            push_event(
+                                &event_tx,
+                                PiEvent::IdleCheckResolved {
+                                    revision,
+                                    outcome: PiIdleCheckOutcome::Compacting(state),
+                                },
+                            );
+                            return;
+                        }
+                        Ok(state) => {
+                            if attempt == max_retries {
+                                push_event(
+                                    &event_tx,
+                                    PiEvent::IdleCheckResolved {
+                                        revision,
+                                        outcome: PiIdleCheckOutcome::StillBusy(state),
+                                    },
+                                );
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            if attempt == max_retries {
+                                push_event(
+                                    &event_tx,
+                                    PiEvent::IdleCheckResolved {
+                                        revision,
+                                        outcome: PiIdleCheckOutcome::Failed(err.message),
+                                    },
+                                );
+                                return;
+                            }
+                        }
+                    }
+
+                    let deadline = Instant::now() + retry_delay;
+                    while Instant::now() < deadline {
+                        if !is_still_current() {
+                            return;
+                        }
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        thread::sleep(rem.min(Duration::from_millis(10)));
+                    }
+                }
+            });
+    }
+
     fn send_raw_line(&self, line: String) -> Result<(), HarnessError> {
-        let tx = self
-            .writer_tx
-            .as_ref()
-            .ok_or_else(|| HarnessError::new("Pi RPC 写入通道已关闭"))?;
-        tx.send_timeout(WriterCommand::Line(line), Duration::from_secs(5))
-            .map_err(|err| HarnessError::new(format!("写入 Pi RPC 指令失败：{err}")))
+        self.rpc.send_raw_line(line)
     }
 
     /// Sends one NDJSON RPC command (`{"id": "...", "type": command, ...}`) and waits for its
@@ -1506,71 +1903,30 @@ impl PiClient {
     pub fn request(
         &self,
         command: &str,
-        mut payload: serde_json::Map<String, Value>,
+        payload: serde_json::Map<String, Value>,
         timeout: Duration,
     ) -> Result<Value, HarnessError> {
-        let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let id = format!("wb-pi-{seq}");
-        let (resp_tx, resp_rx) = flume::bounded::<Result<Value, HarnessError>>(1);
-        {
-            let mut map = self
-                .pending_rpc
-                .lock()
-                .map_err(|_| HarnessError::new("Pi RPC pending map poisoned"))?;
-            map.insert(id.clone(), resp_tx);
-        }
-
-        payload.insert("id".to_string(), Value::String(id.clone()));
-        payload.insert("type".to_string(), Value::String(command.to_string()));
-        let serialized = serde_json::to_string(&Value::Object(payload))
-            .map_err(|err| HarnessError::new(format!("序列化 Pi RPC 指令失败：{err}")))?;
-
-        if let Err(err) = self.send_raw_line(serialized) {
-            if let Ok(mut map) = self.pending_rpc.lock() {
-                map.remove(&id);
-            }
-            return Err(err);
-        }
-
-        match resp_rx.recv_timeout(timeout) {
-            Ok(res) => res,
-            Err(err) => {
-                if let Ok(mut map) = self.pending_rpc.lock() {
-                    map.remove(&id);
-                }
-                Err(HarnessError::new(format!(
-                    "Pi RPC 指令 `{command}` 等待响应超时或连接中断：{err}"
-                )))
-            }
-        }
+        self.rpc.request(command, payload, timeout)
     }
 
     /// Queries the live session state (`get_state`).
     pub fn get_state(&self) -> Result<PiSessionState, HarnessError> {
-        let data = self.request("get_state", serde_json::Map::new(), DEFAULT_RPC_TIMEOUT)?;
-        let session_id = str_field(&data, "sessionId").unwrap_or_default();
-        let session_file = str_field(&data, "sessionFile");
-        let model = data.get("model").and_then(parse_pi_native_model);
-        let thinking_level = str_field(&data, "thinkingLevel");
-        let is_streaming = data
-            .get("isStreaming")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let is_compacting = data
-            .get("isCompacting")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let message_count = data.get("messageCount").and_then(Value::as_u64);
-        let context_usage = data.get("contextUsage").and_then(parse_context_usage);
+        self.rpc.get_state_with_timeout(DEFAULT_RPC_TIMEOUT)
+    }
 
-        Ok(PiSessionState {
-            session_id,
-            session_file,
-            model,
-            thinking_level,
-            is_streaming,
-            is_compacting,
-            message_count,
+    /// Queries live session statistics (`get_session_stats`) including context-window usage (`P-03`).
+    pub fn get_session_stats(&self) -> Result<PiSessionStats, HarnessError> {
+        let data = self.request(
+            "get_session_stats",
+            serde_json::Map::new(),
+            DEFAULT_RPC_TIMEOUT,
+        )?;
+        let context_usage = data
+            .get("contextUsage")
+            .or_else(|| data.get("context_usage"))
+            .and_then(parse_context_usage)
+            .or_else(|| parse_context_usage(&data));
+        Ok(PiSessionStats {
             context_usage,
             raw: data,
         })
@@ -1728,6 +2084,7 @@ impl PiClient {
                 Value::Array(build_pi_images_payload(images)?),
             );
         }
+        self.bump_revision();
         let _ = self.request("prompt", payload, DEFAULT_RPC_TIMEOUT)?;
         Ok(())
     }
@@ -1754,6 +2111,7 @@ impl PiClient {
                 Value::Array(build_pi_images_payload(images)?),
             );
         }
+        self.bump_revision();
         let data = self.request("steer", payload, DEFAULT_RPC_TIMEOUT)?;
         let disposition = str_field(&data, "disposition");
         Ok(PiSteerResult {
@@ -1764,6 +2122,7 @@ impl PiClient {
 
     /// Aborts the currently executing turn (`abort`).
     pub fn abort(&self) -> Result<(), HarnessError> {
+        self.bump_revision();
         let _ = self.request("abort", serde_json::Map::new(), Duration::from_secs(10))?;
         Ok(())
     }
@@ -1778,7 +2137,17 @@ impl PiClient {
         payload.insert("provider".to_string(), Value::String(provider.to_string()));
         payload.insert("modelId".to_string(), Value::String(model_id.to_string()));
         let data = self.request("set_model", payload, DEFAULT_RPC_TIMEOUT)?;
-        Ok(parse_pi_native_model(&data).or_else(|| data.get("model").and_then(parse_pi_native_model)))
+        let parsed =
+            parse_pi_native_model(&data).or_else(|| data.get("model").and_then(parse_pi_native_model));
+        push_event(
+            &self.event_tx,
+            PiEvent::ModelChanged {
+                provider: provider.to_string(),
+                model_id: model_id.to_string(),
+                model: parsed.clone(),
+            },
+        );
+        Ok(parsed)
     }
 
     /// Switches the active thinking level (`set_thinking_level`).
@@ -1799,11 +2168,15 @@ impl PiClient {
         response: PiExtensionUiResponse,
     ) -> Result<bool, HarnessError> {
         let removed = {
-            let mut map = self
+            let mut state = self
                 .pending_extension_ui
                 .lock()
                 .map_err(|_| HarnessError::new("Pi pending_extension_ui lock poisoned"))?;
-            map.remove(response.id())
+            let removed = state.entries.remove(response.id());
+            if let Some((_, bytes)) = &removed {
+                state.total_bytes = state.total_bytes.saturating_sub(*bytes);
+            }
+            removed
         };
         if removed.is_none() {
             return Ok(false);
@@ -1816,13 +2189,15 @@ impl PiClient {
     }
 
     /// Atomically drains every outstanding blocking `extension_ui_request` and writes a single
-    /// `cancelled: true` response for each (used on `StopTurn` / `abort` and graceful shutdown).
+    /// `cancelled: true` response for each (used on `StopTurn` / `abort`, turn end, and graceful shutdown).
     pub fn cancel_all_pending_extension_ui(&self) -> Vec<String> {
         let drained: Vec<PiExtensionUiRequest> = {
-            let Ok(mut map) = self.pending_extension_ui.lock() else {
+            let Ok(mut state) = self.pending_extension_ui.lock() else {
                 return Vec::new();
             };
-            map.drain().map(|(_, req)| req).collect()
+            state.total_bytes = 0;
+            state.limit_warned_in_turn = false;
+            state.entries.drain().map(|(_, (req, _))| req).collect()
         };
         let mut cancelled_ids = Vec::with_capacity(drained.len());
         for req in drained {
@@ -1839,9 +2214,11 @@ impl PiClient {
     pub fn clear_pending_extension_ui(&self) -> usize {
         self.pending_extension_ui
             .lock()
-            .map(|mut map| {
-                let n = map.len();
-                map.clear();
+            .map(|mut state| {
+                let n = state.entries.len();
+                state.entries.clear();
+                state.total_bytes = 0;
+                state.limit_warned_in_turn = false;
                 n
             })
             .unwrap_or(0)
@@ -1850,9 +2227,17 @@ impl PiClient {
     /// Gracefully cancels pending UI requests, closes stdin, tears down the Windows Job Object
     /// process tree with zero survivors, and joins all stdio threads without writer deadlock.
     pub fn shutdown(&mut self, timeout: Duration) -> Result<(), HarnessError> {
+        self.shutdown_flag.store(true, Ordering::SeqCst);
+        self.bump_revision();
         let _ = self.cancel_all_pending_extension_ui();
 
-        if let Some(tx) = self.writer_tx.take() {
+        let taken_tx = self
+            .rpc
+            .writer_tx
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(tx) = taken_tx {
             let _ = tx.send_timeout(WriterCommand::Shutdown, Duration::from_millis(50));
             drop(tx);
         }
@@ -1949,50 +2334,432 @@ pub(crate) fn build_spawn_command(config: &PiLaunchConfig) -> Command {
     cmd
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BoundedLine {
+    Eof,
+    Complete(String),
+    Oversized {
+        prefix: String,
+        total_bytes: usize,
+    },
+}
+
+/// Reads one newline-delimited frame under a strict byte ceiling (`max_bytes`).
+///
+/// When a single line exceeds `max_bytes`, the large buffer is dropped immediately (retaining at
+/// most `prefix_cap` leading bytes for lifecycle header salvage) and all remaining bytes up to the
+/// next `\n` or EOF are safely drained without OOM or stalling subsequent lines (`P-01`).
+pub(crate) fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    prefix_cap: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut oversized = false;
+    let mut total_bytes: usize = 0;
+
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            if total_bytes == 0 {
+                return Ok(BoundedLine::Eof);
+            }
+            if oversized {
+                return Ok(BoundedLine::Oversized {
+                    prefix: String::from_utf8_lossy(&buf).into_owned(),
+                    total_bytes,
+                });
+            }
+            return Ok(BoundedLine::Complete(
+                String::from_utf8_lossy(&buf).into_owned(),
+            ));
+        }
+
+        let newline_pos = available.iter().position(|&b| b == b'\n');
+        let chunk_len = newline_pos.map_or(available.len(), |pos| pos + 1);
+        let chunk = &available[..chunk_len];
+        total_bytes = total_bytes.saturating_add(chunk_len);
+
+        if !oversized {
+            if buf.len().saturating_add(chunk_len) <= max_bytes {
+                buf.extend_from_slice(chunk);
+            } else {
+                oversized = true;
+                if buf.len() < prefix_cap {
+                    let need = prefix_cap - buf.len();
+                    let take = need.min(chunk.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                } else if buf.len() > prefix_cap {
+                    buf.truncate(prefix_cap);
+                }
+                buf.shrink_to_fit();
+            }
+        }
+
+        reader.consume(chunk_len);
+
+        if newline_pos.is_some() {
+            if oversized {
+                return Ok(BoundedLine::Oversized {
+                    prefix: String::from_utf8_lossy(&buf).into_owned(),
+                    total_bytes,
+                });
+            }
+            return Ok(BoundedLine::Complete(
+                String::from_utf8_lossy(&buf).into_owned(),
+            ));
+        }
+    }
+}
+
+/// Extracts a JSON string value for `"key": "..."` from a potentially truncated JSON prefix.
+fn extract_json_string_field_in_prefix(prefix: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let bytes = prefix.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = prefix[search_from..].find(&needle) {
+        let mut idx = search_from + rel + needle.len();
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx >= bytes.len() || bytes[idx] != b':' {
+            search_from = search_from + rel + needle.len();
+            continue;
+        }
+        idx += 1;
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx >= bytes.len() || bytes[idx] != b'"' {
+            return None;
+        }
+        idx += 1;
+        let start = idx;
+        let mut escaped = false;
+        let mut has_escape = false;
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+                has_escape = true;
+            } else if b == b'"' {
+                let raw_slice = &prefix[start..idx];
+                if !has_escape {
+                    return Some(raw_slice.to_string());
+                }
+                let quoted = format!("\"{raw_slice}\"");
+                if let Ok(decoded) = serde_json::from_str::<String>(&quoted) {
+                    return Some(decoded);
+                }
+                return Some(raw_slice.to_string());
+            }
+            idx += 1;
+        }
+        return None;
+    }
+    None
+}
+
+/// Extracts a JSON boolean value for `"key": true|false` from a potentially truncated JSON prefix.
+fn extract_json_bool_field_in_prefix(prefix: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{key}\"");
+    let bytes = prefix.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = prefix[search_from..].find(&needle) {
+        let mut idx = search_from + rel + needle.len();
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx >= bytes.len() || bytes[idx] != b':' {
+            search_from = search_from + rel + needle.len();
+            continue;
+        }
+        idx += 1;
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        let rest = &prefix[idx..];
+        if rest.starts_with("true")
+            && rest
+                .as_bytes()
+                .get(4)
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+        {
+            return Some(true);
+        }
+        if rest.starts_with("false")
+            && rest
+                .as_bytes()
+                .get(5)
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+        {
+            return Some(false);
+        }
+        return None;
+    }
+    None
+}
+
+/// Attempts to salvage lifecycle headers from the leading prefix of an oversized Pi NDJSON frame
+/// (`P-01`), preserving tool/message/turn/agent/compaction lifecycle transitions while marking
+/// `content_lost = true` so the UI can notify the user that oversized content was skipped.
+pub fn salvage_oversized_pi_frame(prefix: &str) -> OversizedFrameSalvage {
+    let trimmed = prefix.trim_start();
+    let frame_type = extract_json_string_field_in_prefix(trimmed, "type");
+    let Some(ref ft) = frame_type else {
+        return OversizedFrameSalvage {
+            frame_type: None,
+            head: None,
+            content_lost: true,
+        };
+    };
+
+    let head = match ft.as_str() {
+        "tool_execution_start" | "tool_execution_update" | "tool_execution_end" => {
+            let tool_call_id = extract_json_string_field_in_prefix(trimmed, "toolCallId")
+                .or_else(|| extract_json_string_field_in_prefix(trimmed, "id"));
+            let tool_name = extract_json_string_field_in_prefix(trimmed, "toolName")
+                .or_else(|| extract_json_string_field_in_prefix(trimmed, "name"));
+            match (tool_call_id, tool_name) {
+                (Some(call_id), Some(name)) => {
+                    let mut map = serde_json::Map::new();
+                    map.insert("type".to_string(), Value::String(ft.clone()));
+                    map.insert("toolCallId".to_string(), Value::String(call_id));
+                    map.insert("toolName".to_string(), Value::String(name));
+                    if ft == "tool_execution_end" {
+                        let is_err = extract_json_bool_field_in_prefix(trimmed, "isError")
+                            .unwrap_or(false);
+                        map.insert("isError".to_string(), Value::Bool(is_err));
+                    }
+                    Some(Value::Object(map))
+                }
+                _ => None,
+            }
+        }
+        "message_start" | "message_end" => {
+            let role = extract_json_string_field_in_prefix(trimmed, "role")
+                .unwrap_or_else(|| "assistant".to_string());
+            let mut msg = serde_json::Map::new();
+            msg.insert("role".to_string(), Value::String(role));
+            if let Some(id) = extract_json_string_field_in_prefix(trimmed, "id")
+                .or_else(|| extract_json_string_field_in_prefix(trimmed, "responseId"))
+            {
+                msg.insert("id".to_string(), Value::String(id));
+            }
+            if ft == "message_end" {
+                if let Some(stop_reason) =
+                    extract_json_string_field_in_prefix(trimmed, "stopReason")
+                {
+                    msg.insert("stopReason".to_string(), Value::String(stop_reason));
+                }
+                if let Some(err_msg) =
+                    extract_json_string_field_in_prefix(trimmed, "errorMessage")
+                {
+                    msg.insert("errorMessage".to_string(), Value::String(err_msg));
+                }
+                msg.insert("content".to_string(), Value::Array(Vec::new()));
+            }
+            Some(json!({
+                "type": ft,
+                "message": Value::Object(msg),
+            }))
+        }
+        "turn_end" | "agent_end" | "agent_settled" => Some(json!({ "type": ft })),
+        "compaction_end" | "compaction.completed" | "auto_compaction_end" => {
+            let mut map = serde_json::Map::new();
+            map.insert("type".to_string(), Value::String(ft.clone()));
+            if let Some(outcome) = extract_json_string_field_in_prefix(trimmed, "outcome") {
+                map.insert("outcome".to_string(), Value::String(outcome));
+            }
+            if let Some(aborted) = extract_json_bool_field_in_prefix(trimmed, "aborted") {
+                map.insert("aborted".to_string(), Value::Bool(aborted));
+            }
+            Some(Value::Object(map))
+        }
+        "auto_retry_end" => {
+            let success = extract_json_bool_field_in_prefix(trimmed, "success").unwrap_or(false);
+            Some(json!({ "type": ft, "success": success }))
+        }
+        _ => None,
+    };
+
+    OversizedFrameSalvage {
+        frame_type,
+        head,
+        content_lost: true,
+    }
+}
+
+fn send_dialog_cancelled_and_warn(
+    rpc: &PiRpcCore,
+    pending_extension_ui: &PendingExtensionUiMap,
+    event_tx: &Sender<PiEvent>,
+    raw_id: Value,
+    dialog_id_str: String,
+    reason: String,
+) {
+    let cancel_frame = json!({
+        "type": "extension_ui_response",
+        "id": raw_id,
+        "cancelled": true,
+    });
+    if let Ok(line) = serde_json::to_string(&cancel_frame) {
+        rpc.try_send_raw_line(line);
+    }
+
+    let should_warn = pending_extension_ui
+        .lock()
+        .ok()
+        .map(|mut guard| {
+            if guard.limit_warned_in_turn {
+                false
+            } else {
+                guard.limit_warned_in_turn = true;
+                true
+            }
+        })
+        .unwrap_or(true);
+    if should_warn {
+        push_event(
+            event_tx,
+            PiEvent::ExtensionUiLimitExceeded {
+                dialog_id: dialog_id_str,
+                reason,
+            },
+        );
+    }
+}
+
 fn run_reader_loop<R: Read>(
     reader: R,
-    pending_rpc: PendingRpcMap,
+    rpc: PiRpcCore,
     pending_extension_ui: PendingExtensionUiMap,
     event_tx: Sender<PiEvent>,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
 ) {
+    run_reader_loop_with_max_frame_bytes(
+        reader,
+        rpc,
+        pending_extension_ui,
+        event_tx,
+        stderr_lines,
+        MAX_NDJSON_FRAME_BYTES,
+    );
+}
+
+fn run_reader_loop_with_max_frame_bytes<R: Read>(
+    reader: R,
+    rpc: PiRpcCore,
+    pending_extension_ui: PendingExtensionUiMap,
+    event_tx: Sender<PiEvent>,
+    stderr_lines: Arc<Mutex<VecDeque<String>>>,
+    max_frame_bytes: usize,
+) {
     let mut br = BufReader::new(reader);
-    let mut line = String::new();
     let mut state = ReaderProjectionState::default();
 
     let close_reason = loop {
-        line.clear();
-        match br.read_line(&mut line) {
-            Ok(0) => break "Pi RPC stdout reached EOF".to_string(),
-            Ok(_) => {
+        match read_bounded_line(&mut br, max_frame_bytes, MAX_OVERSIZED_PREFIX_BYTES) {
+            Ok(BoundedLine::Eof) => break "Pi RPC stdout reached EOF".to_string(),
+            Ok(BoundedLine::Complete(line)) => {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
+                let raw_frame_bytes = trimmed.len();
                 let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
                     continue;
                 };
                 handle_inbound_frame(
                     value,
-                    &pending_rpc,
+                    raw_frame_bytes,
+                    &rpc,
                     &pending_extension_ui,
                     &event_tx,
                     &mut state,
+                );
+            }
+            Ok(BoundedLine::Oversized {
+                prefix,
+                total_bytes,
+            }) => {
+                let salvage = salvage_oversized_pi_frame(&prefix);
+                match salvage.frame_type.as_deref() {
+                    Some("response") => {
+                        if let Some(id) = extract_json_string_field_in_prefix(&prefix, "id") {
+                            let sender = rpc
+                                .pending_rpc
+                                .lock()
+                                .ok()
+                                .and_then(|mut map| map.remove(&id));
+                            if let Some(tx) = sender {
+                                let _ = tx.send(Err(HarnessError::new(format!(
+                                    "Pi RPC 响应帧过大（{total_bytes} 字节，超出上限 {max_frame_bytes} 字节），已安全跳过"
+                                ))));
+                            }
+                        }
+                    }
+                    Some("extension_ui_request") => {
+                        let method = extract_json_string_field_in_prefix(&prefix, "method");
+                        let is_decoration = method.as_deref().is_some_and(is_decoration_ui_method);
+                        if !is_decoration
+                            && let Some(id) = extract_json_string_field_in_prefix(&prefix, "id")
+                        {
+                            send_dialog_cancelled_and_warn(
+                                &rpc,
+                                &pending_extension_ui,
+                                &event_tx,
+                                Value::String(id.clone()),
+                                id,
+                                format!(
+                                    "单条扩展对话框过大（{total_bytes} 字节，超出 {MAX_PENDING_DIALOG_BYTES} 字节上限），已自动取消"
+                                ),
+                            );
+                        }
+                    }
+                    _ => {
+                        if let Some(head) = salvage.head {
+                            handle_inbound_frame(
+                                head,
+                                prefix.len(),
+                                &rpc,
+                                &pending_extension_ui,
+                                &event_tx,
+                                &mut state,
+                            );
+                        }
+                    }
+                }
+                push_event(
+                    &event_tx,
+                    PiEvent::OversizedFrameSkipped {
+                        frame_type: salvage.frame_type,
+                        total_bytes,
+                        content_lost: salvage.content_lost,
+                    },
                 );
             }
             Err(err) => break format!("Pi RPC stdout read error: {err}"),
         }
     };
 
-    if let Ok(mut map) = pending_rpc.lock() {
+    if let Ok(mut map) = rpc.pending_rpc.lock() {
         for (_, tx) in map.drain() {
             let _ = tx.send(Err(HarnessError::new(format!(
                 "Pi RPC 连接已关闭：{close_reason}"
             ))));
         }
     }
-    if let Ok(mut ui_map) = pending_extension_ui.lock() {
-        ui_map.clear();
+    if let Ok(mut ui_state) = pending_extension_ui.lock() {
+        ui_state.entries.clear();
+        ui_state.total_bytes = 0;
+        ui_state.limit_warned_in_turn = false;
     }
 
     let recent_stderr = stderr_lines
@@ -2003,6 +2770,13 @@ fn run_reader_loop<R: Read>(
         reason: close_reason,
         recent_stderr,
     });
+}
+
+fn is_decoration_ui_method(method: &str) -> bool {
+    matches!(
+        method,
+        "notify" | "setStatus" | "setWidget" | "setTitle" | "setEditorText" | "set_editor_text"
+    )
 }
 
 #[derive(Default)]
@@ -2039,7 +2813,8 @@ impl ReaderProjectionState {
 
 fn handle_inbound_frame(
     value: Value,
-    pending_rpc: &PendingRpcMap,
+    raw_frame_bytes: usize,
+    rpc: &PiRpcCore,
     pending_extension_ui: &PendingExtensionUiMap,
     event_tx: &Sender<PiEvent>,
     state: &mut ReaderProjectionState,
@@ -2050,7 +2825,8 @@ fn handle_inbound_frame(
 
     if frame_type == "response" {
         if let Some(id) = str_field(&value, "id") {
-            let sender = pending_rpc
+            let sender = rpc
+                .pending_rpc
                 .lock()
                 .ok()
                 .and_then(|mut map| map.remove(&id));
@@ -2075,6 +2851,9 @@ fn handle_inbound_frame(
     match frame_type.as_str() {
         "agent_start" => {
             state.active_message_id = None;
+            if let Ok(mut ui_state) = pending_extension_ui.lock() {
+                ui_state.limit_warned_in_turn = false;
+            }
             push_event(event_tx, PiEvent::AgentStart);
         }
         "agent_end" | "agent_settled" => {
@@ -2145,27 +2924,36 @@ fn handle_inbound_frame(
             }
         }
         "message_end" | "turn_end" => {
-            let Some(msg) = value.get("message") else {
-                return;
-            };
-            let role = str_field(msg, "role");
-            if role.as_deref() != Some("assistant") && role.is_some() {
-                return;
+            let msg = value.get("message");
+            if let Some(msg) = msg {
+                let role = str_field(msg, "role");
+                if role.as_deref() == Some("assistant") || role.is_none() {
+                    let message_id = state.current_or_next_message_id();
+                    let stop_reason = str_field(msg, "stopReason");
+                    let error_message = str_field(msg, "errorMessage");
+                    let (text, thinking) = extract_assistant_message_blocks(msg);
+                    push_event(
+                        event_tx,
+                        PiEvent::MessageEnd {
+                            message_id,
+                            stop_reason,
+                            error_message,
+                            text,
+                            thinking,
+                        },
+                    );
+                }
             }
-            let message_id = state.current_or_next_message_id();
-            let stop_reason = str_field(msg, "stopReason");
-            let error_message = str_field(msg, "errorMessage");
-            let (text, thinking) = extract_assistant_message_blocks(msg);
-            push_event(
-                event_tx,
-                PiEvent::MessageEnd {
-                    message_id,
-                    stop_reason,
-                    error_message,
-                    text,
-                    thinking,
-                },
-            );
+            if frame_type == "turn_end" {
+                let usage_tokens = value
+                    .get("usage")
+                    .and_then(parse_pi_message_usage_total)
+                    .or_else(|| {
+                        msg.and_then(|m| m.get("usage"))
+                            .and_then(parse_pi_message_usage_total)
+                    });
+                push_event(event_tx, PiEvent::TurnEnd { usage_tokens });
+            }
         }
         "tool_execution_start" => {
             let tool_call_id = str_field(&value, "toolCallId")
@@ -2258,18 +3046,36 @@ fn handle_inbound_frame(
                     }
                 }
             };
-            let summary = value
-                .get("result")
+            let result_obj = value.get("result");
+            let summary = result_obj
                 .and_then(|r| str_field(r, "summary"))
                 .or_else(|| str_field(&value, "summary"));
             let error_message = str_field(&value, "errorMessage")
                 .or_else(|| str_field(&value, "error"));
+            let tokens_before = result_obj
+                .and_then(|r| u64_field(r, "tokensBefore").or_else(|| u64_field(r, "tokens_before")))
+                .or_else(|| {
+                    u64_field(&value, "tokensBefore").or_else(|| u64_field(&value, "tokens_before"))
+                });
+            let estimated_tokens_after = result_obj
+                .and_then(|r| {
+                    u64_field(r, "estimatedTokensAfter")
+                        .or_else(|| u64_field(r, "estimated_tokens_after"))
+                        .or_else(|| u64_field(r, "tokensAfter"))
+                })
+                .or_else(|| {
+                    u64_field(&value, "estimatedTokensAfter")
+                        .or_else(|| u64_field(&value, "estimated_tokens_after"))
+                        .or_else(|| u64_field(&value, "tokensAfter"))
+                });
             push_event(
                 event_tx,
                 PiEvent::CompactionCompleted {
                     outcome,
                     summary,
                     error_message,
+                    tokens_before,
+                    estimated_tokens_after,
                 },
             );
         }
@@ -2287,13 +3093,79 @@ fn handle_inbound_frame(
                 }
                 return;
             }
-            if let Some(req) = parse_blocking_extension_ui_request(&value, &method) {
-                // Register BEFORE emitting event so caller can respond immediately without race.
-                if let Ok(mut map) = pending_extension_ui.lock() {
-                    map.insert(req.id.clone(), req.clone());
-                }
-                push_event(event_tx, PiEvent::ExtensionUiRequest(req));
+            if is_decoration_ui_method(&method) {
+                return;
             }
+            let raw_id_val = value.get("id").cloned();
+            let id_str = raw_id_val.as_ref().and_then(value_id_to_string);
+            if raw_frame_bytes > MAX_PENDING_DIALOG_BYTES {
+                if let (Some(raw_id), Some(dialog_id)) = (raw_id_val, id_str) {
+                    send_dialog_cancelled_and_warn(
+                        rpc,
+                        pending_extension_ui,
+                        event_tx,
+                        raw_id,
+                        dialog_id,
+                        format!(
+                            "单条扩展对话框过大（{raw_frame_bytes} 字节，超出 {MAX_PENDING_DIALOG_BYTES} 字节上限），已自动取消"
+                        ),
+                    );
+                }
+                return;
+            }
+            let Some(req) = parse_blocking_extension_ui_request(&value, &method) else {
+                if let Some(raw_id) = raw_id_val
+                    && let Ok(line) = serde_json::to_string(&json!({
+                        "type": "extension_ui_response",
+                        "id": raw_id,
+                        "cancelled": true,
+                    }))
+                {
+                    rpc.try_send_raw_line(line);
+                }
+                return;
+            };
+            let rejection_reason: Option<String> = {
+                match pending_extension_ui.lock() {
+                    Ok(mut ui_state) => {
+                        if ui_state.entries.contains_key(&req.id) {
+                            Some(format!("扩展对话框 ID `{}` 重复挂起，已自动取消", req.id))
+                        } else if ui_state.entries.len() >= MAX_PENDING_DIALOGS {
+                            Some(format!(
+                                "挂起扩展对话框数量已达上限（{MAX_PENDING_DIALOGS} 个），新请求已自动取消"
+                            ))
+                        } else if ui_state.total_bytes.saturating_add(raw_frame_bytes)
+                            > MAX_PENDING_DIALOG_BYTES
+                        {
+                            Some(format!(
+                                "挂起扩展对话框总字节数超出上限（{MAX_PENDING_DIALOG_BYTES} 字节），新请求已自动取消"
+                            ))
+                        } else {
+                            // Register BEFORE emitting event so caller can respond immediately without race.
+                            ui_state.total_bytes =
+                                ui_state.total_bytes.saturating_add(raw_frame_bytes);
+                            ui_state
+                                .entries
+                                .insert(req.id.clone(), (req.clone(), raw_frame_bytes));
+                            None
+                        }
+                    }
+                    Err(_) => Some("Pi pending_extension_ui 锁异常，已自动取消".to_string()),
+                }
+            };
+            if let Some(reason) = rejection_reason {
+                let raw_id = raw_id_val.unwrap_or_else(|| Value::String(req.id.clone()));
+                send_dialog_cancelled_and_warn(
+                    rpc,
+                    pending_extension_ui,
+                    event_tx,
+                    raw_id,
+                    req.id,
+                    reason,
+                );
+                return;
+            }
+            push_event(event_tx, PiEvent::ExtensionUiRequest(req));
         }
         "extension_error" | "error" => {
             let message = str_field(&value, "error")
@@ -2315,11 +3187,19 @@ fn push_event(event_tx: &Sender<PiEvent>, event: PiEvent) {
     }
 }
 
+fn value_id_to_string(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
 fn parse_blocking_extension_ui_request(
     value: &Value,
     method: &str,
 ) -> Option<PiExtensionUiRequest> {
-    let id = str_field(value, "id")?;
+    let id = value.get("id").and_then(value_id_to_string)?;
     let title = str_field(value, "title").unwrap_or_default();
     let timeout_ms = value.get("timeout").and_then(Value::as_u64);
     let parsed_method = match method {
@@ -2426,6 +3306,70 @@ fn parse_pi_native_model(val: &Value) -> Option<PiNativeModel> {
         context_window,
         supports_image,
     })
+}
+
+fn parse_pi_session_state(data: Value) -> PiSessionState {
+    let session_id = str_field(&data, "sessionId").unwrap_or_default();
+    let session_file = str_field(&data, "sessionFile");
+    let model = data.get("model").and_then(parse_pi_native_model);
+    let thinking_level = str_field(&data, "thinkingLevel");
+    let is_streaming = data
+        .get("isStreaming")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let is_compacting = data
+        .get("isCompacting")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let pending_message_count = data
+        .get("pendingMessageCount")
+        .or_else(|| data.get("pending_message_count"))
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(0);
+    let message_count = data.get("messageCount").and_then(Value::as_u64);
+    let context_usage = data
+        .get("contextUsage")
+        .or_else(|| data.get("context_usage"))
+        .and_then(parse_context_usage);
+
+    PiSessionState {
+        session_id,
+        session_file,
+        model,
+        thinking_level,
+        is_streaming,
+        is_compacting,
+        pending_message_count,
+        message_count,
+        context_usage,
+        raw: data,
+    }
+}
+
+/// Sums `{ input, output, cacheRead, cacheWrite }` from a Pi message/turn usage object;
+/// returns `None` when all fields are zero or absent (`P-03`: all-zero usage is not a measurement).
+pub(crate) fn parse_pi_message_usage_total(val: &Value) -> Option<u64> {
+    if !val.is_object() {
+        return None;
+    }
+    let input = u64_field(val, "input").unwrap_or(0);
+    let output = u64_field(val, "output").unwrap_or(0);
+    let cache_read = u64_field(val, "cacheRead")
+        .or_else(|| u64_field(val, "cache_read"))
+        .unwrap_or(0);
+    let cache_write = u64_field(val, "cacheWrite")
+        .or_else(|| u64_field(val, "cache_write"))
+        .unwrap_or(0);
+    let total = input
+        .saturating_add(output)
+        .saturating_add(cache_read)
+        .saturating_add(cache_write);
+    (total > 0).then_some(total)
+}
+
+fn u64_field(val: &Value, key: &str) -> Option<u64> {
+    val.get(key).and_then(Value::as_u64)
 }
 
 fn parse_context_usage(val: &Value) -> Option<PiContextUsage> {
@@ -3096,7 +4040,16 @@ async function runScenario(message) {
     });
 
     writeFrame({ type: 'compaction.started', reason: 'threshold' });
-    writeFrame({ type: 'compaction.completed', outcome: 'completed', summary: '已压缩 12 条早期上下文' });
+    writeFrame({
+      type: 'compaction.completed',
+      outcome: 'completed',
+      summary: '已压缩 12 条早期上下文',
+      result: {
+        summary: '已压缩 12 条早期上下文',
+        tokensBefore: 18000,
+        estimatedTokensAfter: 4200,
+      },
+    });
   }
 
   const reply = `Pi(${currentModel.provider}/${currentModel.id}|${currentThinking}) 收到：${message}`;
@@ -3160,7 +4113,13 @@ rl.on('line', (raw) => {
         thinkingLevel: currentThinking,
         isStreaming,
         isCompacting: false,
+        pendingMessageCount: 0,
         messageCount: entries.filter((e) => e && e.type === 'message').length,
+        contextUsage: { tokens: 12400, contextWindow: currentModel.contextWindow, percent: 6 },
+      });
+      break;
+    case 'get_session_stats':
+      respond(id, 'get_session_stats', true, {
         contextUsage: { tokens: 12400, contextWindow: currentModel.contextWindow, percent: 6 },
       });
       break;
@@ -4096,6 +5055,390 @@ mod tests {
 
         let err = client.fork_session("bad-entry").expect_err("unknown command");
         assert!(is_pi_fork_unsupported_error(&err));
+
+        let _ = client.shutdown(Duration::from_secs(2));
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn wo090_p01_bounded_line_reader_discards_oversized_without_stalling_and_salvages_headers() {
+        use std::io::Cursor;
+
+        // 1. Direct bounded-line reader check: oversized line is drained cleanly and next line stays intact.
+        let oversized_tool_end = format!(
+            "{{\"type\":\"tool_execution_end\",\"toolCallId\":\"tc-big\",\"toolName\":\"read\",\"isError\":false,\"result\":\"{}\"}}\n{{\"type\":\"agent_end\"}}\n",
+            "x".repeat(8192)
+        );
+        let mut cursor = BufReader::new(Cursor::new(oversized_tool_end.into_bytes()));
+        let first = read_bounded_line(&mut cursor, 512, 256).expect("read oversized line");
+        match first {
+            BoundedLine::Oversized {
+                prefix,
+                total_bytes,
+            } => {
+                assert!(total_bytes > 8192);
+                assert!(prefix.len() <= 256);
+                let salvage = salvage_oversized_pi_frame(&prefix);
+                assert_eq!(salvage.frame_type.as_deref(), Some("tool_execution_end"));
+                assert!(salvage.content_lost);
+                let head = salvage.head.expect("salvaged tool_execution_end head");
+                assert_eq!(head["type"], "tool_execution_end");
+                assert_eq!(head["toolCallId"], "tc-big");
+                assert_eq!(head["toolName"], "read");
+                assert_eq!(head["isError"], false);
+            }
+            other => panic!("expected Oversized, got {other:?}"),
+        }
+        let second = read_bounded_line(&mut cursor, 512, 256).expect("read following line");
+        assert_eq!(
+            second,
+            BoundedLine::Complete("{\"type\":\"agent_end\"}\n".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut cursor, 512, 256).expect("eof"),
+            BoundedLine::Eof
+        );
+
+        // 2. Salvage covers all required lifecycle event types and marks `content_lost = true`.
+        let msg_start = salvage_oversized_pi_frame(
+            r#"{"type":"message_start","message":{"role":"assistant","id":"m-1","padding":"..."#,
+        );
+        assert!(msg_start.content_lost);
+        assert_eq!(msg_start.head.as_ref().unwrap()["type"], "message_start");
+        assert_eq!(
+            msg_start.head.as_ref().unwrap()["message"]["role"],
+            "assistant"
+        );
+
+        let msg_end = salvage_oversized_pi_frame(
+            r#"{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"..."#,
+        );
+        assert!(msg_end.content_lost);
+        assert_eq!(msg_end.head.as_ref().unwrap()["type"], "message_end");
+        assert_eq!(
+            msg_end.head.as_ref().unwrap()["message"]["stopReason"],
+            "stop"
+        );
+
+        for lifecycle in [
+            "turn_end",
+            "agent_end",
+            "compaction_end",
+            "auto_compaction_end",
+        ] {
+            let salvaged = salvage_oversized_pi_frame(&format!(
+                "{{\"type\":\"{lifecycle}\",\"hugePayload\":\"aaaa"
+            ));
+            assert!(salvaged.content_lost);
+            assert_eq!(salvaged.frame_type.as_deref(), Some(lifecycle));
+            assert_eq!(salvaged.head.as_ref().unwrap()["type"], lifecycle);
+        }
+
+        // 3. End-to-end PiClient over pipe with a >4 MiB tool_execution_end frame followed by agent_end.
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, mut s2c_write) = std::io::pipe().unwrap();
+        let writer_handle = thread::spawn(move || {
+            let _keep_read = c2s_read;
+            let start = r#"{"type":"tool_execution_start","toolCallId":"tc-4m","toolName":"read","args":{"path":"big.bin"}}"#;
+            let _ = writeln!(s2c_write, "{start}");
+            let huge = "a".repeat(MAX_NDJSON_FRAME_BYTES + 4096);
+            let _ = write!(
+                s2c_write,
+                "{{\"type\":\"tool_execution_end\",\"toolCallId\":\"tc-4m\",\"toolName\":\"read\",\"isError\":false,\"result\":\"{huge}\"}}\n"
+            );
+            let _ = writeln!(s2c_write, "{{\"type\":\"agent_end\"}}");
+            let _ = s2c_write.flush();
+        });
+
+        let mut client = PiClient::from_io(s2c_read, c2s_write);
+        let mut saw_tool_start = false;
+        let mut saw_tool_end = false;
+        let mut saw_oversized_lost = false;
+        let mut saw_agent_end = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !saw_agent_end {
+            match client
+                .event_receiver()
+                .recv_timeout(Duration::from_millis(200))
+            {
+                Ok(PiEvent::ToolExecutionStart { tool_call_id, .. }) if tool_call_id == "tc-4m" => {
+                    saw_tool_start = true;
+                }
+                Ok(PiEvent::ToolExecutionEnd {
+                    tool_call_id,
+                    is_error,
+                    ..
+                }) if tool_call_id == "tc-4m" => {
+                    assert!(!is_error);
+                    saw_tool_end = true;
+                }
+                Ok(PiEvent::OversizedFrameSkipped {
+                    frame_type,
+                    total_bytes,
+                    content_lost,
+                }) => {
+                    assert_eq!(frame_type.as_deref(), Some("tool_execution_end"));
+                    assert!(total_bytes > MAX_NDJSON_FRAME_BYTES);
+                    assert!(content_lost);
+                    saw_oversized_lost = true;
+                }
+                Ok(PiEvent::AgentEnd { .. }) => {
+                    saw_agent_end = true;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(saw_tool_start && saw_tool_end && saw_oversized_lost && saw_agent_end);
+        let _ = client.shutdown(Duration::from_secs(2));
+        let _ = writer_handle.join();
+    }
+
+    #[test]
+    fn wo090_p01_extension_ui_dialog_count_and_byte_caps_auto_cancel_with_one_shot_warning() {
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, mut s2c_write) = std::io::pipe().unwrap();
+
+        let received_cancels = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cancels_ref = Arc::clone(&received_cancels);
+        let reader_srv = thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut line = String::new();
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                if let Ok(val) = serde_json::from_str::<Value>(line.trim())
+                    && val.get("type").and_then(Value::as_str) == Some("extension_ui_response")
+                    && val.get("cancelled").and_then(Value::as_bool) == Some(true)
+                    && let Some(id) = val.get("id").and_then(Value::as_str)
+                {
+                    cancels_ref.lock().unwrap().push(id.to_string());
+                }
+                line.clear();
+            }
+        });
+
+        let mut client = PiClient::from_io(s2c_read, c2s_write);
+
+        // 1. Single dialog over 512 KiB must be auto-cancelled immediately and warn once.
+        let huge_msg = "m".repeat(MAX_PENDING_DIALOG_BYTES + 128);
+        let _ = writeln!(
+            s2c_write,
+            "{}",
+            json!({
+                "type": "extension_ui_request",
+                "id": "dlg-huge-1",
+                "method": "confirm",
+                "title": "Huge",
+                "message": huge_msg,
+            })
+        );
+        let _ = writeln!(
+            s2c_write,
+            "{}",
+            json!({
+                "type": "extension_ui_request",
+                "id": "dlg-huge-2",
+                "method": "confirm",
+                "title": "Huge 2",
+                "message": huge_msg,
+            })
+        );
+        // 2. Fill up to MAX_PENDING_DIALOGS (32), then send 2 overflow dialogs.
+        for i in 0..(MAX_PENDING_DIALOGS + 2) {
+            let _ = writeln!(
+                s2c_write,
+                "{}",
+                json!({
+                    "type": "extension_ui_request",
+                    "id": format!("dlg-{i}"),
+                    "method": "confirm",
+                    "title": format!("T-{i}"),
+                    "message": "ok",
+                })
+            );
+        }
+        let _ = s2c_write.flush();
+
+        let mut ui_req_count = 0usize;
+        let mut limit_warnings = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && ui_req_count < MAX_PENDING_DIALOGS {
+            match client
+                .event_receiver()
+                .recv_timeout(Duration::from_millis(150))
+            {
+                Ok(PiEvent::ExtensionUiRequest(_)) => ui_req_count += 1,
+                Ok(PiEvent::ExtensionUiLimitExceeded { .. }) => limit_warnings += 1,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        // Drain any trailing events briefly to confirm no duplicate limit warning was emitted.
+        while let Ok(ev) = client
+            .event_receiver()
+            .recv_timeout(Duration::from_millis(80))
+        {
+            if matches!(ev, PiEvent::ExtensionUiLimitExceeded { .. }) {
+                limit_warnings += 1;
+            }
+        }
+
+        assert_eq!(ui_req_count, MAX_PENDING_DIALOGS);
+        assert_eq!(client.pending_interaction_count(), MAX_PENDING_DIALOGS);
+        assert_eq!(
+            limit_warnings, 1,
+            "dialog quota overflow warning must be emitted only once per turn"
+        );
+
+        // Wait briefly for writer thread to flush the 4 auto-cancellations (2 huge + 2 count overflow).
+        let cancel_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < cancel_deadline && received_cancels.lock().unwrap().len() < 4 {
+            thread::sleep(Duration::from_millis(10));
+        }
+        {
+            let cancels = received_cancels.lock().unwrap();
+            assert!(cancels.contains(&"dlg-huge-1".to_string()));
+            assert!(cancels.contains(&"dlg-huge-2".to_string()));
+            assert!(cancels.contains(&format!("dlg-{MAX_PENDING_DIALOGS}")));
+            assert!(cancels.contains(&format!("dlg-{}", MAX_PENDING_DIALOGS + 1)));
+        }
+
+        drop(s2c_write);
+        let _ = client.shutdown(Duration::from_secs(2));
+        let _ = reader_srv.join();
+    }
+
+    #[test]
+    fn wo090_p02_p03_p04_state_pending_count_session_stats_compaction_tokens_and_login_detection() {
+        // 1. PiSessionState::is_idle & is_not_signed_in checks.
+        let busy_state = parse_pi_session_state(json!({
+            "sessionId": "s-1",
+            "isStreaming": false,
+            "isCompacting": false,
+            "pendingMessageCount": 2,
+            "model": { "provider": "anthropic", "id": "claude-sonnet-4" }
+        }));
+        assert_eq!(busy_state.pending_message_count, 2);
+        assert!(!busy_state.is_idle());
+        assert!(!busy_state.is_not_signed_in());
+
+        let idle_state = parse_pi_session_state(json!({
+            "sessionId": "s-1",
+            "isStreaming": false,
+            "isCompacting": false,
+            "model": { "provider": "anthropic", "id": "claude-sonnet-4" }
+        }));
+        assert_eq!(idle_state.pending_message_count, 0);
+        assert!(idle_state.is_idle());
+
+        let unknown_provider = parse_pi_session_state(json!({
+            "sessionId": "s-2",
+            "model": { "provider": "unknown", "id": "default" }
+        }));
+        assert!(unknown_provider.is_not_signed_in());
+
+        let empty_provider = parse_pi_session_state(json!({
+            "sessionId": "s-3",
+            "model": { "provider": "", "id": "default" }
+        }));
+        assert!(empty_provider.is_not_signed_in());
+
+        let omitted_model = parse_pi_session_state(json!({
+            "sessionId": "s-4"
+        }));
+        assert!(!omitted_model.is_not_signed_in());
+
+        // 2. PiContextUsage all-zero guard & message usage helper.
+        let all_zero = PiContextUsage {
+            tokens: Some(0),
+            context_window: Some(0),
+            percent: Some(0),
+        };
+        assert!(all_zero.is_all_zero_measurement());
+        assert_eq!(all_zero.measured_tokens(), None);
+        assert_eq!(all_zero.measured_window(), None);
+        assert_eq!(
+            parse_pi_message_usage_total(&json!({
+                "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0
+            })),
+            None
+        );
+        assert_eq!(
+            parse_pi_message_usage_total(&json!({
+                "input": 100, "output": 50, "cacheRead": 25, "cacheWrite": 5
+            })),
+            Some(180)
+        );
+
+        // 3. `get_session_stats` RPC & `CompactionCompleted` tokens_before/estimated_tokens_after.
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, mut s2c_write) = std::io::pipe().unwrap();
+        let srv = thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut line = String::new();
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: Value = serde_json::from_str(line.trim()).unwrap();
+                let id = msg["id"].as_str().unwrap_or("");
+                let cmd = msg["type"].as_str().unwrap_or("");
+                if cmd == "get_session_stats" {
+                    let _ = writeln!(
+                        s2c_write,
+                        "{}",
+                        json!({
+                            "type": "response",
+                            "id": id,
+                            "command": "get_session_stats",
+                            "success": true,
+                            "data": {
+                                "contextUsage": {
+                                    "tokens": 34567,
+                                    "contextWindow": 200000,
+                                    "percent": 17.3
+                                }
+                            }
+                        })
+                    );
+                    let _ = writeln!(
+                        s2c_write,
+                        "{}",
+                        json!({
+                            "type": "auto_compaction_end",
+                            "result": {
+                                "summary": "compacted",
+                                "tokensBefore": 120000,
+                                "estimatedTokensAfter": 14500
+                            }
+                        })
+                    );
+                    let _ = s2c_write.flush();
+                }
+                line.clear();
+            }
+        });
+
+        let mut client = PiClient::from_io(s2c_read, c2s_write);
+        let stats = client.get_session_stats().expect("get_session_stats");
+        let usage = stats.context_usage.expect("contextUsage parsed");
+        assert_eq!(usage.tokens, Some(34567));
+        assert_eq!(usage.context_window, Some(200_000));
+        assert_eq!(usage.percent, Some(17));
+
+        let ev = client
+            .event_receiver()
+            .recv_timeout(Duration::from_secs(2))
+            .expect("compaction completed event");
+        match ev {
+            PiEvent::CompactionCompleted {
+                outcome,
+                tokens_before,
+                estimated_tokens_after,
+                ..
+            } => {
+                assert_eq!(outcome, PiCompactionOutcome::Completed);
+                assert_eq!(tokens_before, Some(120_000));
+                assert_eq!(estimated_tokens_after, Some(14_500));
+            }
+            other => panic!("expected CompactionCompleted, got {other:?}"),
+        }
 
         let _ = client.shutdown(Duration::from_secs(2));
         let _ = srv.join();

@@ -1,6 +1,10 @@
 //! Pi client lifecycle, catalog/session preparation, prompt dispatch, disconnect handling, and event stream processing.
 
 use super::*;
+use crate::harness::pi::{
+    PI_IDLE_CHECK_MAX_RETRIES, PI_IDLE_CHECK_RETRY_DELAY, PI_NOT_SIGNED_IN_PREFIX,
+    PiContextUsage, PiIdleCheckOutcome, PiSessionState, PiSettlingTurn,
+};
 
 impl CoreWorker {
     pub(super) fn next_pi_turn_token(&mut self) -> u64 {
@@ -227,6 +231,17 @@ impl CoreWorker {
                 return Err(err);
             }
         };
+
+        // P-04: fail fast with a stable `[pi-not-signed-in]` diagnostic when Pi reports an
+        // unauthenticated/unknown model provider instead of launching an unusable session.
+        if state.is_not_signed_in() {
+            let _ = client.shutdown(Duration::from_secs(2));
+            self.session_credentials
+                .revoke_for_thread(local_tid, Some(HarnessKind::Pi));
+            return Err(HarnessError::new(format!(
+                "{PI_NOT_SIGNED_IN_PREFIX} Pi 未登录或未配置可用模型提供方（model.provider 为 unknown 或空），请先完成模型提供方登录/配置后再试。"
+            )));
+        }
 
         // M2-03: strictly assert the live process `sessionId` matches SQLite's persisted
         // `native_session_id` (and JSONL v3 header `id`); terminate immediately on mismatch
@@ -996,6 +1011,9 @@ impl CoreWorker {
         match event {
             PiEvent::AgentStart => {
                 self.touch_pi_activity(&local_tid);
+                if let Some(client) = self.pi_clients.get(&local_tid) {
+                    client.bump_revision();
+                }
                 if let Some(turn) = self.active_pi_turns.get_mut(&local_tid) {
                     if !turn.agent_started {
                         turn.agent_started = true;
@@ -1064,6 +1082,11 @@ impl CoreWorker {
                 if self.is_stale_pi_stream_event(&local_tid) {
                     return;
                 }
+                if !self.pi_compacting_threads.contains(&local_tid)
+                    && let Some(client) = self.pi_clients.get(&local_tid)
+                {
+                    client.bump_revision();
+                }
                 self.touch_pi_activity(&local_tid);
                 self.record_child_turn_activity(&local_tid);
                 if let Some(turn) = self.active_pi_turns.get_mut(&local_tid) {
@@ -1073,6 +1096,11 @@ impl CoreWorker {
             PiEvent::TextDelta { message_id, delta } => {
                 if delta.is_empty() || self.is_stale_pi_stream_event(&local_tid) {
                     return;
+                }
+                if !self.pi_compacting_threads.contains(&local_tid)
+                    && let Some(client) = self.pi_clients.get(&local_tid)
+                {
+                    client.bump_revision();
                 }
                 self.touch_pi_activity(&local_tid);
                 self.record_child_turn_activity(&local_tid);
@@ -1257,6 +1285,11 @@ impl CoreWorker {
                 tool_name,
                 args,
             } => {
+                if !self.pi_compacting_threads.contains(&local_tid)
+                    && let Some(client) = self.pi_clients.get(&local_tid)
+                {
+                    client.bump_revision();
+                }
                 self.touch_pi_activity(&local_tid);
                 self.record_child_turn_activity(&local_tid);
                 if let Some(turn) = self.active_pi_turns.get_mut(&local_tid) {
@@ -1414,6 +1447,10 @@ impl CoreWorker {
             }
             PiEvent::CompactionStarted { reason } => {
                 self.pi_compacting_threads.insert(local_tid.clone());
+                if let Some(client) = self.pi_clients.get(&local_tid) {
+                    client.set_compacted_tokens_after(None);
+                    let _ = client.bump_revision_keeping_settling(true);
+                }
                 self.touch_pi_activity(&local_tid);
                 if self.active_pi_turns.contains_key(&local_tid) {
                     self.record_child_turn_activity(&local_tid);
@@ -1434,6 +1471,8 @@ impl CoreWorker {
                 outcome,
                 summary,
                 error_message,
+                tokens_before,
+                estimated_tokens_after,
             } => {
                 self.pi_compacting_threads.remove(&local_tid);
                 self.touch_pi_activity(&local_tid);
@@ -1454,10 +1493,134 @@ impl CoreWorker {
                 let _ = self.db.append_journal_event(
                     Some(&local_tid),
                     "pi.compaction.completed",
-                    &serde_json::json!({ "text": text }).to_string(),
+                    &serde_json::json!({
+                        "text": text,
+                        "tokens_before": tokens_before,
+                        "estimated_tokens_after": estimated_tokens_after,
+                    })
+                    .to_string(),
                     now,
                 );
                 self.persist_and_emit_notice(&local_tid, "pi-compaction", text, now);
+
+                if outcome == PiCompactionOutcome::Completed {
+                    if let Some(client) = self.pi_clients.get(&local_tid) {
+                        client.set_compacted_tokens_after(estimated_tokens_after.filter(|&v| v > 0));
+                    }
+                    let _ =
+                        self.refresh_pi_usage_from_stats(&local_tid, None, None, None, true, now);
+                }
+
+                // P-02: if `AgentEnd` arrived while compaction was active, re-schedule `get_state`
+                // idle verification now that compaction has completed.
+                if let Some(client) = self.pi_clients.get(&local_tid)
+                    && let Some(new_rev) = client.bump_revision_keeping_settling(false)
+                {
+                    client.schedule_idle_check(
+                        new_rev,
+                        PI_IDLE_CHECK_MAX_RETRIES,
+                        PI_IDLE_CHECK_RETRY_DELAY,
+                    );
+                }
+            }
+            PiEvent::TurnEnd { usage_tokens } => {
+                if self.is_stale_pi_stream_event(&local_tid) {
+                    return;
+                }
+                self.touch_pi_activity(&local_tid);
+                if usage_tokens.is_some_and(|t| t > 0)
+                    && let Some(client) = self.pi_clients.get(&local_tid)
+                {
+                    client.set_compacted_tokens_after(None);
+                }
+                let _ = self.refresh_pi_usage_from_stats(
+                    &local_tid,
+                    None,
+                    None,
+                    usage_tokens,
+                    true,
+                    now,
+                );
+            }
+            PiEvent::ModelChanged {
+                provider,
+                model_id,
+                model,
+            } => {
+                self.touch_pi_activity(&local_tid);
+                let model_window = model
+                    .as_ref()
+                    .and_then(|m| m.context_window.filter(|&w| w > 0))
+                    .or_else(|| {
+                        let (p, mid) = model
+                            .as_ref()
+                            .map(|m| (m.provider.as_str(), m.id.as_str()))
+                            .unwrap_or((provider.as_str(), model_id.as_str()));
+                        self.pi_catalog
+                            .iter()
+                            .find(|c| {
+                                c.provider.eq_ignore_ascii_case(p)
+                                    && c.id.eq_ignore_ascii_case(mid)
+                            })
+                            .and_then(|c| c.context_window.filter(|&w| w > 0))
+                    });
+                let _ = self.refresh_pi_usage_from_stats(
+                    &local_tid,
+                    model_window,
+                    None,
+                    None,
+                    true,
+                    now,
+                );
+            }
+            PiEvent::OversizedFrameSkipped {
+                frame_type,
+                total_bytes,
+                content_lost,
+            } => {
+                self.touch_pi_activity(&local_tid);
+                let _ = self.db.append_journal_event(
+                    Some(&local_tid),
+                    "pi.frame.oversized",
+                    &serde_json::json!({
+                        "frame_type": frame_type,
+                        "total_bytes": total_bytes,
+                        "content_lost": content_lost,
+                    })
+                    .to_string(),
+                    now,
+                );
+                if content_lost {
+                    let kind_label = frame_type.as_deref().unwrap_or("unknown");
+                    let size_kib = total_bytes.div_ceil(1024);
+                    self.persist_and_emit_notice(
+                        &local_tid,
+                        "pi-oversized-frame",
+                        format!(
+                            "Pi 单帧输出内容过大（约 {size_kib} KiB，事件类型：{kind_label}），已截断跳过原始内容并保留生命周期状态。"
+                        ),
+                        now,
+                    );
+                }
+            }
+            PiEvent::ExtensionUiLimitExceeded { dialog_id, reason } => {
+                self.touch_pi_activity(&local_tid);
+                let _ = self.db.append_journal_event(
+                    Some(&local_tid),
+                    "pi.dialog.limit_exceeded",
+                    &serde_json::json!({
+                        "dialog_id": dialog_id,
+                        "reason": reason,
+                    })
+                    .to_string(),
+                    now,
+                );
+                self.persist_and_emit_notice(
+                    &local_tid,
+                    "pi-dialog-limit",
+                    format!("Pi 扩展对话框超出配额上限：{reason}"),
+                    now,
+                );
             }
             PiEvent::ExtensionUiRequest(req) => {
                 self.touch_pi_activity(&local_tid);
@@ -1531,227 +1694,104 @@ impl CoreWorker {
                     self.touch_pi_activity(&local_tid);
                     return;
                 }
-                self.pi_compacting_threads.remove(&local_tid);
                 self.touch_pi_activity(&local_tid);
-                let turn_opt = self.active_pi_turns.remove(&local_tid);
-                self.clear_child_turn_activity(&local_tid);
-                let mut had_error = false;
-                let mut turn_duration_ms: Option<u64> = None;
-                let mut turn_ttft_ms: Option<u64> = None;
-                let mut metrics = self
-                    .db
-                    .get_thread_metadata(&local_tid, now)
-                    .ok()
-                    .flatten()
-                    .map(|m| m.turn_metrics)
-                    .unwrap_or_else(TurnMetrics::empty);
-
-                if let Some(turn) = turn_opt {
-                    had_error = turn.had_error;
-                    metrics = turn.turn_metrics;
-                    turn_duration_ms = Some(turn.started_at.elapsed().as_millis() as u64);
-                    turn_ttft_ms = turn.first_output_at.map(|t| {
-                        t.saturating_duration_since(turn.started_at).as_millis() as u64
-                    });
-                    metrics.elapsed_secs = Some(turn.started_at.elapsed().as_secs());
-
-                    for (think_id, think_text) in turn.in_flight_thinking {
-                        if !think_text.trim().is_empty() {
-                            let rec = ToolCallRecord {
-                                id: think_id,
-                                category: ToolCategory::Agent,
-                                tool_name: "reasoning".to_string(),
-                                summary: "Pi 思考过程".to_string(),
-                                status: ToolStatus::Succeeded,
-                                line_count: Some(think_text.lines().count()),
-                                duration_ms: None,
-                                payload: ToolPayload::Text { detail: think_text },
-                                expanded: false,
-                            };
-                            let item = TranscriptItem::tool_call(rec);
-                            if let Ok((seq_item, _)) =
-                                self.db.upsert_transcript_item(&local_tid, &item, now)
-                            {
-                                self.emit(CoreEvent::TranscriptItemUpserted {
-                                    thread_id: local_tid.clone(),
-                                    item: seq_item,
-                                });
-                            }
-                        }
-                    }
-
-                    let mut flushed_any_text = false;
-                    for (msg_id, text) in turn.in_flight_text {
-                        if !text.is_empty() {
-                            flushed_any_text = true;
-                            let ts = crate::store::format_transcript_timestamp_label(now, now);
-                            let item = TranscriptItem::assistant(msg_id, text, ts, false);
-                            if let Ok((seq_item, _)) =
-                                self.db.upsert_transcript_item(&local_tid, &item, now)
-                            {
-                                self.emit(CoreEvent::TranscriptItemUpserted {
-                                    thread_id: local_tid.clone(),
-                                    item: seq_item,
-                                });
-                            }
-                        }
-                    }
-                    if !flushed_any_text
-                        && let Some(auth_text) = authoritative_text.filter(|s| !s.is_empty())
-                        && let Some(msg_id) = turn.active_message_id
-                    {
-                        let ts = crate::store::format_transcript_timestamp_label(now, now);
-                        let item = TranscriptItem::assistant(msg_id, auth_text, ts, false);
-                        if let Ok((seq_item, _)) =
-                            self.db.upsert_transcript_item(&local_tid, &item, now)
-                        {
-                            self.emit(CoreEvent::TranscriptItemUpserted {
-                                thread_id: local_tid.clone(),
-                                item: seq_item,
-                            });
-                        }
-                    }
-                    let _ = authoritative_thinking;
-                }
-
-                // Refresh truthful context usage and sessionFile binding if Pi is still alive.
-                if let Some(client) = self.pi_clients.get(&local_tid)
-                    && let Ok(state) = client.get_state()
-                {
-                    if let Some(usage) = state.context_usage {
-                        if usage.tokens.is_some() {
-                            metrics.context_used_tokens = usage.tokens;
-                        }
-                        if usage.context_window.is_some() {
-                            metrics.context_window_tokens = usage.context_window;
-                        }
-                    }
-                    if let Some(sf) = state
-                        .session_file
-                        .filter(|s| !s.trim().is_empty())
-                        .filter(|s| std::path::Path::new(s).is_file())
-                    {
-                        if state.session_id.trim().is_empty() {
-                            // Keep the session ID already verified at launch.
-                            let _ = self.db.update_thread_native_session_file(
-                                &local_tid,
-                                Some(&sf),
-                                now,
-                            );
-                        } else {
-                            let _ = self.db.update_thread_native_session_with_file(
-                                &local_tid,
-                                Some(&state.session_id),
-                                Some(&sf),
-                                now,
-                            );
-                            self.record_delegation_accepted_for_child(
-                                &local_tid,
-                                NativeAcceptanceEvidence::Pi {
-                                    session_id: state.session_id,
-                                    session_file: sf.clone(),
-                                    rpc_command_id: None,
-                                },
-                                now,
-                            );
-                        }
-                        self.emit(CoreEvent::NativeSessionFileUpdated {
-                            thread_id: local_tid.clone(),
-                            native_session_file: Some(sf),
-                        });
-                    }
-                }
-
-                self.settle_running_tools_for_thread(&local_tid, now);
-
-                let pi_err_notice = error_message.filter(|s| !s.trim().is_empty());
-                if let Some(ref err_msg) = pi_err_notice {
-                    had_error = true;
-                    self.persist_and_emit_notice(
-                        &local_tid,
-                        "pi-turn-err",
-                        format!("Pi 回合失败：{err_msg}"),
-                        now,
-                    );
-                }
-
-                let has_pending = self
-                    .db
-                    .get_thread_metadata(&local_tid, now)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|m| m.has_pending_interactions());
-                let final_state = if has_pending {
-                    ThreadRunState::NeedsAttention
-                } else if had_error
-                    || matches!(stop_reason.as_deref(), Some("aborted") | Some("error"))
-                {
-                    ThreadRunState::Idle
-                } else {
-                    ThreadRunState::Completed
+                let turn_token = self.active_pi_turns.get(&local_tid).map(|t| t.turn_token);
+                let waiting_compaction = self.pi_compacting_threads.contains(&local_tid);
+                let settling = PiSettlingTurn {
+                    revision: 0,
+                    turn_token,
+                    stop_reason,
+                    error_message,
+                    authoritative_text,
+                    authoritative_thinking,
+                    waiting_compaction,
                 };
-                let _ = self
-                    .db
-                    .update_thread_state_and_metrics(&local_tid, &final_state, &metrics, now);
-                self.trigger_bili_session_offload_refresh(&local_tid, false, now);
-                if turn_duration_ms.is_some()
-                    || turn_ttft_ms.is_some()
-                    || metrics.context_used_tokens.is_some()
-                    || metrics.context_window_tokens.is_some()
-                {
-                    let mut snap = self
-                        .db
-                        .load_thread_usage_metrics(&local_tid)
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default();
-                    if metrics.context_used_tokens.is_some() {
-                        snap.context_used_tokens = metrics.context_used_tokens;
-                    }
-                    if metrics.context_window_tokens.is_some() {
-                        snap.context_window_tokens = metrics.context_window_tokens;
-                    }
-                    snap.recompute_context_permille();
-                    if let Some(ttft) = turn_ttft_ms {
-                        snap.ttft_ms = Some(ttft);
-                    }
-                    if let Some(dur) = turn_duration_ms {
-                        snap.turn_duration_ms = Some(dur);
-                    }
-                    snap.data_source = Some("Pi contextUsage".to_string());
-                    let _ = self.db.update_thread_usage_metrics(&local_tid, &snap);
-                    self.emit(CoreEvent::ThreadUsageUpdated {
-                        thread_id: local_tid.clone(),
-                        usage: snap,
-                    });
-                }
-                // Let the UI observe Running -> final before the phase refresh merges the summary.
-                self.emit(CoreEvent::ThreadStateUpdated {
-                    thread_id: local_tid.clone(),
-                    state: final_state,
-                    turn_metrics: metrics,
-                });
-                if !has_pending {
-                    let (del_phase, watch_outcome, del_err) = if had_error
-                        || matches!(stop_reason.as_deref(), Some("error"))
-                    {
-                        (
-                            DelegationPhase::Failed,
-                            WatchTerminalOutcome::Failed,
-                            pi_err_notice.as_deref().or(Some("Pi 回合执行失败")),
-                        )
-                    } else if matches!(stop_reason.as_deref(), Some("aborted")) {
-                        (
-                            DelegationPhase::Cancelled,
-                            WatchTerminalOutcome::Cancelled,
-                            Some("Pi 回合已取消"),
-                        )
+                if let Some(client) = self.pi_clients.get(&local_tid) {
+                    let rev = client.begin_settling(settling);
+                    if waiting_compaction {
+                        self.update_pi_running_action_summary(
+                            &local_tid,
+                            "Pi 正在压缩上下文，完成后结束回合…".to_string(),
+                            now,
+                        );
                     } else {
-                        (DelegationPhase::Succeeded, WatchTerminalOutcome::Succeeded, None)
-                    };
-                    self.record_delegation_terminal_for_child(&local_tid, del_phase, del_err, now);
-                    self.on_target_thread_terminal(&local_tid, watch_outcome, del_err, now);
-                    self.drain_pending_watches_for_parent(&local_tid, now);
+                        client.schedule_idle_check(
+                            rev,
+                            PI_IDLE_CHECK_MAX_RETRIES,
+                            PI_IDLE_CHECK_RETRY_DELAY,
+                        );
+                    }
+                } else {
+                    self.finalize_pi_turn(&local_tid, settling, None, now);
+                }
+            }
+            PiEvent::IdleCheckResolved { revision, outcome } => {
+                let Some(settling) = self.pi_clients.get(&local_tid).and_then(|client| {
+                    if client.current_revision() == revision {
+                        client
+                            .settling_state()
+                            .filter(|s| s.revision == revision && !s.waiting_compaction)
+                    } else {
+                        None
+                    }
+                }) else {
+                    return;
+                };
+                let current_turn_token = self.active_pi_turns.get(&local_tid).map(|t| t.turn_token);
+                if settling.turn_token.is_some() && current_turn_token != settling.turn_token {
+                    if let Some(client) = self.pi_clients.get(&local_tid) {
+                        let _ = client.take_settling_if_revision(revision);
+                    }
+                    return;
+                }
+
+                match outcome {
+                    PiIdleCheckOutcome::Idle(state) => {
+                        if let Some(taken) = self
+                            .pi_clients
+                            .get(&local_tid)
+                            .and_then(|c| c.take_settling_if_revision(revision))
+                        {
+                            self.finalize_pi_turn(&local_tid, taken, Some(state), now);
+                        }
+                    }
+                    PiIdleCheckOutcome::Compacting(_state) => {
+                        self.pi_compacting_threads.insert(local_tid.clone());
+                        if let Some(client) = self.pi_clients.get(&local_tid) {
+                            client.mark_settling_waiting_compaction(revision);
+                        }
+                        self.touch_pi_activity(&local_tid);
+                        self.update_pi_running_action_summary(
+                            &local_tid,
+                            "Pi 正在压缩上下文，完成后结束回合…".to_string(),
+                            now,
+                        );
+                    }
+                    PiIdleCheckOutcome::StillBusy(state) => {
+                        if let Some(client) = self.pi_clients.get(&local_tid) {
+                            let _ = client.take_settling_if_revision(revision);
+                        }
+                        self.touch_pi_activity(&local_tid);
+                        if state.pending_message_count > 0 {
+                            self.update_pi_running_action_summary(
+                                &local_tid,
+                                format!(
+                                    "Pi 尚有 {} 条待处理消息，等待空闲…",
+                                    state.pending_message_count
+                                ),
+                                now,
+                            );
+                        }
+                    }
+                    PiIdleCheckOutcome::Failed(_err) => {
+                        if let Some(taken) = self
+                            .pi_clients
+                            .get(&local_tid)
+                            .and_then(|c| c.take_settling_if_revision(revision))
+                        {
+                            self.finalize_pi_turn(&local_tid, taken, None, now);
+                        }
+                    }
                 }
             }
             PiEvent::TransportClosed {
@@ -1760,6 +1800,379 @@ impl CoreWorker {
             } => {
                 self.handle_pi_disconnect(local_tid, reason, recent_stderr, now);
             }
+        }
+    }
+
+    /// Reads `get_session_stats` from the live Pi client and merges valid context-window / usage
+    /// measurements into SQLite + active turn metrics (`P-03`).
+    ///
+    /// All-zero usage frames are never treated as valid measurements and never overwrite prior
+    /// values; right after compaction, when `get_session_stats` lacks positive `tokens`, the
+    /// cached `estimated_tokens_after` bridges until a real measurement arrives.
+    pub(super) fn refresh_pi_usage_from_stats(
+        &mut self,
+        local_tid: &str,
+        fallback_window_tokens: Option<u64>,
+        fallback_state_usage: Option<&PiContextUsage>,
+        fallback_usage_tokens: Option<u64>,
+        emit_events: bool,
+        now: i64,
+    ) -> (Option<u64>, Option<u64>) {
+        let (stats_usage, compacted_after) = match self.pi_clients.get(local_tid) {
+            Some(client) => {
+                let stats = client.get_session_stats().ok().and_then(|s| s.context_usage);
+                let compacted = client.compacted_tokens_after();
+                (stats, compacted)
+            }
+            None => (None, None),
+        };
+
+        let stats_valid = stats_usage
+            .as_ref()
+            .filter(|u| !u.is_all_zero_measurement());
+        let state_valid = fallback_state_usage.filter(|u| !u.is_all_zero_measurement());
+
+        let measured_tokens = stats_valid
+            .and_then(PiContextUsage::measured_tokens)
+            .or_else(|| state_valid.and_then(PiContextUsage::measured_tokens));
+
+        if measured_tokens.is_some()
+            && let Some(client) = self.pi_clients.get(local_tid)
+        {
+            let _ = client.take_compacted_tokens_after();
+        }
+
+        let resolved_used = measured_tokens
+            .or_else(|| compacted_after.filter(|&v| v > 0))
+            .or_else(|| fallback_usage_tokens.filter(|&v| v > 0));
+
+        let resolved_window = stats_valid
+            .and_then(PiContextUsage::measured_window)
+            .or_else(|| state_valid.and_then(PiContextUsage::measured_window))
+            .or_else(|| fallback_window_tokens.filter(|&w| w > 0));
+
+        if emit_events && (resolved_used.is_some() || resolved_window.is_some()) {
+            let metrics = if let Some(turn) = self.active_pi_turns.get_mut(local_tid) {
+                if let Some(used) = resolved_used {
+                    turn.turn_metrics.context_used_tokens = Some(used);
+                }
+                if let Some(win) = resolved_window {
+                    turn.turn_metrics.context_window_tokens = Some(win);
+                }
+                turn.turn_metrics.clone()
+            } else {
+                let mut existing = self
+                    .db
+                    .get_thread_metadata(local_tid, now)
+                    .ok()
+                    .flatten()
+                    .map(|m| m.turn_metrics)
+                    .unwrap_or_else(TurnMetrics::empty);
+                if let Some(used) = resolved_used {
+                    existing.context_used_tokens = Some(used);
+                }
+                if let Some(win) = resolved_window {
+                    existing.context_window_tokens = Some(win);
+                }
+                existing
+            };
+            let _ = self.db.update_thread_turn_metrics(local_tid, &metrics, now);
+            self.emit(CoreEvent::TurnMetricsUpdated {
+                thread_id: local_tid.to_string(),
+                turn_metrics: metrics,
+            });
+
+            let mut snap = self
+                .db
+                .load_thread_usage_metrics(local_tid)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            if let Some(used) = resolved_used {
+                snap.context_used_tokens = Some(used);
+            }
+            if let Some(win) = resolved_window {
+                snap.context_window_tokens = Some(win);
+            }
+            snap.recompute_context_permille();
+            snap.data_source = Some("Pi get_session_stats".to_string());
+            let _ = self.db.update_thread_usage_metrics(local_tid, &snap);
+            self.emit(CoreEvent::ThreadUsageUpdated {
+                thread_id: local_tid.to_string(),
+                usage: snap,
+            });
+        }
+
+        (resolved_used, resolved_window)
+    }
+
+    /// Completes a settled Pi turn after `get_state` confirmed idle (or fallback teardown):
+    /// cancels residual pending dialogs (`P-01`), flushes in-flight streams, refreshes session
+    /// stats (`P-03`), persists terminal state, and signals delegation/watch observers.
+    pub(super) fn finalize_pi_turn(
+        &mut self,
+        local_tid: &str,
+        settling: PiSettlingTurn,
+        idle_state: Option<PiSessionState>,
+        now: i64,
+    ) {
+        self.pi_compacting_threads.remove(local_tid);
+        self.touch_pi_activity(local_tid);
+
+        // P-01: cancel any residual pending extension dialogs at turn end and reply `cancelled: true`.
+        let cancelled_wire_ids = self
+            .pi_clients
+            .get(local_tid)
+            .map(PiClient::cancel_all_pending_extension_ui)
+            .unwrap_or_default();
+        let stale_interaction_ids: Vec<String> = self
+            .pending_pi_interactions
+            .iter()
+            .filter(|(_, p)| p.local_thread_id == local_tid)
+            .map(|(iid, _)| iid.clone())
+            .collect();
+        for iid in &stale_interaction_ids {
+            self.pending_pi_interactions.remove(iid);
+        }
+        if !cancelled_wire_ids.is_empty() || !stale_interaction_ids.is_empty() {
+            let _ = self.settle_thread_pending_interactions(
+                local_tid,
+                "已随 Pi 回合结束自动取消",
+                now,
+            );
+        }
+
+        let turn_opt = self.active_pi_turns.remove(local_tid);
+        self.clear_child_turn_activity(local_tid);
+        let mut had_error = false;
+        let mut turn_duration_ms: Option<u64> = None;
+        let mut turn_ttft_ms: Option<u64> = None;
+        let mut metrics = self
+            .db
+            .get_thread_metadata(local_tid, now)
+            .ok()
+            .flatten()
+            .map(|m| m.turn_metrics)
+            .unwrap_or_else(TurnMetrics::empty);
+
+        if let Some(turn) = turn_opt {
+            had_error = turn.had_error;
+            metrics = turn.turn_metrics;
+            turn_duration_ms = Some(turn.started_at.elapsed().as_millis() as u64);
+            turn_ttft_ms = turn
+                .first_output_at
+                .map(|t| t.saturating_duration_since(turn.started_at).as_millis() as u64);
+            metrics.elapsed_secs = Some(turn.started_at.elapsed().as_secs());
+
+            for (think_id, think_text) in turn.in_flight_thinking {
+                if !think_text.trim().is_empty() {
+                    let rec = ToolCallRecord {
+                        id: think_id,
+                        category: ToolCategory::Agent,
+                        tool_name: "reasoning".to_string(),
+                        summary: "Pi 思考过程".to_string(),
+                        status: ToolStatus::Succeeded,
+                        line_count: Some(think_text.lines().count()),
+                        duration_ms: None,
+                        payload: ToolPayload::Text { detail: think_text },
+                        expanded: false,
+                    };
+                    let item = TranscriptItem::tool_call(rec);
+                    if let Ok((seq_item, _)) = self.db.upsert_transcript_item(local_tid, &item, now)
+                    {
+                        self.emit(CoreEvent::TranscriptItemUpserted {
+                            thread_id: local_tid.to_string(),
+                            item: seq_item,
+                        });
+                    }
+                }
+            }
+
+            let mut flushed_any_text = false;
+            for (msg_id, text) in turn.in_flight_text {
+                if !text.is_empty() {
+                    flushed_any_text = true;
+                    let ts = crate::store::format_transcript_timestamp_label(now, now);
+                    let item = TranscriptItem::assistant(msg_id, text, ts, false);
+                    if let Ok((seq_item, _)) = self.db.upsert_transcript_item(local_tid, &item, now)
+                    {
+                        self.emit(CoreEvent::TranscriptItemUpserted {
+                            thread_id: local_tid.to_string(),
+                            item: seq_item,
+                        });
+                    }
+                }
+            }
+            if !flushed_any_text
+                && let Some(auth_text) = settling.authoritative_text.filter(|s| !s.is_empty())
+                && let Some(msg_id) = turn.active_message_id
+            {
+                let ts = crate::store::format_transcript_timestamp_label(now, now);
+                let item = TranscriptItem::assistant(msg_id, auth_text, ts, false);
+                if let Ok((seq_item, _)) = self.db.upsert_transcript_item(local_tid, &item, now) {
+                    self.emit(CoreEvent::TranscriptItemUpserted {
+                        thread_id: local_tid.to_string(),
+                        item: seq_item,
+                    });
+                }
+            }
+            let _ = settling.authoritative_thinking;
+        }
+
+        // P-03: read back `get_session_stats` (falling back to idle_state.context_usage or
+        // post-compaction `estimated_tokens_after`; never overwriting prior valid measurements
+        // with all-zero usage).
+        let state_model_window = idle_state
+            .as_ref()
+            .and_then(|st| st.model.as_ref())
+            .and_then(|m| m.context_window.filter(|&w| w > 0));
+        let state_usage_ref = idle_state.as_ref().and_then(|st| st.context_usage.as_ref());
+        let (resolved_used, resolved_window) = self.refresh_pi_usage_from_stats(
+            local_tid,
+            state_model_window,
+            state_usage_ref,
+            None,
+            false,
+            now,
+        );
+        if let Some(used) = resolved_used {
+            metrics.context_used_tokens = Some(used);
+        }
+        if let Some(win) = resolved_window {
+            metrics.context_window_tokens = Some(win);
+        }
+
+        // Refresh truthful sessionFile binding from the idle `get_state` snapshot.
+        if let Some(state) = idle_state
+            && let Some(sf) = state
+                .session_file
+                .filter(|s| !s.trim().is_empty())
+                .filter(|s| std::path::Path::new(s).is_file())
+        {
+            if state.session_id.trim().is_empty() {
+                // Keep the session ID already verified at launch.
+                let _ = self
+                    .db
+                    .update_thread_native_session_file(local_tid, Some(&sf), now);
+            } else {
+                let _ = self.db.update_thread_native_session_with_file(
+                    local_tid,
+                    Some(&state.session_id),
+                    Some(&sf),
+                    now,
+                );
+                self.record_delegation_accepted_for_child(
+                    local_tid,
+                    NativeAcceptanceEvidence::Pi {
+                        session_id: state.session_id,
+                        session_file: sf.clone(),
+                        rpc_command_id: None,
+                    },
+                    now,
+                );
+            }
+            self.emit(CoreEvent::NativeSessionFileUpdated {
+                thread_id: local_tid.to_string(),
+                native_session_file: Some(sf),
+            });
+        }
+
+        self.settle_running_tools_for_thread(local_tid, now);
+
+        let pi_err_notice = settling.error_message.filter(|s| !s.trim().is_empty());
+        if let Some(ref err_msg) = pi_err_notice {
+            had_error = true;
+            self.persist_and_emit_notice(
+                local_tid,
+                "pi-turn-err",
+                format!("Pi 回合失败：{err_msg}"),
+                now,
+            );
+        }
+
+        let has_pending = self
+            .db
+            .get_thread_metadata(local_tid, now)
+            .ok()
+            .flatten()
+            .is_some_and(|m| m.has_pending_interactions());
+        let final_state = if has_pending {
+            ThreadRunState::NeedsAttention
+        } else if had_error
+            || matches!(
+                settling.stop_reason.as_deref(),
+                Some("aborted") | Some("error")
+            )
+        {
+            ThreadRunState::Idle
+        } else {
+            ThreadRunState::Completed
+        };
+        let _ = self
+            .db
+            .update_thread_state_and_metrics(local_tid, &final_state, &metrics, now);
+        self.trigger_bili_session_offload_refresh(local_tid, false, now);
+        if turn_duration_ms.is_some()
+            || turn_ttft_ms.is_some()
+            || metrics.context_used_tokens.is_some()
+            || metrics.context_window_tokens.is_some()
+        {
+            let mut snap = self
+                .db
+                .load_thread_usage_metrics(local_tid)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            if metrics.context_used_tokens.is_some() {
+                snap.context_used_tokens = metrics.context_used_tokens;
+            }
+            if metrics.context_window_tokens.is_some() {
+                snap.context_window_tokens = metrics.context_window_tokens;
+            }
+            snap.recompute_context_permille();
+            if let Some(ttft) = turn_ttft_ms {
+                snap.ttft_ms = Some(ttft);
+            }
+            if let Some(dur) = turn_duration_ms {
+                snap.turn_duration_ms = Some(dur);
+            }
+            snap.data_source = Some("Pi get_session_stats".to_string());
+            let _ = self.db.update_thread_usage_metrics(local_tid, &snap);
+            self.emit(CoreEvent::ThreadUsageUpdated {
+                thread_id: local_tid.to_string(),
+                usage: snap,
+            });
+        }
+        // Let the UI observe Running -> final before the phase refresh merges the summary.
+        self.emit(CoreEvent::ThreadStateUpdated {
+            thread_id: local_tid.to_string(),
+            state: final_state,
+            turn_metrics: metrics,
+        });
+        if !has_pending {
+            let (del_phase, watch_outcome, del_err) =
+                if had_error || matches!(settling.stop_reason.as_deref(), Some("error")) {
+                    (
+                        DelegationPhase::Failed,
+                        WatchTerminalOutcome::Failed,
+                        pi_err_notice.as_deref().or(Some("Pi 回合执行失败")),
+                    )
+                } else if matches!(settling.stop_reason.as_deref(), Some("aborted")) {
+                    (
+                        DelegationPhase::Cancelled,
+                        WatchTerminalOutcome::Cancelled,
+                        Some("Pi 回合已取消"),
+                    )
+                } else {
+                    (
+                        DelegationPhase::Succeeded,
+                        WatchTerminalOutcome::Succeeded,
+                        None,
+                    )
+                };
+            self.record_delegation_terminal_for_child(local_tid, del_phase, del_err, now);
+            self.on_target_thread_terminal(local_tid, watch_outcome, del_err, now);
+            self.drain_pending_watches_for_parent(local_tid, now);
         }
     }
 

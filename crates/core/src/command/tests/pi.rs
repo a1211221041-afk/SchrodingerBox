@@ -2768,3 +2768,1265 @@ fn m4_10_pi_unpersisted_empty_session_cold_resume_preserves_config_without_enoen
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wo090_p01_oversized_frame_salvage_and_turn_end_dialog_cleanup() {
+    use crate::harness::pi::{MAX_NDJSON_FRAME_BYTES, MAX_PENDING_DIALOG_BYTES};
+    use std::io::{BufRead, BufReader, Write};
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo090-p01-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+
+    let cancelled_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cancelled_log = Arc::clone(&cancelled_ids);
+    let pi_factory: PiClientFactory = Arc::new(move |_req: &PiSessionLaunchRequest| {
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, mut s2c_write) = std::io::pipe().unwrap();
+        let cancels = Arc::clone(&cancelled_log);
+
+        std::thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut line = String::new();
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    line.clear();
+                    continue;
+                }
+                let msg: serde_json::Value = serde_json::from_str(trimmed).unwrap();
+                let cmd = msg.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+                if cmd == "extension_ui_response" {
+                    if msg.get("cancelled").and_then(serde_json::Value::as_bool) == Some(true)
+                        && let Some(id) = msg.get("id").and_then(serde_json::Value::as_str)
+                    {
+                        cancels.lock().unwrap().push(id.to_string());
+                    }
+                    line.clear();
+                    continue;
+                }
+                let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                match cmd {
+                    "get_state" => {
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "get_state",
+                                "success": true,
+                                "data": {
+                                    "sessionId": "pi-wo090-p01",
+                                    "isStreaming": false,
+                                    "isCompacting": false,
+                                    "pendingMessageCount": 0,
+                                    "model": { "provider": "anthropic", "id": "claude-sonnet-4", "contextWindow": 200000 }
+                                }
+                            })
+                        );
+                    }
+                    "get_available_models" => {
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "get_available_models",
+                                "success": true,
+                                "data": {
+                                    "models": [{
+                                        "provider": "anthropic",
+                                        "id": "claude-sonnet-4",
+                                        "name": "Claude Sonnet 4",
+                                        "reasoning": true,
+                                        "contextWindow": 200000
+                                    }]
+                                }
+                            })
+                        );
+                    }
+                    "get_session_stats" => {
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "get_session_stats",
+                                "success": true,
+                                "data": {
+                                    "contextUsage": { "tokens": 5000, "contextWindow": 200000, "percent": 2.5 }
+                                }
+                            })
+                        );
+                    }
+                    "steer" => {
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "steer",
+                                "success": true,
+                                "data": { "disposition": "queued" }
+                            })
+                        );
+                        let _ = writeln!(s2c_write, "{}", serde_json::json!({ "type": "agent_start" }));
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "message_start",
+                                "message": { "role": "assistant", "id": "asst-turn3-steered" }
+                            })
+                        );
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "message_update",
+                                "assistantMessageEvent": { "type": "text_delta", "delta": "turn-3-steered-final" }
+                            })
+                        );
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "message_end",
+                                "message": {
+                                    "role": "assistant",
+                                    "stopReason": "stop",
+                                    "content": [{ "type": "text", "text": "turn-3-steered-final" }]
+                                }
+                            })
+                        );
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "agent_end",
+                                "messages": [{
+                                    "role": "assistant",
+                                    "stopReason": "stop",
+                                    "content": [{ "type": "text", "text": "turn-3-steered-final" }]
+                                }]
+                            })
+                        );
+                    }
+                    "prompt" => {
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "prompt",
+                                "success": true,
+                                "data": {}
+                            })
+                        );
+                        let _ = writeln!(s2c_write, "{}", serde_json::json!({ "type": "agent_start" }));
+                        // 1. Oversized (>4 MiB) tool_execution_end after normal start
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "tool_execution_start",
+                                "toolCallId": "tc-oversized",
+                                "toolName": "read",
+                                "args": { "path": "huge.log" }
+                            })
+                        );
+                        let huge = "Z".repeat(MAX_NDJSON_FRAME_BYTES + 2048);
+                        let _ = write!(
+                            s2c_write,
+                            "{{\"type\":\"tool_execution_end\",\"toolCallId\":\"tc-oversized\",\"toolName\":\"read\",\"isError\":false,\"result\":\"{huge}\"}}\n"
+                        );
+                        // 2. Oversized dialog (>512 KiB) must be auto-cancelled immediately + one-shot warning
+                        let huge_dlg = "D".repeat(MAX_PENDING_DIALOG_BYTES + 256);
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "extension_ui_request",
+                                "id": "dlg-oversized",
+                                "method": "confirm",
+                                "title": "Huge Dialog",
+                                "message": huge_dlg
+                            })
+                        );
+                        // 3. Residual pending dialog left open at turn end must be cancelled on AgentEnd
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "extension_ui_request",
+                                "id": "dlg-residual",
+                                "method": "confirm",
+                                "title": "Residual Dialog",
+                                "message": "left open at turn end"
+                            })
+                        );
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "agent_end",
+                                "messages": [{
+                                    "role": "assistant",
+                                    "stopReason": "stop",
+                                    "content": [{ "type": "text", "text": "done" }]
+                                }]
+                            })
+                        );
+                    }
+                    _ => {
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "response",
+                                "id": id,
+                                "command": cmd,
+                                "success": true,
+                                "data": {}
+                            })
+                        );
+                    }
+                }
+                let _ = s2c_write.flush();
+                line.clear();
+            }
+        });
+
+        Ok(PiClient::from_io(s2c_read, c2s_write))
+    });
+
+    let handle = CoreRuntime::spawn_file_with_factories(
+        db_path,
+        CoreRuntimeConfig::default().with_pi_idle_reclaim_timeout(None),
+        None,
+        Some(pi_factory),
+    );
+    let mut guard = EventSeqGuard::new();
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: None,
+            content: "test oversized and dialog cleanup".into(),
+            harness: HarnessKind::Pi,
+            model_id: Some("anthropic/claude-sonnet-4".into()),
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut saw_tool_succeeded = false;
+    let mut saw_oversized_notice = false;
+    let mut saw_dialog_limit_notice = false;
+    let mut saw_completed = false;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !saw_completed {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::TranscriptItemUpserted { item, .. }
+            | CoreEvent::TranscriptItemAppended { item, .. } => match &item.item {
+                TranscriptItem::ToolCall(rec)
+                    if rec.id == "tc-oversized" && rec.status == ToolStatus::Succeeded =>
+                {
+                    saw_tool_succeeded = true;
+                }
+                TranscriptItem::SystemNotice { content, .. }
+                    if content.contains("已截断跳过") =>
+                {
+                    saw_oversized_notice = true;
+                }
+                TranscriptItem::SystemNotice { content, .. }
+                    if content.contains("扩展对话框超出配额上限") =>
+                {
+                    saw_dialog_limit_notice = true;
+                }
+                _ => {}
+            },
+            CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                ..
+            } => {
+                saw_completed = true;
+            }
+            _ => {}
+        }
+    }
+
+    assert!(saw_tool_succeeded, "salvaged oversized tool_execution_end must finish tool as Succeeded");
+    assert!(saw_oversized_notice, "content_lost oversized frame must emit clear UI notice");
+    assert!(saw_dialog_limit_notice, "oversized dialog must emit one-shot warning notice");
+    assert!(saw_completed, "turn must settle cleanly after cancelling residual pending dialog");
+
+    let cancel_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < cancel_deadline && cancelled_ids.lock().unwrap().len() < 2 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let cancels = cancelled_ids.lock().unwrap().clone();
+    assert!(
+        cancels.contains(&"dlg-oversized".to_string()),
+        "oversized dialog must receive cancelled:true, got {cancels:?}"
+    );
+    assert!(
+        cancels.contains(&"dlg-residual".to_string()),
+        "residual pending dialog at turn end must receive cancelled:true, got {cancels:?}"
+    );
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo090_p02_agent_end_waits_for_get_state_idle_retries_compaction_and_revision_guard() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo090-p02-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+
+    let get_state_calls = Arc::new(AtomicUsize::new(0));
+    let get_state_counter = Arc::clone(&get_state_calls);
+    let turn3_idle_check_entered = Arc::new(AtomicBool::new(false));
+    let turn3_idle_flag = Arc::clone(&turn3_idle_check_entered);
+    let pi_factory: PiClientFactory = Arc::new(move |_req: &PiSessionLaunchRequest| {
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, mut s2c_write) = std::io::pipe().unwrap();
+        let state_calls = Arc::clone(&get_state_counter);
+        let turn3_entered = Arc::clone(&turn3_idle_flag);
+
+        std::thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut line = String::new();
+            let mut turn_num = 0usize;
+            let mut post_end_state_checks = 0usize;
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    line.clear();
+                    continue;
+                }
+                let msg: serde_json::Value = serde_json::from_str(trimmed).unwrap();
+                let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                let cmd = msg.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+                match cmd {
+                    "get_state" => {
+                        state_calls.fetch_add(1, Ordering::SeqCst);
+                        let (is_streaming, is_compacting, pending_count) = if turn_num == 1 {
+                            post_end_state_checks += 1;
+                            if post_end_state_checks == 1 {
+                                // First idle check after AgentEnd reports pendingMessageCount=1;
+                                // must NOT settle early and must retry after 100ms!
+                                (false, false, 1usize)
+                            } else {
+                                (false, false, 0usize)
+                            }
+                        } else if turn_num == 2 {
+                            post_end_state_checks += 1;
+                            if post_end_state_checks == 1 {
+                                // First idle check reports compaction still active; send compaction_end shortly after.
+                                let _ = writeln!(
+                                    s2c_write,
+                                    "{}",
+                                    serde_json::json!({
+                                        "type": "response",
+                                        "id": id,
+                                        "command": "get_state",
+                                        "success": true,
+                                        "data": {
+                                            "sessionId": "pi-wo090-p02",
+                                            "isStreaming": false,
+                                            "isCompacting": true,
+                                            "pendingMessageCount": 0,
+                                            "model": { "provider": "anthropic", "id": "claude-sonnet-4", "contextWindow": 200000 }
+                                        }
+                                    })
+                                );
+                                let _ = s2c_write.flush();
+                                std::thread::sleep(Duration::from_millis(80));
+                                let _ = writeln!(
+                                    s2c_write,
+                                    "{}",
+                                    serde_json::json!({
+                                        "type": "auto_compaction_end",
+                                        "result": {
+                                            "summary": "auto compacted",
+                                            "tokensBefore": 90000,
+                                            "estimatedTokensAfter": 9500
+                                        }
+                                    })
+                                );
+                                let _ = s2c_write.flush();
+                                line.clear();
+                                continue;
+                            } else {
+                                (false, false, 0usize)
+                            }
+                        } else if turn_num == 3 {
+                            post_end_state_checks += 1;
+                            if post_end_state_checks == 1 {
+                                // Simulate a delayed old-turn get_state reply arriving AFTER a new
+                                // steer/agent_start superseded the turn revision.
+                                turn3_entered.store(true, Ordering::SeqCst);
+                                std::thread::sleep(Duration::from_millis(150));
+                                (false, false, 0usize)
+                            } else {
+                                (false, false, 0usize)
+                            }
+                        } else {
+                            (false, false, 0usize)
+                        };
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "get_state",
+                                "success": true,
+                                "data": {
+                                    "sessionId": "pi-wo090-p02",
+                                    "isStreaming": is_streaming,
+                                    "isCompacting": is_compacting,
+                                    "pendingMessageCount": pending_count,
+                                    "model": { "provider": "anthropic", "id": "claude-sonnet-4", "contextWindow": 200000 }
+                                }
+                            })
+                        );
+                    }
+                    "get_available_models" => {
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "get_available_models",
+                                "success": true,
+                                "data": {
+                                    "models": [{
+                                        "provider": "anthropic",
+                                        "id": "claude-sonnet-4",
+                                        "name": "Claude Sonnet 4",
+                                        "reasoning": true,
+                                        "contextWindow": 200000
+                                    }]
+                                }
+                            })
+                        );
+                    }
+                    "steer" => {
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "steer",
+                                "success": true,
+                                "data": { "disposition": "queued" }
+                            })
+                        );
+                        let _ = writeln!(s2c_write, "{}", serde_json::json!({ "type": "agent_start" }));
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "message_start",
+                                "message": { "role": "assistant", "id": "asst-turn3-steered" }
+                            })
+                        );
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "message_update",
+                                "assistantMessageEvent": { "type": "text_delta", "delta": "turn-3-steered-final" }
+                            })
+                        );
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "message_end",
+                                "message": {
+                                    "role": "assistant",
+                                    "stopReason": "stop",
+                                    "content": [{ "type": "text", "text": "turn-3-steered-final" }]
+                                }
+                            })
+                        );
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "agent_end",
+                                "messages": [{
+                                    "role": "assistant",
+                                    "stopReason": "stop",
+                                    "content": [{ "type": "text", "text": "turn-3-steered-final" }]
+                                }]
+                            })
+                        );
+                    }
+                    "prompt" => {
+                        turn_num += 1;
+                        post_end_state_checks = 0;
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "prompt",
+                                "success": true,
+                                "data": {}
+                            })
+                        );
+                        let _ = writeln!(s2c_write, "{}", serde_json::json!({ "type": "agent_start" }));
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "agent_end",
+                                "messages": [{
+                                    "role": "assistant",
+                                    "stopReason": "stop",
+                                    "content": [{ "type": "text", "text": format!("turn-{turn_num}-ok") }]
+                                }]
+                            })
+                        );
+                    }
+                    _ => {
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "response",
+                                "id": id,
+                                "command": cmd,
+                                "success": true,
+                                "data": {}
+                            })
+                        );
+                    }
+                }
+                let _ = s2c_write.flush();
+                line.clear();
+            }
+        });
+
+        Ok(PiClient::from_io(s2c_read, c2s_write))
+    });
+
+    let handle = CoreRuntime::spawn_file_with_factories(
+        db_path,
+        CoreRuntimeConfig::default().with_pi_idle_reclaim_timeout(None),
+        None,
+        Some(pi_factory),
+    );
+    let mut guard = EventSeqGuard::new();
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    // Turn 1: get_state initially reports pendingMessageCount=1, then retries 100ms later -> idle -> Completed.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "turn 1 pending retry".into(),
+            harness: HarnessKind::Pi,
+            model_id: Some("anthropic/claude-sonnet-4".into()),
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut thread_id = String::new();
+    let deadline1 = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline1 {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } => thread_id = thread.id,
+            CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    assert!(!thread_id.is_empty());
+    // Startup get_state (1) + first busy get_state (1) + retry idle get_state (1) >= 3.
+    assert!(
+        get_state_calls.load(Ordering::SeqCst) >= 3,
+        "expected retry get_state call after pendingMessageCount=1, count={}",
+        get_state_calls.load(Ordering::SeqCst)
+    );
+
+    // Turn 2: get_state reports isCompacting=true -> must NOT emit Completed before compaction notice!
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: Some(thread_id.clone()),
+            content: "turn 2 wait compaction".into(),
+            harness: HarnessKind::Pi,
+            model_id: Some("anthropic/claude-sonnet-4".into()),
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut saw_compaction_before_completed = false;
+    let mut saw_completed_turn2 = false;
+    let deadline2 = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline2 && !saw_completed_turn2 {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::TranscriptItemUpserted { item, .. }
+            | CoreEvent::TranscriptItemAppended { item, .. } => {
+                if let TranscriptItem::SystemNotice { content, .. } = &item.item
+                    && content.contains("上下文压缩完成")
+                {
+                    assert!(
+                        !saw_completed_turn2,
+                        "compaction completion must arrive before turn settles as Completed"
+                    );
+                    saw_compaction_before_completed = true;
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                ..
+            } => {
+                assert!(
+                    saw_compaction_before_completed,
+                    "turn settled as Completed prematurely while Pi was still compacting!"
+                );
+                saw_completed_turn2 = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_compaction_before_completed && saw_completed_turn2);
+
+    // Turn 3: stale get_state idle reply from turn 3's first AgentEnd must be ignored once a steer
+    // advances the turn revision, settling only after the steered response arrives.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: Some(thread_id.clone()),
+            content: "turn 3 revision guard".into(),
+            harness: HarnessKind::Pi,
+            model_id: Some("anthropic/claude-sonnet-4".into()),
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    // Deterministically wait until turn 3's first get_state idle check is in flight on the server,
+    // then inject a steer to bump the turn revision before that stale get_state reply returns.
+    let wait_entered = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < wait_entered && !turn3_idle_check_entered.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        turn3_idle_check_entered.load(Ordering::SeqCst),
+        "turn 3 get_state idle check did not start in time"
+    );
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: Some(thread_id),
+            content: "steer during settling".into(),
+            harness: HarnessKind::Pi,
+            model_id: Some("anthropic/claude-sonnet-4".into()),
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut saw_steered_text = false;
+    let mut saw_turn3_completed = false;
+    let deadline3 = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline3 && !saw_turn3_completed {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::TranscriptItemUpserted { item, .. } => {
+                if let TranscriptItem::AssistantMessage { content, .. } = &item.item
+                    && content.contains("turn-3-steered-final")
+                {
+                    saw_steered_text = true;
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                ..
+            } => {
+                assert!(
+                    saw_steered_text,
+                    "stale idle check settled turn 3 before steered output arrived!"
+                );
+                saw_turn3_completed = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_steered_text && saw_turn3_completed);
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo090_p03_usage_read_back_on_model_switch_turn_end_compaction_and_zero_guard() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo090-p03-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+
+    let stats_mode = Arc::new(AtomicUsize::new(0));
+    let stats_mode_srv = Arc::clone(&stats_mode);
+    let pi_factory: PiClientFactory = Arc::new(move |_req: &PiSessionLaunchRequest| {
+        let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+        let (s2c_read, mut s2c_write) = std::io::pipe().unwrap();
+        let mode = Arc::clone(&stats_mode_srv);
+
+        std::thread::spawn(move || {
+            let mut br = BufReader::new(c2s_read);
+            let mut line = String::new();
+            let mut current_window: u64 = 200_000;
+            while br.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    line.clear();
+                    continue;
+                }
+                let msg: serde_json::Value = serde_json::from_str(trimmed).unwrap();
+                let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                let cmd = msg.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+                match cmd {
+                    "get_state" => {
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "get_state",
+                                "success": true,
+                                "data": {
+                                    "sessionId": "pi-wo090-p03",
+                                    "isStreaming": false,
+                                    "isCompacting": false,
+                                    "pendingMessageCount": 0,
+                                    "model": { "provider": "anthropic", "id": "claude-sonnet-4", "contextWindow": current_window }
+                                }
+                            })
+                        );
+                    }
+                    "get_available_models" => {
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "get_available_models",
+                                "success": true,
+                                "data": {
+                                    "models": [
+                                        { "provider": "anthropic", "id": "claude-sonnet-4", "name": "Claude Sonnet 4", "reasoning": true, "contextWindow": 200000 },
+                                        { "provider": "openai", "id": "gpt-5.3-codex", "name": "GPT 5.3", "reasoning": true, "contextWindow": 128000 }
+                                    ]
+                                }
+                            })
+                        );
+                    }
+                    "set_model" => {
+                        let model_id = msg.get("modelId").and_then(serde_json::Value::as_str).unwrap_or("");
+                        if model_id == "gpt-5.3-codex" {
+                            current_window = 128_000;
+                        } else {
+                            current_window = 200_000;
+                        }
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "set_model",
+                                "success": true,
+                                "data": {
+                                    "provider": msg["provider"],
+                                    "id": model_id,
+                                    "contextWindow": current_window
+                                }
+                            })
+                        );
+                    }
+                    "get_session_stats" => {
+                        let data = match mode.load(Ordering::SeqCst) {
+                            // Mode 0: valid measured stats
+                            0 => serde_json::json!({
+                                "contextUsage": { "tokens": 25000, "contextWindow": current_window, "percent": 12.5 }
+                            }),
+                            // Mode 1: all-zero unmeasured stats (must NOT overwrite prior 25000!)
+                            1 => serde_json::json!({
+                                "contextUsage": { "tokens": 0, "contextWindow": 0, "percent": 0 }
+                            }),
+                            // Mode 2: post-compaction missing `tokens` (must fall back to estimatedTokensAfter!)
+                            _ => serde_json::json!({
+                                "contextUsage": { "tokens": null, "contextWindow": current_window, "percent": null }
+                            }),
+                        };
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "get_session_stats",
+                                "success": true,
+                                "data": data
+                            })
+                        );
+                    }
+                    "steer" => {
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "steer",
+                                "success": true,
+                                "data": { "disposition": "queued" }
+                            })
+                        );
+                        let _ = writeln!(s2c_write, "{}", serde_json::json!({ "type": "agent_start" }));
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "message_start",
+                                "message": { "role": "assistant", "id": "asst-turn3-steered" }
+                            })
+                        );
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "message_update",
+                                "assistantMessageEvent": { "type": "text_delta", "delta": "turn-3-steered-final" }
+                            })
+                        );
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "message_end",
+                                "message": {
+                                    "role": "assistant",
+                                    "stopReason": "stop",
+                                    "content": [{ "type": "text", "text": "turn-3-steered-final" }]
+                                }
+                            })
+                        );
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "agent_end",
+                                "messages": [{
+                                    "role": "assistant",
+                                    "stopReason": "stop",
+                                    "content": [{ "type": "text", "text": "turn-3-steered-final" }]
+                                }]
+                            })
+                        );
+                    }
+                    "prompt" => {
+                        let prompt_text = msg.get("message").and_then(serde_json::Value::as_str).unwrap_or("");
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "prompt",
+                                "success": true,
+                                "data": {}
+                            })
+                        );
+                        let _ = writeln!(s2c_write, "{}", serde_json::json!({ "type": "agent_start" }));
+                        if prompt_text.contains("ZERO_USAGE") {
+                            let _ = writeln!(
+                                s2c_write,
+                                "{}",
+                                serde_json::json!({
+                                    "type": "turn_end",
+                                    "usage": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+                                })
+                            );
+                        } else if prompt_text.contains("COMPACT_FALLBACK") {
+                            let _ = writeln!(s2c_write, "{}", serde_json::json!({ "type": "compaction_start" }));
+                            let _ = writeln!(
+                                s2c_write,
+                                "{}",
+                                serde_json::json!({
+                                    "type": "compaction_end",
+                                    "result": {
+                                        "summary": "compacted",
+                                        "tokensBefore": 25000,
+                                        "estimatedTokensAfter": 6400
+                                    }
+                                })
+                            );
+                        } else {
+                            let _ = writeln!(s2c_write, "{}", serde_json::json!({ "type": "turn_end" }));
+                        }
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "agent_end",
+                                "messages": [{
+                                    "role": "assistant",
+                                    "stopReason": "stop",
+                                    "content": [{ "type": "text", "text": "ok" }]
+                                }]
+                            })
+                        );
+                    }
+                    _ => {
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "response",
+                                "id": id,
+                                "command": cmd,
+                                "success": true,
+                                "data": {}
+                            })
+                        );
+                    }
+                }
+                let _ = s2c_write.flush();
+                line.clear();
+            }
+        });
+
+        Ok(PiClient::from_io(s2c_read, c2s_write))
+    });
+
+    let handle = CoreRuntime::spawn_file_with_factories(
+        db_path,
+        CoreRuntimeConfig::default().with_pi_idle_reclaim_timeout(None),
+        None,
+        Some(pi_factory),
+    );
+    let mut guard = EventSeqGuard::new();
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    // Step 1: Turn 1 records 25000 / 200000 via get_session_stats.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "NORMAL_TURN".into(),
+            harness: HarnessKind::Pi,
+            model_id: Some("anthropic/claude-sonnet-4".into()),
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut thread_id = String::new();
+    let mut latest_usage = None;
+    let d1 = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < d1 {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } => thread_id = thread.id,
+            CoreEvent::ThreadUsageUpdated { usage, .. } => latest_usage = Some(usage),
+            CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    let u1 = latest_usage.expect("turn 1 usage recorded");
+    assert_eq!(u1.context_used_tokens, Some(25_000));
+    assert_eq!(u1.context_window_tokens, Some(200_000));
+
+    // Step 2: Switch model via UpdateThreadConfig -> get_session_stats refreshes window to 128_000.
+    handle
+        .try_send(UiCommand::UpdateThreadConfig {
+            thread_id: thread_id.clone(),
+            model_id: Some("openai/gpt-5.3-codex".into()),
+            thinking_level: None,
+        })
+        .unwrap();
+    let mut switched_window = None;
+    let d2 = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < d2 {
+        if let CoreEvent::ThreadUsageUpdated { usage, .. } = wait_event(&handle, &mut guard).event
+            && usage.context_window_tokens == Some(128_000)
+        {
+            switched_window = usage.context_window_tokens;
+            break;
+        }
+    }
+    assert_eq!(switched_window, Some(128_000));
+
+    // Step 3: Turn 2 returns all-zero usage -> MUST NOT overwrite prior 25_000 / 128_000!
+    stats_mode.store(1, Ordering::SeqCst);
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: Some(thread_id.clone()),
+            content: "ZERO_USAGE".into(),
+            harness: HarnessKind::Pi,
+            model_id: Some("openai/gpt-5.3-codex".into()),
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut zero_guard_usage = None;
+    let d3 = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < d3 {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::ThreadUsageUpdated { usage, .. } => zero_guard_usage = Some(usage),
+            CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    let u3 = zero_guard_usage.expect("turn 2 usage snapshot");
+    assert_eq!(
+        u3.context_used_tokens,
+        Some(25_000),
+        "all-zero usage must not overwrite prior valid tokens"
+    );
+    assert_eq!(
+        u3.context_window_tokens,
+        Some(128_000),
+        "all-zero usage must not overwrite prior valid window"
+    );
+
+    // Step 4: Compaction completes while get_session_stats returns tokens:null -> bridges with estimatedTokensAfter=6400!
+    stats_mode.store(2, Ordering::SeqCst);
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: Some(thread_id),
+            content: "COMPACT_FALLBACK".into(),
+            harness: HarnessKind::Pi,
+            model_id: Some("openai/gpt-5.3-codex".into()),
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut compacted_usage = None;
+    let d4 = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < d4 {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::ThreadUsageUpdated { usage, .. } => compacted_usage = Some(usage),
+            CoreEvent::ThreadStateUpdated {
+                state: ThreadRunState::Completed,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    let u4 = compacted_usage.expect("post-compaction usage snapshot");
+    assert_eq!(
+        u4.context_used_tokens,
+        Some(6_400),
+        "post-compaction missing tokens must transition using estimatedTokensAfter"
+    );
+    assert_eq!(u4.context_window_tokens, Some(128_000));
+    assert_eq!(u4.context_usage_permille, Some(50)); // 6400 / 128000 = 5.0% = 50 permille
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo090_p04_unknown_or_empty_provider_emits_pi_not_signed_in_error() {
+    use crate::harness::pi::PI_NOT_SIGNED_IN_PREFIX;
+    use std::io::{BufRead, BufReader, Write};
+
+    for provider_case in ["unknown", ""] {
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-workbench-wo090-p04-{}-{}-{}",
+            if provider_case.is_empty() { "empty" } else { provider_case },
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let workspace = dir.join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let db_path = dir.join("workbench.db");
+
+        let provider_owned = provider_case.to_string();
+        let pi_factory: PiClientFactory = Arc::new(move |_req: &PiSessionLaunchRequest| {
+            let (c2s_read, c2s_write) = std::io::pipe().unwrap();
+            let (s2c_read, mut s2c_write) = std::io::pipe().unwrap();
+            let prov = provider_owned.clone();
+
+            std::thread::spawn(move || {
+                let mut br = BufReader::new(c2s_read);
+                let mut line = String::new();
+                while br.read_line(&mut line).unwrap_or(0) > 0 {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        line.clear();
+                        continue;
+                    }
+                    let msg: serde_json::Value = serde_json::from_str(trimmed).unwrap();
+                    let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                    let cmd = msg.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+                    if cmd == "get_state" {
+                        let _ = writeln!(
+                            s2c_write,
+                            "{}",
+                            serde_json::json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "get_state",
+                                "success": true,
+                                "data": {
+                                    "sessionId": "pi-not-signed-in-sess",
+                                    "isStreaming": false,
+                                    "isCompacting": false,
+                                    "model": { "provider": prov, "id": "default" }
+                                }
+                            })
+                        );
+                        let _ = s2c_write.flush();
+                    }
+                    line.clear();
+                }
+            });
+
+            Ok(PiClient::from_io(s2c_read, c2s_write))
+        });
+
+        let handle = CoreRuntime::spawn_file_with_factories(
+            db_path,
+            CoreRuntimeConfig::default().with_pi_idle_reclaim_timeout(None),
+            None,
+            Some(pi_factory),
+        );
+        let mut guard = EventSeqGuard::new();
+        handle
+            .try_send(UiCommand::OpenWorkspace {
+                path: workspace.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+        let ws_id = match wait_event(&handle, &mut guard).event {
+            CoreEvent::WorkspaceOpened { project, .. } => project.id,
+            other => panic!("expected WorkspaceOpened, got {other:?}"),
+        };
+
+        handle
+            .try_send(UiCommand::SubmitPrompt {
+                workspace_id: ws_id,
+                thread_id: None,
+                content: "hello pi".into(),
+                harness: HarnessKind::Pi,
+                model_id: None,
+                thinking_level: None,
+                origin: SubmitOrigin::default(),
+                references: Vec::new(),
+            })
+            .unwrap();
+
+        let mut saw_not_signed_in_err = false;
+        let mut saw_not_signed_in_notice = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && (!saw_not_signed_in_err || !saw_not_signed_in_notice) {
+            match wait_event(&handle, &mut guard).event {
+                CoreEvent::Error { operation, message } if operation == "PiSubmitPrompt" => {
+                    assert!(
+                        message.starts_with(PI_NOT_SIGNED_IN_PREFIX),
+                        "expected {PI_NOT_SIGNED_IN_PREFIX} prefix, got: {message}"
+                    );
+                    saw_not_signed_in_err = true;
+                }
+                CoreEvent::TranscriptItemUpserted { item, .. }
+                | CoreEvent::TranscriptItemAppended { item, .. } => {
+                    if let TranscriptItem::SystemNotice { content, .. } = &item.item
+                        && content.contains(PI_NOT_SIGNED_IN_PREFIX)
+                    {
+                        saw_not_signed_in_notice = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_not_signed_in_err && saw_not_signed_in_notice,
+            "expected [pi-not-signed-in] error and notice for provider={provider_case:?}"
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
