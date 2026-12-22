@@ -2410,6 +2410,53 @@ impl GpuiTheme {
         }
     }
 
+    /// Primary amber accent (`#F59E0B`) for annotation badges, left borders, and emphasis (`WO-120A`).
+    pub fn annotation_amber(&self) -> Hsla {
+        Hsla::from(rgb(0xF59E0B))
+    }
+
+    /// High-contrast amber ink (`#FBBF24` in dark, `#B45309` in light) for `#n` indices (`WO-120A`).
+    pub fn annotation_amber_ink(&self) -> Hsla {
+        match self.mode {
+            ThemeMode::Dark => Hsla::from(rgb(0xFBBF24)),
+            ThemeMode::Light => Hsla::from(rgb(0xB45309)),
+        }
+    }
+
+    /// Soft amber fill for annotation quote strips and `#n` badge backgrounds (`WO-120A`).
+    pub fn annotation_amber_soft(&self) -> Hsla {
+        self.annotation_amber().opacity(match self.mode {
+            ThemeMode::Dark => 0.14,
+            ThemeMode::Light => 0.11,
+        })
+    }
+
+    /// Amber hairline border for annotation cards and `#n` pills (`WO-120A`).
+    pub fn annotation_amber_line(&self) -> Hsla {
+        self.annotation_amber().opacity(0.38)
+    }
+
+    /// Secondary violet accent (`#A78BFA`) reserved exclusively for `/btw` sidebar explain (`WO-120A`).
+    pub fn aside_accent(&self) -> Hsla {
+        match self.mode {
+            ThemeMode::Dark => Hsla::from(rgb(0xA78BFA)),
+            ThemeMode::Light => Hsla::from(rgb(0x7C3AED)),
+        }
+    }
+
+    /// Soft violet tint for `/btw` hover states and queue badges (`WO-120A`).
+    pub fn aside_soft(&self) -> Hsla {
+        self.aside_accent().opacity(match self.mode {
+            ThemeMode::Dark => 0.13,
+            ThemeMode::Light => 0.10,
+        })
+    }
+
+    /// Violet border accent for `/btw` chips and queue cards (`WO-120A`).
+    pub fn aside_border(&self) -> Hsla {
+        self.aside_accent().opacity(0.38)
+    }
+
     /// High-visibility highlight tint for full-text search matches in sidebar snippets and transcript (`V3-16`).
     pub fn search_match_highlight(&self) -> Hsla {
         match self.mode {

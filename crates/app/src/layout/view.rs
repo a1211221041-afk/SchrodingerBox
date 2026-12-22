@@ -45,7 +45,10 @@ use crate::theme::{
     GpuiTheme, SessionNavMode, TOAST_TOP_OFFSET_BELOW_TABS_PX, TOAST_TOP_OFFSET_DEFAULT_PX,
     ToastTone, render_toast_overlay_with_action_at_top, toggle_theme_mode,
 };
-use crate::thread::annotations::{render_annotation_popover, render_floating_annotate_button};
+use crate::thread::annotations::{
+    partition_quotes_and_noted_annotations, render_annotation_popover,
+    render_selection_action_pill,
+};
 use crate::thread::{
     ThreadSheetProps, render_header_more_menu, render_thread_sheet, render_workspace_quick_menu,
 };
@@ -1104,6 +1107,62 @@ impl WorkbenchShell {
             }
         }
 
+        // WO-120A: Single-key shortcuts (Q / A / B) for the floating Selection Action Pill
+        // when no text input is focused and no blocking overlay is open.
+        if !mods.control
+            && !mods.platform
+            && !mods.alt
+            && !mods.shift
+            && !self.is_any_text_input_focused(window, cx)
+            && self.annotation_popover.is_none()
+            && !self.palette.open
+            && !self.runtime_monitor_open
+            && !self.peer_manager_open
+            && !self.slash_template_modal_open
+            && self.rename_thread_modal.is_none()
+            && self.archive_thread_confirm.is_none()
+            && self.thread_context_menu.is_none()
+            && self.workspace_quick_menu.is_none()
+            && !self.header_more_menu_open
+            && TextSelection::has_selection(window, cx)
+        {
+            let key = event.keystroke.key.as_str();
+            if key.eq_ignore_ascii_case("q")
+                || key.eq_ignore_ascii_case("a")
+                || key.eq_ignore_ascii_case("b")
+            {
+                let selection = self
+                    .store
+                    .active_display_thread()
+                    .and_then(|thread| {
+                        self.transcript
+                            .text_views
+                            .inspect_annotatable_selection(thread, window, cx)
+                    })
+                    .or_else(|| {
+                        if self.inspector_page == InspectorPage::Library {
+                            self.right_files
+                                .preview
+                                .as_ref()
+                                .and_then(|p| p.inspect_annotatable_selection(window, cx))
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(sel) = selection {
+                    if key.eq_ignore_ascii_case("q") {
+                        self.add_selection_quote_to_composer(sel, window, cx);
+                    } else if key.eq_ignore_ascii_case("a") {
+                        self.open_annotation_popover_from_selection(sel, window, cx);
+                    } else {
+                        self.enqueue_selection_for_btw(sel, window, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+        }
+
         if event.keystroke.key.eq_ignore_ascii_case("escape") {
             if self.is_lightbox_open(cx) {
                 self.close_lightbox_with_focus_restore(window, cx);
@@ -1569,7 +1628,10 @@ impl WorkbenchShell {
             match self.inspector_page {
                 InspectorPage::Pending => Some(SignalTab::Pending),
                 InspectorPage::Changes => Some(SignalTab::Changes),
-                InspectorPage::Library | InspectorPage::Context | InspectorPage::Background => None,
+                InspectorPage::Library
+                | InspectorPage::Context
+                | InspectorPage::Background
+                | InspectorPage::Explain => None,
             }
         };
         let mut visible_signals = Vec::new();
@@ -3721,12 +3783,20 @@ impl Render for WorkbenchShell {
             .store
             .draft_references_for(active_draft_key_for_send.as_deref())
             .len();
-        let active_draft_anns_count = self
+        let active_draft_anns = self
             .store
-            .draft_annotations_for(active_draft_key_for_send.as_deref())
-            .len();
+            .draft_annotations_for(active_draft_key_for_send.as_deref());
+        let (active_quote_refs, active_noted_anns) =
+            partition_quotes_and_noted_annotations(active_draft_anns);
+        let active_draft_anns_count = active_noted_anns.len();
+        let has_quote_refs = !active_quote_refs.is_empty();
+        let annotation_shelf_collapsed = self.is_annotation_shelf_collapsed();
+        cx.set_global(crate::composer::ComposerAnnotationShelfState {
+            collapsed: annotation_shelf_collapsed,
+        });
         let has_tray_chips = has_draft_images
             || has_draft_files
+            || has_quote_refs
             || active_draft_refs_count > 0
             || has_confirmed_slash
             || (is_empty_state && active_draft_anns_count > 0);
@@ -3852,6 +3922,10 @@ impl Render for WorkbenchShell {
         let composer_textarea = &self.composer_textarea;
         let annotation_input = &self.annotation_input;
         let annotation_popover = self.annotation_popover.as_ref();
+        let annotation_popover_preview_index = annotation_popover
+            .map(|p| self.annotation_popover_preview_index(p))
+            .unwrap_or(1);
+        let active_btw_queue = self.active_btw_queue_items().to_vec();
         let thread_context_menu = self.thread_context_menu.as_ref();
         let workspace_context_menu = self.workspace_context_menu.as_ref();
         let rename_thread_modal = self
@@ -4017,6 +4091,7 @@ impl Render for WorkbenchShell {
                     bili_panel: &self.bili_panel,
                     bili_endpoint_input: &self.bili_endpoint_input,
                     copied_key: copied_feedback_key.as_deref(),
+                    btw_queue: &active_btw_queue,
                     focus_rings,
                     shell: weak_shell.clone(),
                 },
@@ -4514,15 +4589,16 @@ impl Render for WorkbenchShell {
                     cx,
                 ))
             })
-            // Floating "添加批注" capsule near active finalized-message selection (`V3-11`)
+            // Floating 3-action Selection Action Pill near active finalized-message selection (`WO-120A`)
             .when_some(floating_annotation_selection, |root, sel| {
-                root.child(render_floating_annotate_button(&theme, &sel, vw, vh, cx))
+                root.child(render_selection_action_pill(&theme, &sel, vw, vh, cx))
             })
-            // Floating inline annotation input popover (`V3-11`)
+            // Floating inline annotation input popover (`WO-120A`)
             .when_some(annotation_popover, |root, popover| {
                 root.child(render_annotation_popover(
                     &theme,
                     popover,
+                    annotation_popover_preview_index,
                     annotation_input,
                     vw,
                     vh,

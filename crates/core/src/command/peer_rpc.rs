@@ -1065,7 +1065,7 @@ impl CoreWorker {
                     Ok(v) => v,
                     Err(reply) => return *reply,
                 };
-                if req.message.trim().is_empty() {
+                if req.message.trim().is_empty() && req.annotations.is_empty() {
                     return PeerRpcControlReply::err(
                         400,
                         "invalid_payload",
@@ -1080,22 +1080,37 @@ impl CoreWorker {
                     Ok(pair) => pair,
                     Err(reply) => return *reply,
                 };
-                self.handle_command(UiCommand::SubmitPrompt {
-                    workspace_id: meta.workspace_id.clone(),
-                    thread_id: Some(meta.id.clone()),
-                    content: req.message.clone(),
-                    harness: meta.harness,
-                    model_id: meta.model_id.clone(),
-                    thinking_level: meta.thinking_level,
-                    origin: SubmitOrigin::Delegation {
-                        request_id: meta
-                            .delegation_request_id
-                            .clone()
-                            .unwrap_or_else(|| format!("peer-send-{caller_host_id}-{now}")),
-                        parent_thread_id: caller_principal,
-                    },
-                    references: Vec::new(),
-                });
+                let origin = SubmitOrigin::Delegation {
+                    request_id: meta
+                        .delegation_request_id
+                        .clone()
+                        .unwrap_or_else(|| format!("peer-send-{caller_host_id}-{now}")),
+                    parent_thread_id: caller_principal,
+                };
+                if req.annotations.is_empty() {
+                    self.handle_command(UiCommand::SubmitPrompt {
+                        workspace_id: meta.workspace_id.clone(),
+                        thread_id: Some(meta.id.clone()),
+                        content: req.message.clone(),
+                        harness: meta.harness,
+                        model_id: meta.model_id.clone(),
+                        thinking_level: meta.thinking_level,
+                        origin,
+                        references: Vec::new(),
+                    });
+                } else {
+                    self.handle_command(UiCommand::SubmitAnnotatedPrompt {
+                        workspace_id: meta.workspace_id.clone(),
+                        thread_id: Some(meta.id.clone()),
+                        content: req.message.clone(),
+                        harness: meta.harness,
+                        model_id: meta.model_id.clone(),
+                        thinking_level: meta.thinking_level,
+                        origin,
+                        references: Vec::new(),
+                        annotations: req.annotations,
+                    });
+                }
                 let latest_seq = self
                     .db
                     .load_transcript_tail(&meta.id, 1)

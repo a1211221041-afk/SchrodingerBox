@@ -2054,6 +2054,7 @@ impl CoreWorker {
                     shared_workspace_id,
                     content,
                     references,
+                    Vec::new(),
                     draft_key,
                     draft_version,
                 );
@@ -2082,13 +2083,13 @@ impl CoreWorker {
                     });
                     return;
                 }
-                let packed = crate::model::format_prompt_with_annotations(&content, &annotations);
                 self.dispatch_send_remote_thread_prompt(
                     &host_id,
                     &thread_id,
                     shared_workspace_id,
-                    packed,
+                    content,
                     references,
+                    annotations,
                     draft_key,
                     draft_version,
                 );
@@ -2113,13 +2114,13 @@ impl CoreWorker {
                     });
                     return;
                 }
-                let packed = crate::model::format_prompt_with_annotations(&content, &annotations);
                 self.dispatch_send_remote_thread_prompt(
                     &host_id,
                     &thread_id,
                     shared_workspace_id,
-                    packed,
+                    content,
                     references,
+                    annotations,
                     draft_key,
                     draft_version,
                 );

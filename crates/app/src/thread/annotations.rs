@@ -1088,6 +1088,254 @@ pub struct PendingAnnotationPopover {
     pub anchor_point: Point<Pixels>,
 }
 
+/// Collected excerpt queued for the isolated `/btw` sidebar explain flow (`WO-120A` / `WO-120B`).
+/// Collecting items performs zero network requests; execution is handed off to `WO-120B`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BtwQueueItem {
+    pub id: String,
+    pub target_item_id: String,
+    pub source_start: usize,
+    pub source_end: usize,
+    pub quote: String,
+    pub source_label: String,
+    pub extra_ranges: Vec<AnnotationSourceSpan>,
+}
+
+impl BtwQueueItem {
+    pub fn primary_range(&self) -> Range<usize> {
+        self.source_start..self.source_end
+    }
+
+    pub fn to_jump_annotation(&self) -> DraftAnnotation {
+        DraftAnnotation::new(
+            self.id.clone(),
+            self.target_item_id.clone(),
+            self.primary_range(),
+            self.quote.clone(),
+            "",
+        )
+        .with_extra_ranges(self.extra_ranges.clone())
+    }
+}
+
+fn unescape_annotation_field(raw: &str) -> String {
+    raw.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+fn extract_tag_inner<'a>(block: &'a str, open_tag: &str, close_tag: &str) -> Option<&'a str> {
+    let start = block.find(open_tag)? + open_tag.len();
+    let rest = &block[start..];
+    let end = rest.find(close_tag)?;
+    Some(rest[..end].trim())
+}
+
+fn extract_source_attr(open_header: &str) -> Option<String> {
+    let marker = "source=\"";
+    let start = open_header.find(marker)? + marker.len();
+    let rest = &open_header[start..];
+    let end = rest.find('"')?;
+    let source = unescape_annotation_field(&rest[..end]);
+    (!source.trim().is_empty()).then_some(source)
+}
+
+fn strip_optional_header_line(prefix: &str, marker_prefix: &str) -> String {
+    let trimmed_end = prefix.trim_end();
+    if let Some(pos) = trimmed_end.rfind('\n') {
+        let last_line = trimmed_end[pos + 1..].trim();
+        if last_line.starts_with(marker_prefix) {
+            return trimmed_end[..pos].trim_end().to_string();
+        }
+    } else if trimmed_end.trim().starts_with(marker_prefix) {
+        return String::new();
+    }
+    trimmed_end.to_string()
+}
+
+/// Gracefully parses legacy user message content that still contains raw packed
+/// `[Inline Annotations ...]<user_annotations>...</user_annotations>` or
+/// `[Referenced Excerpts ...]<referenced_excerpts>...</referenced_excerpts>` XML blocks
+/// (for example historical remote messages sent before structured passthrough in `WO-120A`).
+///
+/// Returns `Some((clean_user_body, parsed_annotations))` when at least one valid legacy XML block
+/// was found; returns `None` for normal user messages so zero overhead is added.
+pub fn parse_legacy_xml_annotations_for_display(
+    raw_content: &str,
+) -> Option<(String, Vec<DraftAnnotation>)> {
+    if !raw_content.contains("<user_annotations>") && !raw_content.contains("<referenced_excerpts>") {
+        return None;
+    }
+
+    let mut remaining = raw_content.to_string();
+    let mut parsed: Vec<DraftAnnotation> = Vec::new();
+    let mut seq = 1usize;
+
+    // 1. Parse optional `<referenced_excerpts>...</referenced_excerpts>` block (pure quote refs).
+    if let Some(open_pos) = remaining.find("<referenced_excerpts>")
+        && let Some(rel_close) = remaining[open_pos..].find("</referenced_excerpts>")
+    {
+        let close_end = open_pos + rel_close + "</referenced_excerpts>".len();
+        let block = &remaining[open_pos + "<referenced_excerpts>".len()..open_pos + rel_close];
+        let mut cursor = 0usize;
+        while let Some(ex_rel) = block[cursor..].find("<excerpt") {
+            let ex_start = cursor + ex_rel;
+            let Some(gt_rel) = block[ex_start..].find('>') else {
+                break;
+            };
+            let header = &block[ex_start..ex_start + gt_rel + 1];
+            let body_start = ex_start + gt_rel + 1;
+            let Some(end_rel) = block[body_start..].find("</excerpt>") else {
+                break;
+            };
+            let quote = unescape_annotation_field(block[body_start..body_start + end_rel].trim());
+            let target_id = extract_source_attr(header)
+                .map(|src| format!("file-preview:{src}"))
+                .unwrap_or_else(|| format!("legacy-quote-{seq}"));
+            if !quote.is_empty() {
+                parsed.push(DraftAnnotation::new(
+                    format!("legacy-ann-{seq}"),
+                    target_id,
+                    0..0,
+                    quote,
+                    "",
+                ));
+                seq += 1;
+            }
+            cursor = body_start + end_rel + "</excerpt>".len();
+        }
+        let before = strip_optional_header_line(&remaining[..open_pos], "[Referenced Excerpts");
+        let after = remaining[close_end..].trim_start();
+        remaining = match (before.is_empty(), after.is_empty()) {
+            (true, true) => String::new(),
+            (true, false) => after.to_string(),
+            (false, true) => before,
+            (false, false) => format!("{before}\n\n{after}"),
+        };
+    }
+
+    // 2. Parse `<user_annotations>...</user_annotations>` block.
+    if let Some(open_pos) = remaining.find("<user_annotations>")
+        && let Some(rel_close) = remaining[open_pos..].find("</user_annotations>")
+    {
+        let close_end = open_pos + rel_close + "</user_annotations>".len();
+        let block = &remaining[open_pos + "<user_annotations>".len()..open_pos + rel_close];
+        let mut cursor = 0usize;
+        while let Some(ann_rel) = block[cursor..].find("<annotation") {
+            let ann_start = cursor + ann_rel;
+            let Some(gt_rel) = block[ann_start..].find('>') else {
+                break;
+            };
+            let header = &block[ann_start..ann_start + gt_rel + 1];
+            let body_start = ann_start + gt_rel + 1;
+            let Some(end_rel) = block[body_start..].find("</annotation>") else {
+                break;
+            };
+            let ann_body = &block[body_start..body_start + end_rel];
+            let quote = extract_tag_inner(ann_body, "<quoted_excerpt>", "</quoted_excerpt>")
+                .map(unescape_annotation_field)
+                .unwrap_or_default();
+            let note = extract_tag_inner(ann_body, "<annotation_note>", "</annotation_note>")
+                .map(unescape_annotation_field)
+                .unwrap_or_default();
+            let target_id = extract_source_attr(header)
+                .map(|src| format!("file-preview:{src}"))
+                .unwrap_or_else(|| format!("legacy-target-{seq}"));
+            if !quote.is_empty() || !note.is_empty() {
+                parsed.push(DraftAnnotation::new(
+                    format!("legacy-ann-{seq}"),
+                    target_id,
+                    0..0,
+                    quote,
+                    note,
+                ));
+                seq += 1;
+            }
+            cursor = body_start + end_rel + "</annotation>".len();
+        }
+        let before = strip_optional_header_line(&remaining[..open_pos], "[Inline Annotations");
+        let after = remaining[close_end..].trim_start();
+        remaining = match (before.is_empty(), after.is_empty()) {
+            (true, true) => String::new(),
+            (true, false) => after.to_string(),
+            (false, true) => before,
+            (false, false) => format!("{before}\n\n{after}"),
+        };
+    }
+
+    if parsed.is_empty() {
+        None
+    } else {
+        Some((remaining.trim().to_string(), parsed))
+    }
+}
+
+/// Partitions a slice of `DraftAnnotation` into `(pure_quotes, numbered_noted_annotations)`,
+/// assigning 1-based `#1..#N` indices strictly to noted annotations so deletion renumbers
+/// contiguously and matches LLM `[#N]` anchors 1:1 (`WO-120A`).
+pub fn partition_quotes_and_noted_annotations(
+    annotations: &[DraftAnnotation],
+) -> (Vec<&DraftAnnotation>, Vec<(usize, &DraftAnnotation)>) {
+    let mut quotes = Vec::new();
+    let mut noted = Vec::new();
+    for ann in annotations {
+        if ann.is_quote_only() {
+            quotes.push(ann);
+        } else {
+            let num = noted.len() + 1;
+            noted.push((num, ann));
+        }
+    }
+    (quotes, noted)
+}
+
+/// Resolves the effective display `(clean_body, annotations)` for a `UserMessage`, seamlessly
+/// upgrading legacy raw-XML messages into structured annotations when `stored_annotations` is empty.
+pub fn resolve_display_user_message_annotations(
+    content: &str,
+    stored_annotations: &[DraftAnnotation],
+) -> (String, Vec<DraftAnnotation>) {
+    if !stored_annotations.is_empty() {
+        return (content.to_string(), stored_annotations.to_vec());
+    }
+    if let Some((clean_body, parsed)) = parse_legacy_xml_annotations_for_display(content) {
+        (clean_body, parsed)
+    } else {
+        (content.to_string(), Vec::new())
+    }
+}
+
+/// Resolves the 1-based numbered noted annotations preceding `assistant_item_id`, skipping pure
+/// quote-only references and falling back to legacy XML parsing when needed (`WO-120A`).
+pub fn resolve_numbered_assistant_annotations(
+    transcript: &[TranscriptItem],
+    assistant_item_id: &str,
+) -> Vec<DraftAnnotation> {
+    let Some(assistant_idx) = transcript
+        .iter()
+        .rposition(|item| item.id() == assistant_item_id)
+    else {
+        return Vec::new();
+    };
+    for item in transcript[..assistant_idx].iter().rev() {
+        if let TranscriptItem::UserMessage {
+            content,
+            annotations,
+            ..
+        } = item
+        {
+            let (_, effective) = resolve_display_user_message_annotations(content, annotations);
+            return effective
+                .into_iter()
+                .filter(|ann| !ann.is_quote_only())
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
 /// Per-active-thread cache of `Entity<TextViewState>` instances.
 ///
 /// Strictly evicted whenever switching threads (in lockstep with
@@ -1611,9 +1859,258 @@ fn compact_inline_quote(raw: &str, max_chars: usize) -> String {
     }
 }
 
-/// Renders the compact inline selection note trigger positioned near the active
-/// text selection. Clicking swaps seamlessly in-place to the live single-line note input bubble
-/// without stealing `Ctrl+C` focus before the user opts to annotate (`WO-050` AC-2).
+/// Renders the redesigned 3-action Selection Action Pill (`WO-120A`):
+/// - Left: single-line truncated excerpt preview (`“...”`)
+/// - Right: 3 quick actions in ascending intent weight:
+///   1) **添加到会话** (`Q`) — inserts a pure excerpt quote reference directly into the composer
+///   2) **批注** (`A`, amber accent) — opens the redesigned annotation popover
+///   3) **侧栏解释** (`B`, violet `#A78BFA` `/btw` accent) — appends to the isolated `/btw` queue
+/// - Automatically flips below the selection when too close to the top bar (`raw_y < 56.0`).
+pub fn render_selection_action_pill(
+    theme: &GpuiTheme,
+    selection: &AnnotatableSelection,
+    viewport_width: f32,
+    viewport_height: f32,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    const PILL_H: f32 = 36.0;
+    const PILL_MAX_W: f32 = 448.0;
+    let max_w = (viewport_width - 24.0).clamp(260.0, PILL_MAX_W);
+    let x = f32::from(selection.anchor_point.x)
+        .clamp(12.0, (viewport_width - max_w - 12.0).max(12.0));
+    let raw_y = f32::from(selection.anchor_point.y) - PILL_H - 12.0;
+    let y = if raw_y >= 56.0 {
+        raw_y
+    } else {
+        (f32::from(selection.anchor_point.y) + 24.0)
+            .clamp(56.0, (viewport_height - PILL_H - 12.0).max(56.0))
+    };
+    let quote_preview = compact_inline_quote(&selection.quote, 12);
+    let sel_quote = selection.clone();
+    let sel_ann = selection.clone();
+    let sel_btw = selection.clone();
+
+    let amber = theme.annotation_amber();
+    let amber_ink = theme.annotation_amber_ink();
+    let amber_soft = theme.annotation_amber_soft();
+    let aside = theme.aside_accent();
+    let aside_soft = theme.aside_soft();
+    let aside_border = theme.aside_border();
+
+    let kbd_badge = |key_label: &'static str, theme: &GpuiTheme| {
+        div()
+            .h(px(17.))
+            .px(px(4.))
+            .rounded(px(4.))
+            .bg(theme.inset)
+            .border_1()
+            .border_color(theme.line_strong)
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .font(theme.fonts.mono_font.clone())
+                    .text_size(theme.fonts.meta())
+                    .text_color(theme.text_faint)
+                    .child(key_label),
+            )
+    };
+
+    div()
+        .id("floating-selection-action-pill")
+        .absolute()
+        .occlude()
+        .left(px(x))
+        .top(px(y))
+        .h(px(PILL_H))
+        .max_w(px(max_w))
+        .px(px(4.))
+        .rounded(px(11.))
+        .bg(theme.raised)
+        .border_1()
+        .border_color(theme.line_strong)
+        .shadow(theme.sh_floating.clone())
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(2.))
+        // Prevent TextSelectionLayer from clearing the active selection on mouse-down.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            GlobalState::suppress_text_selection(cx);
+            cx.stop_propagation();
+        })
+        .when(!quote_preview.is_empty(), |pill| {
+            pill.child(
+                div()
+                    .max_w(px(112.))
+                    .pl(px(7.))
+                    .pr(px(6.))
+                    .text_size(theme.fonts.caption())
+                    .text_color(theme.text_faint)
+                    .truncate()
+                    .child(format!("“{quote_preview}”")),
+            )
+            .child(
+                div()
+                    .w(px(1.))
+                    .h(px(16.))
+                    .mx(px(2.))
+                    .bg(theme.line_strong)
+                    .flex_shrink_0(),
+            )
+        })
+        // Action 1: Add pure quote reference directly to composer (Q)
+        .child(
+            div()
+                .id("btn-selection-add-quote")
+                .h(px(28.))
+                .px(px(8.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover))
+                .active(|s| s.bg(theme.active))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .flex_shrink_0()
+                .tooltip(|window, cx| {
+                    Tooltip::new("作为纯摘录引用加入输入框 (Q)").build(window, cx)
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    GlobalState::suppress_text_selection(cx);
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.add_selection_quote_to_composer(sel_quote.clone(), window, cx);
+                }))
+                .child(
+                    svg()
+                        .path(IconName::ArrowUpRight.path())
+                        .size(px(13.))
+                        .flex_shrink_0()
+                        .text_color(theme.text_muted),
+                )
+                .child(
+                    div()
+                        .text_size(theme.fonts.caption())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text)
+                        .child("添加到会话"),
+                )
+                .child(kbd_badge("Q", theme)),
+        )
+        // Action 2: Open annotation popover (A, amber emphasis)
+        .child(
+            div()
+                .id("btn-selection-annotate")
+                .h(px(28.))
+                .px(px(8.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(amber_soft).text_color(amber_ink))
+                .active(|s| s.bg(theme.active))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .flex_shrink_0()
+                .tooltip(|window, cx| Tooltip::new("写一条行内批注 (A)").build(window, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    GlobalState::suppress_text_selection(cx);
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.open_annotation_popover_from_selection(sel_ann.clone(), window, cx);
+                }))
+                .child(
+                    svg()
+                        .path(IconName::Pencil.path())
+                        .size(px(13.))
+                        .flex_shrink_0()
+                        .text_color(amber),
+                )
+                .child(
+                    div()
+                        .text_size(theme.fonts.caption())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text)
+                        .child("批注"),
+                )
+                .child(kbd_badge("A", theme)),
+        )
+        // Action 3: Collect into isolated `/btw` sidebar explain queue (B, violet accent)
+        .child(
+            div()
+                .id("btn-selection-explain-btw")
+                .h(px(28.))
+                .px(px(8.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(aside_soft))
+                .active(|s| s.bg(theme.active))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .flex_shrink_0()
+                .tooltip(|window, cx| {
+                    Tooltip::new("收集到右侧栏 /btw 待解释队列，不会立即发送 (B)")
+                        .build(window, cx)
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    GlobalState::suppress_text_selection(cx);
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.enqueue_selection_for_btw(sel_btw.clone(), window, cx);
+                }))
+                .child(
+                    svg()
+                        .path(IconName::Sparkles.path())
+                        .size(px(13.))
+                        .flex_shrink_0()
+                        .text_color(aside),
+                )
+                .child(
+                    div()
+                        .text_size(theme.fonts.caption())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text)
+                        .child("侧栏解释"),
+                )
+                .child(
+                    div()
+                        .h(px(17.))
+                        .px(px(4.))
+                        .rounded(px(4.))
+                        .bg(aside_soft)
+                        .border_1()
+                        .border_color(aside_border)
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .font(theme.fonts.mono_font.clone())
+                                .text_size(theme.fonts.meta())
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(aside)
+                                .child("/btw"),
+                        ),
+                )
+                .child(kbd_badge("B", theme)),
+        )
+        .keep_text_selection("keep-floating-add-annotation-btn")
+}
+
+/// Compatibility alias forwarding to [`render_selection_action_pill`].
+#[allow(dead_code)]
 pub fn render_floating_annotate_button(
     theme: &GpuiTheme,
     selection: &AnnotatableSelection,
@@ -1621,124 +2118,45 @@ pub fn render_floating_annotate_button(
     viewport_height: f32,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
-    const PILL_H: f32 = 38.0;
-    const PILL_MAX_W: f32 = 280.0;
-    let max_w = (viewport_width - 24.0).clamp(180.0, PILL_MAX_W);
-    let x = f32::from(selection.anchor_point.x)
-        .clamp(12.0, (viewport_width - max_w - 12.0).max(12.0));
-    let raw_y = f32::from(selection.anchor_point.y) - PILL_H - 10.0;
-    let y = if raw_y >= 56.0 {
-        raw_y
-    } else {
-        (f32::from(selection.anchor_point.y) + 24.0)
-            .clamp(56.0, (viewport_height - PILL_H - 12.0).max(56.0))
-    };
-    let quote_preview = compact_inline_quote(&selection.quote, 14);
-    let captured = selection.clone();
-
-    div()
-        .id("floating-add-annotation-btn")
-        .absolute()
-        .occlude()
-        .left(px(x))
-        .top(px(y))
-        .h(px(PILL_H))
-        .max_w(px(max_w))
-        .pl(px(10.))
-        .pr(px(8.))
-        .rounded(px(10.))
-        .bg(theme.raised)
-        .border_1()
-        .border_color(theme.line_strong)
-        .shadow(theme.sh_floating.clone())
-        .cursor_pointer()
-        .hover(|s| s.bg(theme.hover).border_color(theme.brand.opacity(0.45)))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.))
-        // Prevent TextSelectionLayer from clearing the active selection on mouse-down.
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            GlobalState::suppress_text_selection(cx);
-            cx.stop_propagation();
-        })
-        .on_click(cx.listener(move |this, _, window, cx| {
-            cx.stop_propagation();
-            this.open_annotation_popover_from_selection(captured.clone(), window, cx);
-        }))
-        .child(
-            svg()
-                .path(IconName::MessageSquare.path())
-                .size(px(14.))
-                .flex_shrink_0()
-                .text_color(theme.brand),
-        )
-        .when(!quote_preview.is_empty(), |row| {
-            row.child(
-                div()
-                    .max_w(px(108.))
-                    .text_size(theme.fonts.caption())
-                    .text_color(theme.text_muted)
-                    .truncate()
-                    .child(quote_preview),
-            )
-            .child(div().w(px(1.)).h(px(16.)).bg(theme.line_strong).flex_shrink_0())
-        })
-        .child(
-            div()
-                .text_size(theme.fonts.caption())
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(theme.text)
-                .flex_shrink_0()
-                .child("写批注…"),
-        )
-        .child(
-            div()
-                .h(px(24.))
-                .px(px(6.))
-                .rounded(theme.r_control)
-                .bg(theme.accent_soft)
-                .flex()
-                .items_center()
-                .flex_shrink_0()
-                .child(
-                    div()
-                        .font(theme.fonts.mono_font.clone())
-                        .text_size(theme.fonts.meta())
-                        .text_color(theme.accent_ink)
-                        .child("↵"),
-                ),
-        )
-        .keep_text_selection("keep-floating-add-annotation-btn")
+    render_selection_action_pill(theme, selection, viewport_width, viewport_height, cx)
 }
 
-/// Renders the compact single-line inline annotation input bubble anchored
-/// directly near the selected passage (or clicked composer capsule). Supports `Enter` to save
-/// and `Esc` / click-outside to cancel with zero modal chrome (`WO-050` AC-2).
+/// Renders the redesigned floating annotation input popover (`WO-120A`):
+/// - Header with amber `#N` index preview badge + title ("新批注" / "编辑批注") + close button
+/// - Quoted excerpt strip with `2px` amber left border and soft amber tint (click to jump in edit mode)
+/// - Focused input box supporting `Enter` / `Ctrl+Enter` to submit and `Esc` to cancel
+/// - Footer with shortcut hint, cancel button, and amber primary submit button
 pub fn render_annotation_popover(
     theme: &GpuiTheme,
     popover: &PendingAnnotationPopover,
+    preview_index: usize,
     input: &Entity<InputState>,
     viewport_width: f32,
     viewport_height: f32,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
-    const POP_H: f32 = 38.0;
-    let pop_w = (viewport_width - 24.0).clamp(280.0, 450.0);
+    const POP_EST_H: f32 = 178.0;
+    let pop_w = (viewport_width - 24.0).clamp(300.0, 384.0);
     let x = f32::from(popover.anchor_point.x)
         .clamp(12.0, (viewport_width - pop_w - 12.0).max(12.0));
-    let raw_y = f32::from(popover.anchor_point.y) - POP_H - 10.0;
-    let y = if raw_y >= 56.0 {
-        raw_y
+    let below_y = f32::from(popover.anchor_point.y) + 14.0;
+    let y = if below_y + POP_EST_H <= viewport_height - 12.0 {
+        below_y.max(56.0)
     } else {
-        (f32::from(popover.anchor_point.y) + 24.0)
-            .clamp(56.0, (viewport_height - POP_H - 12.0).max(56.0))
+        (f32::from(popover.anchor_point.y) - POP_EST_H - 12.0)
+            .clamp(56.0, (viewport_height - POP_EST_H - 12.0).max(56.0))
     };
 
-    let quote_preview = compact_inline_quote(&popover.quote, 18);
-    let quote_tooltip = compact_inline_quote(&popover.quote, 120);
+    let quote_preview = compact_inline_quote(&popover.quote, 120);
+    let quote_tooltip = compact_inline_quote(&popover.quote, 220);
     let editing_id = popover.editing_annotation_id.clone();
+    let is_editing = editing_id.is_some();
     let can_confirm = !input.read(cx).value().trim().is_empty();
+    let badge_num = preview_index.max(1);
+
+    let amber = theme.annotation_amber();
+    let amber_soft = theme.annotation_amber_soft();
+    let amber_line = theme.annotation_amber_line();
 
     div()
         .id("floating-annotation-popover")
@@ -1747,19 +2165,14 @@ pub fn render_annotation_popover(
         .left(px(x))
         .top(px(y))
         .w(px(pop_w))
-        .h(px(POP_H))
-        .pl(px(10.))
-        .pr(px(7.))
-        .rounded(px(10.))
+        .rounded(px(12.))
         .bg(theme.raised)
         .border_1()
         .border_color(theme.line_strong)
         .shadow(theme.sh_floating.clone())
         .overflow_hidden()
         .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.))
+        .flex_col()
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             GlobalState::suppress_text_selection(cx);
             cx.stop_propagation();
@@ -1767,29 +2180,90 @@ pub fn render_annotation_popover(
         .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
             this.cancel_annotation_popover(cx);
         }))
+        // Popover header: amber #N preview badge + title + close X
         .child(
-            svg()
-                .path(IconName::MessageSquare.path())
-                .size(px(14.))
-                .flex_shrink_0()
-                .text_color(theme.brand),
+            div()
+                .w_full()
+                .px(px(12.))
+                .py(px(8.))
+                .border_b_1()
+                .border_color(theme.line)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(7.))
+                .child(
+                    div()
+                        .h(px(18.))
+                        .min_w(px(24.))
+                        .px(px(5.))
+                        .rounded(px(4.))
+                        .bg(amber)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .font(theme.fonts.mono_font.clone())
+                                .font_features(theme.tabular_nums())
+                                .text_size(theme.fonts.meta())
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(gpui::Hsla::from(gpui::rgb(0x18181B)))
+                                .child(format!("#{badge_num}")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(theme.fonts.caption())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .child(if is_editing { "编辑批注" } else { "新批注" }),
+                )
+                .child(
+                    div()
+                        .id("btn-close-annotation-popover")
+                        .w(px(22.))
+                        .h(px(22.))
+                        .rounded(theme.r_chip)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.cancel_annotation_popover(cx);
+                        }))
+                        .child(
+                            svg()
+                                .path(IconName::X.path())
+                                .size(px(12.))
+                                .text_color(theme.text_faint),
+                        ),
+                ),
         )
+        // Quoted excerpt strip with 2px amber left border
         .child({
             let tip = quote_tooltip.clone();
+            let base_strip = div()
+                .mx(px(12.))
+                .mt(px(10.))
+                .px(px(10.))
+                .py(px(6.))
+                .rounded_r(px(6.))
+                .border_l_2()
+                .border_color(amber)
+                .bg(amber_soft);
             if let Some(edit_id) = editing_id {
-                div()
+                base_strip
                     .id("btn-inline-annotation-quote-jump")
-                    .max_w(px(112.))
-                    .px(px(4.))
-                    .h(px(24.))
-                    .rounded(theme.r_chip)
                     .cursor_pointer()
-                    .hover(|s| s.bg(theme.hover).text_color(theme.text))
-                    .flex()
-                    .items_center()
-                    .flex_shrink_0()
+                    .hover(|s| s.bg(theme.hover))
                     .tooltip(move |window, cx| {
-                        Tooltip::new(format!("定位原文 · {tip}")).build(window, cx)
+                        Tooltip::new(format!("点击定位原文 · {tip}")).build(window, cx)
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
@@ -1797,36 +2271,37 @@ pub fn render_annotation_popover(
                     }))
                     .child(
                         div()
-                            .min_w(px(0.))
                             .text_size(theme.fonts.caption())
                             .text_color(theme.text_muted)
-                            .truncate()
+                            .line_clamp(2)
                             .child(quote_preview),
                     )
                     .into_any_element()
             } else {
-                div()
+                base_strip
                     .id("inline-annotation-quote-preview")
-                    .max_w(px(112.))
-                    .flex_shrink_0()
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .child(
                         div()
-                            .min_w(px(0.))
                             .text_size(theme.fonts.caption())
                             .text_color(theme.text_muted)
-                            .truncate()
+                            .line_clamp(2)
                             .child(quote_preview),
                     )
                     .into_any_element()
             }
         })
-        .child(div().w(px(1.)).h(px(18.)).bg(theme.line_strong).flex_shrink_0())
+        // Input box inside a clean recessed frame
         .child(
             div()
-                .flex_1()
-                .min_w(px(0.))
-                .px(px(4.))
+                .mx(px(12.))
+                .my(px(9.))
+                .px(px(9.))
+                .py(px(6.))
+                .rounded(px(8.))
+                .bg(theme.panel)
+                .border_1()
+                .border_color(amber_line)
                 .text_size(px(theme.typo.ui_size))
                 .text_color(theme.text)
                 .child(
@@ -1836,84 +2311,94 @@ pub fn render_annotation_popover(
                         .text_size(px(theme.typo.ui_size)),
                 ),
         )
+        // Footer: shortcut hint + cancel + primary amber submit button
         .child(
             div()
-                .id("btn-confirm-annotation-popover")
-                .h(px(26.))
-                .px(px(8.))
-                .rounded(theme.r_control)
-                .flex_shrink_0()
-                .bg(if can_confirm {
-                    theme.accent_soft
-                } else {
-                    theme.inset
-                })
-                .border_1()
-                .border_color(if can_confirm {
-                    theme.brand.opacity(0.32)
-                } else {
-                    theme.line
-                })
-                .tooltip(|window, cx| Tooltip::new("Enter 保存").build(window, cx))
-                .when(can_confirm, |btn| {
-                    btn.cursor_pointer()
-                        .hover(|s| s.bg(theme.brand.opacity(0.24)))
-                })
+                .w_full()
+                .px(px(12.))
+                .pb(px(10.))
                 .flex()
+                .flex_row()
                 .items_center()
-                .justify_center()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    if can_confirm {
-                        this.confirm_annotation_popover(window, cx);
-                    }
-                }))
-                .child(
-                    div()
-                        .font(theme.fonts.mono_font.clone())
-                        .text_size(theme.fonts.meta())
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(if can_confirm {
-                            theme.accent_ink
-                        } else {
-                            theme.text_ghost
-                        })
-                        .child("↵"),
-                ),
-        )
-        .child(
-            div()
-                .id("btn-cancel-annotation-popover")
-                .h(px(26.))
-                .px(px(6.))
-                .rounded(theme.r_control)
-                .flex_shrink_0()
-                .cursor_pointer()
-                .hover(|s| s.bg(theme.hover).text_color(theme.text))
-                .tooltip(|window, cx| Tooltip::new("Esc 取消").build(window, cx))
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.cancel_annotation_popover(cx);
-                }))
+                .justify_between()
+                .gap(px(8.))
                 .child(
                     div()
                         .font(theme.fonts.mono_font.clone())
                         .text_size(theme.fonts.meta())
                         .text_color(theme.text_faint)
-                        .child("Esc"),
+                        .child("Ctrl+Enter / ↵ 挂入 · Esc 取消"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .id("btn-cancel-annotation-popover")
+                                .h(px(28.))
+                                .px(px(10.))
+                                .rounded(px(7.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.cancel_annotation_popover(cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(theme.fonts.caption())
+                                        .text_color(theme.text_muted)
+                                        .child("取消"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("btn-confirm-annotation-popover")
+                                .h(px(28.))
+                                .px(px(12.))
+                                .rounded(px(7.))
+                                .bg(if can_confirm { amber } else { theme.inset })
+                                .border_1()
+                                .border_color(if can_confirm { amber } else { theme.line })
+                                .when(can_confirm, |btn| {
+                                    btn.cursor_pointer()
+                                        .hover(|s| s.bg(gpui::Hsla::from(gpui::rgb(0xFBBF24))))
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    if can_confirm {
+                                        this.confirm_annotation_popover(window, cx);
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(theme.fonts.caption())
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(if can_confirm {
+                                            gpui::Hsla::from(gpui::rgb(0x1A1307))
+                                        } else {
+                                            theme.text_ghost
+                                        })
+                                        .child(if is_editing { "保存" } else { "挂入批注" }),
+                                ),
+                        ),
                 ),
         )
         .keep_text_selection("keep-floating-annotation-popover")
 }
 
-/// Renders compact clickable anchor jump pills (e.g. `↩ #1`, `↩ #2`) under an assistant reply
-/// whenever the reply actually cited matching annotation indices.
-///
-/// When the model (e.g. a smaller Pi model) omitted anchors, callers skip rendering this strip
-/// altogether so normal Markdown reading stays completely clean and unaffected.
+/// Renders compact clickable amber `[#n]` back-reference badges under an assistant reply
+/// whenever the reply actually cited matching annotation indices (`WO-120A`).
+/// Hovering shows the corresponding annotation quote & note summary; clicking jumps back cleanly.
 pub fn render_anchor_jump_pills(
     theme: &GpuiTheme,
     assistant_item_id: &str,
@@ -1921,6 +2406,11 @@ pub fn render_anchor_jump_pills(
     annotations: &[DraftAnnotation],
     shell: gpui::WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
+    let amber_ink = theme.annotation_amber_ink();
+    let amber_soft = theme.annotation_amber_soft();
+    let amber_line = theme.annotation_amber_line();
+    let amber_hover = theme.annotation_amber().opacity(0.22);
+
     div()
         .id(SharedString::from(format!(
             "anchor-pills-{assistant_item_id}"
@@ -1929,14 +2419,17 @@ pub fn render_anchor_jump_pills(
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap(px(5.))
+        .gap(px(6.))
         .children(referenced_indices.iter().filter_map(|&num| {
             let ann = annotations.get(num.checked_sub(1)?)?;
-            let preview = ann.compact_quote(16);
-            let label = if preview.is_empty() {
-                format!("↩ #{num}")
+            let quote_preview = ann.compact_quote(22);
+            let note_preview = ann.compact_note(64);
+            let tooltip_text = if quote_preview.is_empty() {
+                format!("#{num} · {note_preview}")
+            } else if note_preview.is_empty() {
+                format!("#{num} · 「{quote_preview}」")
             } else {
-                format!("↩ #{num} · {preview}")
+                format!("#{num} · 「{}」\n{}", ann.compact_quote(56), note_preview)
             };
             let target_assistant_id = assistant_item_id.to_string();
             let shell = shell.clone();
@@ -1945,16 +2438,19 @@ pub fn render_anchor_jump_pills(
                     .id(SharedString::from(format!(
                         "btn-anchor-jump-{assistant_item_id}-{num}"
                     )))
-                    .h(px(26.))
+                    .h(px(24.))
                     .px(px(7.))
-                    .rounded(theme.r_chip)
-                    .bg(theme.inset)
+                    .rounded(px(6.))
+                    .bg(amber_soft)
                     .border_1()
-                    .border_color(theme.line)
+                    .border_color(amber_line)
                     .cursor_pointer()
-                    .hover(|s| s.bg(theme.hover))
+                    .hover(move |s| s.bg(amber_hover))
                     .flex()
+                    .flex_row()
                     .items_center()
+                    .gap(px(5.))
+                    .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         GlobalState::suppress_text_selection(cx);
                         cx.stop_propagation();
@@ -1967,12 +2463,23 @@ pub fn render_anchor_jump_pills(
                     })
                     .child(
                         div()
+                            .font(theme.fonts.mono_font.clone())
                             .font_features(theme.tabular_nums())
-                            .text_size(px(theme.typo.caption_size))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.text_muted)
-                            .child(label),
-                    ),
+                            .text_size(theme.fonts.meta())
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(amber_ink)
+                            .child(format!("#{num}")),
+                    )
+                    .when(!quote_preview.is_empty(), |pill| {
+                        pill.child(
+                            div()
+                                .max_w(px(160.))
+                                .text_size(theme.fonts.caption())
+                                .text_color(theme.text_muted)
+                                .truncate()
+                                .child(quote_preview),
+                        )
+                    }),
             )
         }))
 }
@@ -2705,5 +3212,103 @@ mod tests {
         assert!(may_contain_markdown_table("A | B\nC | D"));
         assert!(!may_contain_markdown_table("单行含 | 管道符"));
         assert!(!may_contain_markdown_table("多行普通文本\n没有管道符"));
+    }
+
+    #[test]
+    fn wo_120a_legacy_xml_annotations_parse_for_display_and_quote_only_distinction() {
+        use workbench_core::model::format_prompt_with_annotations;
+
+        // 1. Legacy raw XML packed into UserMessage.content (with empty stored annotations)
+        //    must parse cleanly into structured annotations and strip raw XML from display body.
+        let legacy_xml = concat!(
+            "[Inline Annotations (escaped quoted excerpts; you may reference [#N] in your reply to link back)]\n",
+            "<user_annotations>\n",
+            "<annotation id=\"[#1]\" source=\"src/main.rs\">\n",
+            "<quoted_excerpt>\n",
+            "if a &lt; b &amp;&amp; c &gt; d\n",
+            "</quoted_excerpt>\n",
+            "<annotation_note>\n",
+            "这里需要加边界校验\n",
+            "</annotation_note>\n",
+            "</annotation>\n",
+            "<annotation id=\"[#2]\">\n",
+            "<quoted_excerpt>\n",
+            "push_stream_delta\n",
+            "</quoted_excerpt>\n",
+            "<annotation_note>\n",
+            "\n",
+            "</annotation_note>\n",
+            "</annotation>\n",
+            "</user_annotations>\n\n",
+            "请按上面批注一起排查"
+        );
+
+        let (clean_body, parsed) =
+            parse_legacy_xml_annotations_for_display(legacy_xml).expect("legacy xml must parse");
+        assert_eq!(clean_body, "请按上面批注一起排查");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].target_item_id, "file-preview:src/main.rs");
+        assert_eq!(parsed[0].quote, "if a < b && c > d");
+        assert_eq!(parsed[0].note, "这里需要加边界校验");
+        assert!(!parsed[0].is_quote_only());
+        assert_eq!(parsed[1].quote, "push_stream_delta");
+        assert!(parsed[1].is_quote_only());
+
+        // Normal user text without XML passes through untouched.
+        assert!(parse_legacy_xml_annotations_for_display("普通提问 <div/>").is_none());
+        let (resolved_body, resolved_anns) =
+            resolve_display_user_message_annotations(legacy_xml, &[]);
+        assert_eq!(resolved_body, "请按上面批注一起排查");
+        assert_eq!(resolved_anns.len(), 2);
+
+        // 2. Pure quote-only excerpts vs. noted annotations in prompt formatting & numbering.
+        let q1 = DraftAnnotation::new("q-1", "msg-1", 0..10, "excerpt one", "");
+        let a1 = DraftAnnotation::new("a-1", "msg-1", 12..24, "excerpt two", "第一条批注");
+        let a2 = DraftAnnotation::new("a-2", "msg-2", 0..8, "excerpt three", "第二条批注");
+        let mixed = vec![q1.clone(), a1.clone(), a2.clone()];
+
+        let packed_quote_only = format_prompt_with_annotations("帮我看看这段", &[q1.clone()]);
+        assert!(packed_quote_only.contains("<referenced_excerpts>"));
+        assert!(packed_quote_only.contains("<excerpt>\nexcerpt one\n</excerpt>"));
+        assert!(
+            !packed_quote_only.contains("<annotation_note>"),
+            "pure quote-only excerpt must never emit an empty <annotation_note> tag"
+        );
+        assert!(!packed_quote_only.contains("<user_annotations>"));
+
+        let packed_mixed = format_prompt_with_annotations("综合处理", &mixed);
+        assert!(packed_mixed.contains("<referenced_excerpts>"));
+        assert!(packed_mixed.contains("<user_annotations>"));
+        assert!(packed_mixed.contains("<annotation id=\"[#1]\">"));
+        assert!(packed_mixed.contains("<annotation id=\"[#2]\">"));
+        assert!(!packed_mixed.contains("<annotation id=\"[#3]\">"));
+        assert_eq!(packed_mixed.matches("<annotation_note>").count(), 2);
+
+        // 3. Partitioning & contiguous renumbering after deleting the first noted annotation.
+        let (quotes, noted) = partition_quotes_and_noted_annotations(&mixed);
+        assert_eq!(quotes.len(), 1);
+        assert_eq!(quotes[0].id, "q-1");
+        assert_eq!(noted.len(), 2);
+        assert_eq!(noted[0].0, 1);
+        assert_eq!(noted[0].1.id, "a-1");
+        assert_eq!(noted[1].0, 2);
+        assert_eq!(noted[1].1.id, "a-2");
+
+        let after_delete: Vec<DraftAnnotation> =
+            mixed.into_iter().filter(|a| a.id != "a-1").collect();
+        let (quotes_after, noted_after) = partition_quotes_and_noted_annotations(&after_delete);
+        assert_eq!(quotes_after.len(), 1);
+        assert_eq!(noted_after.len(), 1);
+        assert_eq!(noted_after[0].0, 1, "remaining annotation must renumber to #1");
+        assert_eq!(noted_after[0].1.id, "a-2");
+
+        // 4. Assistant anchor context skips pure quotes and falls back to legacy XML.
+        let transcript = vec![
+            TranscriptItem::user("u-legacy", legacy_xml, "10:00"),
+            TranscriptItem::assistant("a-reply", "关于 [#1] 的修复说明", "10:01", false),
+        ];
+        let numbered = resolve_numbered_assistant_annotations(&transcript, "a-reply");
+        assert_eq!(numbered.len(), 1);
+        assert_eq!(numbered[0].note, "这里需要加边界校验");
     }
 }

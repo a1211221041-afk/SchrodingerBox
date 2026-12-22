@@ -241,7 +241,10 @@ impl WorkbenchShell {
                     self.refresh_git(None, cx);
                 }
             }
-            InspectorPage::Library | InspectorPage::Context | InspectorPage::Background => {}
+            InspectorPage::Library
+            | InspectorPage::Context
+            | InspectorPage::Background
+            | InspectorPage::Explain => {}
         }
     }
 

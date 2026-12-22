@@ -98,6 +98,7 @@ impl CoreWorker {
         shared_workspace_id: Option<String>,
         content: String,
         references: Vec<ThreadReference>,
+        annotations: Vec<crate::model::DraftAnnotation>,
         draft_key: String,
         draft_version: u64,
     ) {
@@ -134,6 +135,7 @@ impl CoreWorker {
             shared_workspace_id,
             thread_id: tid.clone(),
             message,
+            annotations,
         };
         let connector = self.peer_mtls_connector();
         let tx = self.async_result_tx.clone();

@@ -428,6 +428,14 @@ pub struct ComposerGeometryState(pub ComposerGeometry);
 
 impl Global for ComposerGeometryState {}
 
+/// Shared per-frame collapsed state for the redesigned composer Annotation Shelf (`WO-120A`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ComposerAnnotationShelfState {
+    pub collapsed: bool,
+}
+
+impl Global for ComposerAnnotationShelfState {}
+
 /// Estimates the vertical height (DIP) currently consumed by the dock shelf (execution plan,
 /// queued rows, inline annotations) and composer tray chips so `ComposerGeometry` reserves
 /// the real height consistently across both `TextareaState` and outer layout (`005` / D2).
@@ -1833,8 +1841,15 @@ pub fn render_composer_card(
         target_name, props.status_right, props.status_left
     );
     let more_open = props.open_menu == Some(ComposerPopupMenu::More);
+    let (quote_refs, noted_annotations) =
+        crate::thread::annotations::partition_quotes_and_noted_annotations(props.annotations);
+    let has_quote_refs = !quote_refs.is_empty();
+    let annotation_shelf_collapsed = cx
+        .try_global::<ComposerAnnotationShelfState>()
+        .is_some_and(|st| st.collapsed);
     let has_tray_chips = !chips.is_empty();
-    let has_tray_content = has_tray_chips || !props.images.is_empty() || !props.files.is_empty();
+    let has_tray_content =
+        has_tray_chips || !props.images.is_empty() || !props.files.is_empty() || has_quote_refs;
     let tray_open = props.open_menu == Some(ComposerPopupMenu::Tray) && has_tray_content;
     let execution_plan = if !is_empty_placement {
         queue_state
@@ -1849,7 +1864,7 @@ pub fn render_composer_card(
             .is_some_and(|st| st.expanded_threads.contains(&ep.thread_id))
     });
     let show_queued_drawer = !is_empty_placement && !queue_state.items.is_empty();
-    let show_inline_annotations = !is_empty_placement && !props.annotations.is_empty();
+    let show_inline_annotations = !is_empty_placement && !noted_annotations.is_empty();
     let has_dock_shelf = execution_plan.is_some() || show_inline_annotations;
     let motion_snap = cx
         .try_global::<crate::theme::motion::ShellMotionSnapshot>()
@@ -2105,12 +2120,14 @@ pub fn render_composer_card(
                             .flex()
                             .flex_col()
                             .gap(px(6.))
-                            .child(render_annotation_cards_slot(
-                                theme,
-                                props.annotations,
-                                &queue_state.stale,
-                                cx,
-                            ))
+                            .when(is_empty_placement, |col| {
+                                col.child(render_annotation_cards_slot(
+                                    theme,
+                                    props.annotations,
+                                    &queue_state.stale,
+                                    cx,
+                                ))
+                            })
                             .child(render_image_chips_slot(
                                 theme,
                                 props.images,
@@ -2156,10 +2173,11 @@ pub fn render_composer_card(
                         ))
                     })
                     .when(show_inline_annotations, |shelf| {
-                        shelf.child(render_inline_annotation_chips_bar(
+                        shelf.child(render_annotation_shelf(
                             theme,
-                            props.annotations,
+                            &noted_annotations,
                             &queue_state.stale,
+                            annotation_shelf_collapsed,
                             cx,
                         ))
                     }),
@@ -2457,6 +2475,123 @@ pub fn render_composer_card(
                                         },
                                     ))
                                 })
+                                // WO-120A: Pure excerpt quote reference chips ("添加到会话", no note).
+                                // Clicking jumps back to the source message; clicking `×` removes it.
+                                .when(has_quote_refs, |tray| {
+                                    tray.children(quote_refs.iter().enumerate().map(|(idx, ann)| {
+                                        let jump_id = ann.id.clone();
+                                        let remove_id = ann.id.clone();
+                                        let preview = ann.compact_quote(26);
+                                        let full_tip = ann.compact_quote(140);
+                                        let source_tag = workbench_core::model::parse_file_preview_annotation_target(
+                                            &ann.target_item_id,
+                                        )
+                                        .and_then(|p| p.rsplit(['/', '\\']).next())
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| "引用".to_string());
+
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "composer-quote-ref-chip-{idx}"
+                                            )))
+                                            .h(px(24.))
+                                            .pl(px(7.))
+                                            .pr(px(3.))
+                                            .max_w(px(268.))
+                                            .rounded(px(7.))
+                                            .bg(theme.raised)
+                                            .border_1()
+                                            .border_color(theme.line_strong)
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "btn-quote-ref-jump-{idx}"
+                                                    )))
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .h_full()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.text_color(theme.text))
+                                                    .tooltip(move |window, cx| {
+                                                        Tooltip::new(format!(
+                                                            "点击跳回原文 · 「{full_tip}」"
+                                                        ))
+                                                        .build(window, cx)
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.jump_to_draft_annotation_by_id(
+                                                            &jump_id, cx,
+                                                        );
+                                                    }))
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(5.))
+                                                    .child(
+                                                        svg()
+                                                            .path(IconName::ArrowUpRight.path())
+                                                            .size(px(12.))
+                                                            .flex_shrink_0()
+                                                            .text_color(theme.text_muted),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w(px(0.))
+                                                            .text_size(theme.fonts.caption())
+                                                            .text_color(theme.text)
+                                                            .truncate()
+                                                            .child(preview),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font(theme.fonts.mono_font.clone())
+                                                            .text_size(theme.fonts.meta())
+                                                            .text_color(theme.text_faint)
+                                                            .flex_shrink_0()
+                                                            .child(source_tag),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "btn-remove-quote-ref-{idx}"
+                                                    )))
+                                                    .w(px(18.))
+                                                    .h(px(18.))
+                                                    .rounded(px(5.))
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(theme.hover))
+                                                    .active(|s| s.bg(theme.active))
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new("移除引用摘录").build(window, cx)
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .flex_shrink_0()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.remove_draft_annotation(
+                                                            remove_id.clone(),
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(
+                                                        svg()
+                                                            .path(IconName::X.path())
+                                                            .size(px(11.))
+                                                            .text_color(theme.text_faint),
+                                                    ),
+                                            )
+                                    }))
+                                })
                                 .children(chips.into_iter().enumerate().map(|(idx, label)| {
                                     let stale = idx == 0 && !queue_state.stale.is_empty();
                                     div()
@@ -2496,7 +2631,7 @@ pub fn render_composer_card(
                                 } else {
                                     0
                                 },
-                                props.annotations.len(),
+                                noted_annotations.len(),
                                 has_tray_content,
                                 is_empty_placement,
                             ) + if dock_cap.kind != DockCapKind::Hidden {
@@ -3184,136 +3319,396 @@ fn render_composer_execution_plan_bar(
         })
 }
 
-/// Renders the v7.2 inline annotation capsules directly above the composer input box (`WO-050` AC-2).
-/// Clicking a capsule edits the note in place; clicking `×` removes the annotation immediately.
-fn render_inline_annotation_chips_bar(
+/// Renders the redesigned collapsible Annotation Shelf above the composer Unified Dock (`WO-120A`).
+/// - Collapsed: amber status bar `已挂入 N 条批注 · 展开` + compact `#n` mini chips
+/// - Expanded: scrollable list of noted annotations with `#n` amber jump badge, 2px amber-bordered
+///   excerpt line, note text, and edit/delete actions.
+fn render_annotation_shelf(
     theme: &GpuiTheme,
-    annotations: &[DraftAnnotation],
+    noted_annotations: &[(usize, &DraftAnnotation)],
     stale: &[String],
+    collapsed: bool,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
-    div()
-        .id("composer-inline-annotations-tray")
-        .w_full()
-        .max_h(px(76.))
-        .overflow_y_scroll()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(6.))
-        .children(annotations.iter().enumerate().map(|(idx, ann)| {
-            let edit_id = ann.id.clone();
-            let remove_id = ann.id.clone();
-            let expired = stale.contains(&ann.id);
-            let note_text = ann.compact_note(36);
-            let quote_tip = ann.compact_quote(48);
-            let chip_label = if expired {
-                format!("已过期 · {note_text}")
-            } else {
-                note_text
-            };
-            let edit_tip = if expired {
-                format!("已过期批注 · 点击微调或移除 · 「{quote_tip}」")
-            } else {
-                format!("编辑批注 · 「{quote_tip}」")
-            };
-            let ink = if expired {
-                theme.signal_error_ink
-            } else {
-                theme.accent_ink
-            };
+    let count = noted_annotations.len();
+    let amber = theme.annotation_amber();
+    let amber_ink = theme.annotation_amber_ink();
+    let amber_soft = theme.annotation_amber_soft();
+    let amber_line = theme.annotation_amber_line();
 
+    div()
+        .id("composer-annotation-shelf")
+        .w_full()
+        .rounded(px(12.))
+        .bg(theme.panel)
+        .border_1()
+        .border_color(theme.line_strong)
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        // Header bar: toggle collapse/expand + count + clear button
+        .child(
             div()
-                .id(SharedString::from(format!("composer-inline-ann-chip-{idx}")))
-                .h(px(26.))
-                .max_w_full()
-                .rounded(px(7.))
-                .bg(if expired {
-                    theme.signal_error.opacity(0.14)
-                } else {
-                    theme.accent_soft
-                })
-                .border_1()
-                .border_color(if expired {
-                    theme.signal_error
-                } else {
-                    theme.brand.opacity(0.24)
-                })
-                .overflow_hidden()
+                .id("btn-composer-annotation-shelf-toggle")
+                .w_full()
+                .px(px(10.))
+                .py(px(6.))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover))
                 .flex()
                 .flex_row()
                 .items_center()
+                .gap(px(7.))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_annotation_shelf_collapsed(cx);
+                }))
+                .child(
+                    svg()
+                        .path(if collapsed {
+                            IconName::ChevronRight.path()
+                        } else {
+                            IconName::ChevronDown.path()
+                        })
+                        .size(px(13.))
+                        .flex_shrink_0()
+                        .text_color(theme.text_muted),
+                )
                 .child(
                     div()
-                        .id(SharedString::from(format!("btn-inline-ann-edit-{idx}")))
-                        .h_full()
-                        .pl(px(7.))
-                        .pr(px(5.))
-                        .min_w(px(0.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.hover))
-                        .active(|s| s.bg(theme.active))
-                        .tooltip(move |window, cx| Tooltip::new(edit_tip.clone()).build(window, cx))
-                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.open_edit_draft_annotation_at(
-                                edit_id.clone(),
-                                event.position(),
-                                window,
-                                cx,
-                            );
-                        }))
+                        .w(px(6.))
+                        .h(px(6.))
+                        .rounded_full()
+                        .bg(amber)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .text_size(theme.fonts.caption())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text)
+                        .child(if collapsed {
+                            format!("已挂入 {count} 条批注 · 展开")
+                        } else {
+                            format!("已挂入 {count} 条批注 · 收起")
+                        }),
+                )
+                .child(
+                    div()
+                        .h(px(18.))
+                        .px(px(6.))
+                        .rounded(px(9.))
+                        .bg(amber_soft)
                         .flex()
-                        .flex_row()
                         .items_center()
-                        .gap(px(5.))
-                        .child(
-                            svg()
-                                .path(IconName::MessageSquare.path())
-                                .size(px(13.))
-                                .flex_shrink_0()
-                                .text_color(ink),
-                        )
+                        .flex_shrink_0()
                         .child(
                             div()
-                                .max_w(px(230.))
-                                .min_w(px(0.))
-                                .text_size(theme.fonts.caption())
-                                .text_color(ink)
-                                .truncate()
-                                .child(chip_label),
+                                .font(theme.fonts.mono_font.clone())
+                                .font_features(theme.tabular_nums())
+                                .text_size(theme.fonts.meta())
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(amber_ink)
+                                .child(format!("{count}")),
                         ),
                 )
                 .child(
                     div()
-                        .id(SharedString::from(format!("btn-inline-ann-del-{idx}")))
-                        .w(px(22.))
-                        .h_full()
-                        .flex_shrink_0()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(theme.fonts.meta())
+                        .text_color(theme.text_faint)
+                        .truncate()
+                        .child("随下一条消息一并发送"),
+                )
+                .child(
+                    div()
+                        .id("btn-composer-annotation-shelf-clear")
+                        .h(px(22.))
+                        .px(px(7.))
+                        .rounded(px(5.))
                         .cursor_pointer()
-                        .hover(|s| s.bg(theme.hover))
-                        .active(|s| s.bg(theme.active))
-                        .tooltip(|window, cx| Tooltip::new("删除批注").build(window, cx))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.remove_draft_annotation(remove_id.clone(), cx);
-                        }))
+                        .hover(|s| s.bg(theme.active))
                         .flex()
                         .items_center()
-                        .justify_center()
+                        .flex_shrink_0()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.clear_draft_noted_annotations(cx);
+                        }))
                         .child(
-                            svg()
-                                .path(IconName::X.path())
-                                .size(px(12.))
-                                .text_color(if expired {
-                                    theme.signal_error_ink
-                                } else {
-                                    theme.text_muted
-                                }),
+                            div()
+                                .text_size(theme.fonts.meta())
+                                .text_color(theme.text_muted)
+                                .child("清空"),
                         ),
-                )
-        }))
+                ),
+        )
+        // Collapsed mini chip strip
+        .when(collapsed, |shelf| {
+            shelf.child(
+                div()
+                    .id("composer-annotation-shelf-mini")
+                    .px(px(10.))
+                    .pb(px(7.))
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .children(noted_annotations.iter().map(|&(num, ann)| {
+                        let jump_id = ann.id.clone();
+                        let expired = stale.contains(&ann.id);
+                        let summary = ann.compact_note(20);
+                        div()
+                            .id(SharedString::from(format!(
+                                "composer-shelf-mini-chip-{num}"
+                            )))
+                            .h(px(22.))
+                            .pl(px(3.))
+                            .pr(px(7.))
+                            .max_w(px(204.))
+                            .rounded(px(6.))
+                            .bg(if expired {
+                                theme.signal_error.opacity(0.14)
+                            } else {
+                                amber_soft
+                            })
+                            .border_1()
+                            .border_color(if expired {
+                                theme.signal_error
+                            } else {
+                                amber_line
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.jump_to_draft_annotation_by_id(&jump_id, cx);
+                            }))
+                            .child(
+                                div()
+                                    .h(px(16.))
+                                    .min_w(px(20.))
+                                    .px(px(3.))
+                                    .rounded(px(4.))
+                                    .bg(if expired { theme.signal_error } else { amber })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .font(theme.fonts.mono_font.clone())
+                                            .font_features(theme.tabular_nums())
+                                            .text_size(theme.fonts.meta())
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(gpui::Hsla::from(gpui::rgb(0x1A1307)))
+                                            .child(format!("#{num}")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .text_size(theme.fonts.meta())
+                                    .text_color(if expired {
+                                        theme.signal_error_ink
+                                    } else {
+                                        theme.text_muted
+                                    })
+                                    .truncate()
+                                    .child(summary),
+                            )
+                    })),
+            )
+        })
+        // Expanded scrollable shelf list
+        .when(!collapsed, |shelf| {
+            shelf.child(
+                div()
+                    .id("composer-annotation-shelf-list")
+                    .w_full()
+                    .max_h(px(178.))
+                    .overflow_y_scroll()
+                    .px(px(6.))
+                    .pb(px(6.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .children(noted_annotations.iter().map(|&(num, ann)| {
+                        let jump_id = ann.id.clone();
+                        let edit_id = ann.id.clone();
+                        let remove_id = ann.id.clone();
+                        let expired = stale.contains(&ann.id);
+                        let quote_preview = if expired {
+                            format!("已过期 · 点击微调 · {}", ann.compact_quote(60))
+                        } else {
+                            ann.compact_quote(72)
+                        };
+                        let note_text = ann.compact_note(140);
+
+                        div()
+                            .id(SharedString::from(format!("composer-shelf-row-{num}")))
+                            .w_full()
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(px(8.))
+                            .hover(|s| s.bg(theme.hover))
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(8.))
+                            // #n amber jump badge
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "btn-shelf-ann-jump-{num}"
+                                    )))
+                                    .h(px(18.))
+                                    .min_w(px(24.))
+                                    .px(px(4.))
+                                    .mt(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(if expired { theme.signal_error } else { amber })
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("跳回原文并高亮").build(window, cx)
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.jump_to_draft_annotation_by_id(&jump_id, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .font(theme.fonts.mono_font.clone())
+                                            .font_features(theme.tabular_nums())
+                                            .text_size(theme.fonts.meta())
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(gpui::Hsla::from(gpui::rgb(0x1A1307)))
+                                            .child(format!("#{num}")),
+                                    ),
+                            )
+                            // Quote strip (2px amber left border) + note text
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.))
+                                    .child(
+                                        div()
+                                            .pl(px(7.))
+                                            .border_l_2()
+                                            .border_color(if expired {
+                                                theme.signal_error
+                                            } else {
+                                                amber_line
+                                            })
+                                            .text_size(theme.fonts.caption())
+                                            .text_color(if expired {
+                                                theme.signal_error_ink
+                                            } else {
+                                                theme.text_faint
+                                            })
+                                            .truncate()
+                                            .child(quote_preview),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(theme.typo.ui_sm_size))
+                                            .text_color(theme.text)
+                                            .line_clamp(2)
+                                            .child(note_text),
+                                    ),
+                            )
+                            // Edit & Delete buttons
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "btn-shelf-ann-edit-{num}"
+                                            )))
+                                            .w(px(24.))
+                                            .h(px(24.))
+                                            .rounded(px(6.))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme.active))
+                                            .tooltip(|window, cx| {
+                                                Tooltip::new("编辑批注").build(window, cx)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_click(cx.listener(
+                                                move |this, event: &ClickEvent, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.open_edit_draft_annotation_at(
+                                                        edit_id.clone(),
+                                                        event.position(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                },
+                                            ))
+                                            .child(
+                                                svg()
+                                                    .path(IconName::Pencil.path())
+                                                    .size(px(12.))
+                                                    .text_color(theme.text_muted),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "btn-shelf-ann-del-{num}"
+                                            )))
+                                            .w(px(24.))
+                                            .h(px(24.))
+                                            .rounded(px(6.))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme.signal_error.opacity(0.16)))
+                                            .tooltip(|window, cx| {
+                                                Tooltip::new("删除批注并重排序号").build(window, cx)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.remove_draft_annotation(
+                                                    remove_id.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(
+                                                svg()
+                                                    .path(IconName::X.path())
+                                                    .size(px(12.))
+                                                    .text_color(if expired {
+                                                        theme.signal_error_ink
+                                                    } else {
+                                                        theme.text_faint
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                    })),
+            )
+        })
 }
 
 fn render_queued_messages_tray(
@@ -3588,15 +3983,17 @@ fn render_annotation_cards_slot(
     stale: &[String],
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
+    let (_, noted) = crate::thread::annotations::partition_quotes_and_noted_annotations(annotations);
     div()
         .id("composer-annotations-slot")
         .w_full()
-        .when(!annotations.is_empty(), |slot| {
+        .when(!noted.is_empty(), |slot| {
             slot.flex()
                 .flex_col()
                 .gap(px(5.))
-                .children(annotations.iter().enumerate().map(|(idx, ann)| {
-                    let num = idx + 1;
+                .children(noted.into_iter().map(|(num, ann)| {
+                    let idx = num - 1;
+                    let jump_id = ann.id.clone();
                     let edit_id = ann.id.clone();
                     let remove_id = ann.id.clone();
                     let expired = stale.contains(&ann.id);
@@ -3618,7 +4015,7 @@ fn render_annotation_cards_slot(
                         .border_color(if expired {
                             theme.signal_error
                         } else {
-                            theme.signal_pending.opacity(0.45)
+                            theme.annotation_amber_line()
                         })
                         .flex()
                         .flex_row()
@@ -3647,26 +4044,30 @@ fn render_annotation_cards_slot(
                                                 .px(px(6.))
                                                 .h(px(24.))
                                                 .rounded(theme.r_chip)
-                                                .bg(theme.signal_pending.opacity(0.16))
+                                                .bg(theme.annotation_amber_soft())
                                                 .border_1()
-                                                .border_color(theme.signal_pending.opacity(0.45))
+                                                .border_color(theme.annotation_amber_line())
                                                 .cursor_pointer()
-                                                .hover(|s| s.bg(theme.signal_pending.opacity(0.25)))
+                                                .hover(|s| {
+                                                    s.bg(theme.annotation_amber().opacity(0.25))
+                                                })
                                                 .active(|s| {
-                                                    s.bg(theme.signal_pending.opacity(0.34))
+                                                    s.bg(theme.annotation_amber().opacity(0.34))
                                                 })
                                                 .flex()
                                                 .items_center()
                                                 .flex_shrink_0()
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.jump_to_draft_annotation(idx, cx);
+                                                    this.jump_to_draft_annotation_by_id(
+                                                        &jump_id, cx,
+                                                    );
                                                 }))
                                                 .child(
                                                     div()
                                                         .font_features(theme.tabular_nums())
                                                         .text_size(px(theme.typo.caption_size))
                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .text_color(theme.signal_pending_ink)
+                                                        .text_color(theme.annotation_amber_ink())
                                                         .child(format!("#{num}")),
                                                 ),
                                         )
