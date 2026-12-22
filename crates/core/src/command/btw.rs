@@ -144,6 +144,114 @@ struct BtwCliSpec {
     parse_agy_stream_json: bool,
 }
 
+fn is_windows_batch_shim(program: &Path) -> bool {
+    program
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
+/// Bounds a `/btw` prompt to `max_bytes` UTF-8 bytes while strictly preserving the leading
+/// read-only system guardrail and the full trailing `<user_question>...</user_question>` block.
+///
+/// Trimming priority when `prompt.len() > max_bytes`:
+/// 1. Drop oldest turns from `<btw_side_session_history>` first.
+/// 2. If still over budget, truncate the middle snapshot / excerpts section within the remaining
+///    byte budget while keeping both the system guardrail header and full `<user_question>`.
+fn bound_btw_prompt_preserving_question(prompt: &str, max_bytes: usize) -> String {
+    if prompt.len() <= max_bytes {
+        return prompt.to_string();
+    }
+    let Some(q_idx) = prompt
+        .rfind("\n<user_question>\n")
+        .or_else(|| prompt.rfind("<user_question>"))
+    else {
+        return truncate_utf8_bytes(prompt, max_bytes).0.to_string();
+    };
+
+    let prefix = &prompt[..q_idx];
+    let question_block = &prompt[q_idx..];
+
+    if question_block.len() >= max_bytes {
+        return truncate_utf8_bytes(question_block, max_bytes).0.to_string();
+    }
+
+    let prefix_budget = max_bytes - question_block.len();
+
+    // Step 1: Drop oldest turns from `<btw_side_session_history>` before touching excerpts/snapshot.
+    let trimmed_prefix = trim_oldest_btw_history(prefix, prefix_budget);
+    if trimmed_prefix.len() <= prefix_budget {
+        let mut out = String::with_capacity(trimmed_prefix.len() + question_block.len());
+        out.push_str(&trimmed_prefix);
+        out.push_str(question_block);
+        return out;
+    }
+
+    // Step 2: Preserve the leading system guardrail (up to first `\n<`) and allocate any
+    // remaining budget to middle context/excerpts before re-attaching full `<user_question>`.
+    let marker = "\n…（上下文或摘录已按命令行预算截断）\n";
+    let (system_header, middle) = match trimmed_prefix.find("\n<") {
+        Some(idx) => (&trimmed_prefix[..idx], &trimmed_prefix[idx..]),
+        None => ("", trimmed_prefix.as_str()),
+    };
+
+    let mut out = String::with_capacity(max_bytes);
+    if !system_header.is_empty() && system_header.len() <= prefix_budget {
+        out.push_str(system_header);
+        let rem = prefix_budget - system_header.len();
+        if rem > marker.len() && !middle.is_empty() {
+            let keep = rem - marker.len();
+            let (slice, _) = truncate_utf8_bytes(middle, keep);
+            out.push_str(slice);
+            out.push_str(marker);
+        }
+    } else if prefix_budget > marker.len() {
+        let keep = prefix_budget - marker.len();
+        let (slice, _) = truncate_utf8_bytes(&trimmed_prefix, keep);
+        out.push_str(slice);
+        out.push_str(marker);
+    } else {
+        let (slice, _) = truncate_utf8_bytes(&trimmed_prefix, prefix_budget);
+        out.push_str(slice);
+    }
+    out.push_str(question_block);
+    debug_assert!(out.len() <= max_bytes);
+    out
+}
+
+fn trim_oldest_btw_history(prefix: &str, max_prefix_bytes: usize) -> String {
+    if prefix.len() <= max_prefix_bytes {
+        return prefix.to_string();
+    }
+    const OPEN: &str = "\n<btw_side_session_history>\n";
+    const CLOSE: &str = "</btw_side_session_history>\n";
+    let Some(open_pos) = prefix.rfind(OPEN) else {
+        return prefix.to_string();
+    };
+    let body_start = open_pos + OPEN.len();
+    let Some(rel_close) = prefix[body_start..].find(CLOSE) else {
+        return prefix.to_string();
+    };
+    let body_end = body_start + rel_close;
+    let before = &prefix[..open_pos];
+    let after = &prefix[body_end + CLOSE.len()..];
+    let body = &prefix[body_start..body_end];
+
+    let lines: Vec<&str> = body.lines().collect();
+    for drop_count in 1..=lines.len() {
+        let kept = &lines[drop_count..];
+        let candidate = if kept.is_empty() {
+            format!("{before}{after}")
+        } else {
+            format!("{before}{OPEN}{}\n{CLOSE}{after}", kept.join("\n"))
+        };
+        if candidate.len() <= max_prefix_bytes || drop_count == lines.len() {
+            return candidate;
+        }
+    }
+    format!("{before}{after}")
+}
+
 /// Validates an optional CLI `--model` identifier against option/shell injection characters
 /// (aligned with `watch.rs` watchdog judge guardrails).
 fn validate_btw_model_id(raw: Option<&str>) -> Result<Option<String>, String> {
@@ -259,6 +367,14 @@ fn resolve_btw_cli_spec(
                 }
                 CoreAgyMode::CustomLaunch(cfg) => (cfg.program.clone(), cfg.env.clone()),
             };
+            // Never pass arbitrary multi-line prompts via argv into a Windows `.cmd`/`.bat` shim,
+            // where cmd.exe performs secondary `%VAR%` / `&` / `|` / newline parsing.
+            if is_windows_batch_shim(&program) {
+                return Err(
+                    "agy 旁白解释不支持通过 .cmd/.bat 批处理脚本传递提示词参数，请使用原生 agy.EXE"
+                        .to_string(),
+                );
+            }
             if !extra_env
                 .iter()
                 .any(|(k, _)| k.eq_ignore_ascii_case(AGY_CLI_DISABLE_AUTO_UPDATE_ENV))
@@ -283,9 +399,8 @@ fn resolve_btw_cli_spec(
                 args.push("--model".to_string());
                 args.push(m);
             }
-            let bounded_prompt = truncate_utf8_bytes(prompt, MAX_AGY_CLI_PROMPT_BYTES)
-                .0
-                .to_string();
+            let bounded_prompt =
+                bound_btw_prompt_preserving_question(prompt, MAX_AGY_CLI_PROMPT_BYTES);
             args.push("--print".to_string());
             args.push(bounded_prompt);
             Ok(BtwCliSpec {
@@ -300,35 +415,10 @@ fn resolve_btw_cli_spec(
 }
 
 fn build_btw_command(spec: &BtwCliSpec, cwd: Option<&Path>) -> Command {
-    #[cfg(windows)]
-    let mut cmd = {
-        let is_batch_shim = spec
-            .program
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")
-            });
-        if is_batch_shim {
-            let mut c = Command::new("cmd.exe");
-            c.arg("/d")
-                .arg("/v:off")
-                .arg("/c")
-                .arg(&spec.program)
-                .args(&spec.args);
-            c
-        } else {
-            let mut c = Command::new(&spec.program);
-            c.args(&spec.args);
-            c
-        }
-    };
-    #[cfg(not(windows))]
-    let mut cmd = {
-        let mut c = Command::new(&spec.program);
-        c.args(&spec.args);
-        c
-    };
+    // Always spawn `spec.program` directly (never hand-wrap `cmd.exe /c`) so Rust std's built-in
+    // BatBadBut escaping and validation stay active on Windows batch shims (such as `pi.cmd`).
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args);
 
     if spec.prompt_via_stdin {
         cmd.stdin(Stdio::piped());
@@ -1162,5 +1252,103 @@ mod tests {
                 "must reject injected model_id: {bad_model:?}"
             );
         }
+    }
+
+    #[test]
+    fn wo_120b_btw_agy_prompt_budget_preserves_user_question_and_rejects_batch_shim() {
+        let codex_mode = CoreCodexMode::Disabled;
+        let pi_mode = CorePiMode::Disabled;
+        let agy_exe_mode =
+            CoreAgyMode::CustomLaunch(AgyLaunchConfig::for_binary(PathBuf::from("agy.EXE")));
+
+        // N-1: >30 KiB excerpts + multi-turn history + explicit <user_question>.
+        let long_excerpt = "a".repeat(28 * 1024);
+        let items = vec![BtwPromptExcerpt {
+            source_label: "助手 · 第 9 条".to_string(),
+            quote: long_excerpt,
+            question: Some("这个超长摘录的重点是什么？".to_string()),
+        }];
+        let mut history = Vec::new();
+        for idx in 0..20 {
+            history.push(BtwPromptHistoryTurn {
+                is_assistant: idx % 2 == 1,
+                content: format!("HISTORY_TURN_{idx}: {}", "h".repeat(300)),
+            });
+        }
+        let user_question =
+            "MUST_KEEP_USER_QUESTION_9981：请结合主会话总结最终根因，不要修改代码。";
+        let full_prompt =
+            build_btw_explain_prompt(&items, user_question, "主会话尾部快照摘要", &history);
+        assert!(
+            full_prompt.len() > 30 * 1024,
+            "fixture prompt must exceed 30 KiB"
+        );
+
+        let agy_spec = resolve_btw_cli_spec(
+            HarnessKind::Agy,
+            None,
+            &full_prompt,
+            &codex_mode,
+            &pi_mode,
+            &agy_exe_mode,
+        )
+        .expect("agy exe spec");
+        let print_pos = agy_spec
+            .args
+            .iter()
+            .position(|a| a == "--print")
+            .expect("--print flag");
+        let passed_prompt = agy_spec
+            .args
+            .get(print_pos + 1)
+            .expect("--print prompt value");
+        assert!(
+            passed_prompt.len() <= MAX_AGY_CLI_PROMPT_BYTES,
+            "agy --print prompt len {} exceeded budget {}",
+            passed_prompt.len(),
+            MAX_AGY_CLI_PROMPT_BYTES
+        );
+        assert!(passed_prompt.contains("[SYSTEM / 独立只读侧栏解释 (/btw)]"));
+        assert!(passed_prompt.contains("<user_question>"));
+        assert!(passed_prompt.contains(user_question));
+        assert!(passed_prompt.contains("</user_question>"));
+
+        // Also verify history-only trimming keeps newest turns when dropping oldest turns suffices.
+        let moderate_prompt = build_btw_explain_prompt(
+            &[BtwPromptExcerpt {
+                source_label: "助手 · 第 1 条".to_string(),
+                quote: "short excerpt".to_string(),
+                question: None,
+            }],
+            user_question,
+            "short snapshot",
+            &history,
+        );
+        let history_budget = moderate_prompt.len() - 1200;
+        let history_trimmed = bound_btw_prompt_preserving_question(&moderate_prompt, history_budget);
+        assert!(history_trimmed.len() <= history_budget);
+        assert!(!history_trimmed.contains("HISTORY_TURN_0:"));
+        assert!(history_trimmed.contains("HISTORY_TURN_19:"));
+        assert!(history_trimmed.contains(user_question));
+
+        // N-2: Reject agy .cmd / .bat shims when passing prompt via argv, and never wrap cmd.exe.
+        for shim in ["agy.cmd", "agy.BAT"] {
+            let agy_shim_mode =
+                CoreAgyMode::CustomLaunch(AgyLaunchConfig::for_binary(PathBuf::from(shim)));
+            assert!(
+                resolve_btw_cli_spec(
+                    HarnessKind::Agy,
+                    None,
+                    "hello %PATH% & whoami",
+                    &codex_mode,
+                    &pi_mode,
+                    &agy_shim_mode,
+                )
+                .is_err(),
+                "must reject agy batch shim: {shim}"
+            );
+        }
+        let cmd = build_btw_command(&agy_spec, None);
+        assert_eq!(cmd.get_program(), std::ffi::OsStr::new("agy.EXE"));
     }
 }
