@@ -5107,7 +5107,7 @@ fn render_thread_transcript_body(
                             .flex()
                             .justify_center()
                             .child(
-                                reading_lane(content_width, 32.,
+                                reading_lane(content_width, TRANSCRIPT_STATUS_RAIL_LEADING_PX,
                                     render_turn_process_card(
                                         &theme,
                                         &thread_id,
@@ -5150,7 +5150,7 @@ fn render_thread_transcript_body(
                             .flex()
                             .justify_center()
                             .child(
-                                reading_lane(content_width, 32.,
+                                reading_lane(content_width, TRANSCRIPT_STATUS_RAIL_LEADING_PX,
                                     render_tool_call_group_card(
                                         &theme,
                                         &thread_id,
@@ -5303,7 +5303,7 @@ fn render_thread_transcript_body(
                 );
                 div().w_full().flex().flex_col().child(row)
                     .child(div().w_full().px(px(32.)).pb(px(12.)).flex().justify_center()
-                        .child(reading_lane(content_width, 32., deck)))
+                        .child(reading_lane(content_width, TRANSCRIPT_STATUS_RAIL_LEADING_PX, deck)))
                     .into_any_element()
             })
             .flex_1()
@@ -5713,6 +5713,56 @@ pub(crate) fn transcript_row_vertical_padding(
     (top, bottom)
 }
 
+/// Shared left rail gutter width (`32 DIP`) aligning process/watch status icons and assistant
+/// message header icons along the same vertical icon column (`WO-108`).
+const TRANSCRIPT_STATUS_RAIL_LEADING_PX: f32 = crate::cards::CARD_RAIL_GUTTER_WIDTH;
+
+/// Horizontal rail metrics (in DIP, relative to the centered `reading_lane` origin `0.0`)
+/// for `TranscriptItem::AssistantMessage` (`WO-108`):
+/// - `header_leading_px`: overhangs left into the 32 DIP rail gutter so the assistant header
+///   icon column aligns strictly with the status icon column (`●` / `✔`) above.
+/// - `body_left_inset_px`: restores Markdown prose, anchor pills, and bottom quick actions
+///   back to `0.0` so body indentation stays unchanged.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AssistantRowRailMetrics {
+    header_leading_px: f32,
+    body_left_inset_px: f32,
+}
+
+impl AssistantRowRailMetrics {
+    const DEFAULT: Self = Self {
+        header_leading_px: TRANSCRIPT_STATUS_RAIL_LEADING_PX,
+        body_left_inset_px: TRANSCRIPT_STATUS_RAIL_LEADING_PX,
+    };
+}
+
+#[cfg(test)]
+impl AssistantRowRailMetrics {
+    /// Start `x` of the assistant header icon column relative to `reading_lane` (`-32.0`).
+    const fn header_start_x(self) -> f32 {
+        -self.header_leading_px
+    }
+
+    /// Start `x` of the assistant header label and prose body relative to `reading_lane` (`0.0`).
+    const fn body_start_x(self) -> f32 {
+        -self.header_leading_px + self.body_left_inset_px
+    }
+}
+
+fn transcript_item_rail_leading_px(item: &TranscriptItem, system_row: bool) -> f32 {
+    match item {
+        TranscriptItem::ToolCall(_) | TranscriptItem::Interaction { .. } => {
+            TRANSCRIPT_STATUS_RAIL_LEADING_PX
+        }
+        TranscriptItem::AssistantMessage { .. } => {
+            AssistantRowRailMetrics::DEFAULT.header_leading_px
+        }
+        _ if system_row => TRANSCRIPT_STATUS_RAIL_LEADING_PX,
+        TranscriptItem::UserMessage { .. } => 0.0,
+        _ => 0.0,
+    }
+}
+
 // Keep the centered prose track aligned with the effective main content width. Card borders,
 // branch lines and tool glyphs hang into the reserved 32 DIP left gutter, never into the rail.
 fn reading_lane(content_width: f32, leading: f32, body: impl IntoElement) -> gpui::Div {
@@ -5764,13 +5814,7 @@ fn render_virtual_transcript_row(
                 | TranscriptItem::SystemNotice { content, .. }
                 if is_child_stall_check_user_message(content)
         );
-    let leading = match item {
-        TranscriptItem::ToolCall(_) => 32.,
-        TranscriptItem::Interaction { .. } => 32.,
-        _ if system_row => 32.,
-        TranscriptItem::UserMessage { .. } => 0.,
-        _ => 0.,
-    };
+    let leading = transcript_item_rail_leading_px(item, system_row);
     let current_kind = match item {
         TranscriptItem::UserMessage { .. } if system_row => TranscriptRowKind::Process,
         TranscriptItem::UserMessage { .. } => TranscriptRowKind::UserPrompt,
@@ -7576,13 +7620,14 @@ fn render_assistant_message(
     let code_shell = shell.clone();
     let actions_shell = shell.clone();
     let code_item_id = item_id.to_string();
+    let rail = AssistantRowRailMetrics::DEFAULT;
 
     div()
         .group("message")
         .relative()
         .w_full()
         .when(is_search_target, |el| {
-            el.px(px(10.))
+            el.pr(px(10.))
                 .py(px(8.))
                 .rounded(theme.r_md)
                 .bg(theme.caution.opacity(0.08))
@@ -7592,7 +7637,8 @@ fn render_assistant_message(
         .flex()
         .flex_col()
         .gap(px(8.))
-        // Left-aligned AI agent header: Harness icon + Model name + subtle Timestamp + status tags
+        // Left-aligned AI agent header (`WO-108`): 32 DIP left icon rail aligned with the
+        // process/watch status rail above, followed by Model name + Timestamp on the prose track.
         .child(
             div()
                 .w_full()
@@ -7600,7 +7646,16 @@ fn render_assistant_message(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.))
+                .child(
+                    div()
+                        .w(px(rail.header_leading_px))
+                        .h_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(render_assistant_harness_icon(theme, harness)),
+                )
                 .child(
                     div()
                         .flex()
@@ -7609,7 +7664,6 @@ fn render_assistant_message(
                         .gap(px(8.))
                         .flex_1()
                         .min_w(px(0.))
-                        .child(render_assistant_harness_icon(theme, harness))
                         .child(
                             div()
                                 .text_size(theme.fonts.ui_sm())
@@ -7670,155 +7724,166 @@ fn render_assistant_message(
                         }),
                 ),
         )
-        // Continuous frameless Markdown rendered via `gpui-component` `TextView` (`V3-11`):
-        // supports arbitrary cross-paragraph, cross-list, cross-code-block, and cross-message selection.
-        .when_some(text_view_state, |col, tv_state| {
-            let table_shell = shell.clone();
-            let mut tv = TextView::new(&tv_state)
-                .selectable(true)
-                .scrollable(false)
-                .style(theme.markdown_text_view_style())
-                .inline_code_style(theme.inline_code_text_view_style())
-                .code_block_actions(move |block, _window, cx| {
-                    let theme = cx.global::<GpuiTheme>();
-                    let code_text = block.code().to_string();
-                    let fb_key = format!("code:{code_item_id}:{}", code_text.len());
-                    let is_copied = code_shell.upgrade().is_some_and(|sh| {
-                        sh.read(cx).copied_feedback_key() == Some(fb_key.as_str())
-                    });
-                    let click_shell = code_shell.clone();
-                    div()
-                        .id("btn-tv-copy-code")
-                        .h(px(26.))
-                        .px(px(7.))
-                        .rounded(theme.r_control)
-                        .bg(if is_copied {
-                            theme.signal_success.opacity(0.12)
-                        } else {
-                            theme.panel.opacity(0.92)
-                        })
-                        .border_1()
-                        .border_color(if is_copied {
-                            theme.signal_success.opacity(0.42)
-                        } else {
-                            theme.line
-                        })
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.hover))
-                        .active(|s| s.bg(theme.active))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            GlobalState::suppress_text_selection(cx);
-                            cx.stop_propagation();
-                        })
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            let _ = click_shell.update(cx, |this, cx| {
-                                this.copy_text_to_clipboard(
-                                    fb_key.clone(),
-                                    code_text.clone(),
-                                    cx,
-                                );
-                            });
-                        })
-                        .child(
-                            svg()
-                                .path(if is_copied {
-                                    IconName::Check.path()
-                                } else {
-                                    IconName::Copy.path()
-                                })
-                                .size(px(11.))
-                                .text_color(if is_copied {
-                                    theme.good_ink
-                                } else {
-                                    theme.text_muted
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme.fonts.caption())
-                                .text_color(if is_copied {
-                                    theme.good_ink
-                                } else {
-                                    theme.text_muted
-                                })
-                                .child(if is_copied {
-                                    "已复制"
-                                } else {
-                                    "复制代码"
-                                }),
-                        )
-                })
-                .on_link_click(transcript_link_handler(link_shell, true));
-            if table::text_may_contain_table(raw_content) {
-                tv = tv.markdown_extensions(table::transcript_table_markdown_extensions(
-                    item_id.to_string(),
-                    true,
-                    table_shell,
-                ));
-            }
-            col.child(
-                div()
-                    .w_full()
-                    .min_w(px(0.))
-                    .text_size(px(theme.typo.prose_size))
-                    .line_height(px(theme.typo.prose_line_height_dip()))
-                    .text_color(theme.text)
-                    .child(tv),
-            )
-        })
-        .when(
-            !is_streaming
-                && !referenced_anchor_indices.is_empty()
-                && !anchor_annotations.is_empty(),
-            |col| {
-                col.child(render_anchor_jump_pills(
-                    theme,
-                    item_id,
-                    referenced_anchor_indices,
-                    anchor_annotations,
-                    shell,
-                ))
-            },
-        )
-        // Bottom-left quick actions (Copy / Fork from here) below the rendered answer (`WO-057`)
+        // Prose track container (`WO-108`): restores body indentation (`+32 DIP`) so Markdown,
+        // anchor pills, and bottom quick actions remain unchanged on the centered reading lane.
         .child(
             div()
                 .w_full()
-                .mt(px(2.))
-                .pt(px(4.))
+                .min_w(px(0.))
+                .pl(px(rail.body_left_inset_px))
                 .flex()
-                .flex_row()
-                .items_center()
-                .justify_start()
+                .flex_col()
+                .gap(px(8.))
+                // Continuous frameless Markdown rendered via `gpui-component` `TextView` (`V3-11`):
+                // supports arbitrary cross-paragraph, cross-list, cross-code-block, and cross-message selection.
+                .when_some(text_view_state, |col, tv_state| {
+                    let table_shell = shell.clone();
+                    let mut tv = TextView::new(&tv_state)
+                        .selectable(true)
+                        .scrollable(false)
+                        .style(theme.markdown_text_view_style())
+                        .inline_code_style(theme.inline_code_text_view_style())
+                        .code_block_actions(move |block, _window, cx| {
+                            let theme = cx.global::<GpuiTheme>();
+                            let code_text = block.code().to_string();
+                            let fb_key = format!("code:{code_item_id}:{}", code_text.len());
+                            let is_copied = code_shell.upgrade().is_some_and(|sh| {
+                                sh.read(cx).copied_feedback_key() == Some(fb_key.as_str())
+                            });
+                            let click_shell = code_shell.clone();
+                            div()
+                                .id("btn-tv-copy-code")
+                                .h(px(26.))
+                                .px(px(7.))
+                                .rounded(theme.r_control)
+                                .bg(if is_copied {
+                                    theme.signal_success.opacity(0.12)
+                                } else {
+                                    theme.panel.opacity(0.92)
+                                })
+                                .border_1()
+                                .border_color(if is_copied {
+                                    theme.signal_success.opacity(0.42)
+                                } else {
+                                    theme.line
+                                })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover))
+                                .active(|s| s.bg(theme.active))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    GlobalState::suppress_text_selection(cx);
+                                    cx.stop_propagation();
+                                })
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = click_shell.update(cx, |this, cx| {
+                                        this.copy_text_to_clipboard(
+                                            fb_key.clone(),
+                                            code_text.clone(),
+                                            cx,
+                                        );
+                                    });
+                                })
+                                .child(
+                                    svg()
+                                        .path(if is_copied {
+                                            IconName::Check.path()
+                                        } else {
+                                            IconName::Copy.path()
+                                        })
+                                        .size(px(11.))
+                                        .text_color(if is_copied {
+                                            theme.good_ink
+                                        } else {
+                                            theme.text_muted
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme.fonts.caption())
+                                        .text_color(if is_copied {
+                                            theme.good_ink
+                                        } else {
+                                            theme.text_muted
+                                        })
+                                        .child(if is_copied {
+                                            "已复制"
+                                        } else {
+                                            "复制代码"
+                                        }),
+                                )
+                        })
+                        .on_link_click(transcript_link_handler(link_shell, true));
+                    if table::text_may_contain_table(raw_content) {
+                        tv = tv.markdown_extensions(table::transcript_table_markdown_extensions(
+                            item_id.to_string(),
+                            true,
+                            table_shell,
+                        ));
+                    }
+                    col.child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.))
+                            .text_size(px(theme.typo.prose_size))
+                            .line_height(px(theme.typo.prose_line_height_dip()))
+                            .text_color(theme.text)
+                            .child(tv),
+                    )
+                })
+                .when(
+                    !is_streaming
+                        && !referenced_anchor_indices.is_empty()
+                        && !anchor_annotations.is_empty(),
+                    |col| {
+                        col.child(render_anchor_jump_pills(
+                            theme,
+                            item_id,
+                            referenced_anchor_indices,
+                            anchor_annotations,
+                            shell,
+                        ))
+                    },
+                )
+                // Bottom-left quick actions (Copy / Fork from here) below the rendered answer (`WO-057`)
                 .child(
-                    message_actions(item_id)
-                        .when(copied, |el| el.opacity(1.))
+                    div()
+                        .w_full()
+                        .mt(px(2.))
+                        .pt(px(4.))
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(4.))
-                        .child(render_message_copy_button(
-                            theme,
-                            item_id,
-                            feedback_key,
-                            raw_content.to_string(),
-                            copied,
-                            false,
-                            actions_shell.clone(),
-                        ))
-                        .when(!is_streaming && allow_fork, |row| {
-                            row.child(render_message_fork_button(
-                                theme,
-                                thread_id,
-                                item_id,
-                                actions_shell,
-                            ))
-                        }),
+                        .justify_start()
+                        .child(
+                            message_actions(item_id)
+                                .when(copied, |el| el.opacity(1.))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(render_message_copy_button(
+                                    theme,
+                                    item_id,
+                                    feedback_key,
+                                    raw_content.to_string(),
+                                    copied,
+                                    false,
+                                    actions_shell.clone(),
+                                ))
+                                .when(!is_streaming && allow_fork, |row| {
+                                    row.child(render_message_fork_button(
+                                        theme,
+                                        thread_id,
+                                        item_id,
+                                        actions_shell,
+                                    ))
+                                }),
+                        ),
                 ),
         )
 }
@@ -10233,5 +10298,46 @@ mod tests {
         assert_eq!(proj_live.display_row_for_transcript_index(2), None);
         assert_eq!(proj_live.display_row_for_transcript_index(3), Some(2));
         assert!(projection_matches_transcript(&proj_live, &live_turn));
+    }
+
+    #[test]
+    fn wo_108_assistant_header_aligns_with_status_rail_while_body_keeps_indent() {
+        let status_rail_start_x = -crate::cards::CARD_RAIL_GUTTER_WIDTH;
+        let metrics = AssistantRowRailMetrics::DEFAULT;
+
+        assert_eq!(
+            TRANSCRIPT_STATUS_RAIL_LEADING_PX,
+            crate::cards::CARD_RAIL_GUTTER_WIDTH
+        );
+        // Header icon column starts at the exact same x as the process / watch-notice status rail.
+        assert_eq!(metrics.header_start_x(), status_rail_start_x);
+        // Prose body & bottom actions preserve the exact original 0.0 reading-lane indentation.
+        assert_eq!(metrics.body_start_x(), 0.0);
+
+        // Both streaming and settled assistant messages share the status rail leading overhang,
+        // matching tool calls & watch-wake rows while leaving ordinary user messages unchanged.
+        let streaming_msg = TranscriptItem::assistant("a-stream", "思考中…", "15:50", true);
+        let settled_msg = TranscriptItem::assistant("a-done", "完成回复。", "15:50", false);
+        let tool_msg = make_tool("t-1", ToolCategory::Exec, "shell");
+        let watch_msg = TranscriptItem::user("u-watch", "[workbench thread watch]\n- [c](thread://c): succeeded", "15:50");
+        let normal_user_msg = TranscriptItem::user("u-plain", "你好", "15:50");
+
+        assert_eq!(
+            transcript_item_rail_leading_px(&streaming_msg, false),
+            crate::cards::CARD_RAIL_GUTTER_WIDTH
+        );
+        assert_eq!(
+            transcript_item_rail_leading_px(&settled_msg, false),
+            crate::cards::CARD_RAIL_GUTTER_WIDTH
+        );
+        assert_eq!(
+            transcript_item_rail_leading_px(&tool_msg, false),
+            crate::cards::CARD_RAIL_GUTTER_WIDTH
+        );
+        assert_eq!(
+            transcript_item_rail_leading_px(&watch_msg, true),
+            crate::cards::CARD_RAIL_GUTTER_WIDTH
+        );
+        assert_eq!(transcript_item_rail_leading_px(&normal_user_msg, false), 0.0);
     }
 }
