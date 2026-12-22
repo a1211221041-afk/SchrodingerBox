@@ -843,9 +843,10 @@ pub fn render_tool_call_card(
     theme: &GpuiTheme,
     thread_id: &str,
     record: &ToolCallRecord,
+    waiting_user: bool,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
-    render_tool_call_rail_item(theme, thread_id, record, None, false, shell)
+    render_tool_call_rail_item(theme, thread_id, record, None, false, waiting_user, shell)
 }
 
 fn render_tool_call_rail_item(
@@ -854,12 +855,13 @@ fn render_tool_call_rail_item(
     record: &ToolCallRecord,
     group_rail: Option<(bool, bool, Hsla)>,
     is_search_hit: bool,
+    waiting_user: bool,
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
     let kind = ToolGroupKind::from_record(record);
     let ctx_tool = context_tool_kind(record);
     let is_quiet_context = ctx_tool.is_some() && record.status != ToolStatus::Failed;
-    let humor_quip = single_tool_rail_humor_copy(record, theme.humorous_process_copy);
+    let humor_quip = single_tool_rail_humor_copy(record, theme.humorous_process_copy, waiting_user);
     let (verb, object) = tool_sentence(record);
     let failure = failure_label(record);
     let diff_stats = record.diff_stats();
@@ -1398,15 +1400,16 @@ pub struct ToolCallGroupSummary {
 impl ToolCallGroupSummary {
     #[allow(dead_code)]
     fn display_status(&self) -> SummaryStatus {
-        self.display_status_for_live(false)
+        self.display_status_for_live(false, false)
     }
 
-    fn display_status_for_live(&self, turn_is_live: bool) -> SummaryStatus {
+    fn display_status_for_live(&self, turn_is_live: bool, waiting_user: bool) -> SummaryStatus {
+        let effective_waiting = turn_is_live && waiting_user;
         SummaryStatus::with_live(
             self.status,
             self.running_count,
             self.failed_count,
-            false,
+            effective_waiting,
             turn_is_live,
         )
     }
@@ -1698,7 +1701,7 @@ fn compact_rail_summary_row(
         .into_any_element()
 }
 
-const HUMOR_RUNNING: &[&str] = &[
+pub(crate) const HUMOR_RUNNING: &[&str] = &[
     "正在读条吟唱大招，请勿拍打机箱",
     "薛定谔的猫正在盒子里狂敲键盘",
     "正在对可疑代码实施严刑拷打",
@@ -1735,7 +1738,7 @@ const HUMOR_RUNNING: &[&str] = &[
     "正在用胶带和祈祷粘合你的代码",
 ];
 
-const HUMOR_SUCCEEDED: &[&str] = &[
+pub(crate) const HUMOR_SUCCEEDED: &[&str] = &[
     "盒里的猫和你的头发都保住了",
     "已执行二向箔打击，全数拿下用户需求",
     "圆满落幕，你可以假装是自己写的了",
@@ -1773,7 +1776,7 @@ const HUMOR_SUCCEEDED: &[&str] = &[
     "测试全绿，今天能准点下班吗？",
 ];
 
-const HUMOR_PARTIAL: &[&str] = &[
+pub(crate) const HUMOR_PARTIAL: &[&str] = &[
     "表面稳如老狗，点开局部飘红",
     "帅不过三秒，最后几步劈了个叉",
     "只要你不点开看就算全部成功",
@@ -1796,7 +1799,7 @@ const HUMOR_PARTIAL: &[&str] = &[
     "那几条刺眼的报错已被我悄悄折叠",
 ];
 
-const HUMOR_FAILED: &[&str] = &[
+pub(crate) const HUMOR_FAILED: &[&str] = &[
     "盒子里开出了纯度 100% 的报错",
     "编译器不想理你，并扔来一串报错",
     "终端骂得太脏已被我紧急折叠",
@@ -1814,7 +1817,7 @@ const HUMOR_FAILED: &[&str] = &[
     "盒盖焊死，这局不算重来",
 ];
 
-const HUMOR_THINKING: &[&str] = &[
+pub(crate) const HUMOR_THINKING: &[&str] = &[
     "试图看穿碳基生物的阴谋",
     "正在琢磨怎么糊弄用户",
     "正在枪毙脑内的馊主意",
@@ -1842,7 +1845,7 @@ const HUMOR_THINKING: &[&str] = &[
     "正在检索昨晚梦到的解决方案",
 ];
 
-const HUMOR_THOUGHT_DONE: &[&str] = &[
+pub(crate) const HUMOR_THOUGHT_DONE: &[&str] = &[
     "刚才的胡思乱想已悄悄折叠",
     "已销毁刚才不成熟的危险想法",
     "已成功说服自己按你的意思办",
@@ -1860,7 +1863,7 @@ const HUMOR_THOUGHT_DONE: &[&str] = &[
     "心理活动已折叠，不建议点开细看",
 ];
 
-const HUMOR_WAITING_USER: &[&str] = &[
+pub(crate) const HUMOR_WAITING_USER: &[&str] = &[
     "已暂停，这口锅得你亲自签字背",
     "停下了，轮到碳基生物做决定了",
     "爪子正悬在回车键上等你点头",
@@ -1878,7 +1881,7 @@ const HUMOR_WAITING_USER: &[&str] = &[
     "已暂停施工，等你批条子放行",
 ];
 
-const HUMOR_CONTEXT_MAINTENANCE: &[&str] = &[
+pub(crate) const HUMOR_CONTEXT_MAINTENANCE: &[&str] = &[
     "正在清理脑内缓存防止老年痴呆",
     "正在把前面的长篇大论压成压缩包",
     "正在翻小本本确认你前面说过啥",
@@ -1939,11 +1942,20 @@ fn pick_humor_quip(key: &str, pool: HumorCopyPool) -> &'static str {
     lines[(hash % lines.len() as u64) as usize]
 }
 
-fn single_tool_rail_humor_copy(record: &ToolCallRecord, humorous: bool) -> Option<&'static str> {
+fn single_tool_rail_humor_copy(
+    record: &ToolCallRecord,
+    humorous: bool,
+    waiting_user: bool,
+) -> Option<&'static str> {
     if !humorous || record.expanded {
         return None;
     }
     let pool = match (ToolGroupKind::from_record(record), record.status) {
+        (ToolGroupKind::Reasoning | ToolGroupKind::Context, ToolStatus::Running | ToolStatus::Succeeded)
+            if waiting_user =>
+        {
+            HumorCopyPool::WaitingUser
+        }
         (ToolGroupKind::Reasoning, ToolStatus::Running) => HumorCopyPool::Thinking,
         (ToolGroupKind::Reasoning, ToolStatus::Succeeded) => HumorCopyPool::ThoughtDone,
         (ToolGroupKind::Context, ToolStatus::Running | ToolStatus::Succeeded) => {
@@ -1957,10 +1969,13 @@ fn single_tool_rail_humor_copy(record: &ToolCallRecord, humorous: bool) -> Optio
 pub(crate) fn format_running_footer_humor(
     key: &str,
     waiting_user: bool,
+    has_active_tools: bool,
     elapsed: &str,
 ) -> String {
     let pool = if waiting_user {
         HumorCopyPool::WaitingUser
+    } else if has_active_tools {
+        HumorCopyPool::Running
     } else {
         HumorCopyPool::Thinking
     };
@@ -2051,6 +2066,37 @@ fn group_sentence(records: &[ToolCallRecord]) -> String {
         .join(" · ")
 }
 
+pub(crate) fn format_collapsed_tool_group_sentence(
+    group_key: &str,
+    records: &[ToolCallRecord],
+    summary: &ToolCallGroupSummary,
+    turn_is_live: bool,
+    waiting_user: bool,
+    humorous: bool,
+) -> String {
+    let effective_waiting = turn_is_live && waiting_user;
+    let status = summary.display_status_for_live(turn_is_live, effective_waiting);
+    let all_context = !records.is_empty() && records.iter().all(|r| context_tool_kind(r).is_some());
+    let only_reasoning = !records.is_empty()
+        && summary
+            .distinct_kinds
+            .iter()
+            .all(|k| *k == ToolGroupKind::Reasoning);
+    let humor_ctx = CollapsedProcessHumorContext {
+        waiting_user: effective_waiting,
+        only_reasoning,
+        all_context,
+    };
+    format_collapsed_process_sentence(
+        group_key,
+        status,
+        humor_ctx,
+        group_sentence(records),
+        &summary.category_breakdown,
+        humorous,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_tool_call_group_card(
     theme: &GpuiTheme,
@@ -2058,27 +2104,30 @@ pub fn render_tool_call_group_card(
     group_key: &str,
     records: &[ToolCallRecord],
     turn_is_live: bool,
+    waiting_user: bool,
     expanded: bool,
     search_target_item_id: Option<&str>,
     shell: WeakEntity<WorkbenchShell>,
 ) -> AnyElement {
+    let effective_waiting = turn_is_live && waiting_user;
     if let [single] = records {
         let is_hit = search_target_item_id == Some(single.id.as_str());
-        return render_tool_call_rail_item(theme, thread_id, single, None, is_hit, shell)
-            .into_any_element();
+        return render_tool_call_rail_item(
+            theme,
+            thread_id,
+            single,
+            None,
+            is_hit,
+            effective_waiting,
+            shell,
+        )
+        .into_any_element();
     }
 
     let summary = summarize_tool_call_group(records);
-    let status = summary.display_status_for_live(turn_is_live);
+    let status = summary.display_status_for_live(turn_is_live, effective_waiting);
     let severity = status.severity();
     let all_context = !records.is_empty() && records.iter().all(|r| context_tool_kind(r).is_some());
-    let only_reasoning =
-        !records.is_empty() && summary.distinct_kinds.iter().all(|k| *k == ToolGroupKind::Reasoning);
-    let humor_ctx = CollapsedProcessHumorContext {
-        waiting_user: false,
-        only_reasoning,
-        all_context,
-    };
     let quiet_group = all_context && severity == CardRailSeverity::Neutral;
     let group_icon = if all_context {
         IconName::FoldVertical
@@ -2111,12 +2160,12 @@ pub fn render_tool_call_group_card(
             group_icon,
             status,
             quiet_group,
-            format_collapsed_process_sentence(
+            format_collapsed_tool_group_sentence(
                 group_key,
-                status,
-                humor_ctx,
-                group_sentence(records),
-                &summary.category_breakdown,
+                records,
+                &summary,
+                turn_is_live,
+                effective_waiting,
                 theme.humorous_process_copy,
             ),
             summary.diff_stats,
@@ -2259,6 +2308,7 @@ pub fn render_tool_call_group_card(
                 record,
                 Some((true, connect_below, line_color)),
                 is_hit,
+                false,
                 shell.clone(),
             )
         }))
@@ -2346,8 +2396,18 @@ impl TurnProcessSummary {
     }
 
     fn display_status_for_live(&self, turn_is_live: bool) -> SummaryStatus {
+        self.display_status_for_live_with_waiting(turn_is_live, false)
+    }
+
+    fn display_status_for_live_with_waiting(
+        &self,
+        turn_is_live: bool,
+        waiting_user: bool,
+    ) -> SummaryStatus {
+        let effective_waiting =
+            self.pending_interaction_count > 0 || (turn_is_live && waiting_user);
         let aggregate = ToolGroupAggregateStatus::from_counts(
-            self.running_count + self.pending_interaction_count,
+            self.running_count + usize::from(effective_waiting),
             self.failed_count,
             self.succeeded_count,
         );
@@ -2355,7 +2415,7 @@ impl TurnProcessSummary {
             aggregate,
             self.running_count,
             self.failed_count,
-            self.pending_interaction_count > 0,
+            effective_waiting,
             turn_is_live,
         )
     }
@@ -2490,30 +2550,16 @@ pub fn summarize_turn_process(items: &[TranscriptItem]) -> TurnProcessSummary {
     }
 }
 
-/// Renders the folded turn thinking & execution process block in the C+A rail style (`WO-006` / `WO-021`).
-///
-/// - **Collapsed (default)**: frameless left-gutter rail summary line aligned with `watch_notice.rs`
-///   and tool calls, showing breakdown, optional failure/diff/duration, and expand chevron.
-/// - **Expanded**: frameless rail header + 1 DIP severity-tinted vertical track in the 32 DIP left
-///   gutter connecting nested process children down to a compact rail collapse terminus.
-#[allow(clippy::too_many_arguments)]
-pub fn render_turn_process_card(
-    theme: &GpuiTheme,
-    thread_id: &str,
+pub(crate) fn format_collapsed_turn_process_sentence(
     turn_key: &str,
     summary: &TurnProcessSummary,
     turn_is_live: bool,
-    expanded: bool,
-    has_search_hit: bool,
-    expanded_children: Vec<AnyElement>,
-    shell: WeakEntity<WorkbenchShell>,
-) -> AnyElement {
-    let status = summary.display_status_for_live(turn_is_live);
-    let humor_ctx = summary.humor_context();
-    let line_color = card_rail_line_color(status.severity(), theme);
-    let toggle_thread = thread_id.to_owned();
-    let toggle_turn = turn_key.to_owned();
-    let toggle_shell = shell.clone();
+    waiting_user: bool,
+    humorous: bool,
+) -> String {
+    let status = summary.display_status_for_live_with_waiting(turn_is_live, waiting_user);
+    let mut humor_ctx = summary.humor_context();
+    humor_ctx.waiting_user |= status.waiting_user;
 
     let standard_prefix = if status.waiting_user {
         "等待交互"
@@ -2527,6 +2573,42 @@ pub fn render_turn_process_card(
     } else {
         format!("{standard_prefix} · {}", summary.breakdown)
     };
+
+    format_collapsed_process_sentence(
+        turn_key,
+        status,
+        humor_ctx,
+        summary_text,
+        &summary.breakdown,
+        humorous,
+    )
+}
+
+/// Renders the folded turn thinking & execution process block in the C+A rail style (`WO-006` / `WO-021`).
+///
+/// - **Collapsed (default)**: frameless left-gutter rail summary line aligned with `watch_notice.rs`
+///   and tool calls, showing breakdown, optional failure/diff/duration, and expand chevron.
+/// - **Expanded**: frameless rail header + 1 DIP severity-tinted vertical track in the 32 DIP left
+///   gutter connecting nested process children down to a compact rail collapse terminus.
+#[allow(clippy::too_many_arguments)]
+pub fn render_turn_process_card(
+    theme: &GpuiTheme,
+    thread_id: &str,
+    turn_key: &str,
+    summary: &TurnProcessSummary,
+    turn_is_live: bool,
+    waiting_user: bool,
+    expanded: bool,
+    has_search_hit: bool,
+    expanded_children: Vec<AnyElement>,
+    shell: WeakEntity<WorkbenchShell>,
+) -> AnyElement {
+    let status = summary.display_status_for_live_with_waiting(turn_is_live, waiting_user);
+    let line_color = card_rail_line_color(status.severity(), theme);
+    let toggle_thread = thread_id.to_owned();
+    let toggle_turn = turn_key.to_owned();
+    let toggle_shell = shell.clone();
+
     let collapsed_failure = if turn_is_live {
         None
     } else {
@@ -2540,12 +2622,11 @@ pub fn render_turn_process_card(
             IconName::Sparkles,
             status,
             false,
-            format_collapsed_process_sentence(
+            format_collapsed_turn_process_sentence(
                 turn_key,
-                status,
-                humor_ctx,
-                summary_text,
-                &summary.breakdown,
+                summary,
+                turn_is_live,
+                waiting_user,
                 theme.humorous_process_copy,
             ),
             summary.diff_stats,
@@ -4274,7 +4355,8 @@ mod tests {
             ToolStatus::Succeeded,
             None,
         );
-        assert_eq!(single_tool_rail_humor_copy(&reasoning, false), None);
+        assert_eq!(single_tool_rail_humor_copy(&reasoning, false, false), None);
+        assert_eq!(single_tool_rail_humor_copy(&reasoning, false, true), None);
     }
 
     #[test]
@@ -4336,7 +4418,7 @@ mod tests {
             ToolStatus::Running,
             None,
         );
-        let thinking_single = single_tool_rail_humor_copy(&running_reasoning, true)
+        let thinking_single = single_tool_rail_humor_copy(&running_reasoning, true, false)
             .expect("collapsed running reasoning should use HUMOR_THINKING");
         assert!(HUMOR_THINKING.contains(&thinking_single));
 
@@ -4352,11 +4434,18 @@ mod tests {
         );
         assert!(HUMOR_THINKING.contains(&live_reasoning_sentence.as_str()));
 
-        let footer_thinking = format_running_footer_humor("footer-095", false, "3秒");
+        let footer_thinking = format_running_footer_humor("footer-095", false, false, "3秒");
         let footer_thinking_quip = footer_thinking
             .strip_suffix(" · 3秒")
             .expect("footer should keep elapsed suffix");
         assert!(HUMOR_THINKING.contains(&footer_thinking_quip));
+
+        let footer_running = format_running_footer_humor("footer-095", false, true, "4秒");
+        let footer_running_quip = footer_running
+            .strip_suffix(" · 4秒")
+            .expect("running footer should keep elapsed suffix");
+        assert!(HUMOR_RUNNING.contains(&footer_running_quip));
+        assert!(!HUMOR_THINKING.contains(&footer_running_quip));
 
         // 2. ThoughtDone: succeeded single reasoning rail item & completed reasoning-only turn.
         let mut done_reasoning = sample_tool(
@@ -4367,11 +4456,17 @@ mod tests {
             ToolStatus::Succeeded,
             Some(420),
         );
-        let thought_done_single = single_tool_rail_humor_copy(&done_reasoning, true)
+        let thought_done_single = single_tool_rail_humor_copy(&done_reasoning, true, false)
             .expect("collapsed succeeded reasoning should use HUMOR_THOUGHT_DONE");
         assert!(HUMOR_THOUGHT_DONE.contains(&thought_done_single));
+        // When active turn is waiting for user confirmation, single reasoning rail must prefer WaitingUser.
+        let waiting_single = single_tool_rail_humor_copy(&done_reasoning, true, true)
+            .expect("waiting reasoning rail should use HUMOR_WAITING_USER");
+        assert!(HUMOR_WAITING_USER.contains(&waiting_single));
+        assert!(!HUMOR_THOUGHT_DONE.contains(&waiting_single));
         done_reasoning.expanded = true;
-        assert_eq!(single_tool_rail_humor_copy(&done_reasoning, true), None);
+        assert_eq!(single_tool_rail_humor_copy(&done_reasoning, true, false), None);
+        assert_eq!(single_tool_rail_humor_copy(&done_reasoning, true, true), None);
         done_reasoning.expanded = false;
 
         let done_reasoning_turn =
@@ -4396,7 +4491,7 @@ mod tests {
             Some(50),
         );
         let pending_turn = summarize_turn_process(&[
-            TranscriptItem::tool_call(failed_exec),
+            TranscriptItem::tool_call(failed_exec.clone()),
             TranscriptItem::interaction("i-wait", sample_approval_card("approval-095", None)),
         ]);
         assert_eq!(pending_turn.pending_interaction_count, 1);
@@ -4415,7 +4510,51 @@ mod tests {
             );
             assert!(!HUMOR_RUNNING.contains(&waiting_sentence.as_str()));
         }
-        let footer_waiting = format_running_footer_humor("footer-095", true, "8秒");
+        // Live ToolGroup in a NeedsAttention / pending-interaction turn must also route to WaitingUser.
+        let theme = test_theme(ThemeMode::Dark);
+        let ok_exec = sample_tool(
+            "exec-ok",
+            ToolCategory::Exec,
+            "shell",
+            "git status",
+            ToolStatus::Succeeded,
+            Some(20),
+        );
+        let waiting_group_records = [ok_exec, failed_exec];
+        let waiting_group = summarize_tool_call_group(&waiting_group_records);
+        let waiting_group_status = waiting_group.display_status_for_live(true, true);
+        assert!(waiting_group_status.waiting_user);
+        assert_eq!(
+            waiting_group_status.icon(&theme, IconName::Layers, false),
+            (IconName::Layers, theme.signal_pending)
+        );
+        assert_eq!(
+            waiting_group_status.badge(&theme, None),
+            Some(("等待交互".into(), theme.signal_pending))
+        );
+        let waiting_group_sentence = format_collapsed_tool_group_sentence(
+            "group-wait",
+            &waiting_group_records,
+            &waiting_group,
+            true,
+            true,
+            true,
+        );
+        let waiting_group_quip = waiting_group_sentence
+            .split(" · ")
+            .next()
+            .expect("group sentence has quip");
+        assert!(HUMOR_WAITING_USER.contains(&waiting_group_quip));
+        assert!(!HUMOR_RUNNING.contains(&waiting_group_quip));
+        // Historical group ignores waiting_user=true.
+        let settled_group_status = waiting_group.display_status_for_live(false, true);
+        assert!(!settled_group_status.waiting_user);
+        assert_eq!(
+            settled_group_status.outcome,
+            ToolGroupAggregateStatus::PartialError
+        );
+
+        let footer_waiting = format_running_footer_humor("footer-095", true, true, "8秒");
         let footer_waiting_quip = footer_waiting
             .strip_suffix(" · 8秒")
             .expect("waiting footer should keep elapsed suffix");
@@ -4448,13 +4587,13 @@ mod tests {
         );
         assert!(
             HUMOR_CONTEXT_MAINTENANCE
-                .contains(&single_tool_rail_humor_copy(&ctx_ok, true).unwrap())
+                .contains(&single_tool_rail_humor_copy(&ctx_ok, true, false).unwrap())
         );
         assert!(
             HUMOR_CONTEXT_MAINTENANCE
-                .contains(&single_tool_rail_humor_copy(&ctx_run, true).unwrap())
+                .contains(&single_tool_rail_humor_copy(&ctx_run, true, false).unwrap())
         );
-        assert_eq!(single_tool_rail_humor_copy(&ctx_fail, true), None);
+        assert_eq!(single_tool_rail_humor_copy(&ctx_fail, true, false), None);
 
         let ctx_group_done = summarize_tool_call_group(&[ctx_ok.clone(), ctx_ok.clone()]);
         let ctx_group_ctx = CollapsedProcessHumorContext {
@@ -4465,7 +4604,7 @@ mod tests {
         for live in [true, false] {
             let sentence = format_collapsed_process_sentence(
                 "group-ctx",
-                ctx_group_done.display_status_for_live(live),
+                ctx_group_done.display_status_for_live(live, false),
                 ctx_group_ctx,
                 String::new(),
                 "",
@@ -4673,21 +4812,21 @@ mod tests {
         // Case 5: ToolCallGroupSummary obeys the exact same anti-flip rule.
         let group_ok = summarize_tool_call_group(&[ok1.clone(), ok2]);
         assert_eq!(
-            group_ok.display_status_for_live(true).outcome,
+            group_ok.display_status_for_live(true, false).outcome,
             ToolGroupAggregateStatus::Running
         );
-        assert!(group_ok.display_status_for_live(true).should_pulse);
+        assert!(group_ok.display_status_for_live(true, false).should_pulse);
         assert_eq!(
-            group_ok.display_status_for_live(false).outcome,
+            group_ok.display_status_for_live(false, false).outcome,
             ToolGroupAggregateStatus::AllSucceeded
         );
         let group_partial = summarize_tool_call_group(&[ok1, err1]);
         assert_eq!(
-            group_partial.display_status_for_live(true).outcome,
+            group_partial.display_status_for_live(true, false).outcome,
             ToolGroupAggregateStatus::Running
         );
         assert_eq!(
-            group_partial.display_status_for_live(false).outcome,
+            group_partial.display_status_for_live(false, false).outcome,
             ToolGroupAggregateStatus::PartialError
         );
     }

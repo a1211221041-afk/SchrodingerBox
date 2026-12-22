@@ -4248,19 +4248,17 @@ fn render_thread_transcript_body(
     );
     let viewer = viewer.read(cx).clone();
     let image_view = viewer.clone();
-    let running_elapsed_secs = thread
-        .state
-        .is_running()
-        .then_some(thread.turn_metrics.elapsed_secs.unwrap_or(0));
+    let running_footer_state = resolve_running_footer_state(thread);
     let last_active_user_msg_id: Option<String> =
         resolve_last_active_user_message_id(thread.state.is_running(), &thread.transcript)
             .map(str::to_string);
+    let running_footer_turn_id =
+        resolve_last_active_user_message_id(running_footer_state.is_some(), &thread.transcript);
     let running_footer_key = format!(
         "running-footer:{}:{}",
         thread.id,
-        last_active_user_msg_id.as_deref().unwrap_or("initial")
+        running_footer_turn_id.unwrap_or("initial")
     );
-    let running_footer_waiting = thread.has_pending_interactions();
     let completed_label = matches!(thread.state, ThreadRunState::Completed)
         .then(|| format!("回合已完成 · {}", thread.updated_label));
     let show_fork_empty_banner = thread.transcript.is_empty() && active_fork_info.is_some();
@@ -4381,11 +4379,13 @@ fn render_thread_transcript_body(
                         group_key: String,
                         records: Vec<ToolCallRecord>,
                         turn_is_live: bool,
+                        waiting_user: bool,
                         expanded: bool,
                         search_target_item_id: Option<String>,
                     },
                     Single {
                         item: Box<TranscriptItem>,
+                        waiting_user: bool,
                         focused_interaction_id: Option<String>,
                         is_search_target: bool,
                         remote_host_label: Option<String>,
@@ -4402,6 +4402,7 @@ fn render_thread_transcript_body(
                         harness: HarnessKind,
                         model_label: String,
                         item: Box<TranscriptItem>,
+                        waiting_user: bool,
                         paired_peers: Vec<PairedPeerRecord>,
                         focused_interaction_id: Option<String>,
                         is_search_target: bool,
@@ -4424,6 +4425,7 @@ fn render_thread_transcript_body(
                         group_key: String,
                         records: Vec<ToolCallRecord>,
                         turn_is_live: bool,
+                        waiting_user: bool,
                         expanded: bool,
                         search_target_item_id: Option<String>,
                         next_row_kind: Option<TranscriptRowKind>,
@@ -4436,6 +4438,7 @@ fn render_thread_transcript_body(
                         turn_key: String,
                         summary: Box<TurnProcessSummary>,
                         turn_is_live: bool,
+                        waiting_user: bool,
                         expanded: bool,
                         has_search_hit: bool,
                         children: Vec<ProcessChildSnapshot>,
@@ -4465,6 +4468,7 @@ fn render_thread_transcript_body(
                     let is_first = ix == 0;
                     let is_last = ix + 1 == total_rows;
                     let thread_is_active = is_thread_turn_active(active_thread);
+                    let thread_waiting_user = is_thread_waiting_user(active_thread);
                     // Only inspect the current turn for the tail or a wake row.
                     let current_wake = || active_thread.transcript.iter().rev().find_map(|item| {
                         if let TranscriptItem::UserMessage { id, content, .. } = item {
@@ -4606,11 +4610,18 @@ fn render_thread_transcript_body(
                                         .map(|m| m.label.clone())
                                 })
                                 .unwrap_or_else(|| active_thread.harness.label().to_string());
+                            let waiting_user = thread_waiting_user
+                                && is_process_range_in_live_turn(
+                                    thread_is_active,
+                                    &active_thread.transcript,
+                                    transcript_index + 1,
+                                );
                             RowRenderSnapshot::Single {
                                 thread_id: active_thread.id.clone(),
                                 harness: active_thread.harness,
                                 model_label,
                                 item: snapshot(item),
+                                waiting_user,
                                 paired_peers: shell_ref.store().paired_peers.clone(),
                                 focused_interaction_id: shell_ref
                                     .store()
@@ -4652,6 +4663,7 @@ fn render_thread_transcript_body(
                                 &active_thread.transcript,
                                 range_end,
                             );
+                            let waiting_user = turn_is_live && thread_waiting_user;
                             let expanded =
                                 shell_ref.is_tool_group_expanded(&active_thread.id, &group_key);
                             let search_target_item_id = shell_ref
@@ -4670,6 +4682,7 @@ fn render_thread_transcript_body(
                                 group_key,
                                 records,
                                 turn_is_live,
+                                waiting_user,
                                 expanded,
                                 search_target_item_id,
                                 next_row_kind,
@@ -4694,6 +4707,7 @@ fn render_thread_transcript_body(
                                 &active_thread.transcript,
                                 range_end,
                             );
+                            let waiting_user = turn_is_live && thread_waiting_user;
                             let summary = summarize_turn_process(slice);
                             let expanded =
                                 shell_ref.is_turn_process_expanded(&active_thread.id, &turn_key);
@@ -4741,6 +4755,8 @@ fn render_thread_transcript_body(
                                                 &active_thread.transcript,
                                                 child_range_end,
                                             );
+                                            let child_waiting_user =
+                                                child_turn_is_live && thread_waiting_user;
                                             let group_expanded = shell_ref
                                                 .is_tool_group_expanded(
                                                     &active_thread.id,
@@ -4755,6 +4771,7 @@ fn render_thread_transcript_body(
                                                 group_key,
                                                 records,
                                                 turn_is_live: child_turn_is_live,
+                                                waiting_user: child_waiting_user,
                                                 expanded: group_expanded,
                                                 search_target_item_id,
                                             });
@@ -4786,8 +4803,15 @@ fn render_thread_transcript_body(
                                                 .and_then(|id| shell_ref.question_textarea_for(id));
                                             let is_search_target =
                                                 active_search_id == Some(item.id());
+                                            let child_waiting_user = thread_waiting_user
+                                                && is_process_range_in_live_turn(
+                                                    thread_is_active,
+                                                    &active_thread.transcript,
+                                                    transcript_index + 1,
+                                                );
                                             children.push(ProcessChildSnapshot::Single {
                                                 item: snapshot(item),
+                                                waiting_user: child_waiting_user,
                                                 focused_interaction_id: focused_interaction_id
                                                     .clone(),
                                                 is_search_target,
@@ -4807,6 +4831,7 @@ fn render_thread_transcript_body(
                                 turn_key,
                                 summary: Box::new(summary),
                                 turn_is_live,
+                                waiting_user,
                                 expanded,
                                 has_search_hit,
                                 children,
@@ -4825,6 +4850,7 @@ fn render_thread_transcript_body(
                         turn_key,
                         summary,
                         turn_is_live,
+                        waiting_user,
                         expanded,
                         has_search_hit,
                         children,
@@ -4840,6 +4866,7 @@ fn render_thread_transcript_body(
                                     group_key,
                                     records,
                                     turn_is_live: child_turn_is_live,
+                                    waiting_user: child_waiting_user,
                                     expanded: group_expanded,
                                     search_target_item_id,
                                 } => {
@@ -4849,6 +4876,7 @@ fn render_thread_transcript_body(
                                         &group_key,
                                         &records,
                                         child_turn_is_live,
+                                        child_waiting_user,
                                         group_expanded,
                                         search_target_item_id.as_deref(),
                                         list_shell.clone(),
@@ -4856,6 +4884,7 @@ fn render_thread_transcript_body(
                                 }
                                 ProcessChildSnapshot::Single {
                                     item,
+                                    waiting_user: child_waiting_user,
                                     focused_interaction_id,
                                     is_search_target,
                                     remote_host_label,
@@ -4869,6 +4898,7 @@ fn render_thread_transcript_body(
                                             &theme,
                                             &thread_id,
                                             record,
+                                            child_waiting_user,
                                             list_shell.clone(),
                                         );
                                         if is_search_target {
@@ -5008,6 +5038,7 @@ fn render_thread_transcript_body(
                                         &turn_key,
                                         &summary,
                                         turn_is_live,
+                                        waiting_user,
                                         expanded,
                                         has_search_hit,
                                         rendered_children,
@@ -5022,6 +5053,7 @@ fn render_thread_transcript_body(
                         group_key,
                         records,
                         turn_is_live,
+                        waiting_user,
                         expanded,
                         search_target_item_id,
                         next_row_kind,
@@ -5049,6 +5081,7 @@ fn render_thread_transcript_body(
                                         &group_key,
                                         &records,
                                         turn_is_live,
+                                        waiting_user,
                                         expanded,
                                         search_target_item_id.as_deref(),
                                         list_shell.clone(),
@@ -5062,6 +5095,7 @@ fn render_thread_transcript_body(
                         harness,
                         model_label,
                         item,
+                        waiting_user,
                         paired_peers,
                         focused_interaction_id,
                         is_search_target,
@@ -5153,6 +5187,7 @@ fn render_thread_transcript_body(
                             harness,
                             &model_label,
                             &item,
+                            waiting_user,
                             &paired_peers,
                             focused_interaction_id.as_deref(),
                             is_search_target,
@@ -5200,7 +5235,7 @@ fn render_thread_transcript_body(
             .w_full(),
         )
         // Slim turn status strip above the composer dock (keeps ListState 1:1 with transcript items)
-        .when(running_elapsed_secs.is_some() || completed_label.is_some(), |col| {
+        .when(running_footer_state.is_some() || completed_label.is_some(), |col| {
             col.child(
                 div()
                     .px(px(32.))
@@ -5213,12 +5248,11 @@ fn render_thread_transcript_body(
                         div()
                             .w_full()
                             .max_w(px(content_width))
-                            .when_some(running_elapsed_secs, |strip, elapsed_secs| {
+                            .when_some(running_footer_state, |strip, footer| {
                                 strip.child(render_running_footer(
                                     theme,
-                                    elapsed_secs,
+                                    footer,
                                     &running_footer_key,
-                                    running_footer_waiting,
                                 ))
                             })
                             .when_some(completed_label.clone(), |strip, label| {
@@ -5630,6 +5664,7 @@ fn render_virtual_transcript_row(
     harness: HarnessKind,
     model_label: &str,
     item: &TranscriptItem,
+    waiting_user: bool,
     paired_peers: &[PairedPeerRecord],
     focused_interaction_id: Option<&str>,
     is_search_target: bool,
@@ -5696,6 +5731,7 @@ fn render_virtual_transcript_row(
                 harness,
                 model_label,
                 item,
+                waiting_user,
                 paired_peers,
                 focused_interaction_id,
                 is_search_target,
@@ -5727,6 +5763,7 @@ fn render_transcript_item(
     harness: HarnessKind,
     model_label: &str,
     item: &TranscriptItem,
+    waiting_user: bool,
     paired_peers: &[PairedPeerRecord],
     focused_interaction_id: Option<&str>,
     is_search_target: bool,
@@ -5826,7 +5863,7 @@ fn render_transcript_item(
         )
         .into_any_element(),
         TranscriptItem::ToolCall(record) => {
-            let card = render_tool_call_card(theme, thread_id, record, shell);
+            let card = render_tool_call_card(theme, thread_id, record, waiting_user, shell);
             if is_search_target {
                 div()
                     .w_full()
@@ -6047,20 +6084,55 @@ fn is_thread_turn_active(thread: &ThreadSummary) -> bool {
         || thread.has_pending_interactions()
 }
 
+fn is_thread_waiting_user(thread: &ThreadSummary) -> bool {
+    thread.has_pending_interactions() || thread.state == ThreadRunState::NeedsAttention
+}
+
 fn is_process_range_in_live_turn(
-    thread_is_running: bool,
+    thread_active: bool,
     transcript: &[TranscriptItem],
     range_end: usize,
 ) -> bool {
-    if !thread_is_running {
+    if !thread_active {
         return false;
     }
-    let tail = transcript.get(range_end..).unwrap_or(&[]);
-    !tail.iter().any(|item| {
-        matches!(
-            item,
-            TranscriptItem::UserMessage { .. } | TranscriptItem::AssistantMessage { .. }
-        )
+    let last_user_idx = transcript
+        .iter()
+        .rposition(|item| matches!(item, TranscriptItem::UserMessage { .. }));
+    !last_user_idx.is_some_and(|idx| range_end <= idx)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RunningFooterState {
+    elapsed_secs: u64,
+    waiting_user: bool,
+    has_active_tools: bool,
+}
+
+fn active_turn_has_non_reasoning_tool(transcript: &[TranscriptItem]) -> bool {
+    let start = transcript
+        .iter()
+        .rposition(|item| matches!(item, TranscriptItem::UserMessage { .. }))
+        .map_or(0, |idx| idx + 1);
+    transcript[start..].iter().any(|item| match item {
+        TranscriptItem::ToolCall(rec) => {
+            crate::cards::ToolGroupKind::from_record(rec) != crate::cards::ToolGroupKind::Reasoning
+        }
+        _ => false,
+    })
+}
+
+fn resolve_running_footer_state(thread: &ThreadSummary) -> Option<RunningFooterState> {
+    let show = thread.state.is_running()
+        || thread.state == ThreadRunState::NeedsAttention
+        || thread.has_pending_interactions();
+    if !show {
+        return None;
+    }
+    Some(RunningFooterState {
+        elapsed_secs: thread.turn_metrics.elapsed_secs.unwrap_or(0),
+        waiting_user: is_thread_waiting_user(thread),
+        has_active_tools: active_turn_has_non_reasoning_tool(&thread.transcript),
     })
 }
 
@@ -7902,15 +7974,19 @@ pub(crate) fn format_running_footer_text(elapsed_secs: u64) -> String {
 
 fn render_running_footer(
     theme: &GpuiTheme,
-    elapsed_secs: u64,
+    footer: RunningFooterState,
     footer_key: &str,
-    waiting_user: bool,
 ) -> impl IntoElement {
     let footer_text = if theme.humorous_process_copy {
-        let elapsed = format_running_footer_elapsed(elapsed_secs);
-        crate::cards::format_running_footer_humor(footer_key, waiting_user, &elapsed)
+        let elapsed = format_running_footer_elapsed(footer.elapsed_secs);
+        crate::cards::format_running_footer_humor(
+            footer_key,
+            footer.waiting_user,
+            footer.has_active_tools,
+            &elapsed,
+        )
     } else {
-        format_running_footer_text(elapsed_secs)
+        format_running_footer_text(footer.elapsed_secs)
     };
     div()
         .w_full()
@@ -7925,7 +8001,7 @@ fn render_running_footer(
                 .w(px(7.))
                 .h(px(7.))
                 .rounded_full()
-                .bg(if waiting_user {
+                .bg(if footer.waiting_user {
                     theme.signal_pending
                 } else {
                     theme.signal_running
@@ -9476,16 +9552,49 @@ mod tests {
             make_tool("t4", ToolCategory::Exec, "shell"),
         ];
 
-        // While running, Turn 1 (range 1..3) is settled, while Turn 2's tail ToolGroup (5..7) is live.
+        // While running, Turn 1 (range 1..3) is historical (settled), while Turn 2 (5..7) is live.
         assert!(!is_process_range_in_live_turn(true, &transcript, 3));
         assert!(is_process_range_in_live_turn(true, &transcript, 7));
 
-        // When thread stops running, Turn 2's tail ToolGroup is no longer live.
-        assert!(!is_process_range_in_live_turn(false, &transcript, 7));
+        // Intermediate or streaming AssistantMessage during an active turn must NOT prematurely settle Turn 2.
+        transcript.push(TranscriptItem::assistant("a2", "先检查一下配置…", "10:03", true));
+        assert!(is_process_range_in_live_turn(true, &transcript, 7));
+        let turn2_summary = summarize_turn_process(&transcript[5..7]);
+        let midturn_sentence = crate::cards::format_collapsed_turn_process_sentence(
+            "turn:u2",
+            &turn2_summary,
+            is_process_range_in_live_turn(true, &transcript, 7),
+            false,
+            true,
+        );
+        let midturn_quip = midturn_sentence.split(" · ").next().unwrap();
+        assert!(crate::cards::HUMOR_RUNNING.contains(&midturn_quip));
+        assert!(!crate::cards::HUMOR_SUCCEEDED.contains(&midturn_quip));
+        assert!(!crate::cards::HUMOR_PARTIAL.contains(&midturn_quip));
+        assert!(!crate::cards::HUMOR_FAILED.contains(&midturn_quip));
 
-        // Once Turn 2 begins streaming its final AssistantMessage, the preceding process settles immediately.
-        transcript.push(TranscriptItem::assistant("a2", "第二轮回复中…", "10:03", true));
+        // Continuing tool calls after the intermediate AssistantMessage in the same turn keeps preceding process live.
+        transcript.push(make_tool("t5", ToolCategory::Edit, "edit_file"));
+        transcript.push(make_tool("t6", ToolCategory::Exec, "shell"));
+        assert!(is_process_range_in_live_turn(true, &transcript, 7));
+        assert!(is_process_range_in_live_turn(true, &transcript, 10));
+
+        // When the turn finishes (thread no longer active), Turn 2 settles to terminal state.
+        assert!(!is_process_range_in_live_turn(false, &transcript, 7));
+        let settled_sentence = crate::cards::format_collapsed_turn_process_sentence(
+            "turn:u2",
+            &turn2_summary,
+            is_process_range_in_live_turn(false, &transcript, 7),
+            false,
+            true,
+        );
+        let settled_quip = settled_sentence.split(" · ").next().unwrap();
+        assert!(crate::cards::HUMOR_SUCCEEDED.contains(&settled_quip));
+
+        // Starting a next turn (new UserMessage) also immediately settles Turn 2 even while running.
+        transcript.push(TranscriptItem::user("u3", "第三轮", "10:04"));
         assert!(!is_process_range_in_live_turn(true, &transcript, 7));
+        assert!(!is_process_range_in_live_turn(true, &transcript, 10));
 
         // Thread activity helper treats Running & NeedsAttention as active, but agy bg-listening-only as inactive.
         let mut thread = make_thread("thr-live", transcript);
@@ -9505,5 +9614,120 @@ mod tests {
 
         thread.state = ThreadRunState::Completed;
         assert!(!is_thread_turn_active(&thread));
+    }
+
+    #[test]
+    fn wo_095_needs_attention_and_pending_interaction_route_group_and_footer_to_waiting_user() {
+        let transcript = vec![
+            TranscriptItem::user("u1", "执行发布脚本", "10:00"),
+            make_tool("t1", ToolCategory::Read, "read_file"),
+            make_tool("t2", ToolCategory::Exec, "shell"),
+            make_approval("ia-1", false),
+        ];
+        let mut thread = make_thread("thr-wait", transcript);
+        thread.state = ThreadRunState::NeedsAttention;
+        thread.turn_metrics.elapsed_secs = Some(12);
+
+        assert!(is_thread_turn_active(&thread));
+        assert!(is_thread_waiting_user(&thread));
+
+        // Projection keeps live ToolGroup(1..3) visible above the unresolved approval card.
+        let proj = build_transcript_display_projection(&thread.transcript);
+        let (group_key, range) = match &proj.rows[1] {
+            TranscriptDisplayRow::ToolGroup { group_key, range } => (group_key.clone(), range.clone()),
+            other => panic!("expected live ToolGroup above pending interaction, got {other:?}"),
+        };
+        let turn_is_live = is_process_range_in_live_turn(
+            is_thread_turn_active(&thread),
+            &thread.transcript,
+            range.end,
+        );
+        assert!(turn_is_live);
+        let waiting_user = turn_is_live && is_thread_waiting_user(&thread);
+        assert!(waiting_user);
+
+        let records: Vec<ToolCallRecord> = thread.transcript[range]
+            .iter()
+            .filter_map(|item| match item {
+                TranscriptItem::ToolCall(rec) => Some(rec.clone()),
+                _ => None,
+            })
+            .collect();
+        let summary = crate::cards::summarize_tool_call_group(&records);
+        let group_sentence = crate::cards::format_collapsed_tool_group_sentence(
+            &group_key,
+            &records,
+            &summary,
+            turn_is_live,
+            waiting_user,
+            true,
+        );
+        let group_quip = group_sentence.split(" · ").next().unwrap();
+        assert!(crate::cards::HUMOR_WAITING_USER.contains(&group_quip));
+        assert!(!crate::cards::HUMOR_RUNNING.contains(&group_quip));
+
+        // Footer renders in waiting state even when state == NeedsAttention (is_running == false).
+        let footer = resolve_running_footer_state(&thread)
+            .expect("NeedsAttention must render waiting footer");
+        assert!(footer.waiting_user);
+        assert_eq!(footer.elapsed_secs, 12);
+        let footer_text = crate::cards::format_running_footer_humor(
+            "running-footer:thr-wait:u1",
+            footer.waiting_user,
+            footer.has_active_tools,
+            "12秒",
+        );
+        let footer_quip = footer_text.strip_suffix(" · 12秒").unwrap();
+        assert!(crate::cards::HUMOR_WAITING_USER.contains(&footer_quip));
+        assert!(!crate::cards::HUMOR_RUNNING.contains(&footer_quip));
+
+        // Running turn with non-reasoning tools uses HUMOR_RUNNING in footer; thinking-only uses HUMOR_THINKING.
+        let mut running_tools = make_thread(
+            "thr-run-tools",
+            vec![
+                TranscriptItem::user("u1", "查代码", "10:00"),
+                make_tool("t1", ToolCategory::Read, "read_file"),
+            ],
+        );
+        running_tools.state = ThreadRunState::Running {
+            action_summary: "运行中".into(),
+        };
+        let running_tools_footer = resolve_running_footer_state(&running_tools).unwrap();
+        assert!(!running_tools_footer.waiting_user);
+        assert!(running_tools_footer.has_active_tools);
+        let running_tools_text = crate::cards::format_running_footer_humor(
+            "running-footer:thr-run-tools:u1",
+            running_tools_footer.waiting_user,
+            running_tools_footer.has_active_tools,
+            "5秒",
+        );
+        assert!(
+            crate::cards::HUMOR_RUNNING
+                .contains(&running_tools_text.strip_suffix(" · 5秒").unwrap())
+        );
+
+        let mut running_thinking = make_thread(
+            "thr-run-think",
+            vec![
+                TranscriptItem::user("u1", "想想方案", "10:00"),
+                make_tool("r1", ToolCategory::Agent, "reasoning"),
+            ],
+        );
+        running_thinking.state = ThreadRunState::Running {
+            action_summary: "思考中".into(),
+        };
+        let thinking_footer = resolve_running_footer_state(&running_thinking).unwrap();
+        assert!(!thinking_footer.waiting_user);
+        assert!(!thinking_footer.has_active_tools);
+        let thinking_text = crate::cards::format_running_footer_humor(
+            "running-footer:thr-run-think:u1",
+            thinking_footer.waiting_user,
+            thinking_footer.has_active_tools,
+            "2秒",
+        );
+        assert!(
+            crate::cards::HUMOR_THINKING
+                .contains(&thinking_text.strip_suffix(" · 2秒").unwrap())
+        );
     }
 }
