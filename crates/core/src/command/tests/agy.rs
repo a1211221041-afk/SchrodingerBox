@@ -7710,3 +7710,763 @@ fn wo_007_live_agy_quota_and_models_dev_probe() {
     }
     assert!(!snap.buckets.is_empty());
 }
+
+#[test]
+fn wo089_agy_toggle_skip_permissions_restarts_client_with_session_load_preserving_native_session() {
+    use crate::harness::agy::test_fixture::create_fake_agy_launch_config;
+    use crate::model::{AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS, AGY_MODE_DEFAULT};
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo089-skip-restart-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-wo089-restart");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+    let agy_dir = dir.join("agy-state");
+    let (_, log_path) = create_fake_agy_launch_config(&agy_dir, &workspace, false);
+
+    let launches: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let launches_c = Arc::clone(&launches);
+    let agy_dir_c = agy_dir.clone();
+    let ws_c = workspace.clone();
+    let factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+        launches_c
+            .lock()
+            .unwrap()
+            .push((req.local_thread_id.clone(), req.require_skip_permissions));
+        let (cfg, _) = create_fake_agy_launch_config(
+            &agy_dir_c,
+            req.cwd.as_deref().unwrap_or(&ws_c),
+            false,
+        );
+        let cfg = cfg.with_skip_permissions(req.require_skip_permissions);
+        AgyClient::spawn(&cfg)
+    });
+
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path,
+        CoreRuntimeConfig::default(),
+        None,
+        None,
+        Some(factory),
+    );
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    // 1. Initial prompt launches without `--dangerously-skip-permissions`.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: None,
+            content: "Turn 1 default mode".into(),
+            harness: HarnessKind::Agy,
+            model_id: Some("gemini-4-neon".into()),
+            thinking_level: Some(ThinkingLevel::High),
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+
+    let mut thread_id = String::new();
+    let mut native_sid = String::new();
+    let dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < dl {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::PromptSubmitted { thread, .. } => {
+                thread_id = thread.id;
+            }
+            CoreEvent::NativeSessionUpdated {
+                thread_id: t,
+                native_session_id: Some(sid),
+            } if t == thread_id => {
+                native_sid = sid;
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if !thread_id.is_empty() && t == thread_id => break,
+            CoreEvent::Error { operation, message } => {
+                panic!("unexpected error in turn 1: {operation}: {message}");
+            }
+            _ => {}
+        }
+    }
+    assert!(!thread_id.is_empty());
+    assert!(!native_sid.is_empty());
+    assert_eq!(
+        *launches.lock().unwrap(),
+        vec![(thread_id.clone(), false)],
+        "initial default-mode launch must NOT request skip permissions"
+    );
+
+    // 2. Toggle INTO `dangerously-skip-permissions`: must shut down old client, restart with
+    //    `require_skip_permissions == true`, and cold-resume via `session/load` on `native_sid`.
+    handle
+        .try_send(UiCommand::SetAgySessionMode {
+            thread_id: thread_id.clone(),
+            mode_id: AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.into(),
+        })
+        .unwrap();
+    let mut switched_skip = false;
+    let dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < dl && !switched_skip {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::SessionModeUpdated {
+                thread_id: t,
+                mode_id,
+            } if t == thread_id && mode_id == AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS => {
+                switched_skip = true;
+            }
+            CoreEvent::Error { operation, message } => {
+                panic!("unexpected error switching to skip: {operation}: {message}");
+            }
+            _ => {}
+        }
+    }
+    assert!(switched_skip);
+    assert_eq!(
+        *launches.lock().unwrap(),
+        vec![(thread_id.clone(), false), (thread_id.clone(), true)],
+        "switching into skip-permissions must restart client with require_skip_permissions == true"
+    );
+
+    // Follow-up prompt runs on the restarted client with the exact same `native_sid`.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: Some(thread_id.clone()),
+            content: "Turn 2 after skip restart".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut turn2_reply = String::new();
+    let dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < dl {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::TranscriptItemUpserted {
+                thread_id: t,
+                item,
+            } if t == thread_id => {
+                if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                    turn2_reply = content;
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_id => break,
+            CoreEvent::Error { operation, message } => {
+                panic!("unexpected error in turn 2: {operation}: {message}");
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        turn2_reply.contains(&format!("AGY_ECHO({native_sid}): Turn 2 after skip restart")),
+        "turn 2 must keep original native_session_id, got: {turn2_reply}"
+    );
+
+    // 3. Toggle OUT of `dangerously-skip-permissions` back to `default`: must restart client
+    //    again with `require_skip_permissions == false` and reload `native_sid`.
+    handle
+        .try_send(UiCommand::SetAgySessionMode {
+            thread_id: thread_id.clone(),
+            mode_id: AGY_MODE_DEFAULT.into(),
+        })
+        .unwrap();
+    let mut switched_default = false;
+    let dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < dl && !switched_default {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::SessionModeUpdated {
+                thread_id: t,
+                mode_id,
+            } if t == thread_id && mode_id == AGY_MODE_DEFAULT => {
+                switched_default = true;
+            }
+            CoreEvent::Error { operation, message } => {
+                panic!("unexpected error switching back to default: {operation}: {message}");
+            }
+            _ => {}
+        }
+    }
+    assert!(switched_default);
+    assert_eq!(
+        *launches.lock().unwrap(),
+        vec![
+            (thread_id.clone(), false),
+            (thread_id.clone(), true),
+            (thread_id.clone(), false),
+        ],
+        "switching out of skip-permissions must restart client with require_skip_permissions == false"
+    );
+
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: Some(thread_id.clone()),
+            content: "Turn 3 after default restart".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut turn3_reply = String::new();
+    let dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < dl {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::TranscriptItemUpserted {
+                thread_id: t,
+                item,
+            } if t == thread_id => {
+                if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                    turn3_reply = content;
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_id => break,
+            CoreEvent::Error { operation, message } => {
+                panic!("unexpected error in turn 3: {operation}: {message}");
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        turn3_reply.contains(&format!("AGY_ECHO({native_sid}): Turn 3 after default restart")),
+        "turn 3 must still preserve native_session_id, got: {turn3_reply}"
+    );
+
+    handle.shutdown();
+
+    let wire_log = std::fs::read_to_string(&log_path).expect("read agy wire log");
+    let new_count = wire_log
+        .lines()
+        .filter(|l| l.contains(r#""method":"session/new""#))
+        .count();
+    let load_count = wire_log
+        .lines()
+        .filter(|l| l.contains(r#""method":"session/load""#) && l.contains(&native_sid))
+        .count();
+    assert_eq!(new_count, 1, "session/new must run only once:\n{wire_log}");
+    assert_eq!(
+        load_count, 2,
+        "both skip-permissions toggles must cold-resume the same sessionId via session/load:\n{wire_log}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo089_agy_full_access_auto_answers_permission_but_plan_and_non_skip_prompt_user() {
+    use crate::harness::agy::AgyLaunchConfig;
+    use crate::model::{AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS, AGY_MODE_DEFAULT};
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo089-auto-answer-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    let workspace = dir.join("ws-wo089-auto-answer");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db_path = dir.join("workbench.db");
+    let script_path = dir.join("mock-agy-perm.cjs");
+
+    let mock_script = r#"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let sessionId = 'agy-wo089-perm-1';
+let currentMode = 'default';
+const pending = new Map();
+
+function writeMsg(obj) {
+  process.stdout.write(JSON.stringify(obj) + '\n');
+}
+function sendUpdate(update) {
+  writeMsg({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update } });
+}
+function sendServerRequest(method, params, id) {
+  return new Promise((resolve) => {
+    pending.set(String(id), resolve);
+    writeMsg({ jsonrpc: '2.0', id, method, params });
+  });
+}
+
+rl.on('line', async (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === undefined && msg.id !== undefined) {
+    const key = String(msg.id);
+    if (pending.has(key)) {
+      const resolve = pending.get(key);
+      pending.delete(key);
+      resolve(msg);
+    }
+    return;
+  }
+  const { id, method, params = {} } = msg;
+  if (method === 'initialize') {
+    writeMsg({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'mock-agy-perm', version: '1.6.0' },
+        agentCapabilities: { loadSession: true },
+      },
+    });
+    return;
+  }
+  if (method === 'session/new' || method === 'session/load') {
+    if (params.sessionId) sessionId = params.sessionId;
+    writeMsg({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        sessionId,
+        models: { currentModelId: 'gemini-4-neon', availableModels: [] },
+        modes: {
+          currentModeId: currentMode,
+          availableModes: [
+            { id: 'default', name: 'Default' },
+            { id: 'accept-edits', name: 'Accept edits' },
+            { id: 'auto', name: 'Auto' },
+            { id: 'plan', name: 'Plan' },
+          ],
+        },
+        configOptions: [],
+      },
+    });
+    return;
+  }
+  if (method === 'session/set_mode') {
+    currentMode = String(params.modeId || 'default');
+    sendUpdate({ sessionUpdate: 'current_mode_update', currentModeId: currentMode });
+    writeMsg({ jsonrpc: '2.0', id, result: {} });
+    return;
+  }
+  if (method === 'session/prompt') {
+    const text = ((params.prompt && params.prompt[0] && params.prompt[0].text) || '').trim();
+    if (text === 'PERM_ALLOW_ONCE') {
+      const resp = await sendServerRequest(
+        'session/request_permission',
+        {
+          sessionId,
+          toolCall: { toolCallId: 'tc-1', name: 'run_command', title: 'Run echo', kind: 'execute', args: { CommandLine: 'echo 1' } },
+          options: [
+            { optionId: 'always-opt', name: 'Allow always', kind: 'allow_always' },
+            { optionId: 'once-opt', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject-opt', name: 'Reject', kind: 'reject_once' },
+          ],
+        },
+        501
+      );
+      sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ONCE:' + JSON.stringify(resp.result) } });
+      writeMsg({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+    if (text === 'PERM_ALLOW_ALWAYS_ONLY') {
+      const resp = await sendServerRequest(
+        'session/request_permission',
+        {
+          sessionId,
+          toolCall: { toolCallId: 'tc-2', name: 'run_command', title: 'Run echo 2', kind: 'execute', args: { CommandLine: 'echo 2' } },
+          options: [
+            { optionId: 'reject-opt', name: 'Reject', kind: 'reject_once' },
+            { optionId: 'always-opt', name: 'Allow always', kind: 'allow_always' },
+          ],
+        },
+        502
+      );
+      sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ALWAYS:' + JSON.stringify(resp.result) } });
+      writeMsg({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+    if (text === 'PERM_IN_PLAN_MODE') {
+      currentMode = 'plan';
+      sendUpdate({ sessionUpdate: 'current_mode_update', currentModeId: 'plan' });
+      const resp = await sendServerRequest(
+        'session/request_permission',
+        {
+          sessionId,
+          toolCall: { toolCallId: 'tc-3', name: 'run_command', title: 'Plan guarded cmd', kind: 'execute', args: { CommandLine: 'echo plan' } },
+          options: [
+            { optionId: 'once-opt', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject-opt', name: 'Reject', kind: 'reject_once' },
+          ],
+        },
+        503
+      );
+      sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'PLAN:' + JSON.stringify(resp.result) } });
+      writeMsg({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+    sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ECHO:' + text } });
+    writeMsg({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+  }
+});
+"#;
+    std::fs::write(&script_path, mock_script).unwrap();
+
+    let script_c = script_path.clone();
+    let ws_c = workspace.clone();
+    let factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
+        let cfg = AgyLaunchConfig {
+            program: PathBuf::from("node"),
+            args: vec![script_c.to_string_lossy().into_owned()],
+            cwd: Some(req.cwd.as_deref().unwrap_or(&ws_c).to_path_buf()),
+            env: Vec::new(),
+        }
+        .with_skip_permissions(req.require_skip_permissions);
+        AgyClient::spawn(&cfg)
+    });
+
+    let handle = CoreRuntime::spawn_file_with_all_factories(
+        db_path,
+        CoreRuntimeConfig::default(),
+        None,
+        None,
+        Some(factory),
+    );
+    let mut guard = EventSeqGuard::new();
+
+    handle
+        .try_send(UiCommand::OpenWorkspace {
+            path: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let ws_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::WorkspaceOpened { project, .. } => project.id,
+        other => panic!("expected WorkspaceOpened, got {other:?}"),
+    };
+
+    handle
+        .try_send(UiCommand::CreateThread {
+            workspace_id: ws_id.clone(),
+            title: "WO-089 Auto Answer Test".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            native_session_id: None,
+        })
+        .unwrap();
+    let thread_id = match wait_event(&handle, &mut guard).event {
+        CoreEvent::ThreadCreated { thread, .. } => thread.id,
+        other => panic!("expected ThreadCreated, got {other:?}"),
+    };
+
+    // Enable `dangerously-skip-permissions` so client launches with `--dangerously-skip-permissions`.
+    handle
+        .try_send(UiCommand::SetAgySessionMode {
+            thread_id: thread_id.clone(),
+            mode_id: AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.into(),
+        })
+        .unwrap();
+    let dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < dl {
+        if let CoreEvent::SessionModeUpdated {
+            thread_id: t,
+            mode_id,
+        } = wait_event(&handle, &mut guard).event
+            && t == thread_id
+            && mode_id == AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS
+        {
+            break;
+        }
+    }
+
+    // 1. Confirmed full-access (ACP mode = default): prefers first `allow_once` with NO approval card.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: Some(thread_id.clone()),
+            content: "PERM_ALLOW_ONCE".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut reply_once = String::new();
+    let dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < dl {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::InteractionRequested { updated_thread, .. }
+                if updated_thread.id == thread_id =>
+            {
+                panic!("full-access must auto-answer allow_once without surfacing approval card");
+            }
+            CoreEvent::TranscriptItemUpserted {
+                thread_id: t,
+                item,
+            } if t == thread_id => {
+                if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                    reply_once = content;
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_id => break,
+            _ => {}
+        }
+    }
+    assert!(
+        reply_once.contains(r#""outcome":"selected""#) && reply_once.contains(r#""optionId":"once-opt""#),
+        "expected allow_once auto-answer, got: {reply_once}"
+    );
+
+    // 2. Confirmed full-access without `allow_once`: falls back to first `allow_always` with NO card.
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: Some(thread_id.clone()),
+            content: "PERM_ALLOW_ALWAYS_ONLY".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut reply_always = String::new();
+    let dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < dl {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::InteractionRequested { updated_thread, .. }
+                if updated_thread.id == thread_id =>
+            {
+                panic!("full-access must auto-answer allow_always fallback without approval card");
+            }
+            CoreEvent::TranscriptItemUpserted {
+                thread_id: t,
+                item,
+            } if t == thread_id => {
+                if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                    reply_always = content;
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_id => break,
+            _ => {}
+        }
+    }
+    assert!(
+        reply_always.contains(r#""outcome":"selected""#)
+            && reply_always.contains(r#""optionId":"always-opt""#),
+        "expected allow_always fallback auto-answer, got: {reply_always}"
+    );
+
+    // 3. ACP transitions to `plan` mode on the same skip-launched client: MUST NOT auto-answer!
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id.clone(),
+            thread_id: Some(thread_id.clone()),
+            content: "PERM_IN_PLAN_MODE".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut saw_plan_card = false;
+    let mut reply_plan = String::new();
+    let dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < dl {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::InteractionRequested {
+                updated_thread,
+                item,
+            } if updated_thread.id == thread_id => {
+                saw_plan_card = true;
+                if let TranscriptItem::Interaction { card, .. } = item.item {
+                    handle
+                        .try_send(UiCommand::ResolveApproval {
+                            thread_id: thread_id.clone(),
+                            interaction_id: card.id,
+                            approved: false,
+                            note: Some("plan mode requires human approval".into()),
+                        })
+                        .unwrap();
+                }
+            }
+            CoreEvent::TranscriptItemUpserted {
+                thread_id: t,
+                item,
+            } if t == thread_id => {
+                if let TranscriptItem::AssistantMessage { content, .. } = item.item {
+                    reply_plan = content;
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_id => break,
+            _ => {}
+        }
+    }
+    assert!(
+        saw_plan_card,
+        "plan mode must NEVER auto-approve permission requests"
+    );
+    assert!(
+        reply_plan.contains(r#""optionId":"reject-opt""#),
+        "plan mode manual rejection must reach ACP, got: {reply_plan}"
+    );
+
+    // 4. Switch to `default` (non-skip): MUST surface manual approval card.
+    handle
+        .try_send(UiCommand::SetAgySessionMode {
+            thread_id: thread_id.clone(),
+            mode_id: AGY_MODE_DEFAULT.into(),
+        })
+        .unwrap();
+    let dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < dl {
+        if let CoreEvent::SessionModeUpdated {
+            thread_id: t,
+            mode_id,
+        } = wait_event(&handle, &mut guard).event
+            && t == thread_id
+            && mode_id == AGY_MODE_DEFAULT
+        {
+            break;
+        }
+    }
+    handle
+        .try_send(UiCommand::SubmitPrompt {
+            workspace_id: ws_id,
+            thread_id: Some(thread_id.clone()),
+            content: "PERM_ALLOW_ONCE".into(),
+            harness: HarnessKind::Agy,
+            model_id: None,
+            thinking_level: None,
+            origin: SubmitOrigin::default(),
+            references: Vec::new(),
+        })
+        .unwrap();
+    let mut saw_default_card = false;
+    let dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < dl {
+        match wait_event(&handle, &mut guard).event {
+            CoreEvent::InteractionRequested {
+                updated_thread,
+                item,
+            } if updated_thread.id == thread_id => {
+                saw_default_card = true;
+                if let TranscriptItem::Interaction { card, .. } = item.item {
+                    handle
+                        .try_send(UiCommand::ResolveApproval {
+                            thread_id: thread_id.clone(),
+                            interaction_id: card.id,
+                            approved: true,
+                            note: None,
+                        })
+                        .unwrap();
+                }
+            }
+            CoreEvent::ThreadStateUpdated {
+                thread_id: t,
+                state: ThreadRunState::Completed,
+                ..
+            } if t == thread_id => break,
+            _ => {}
+        }
+    }
+    assert!(
+        saw_default_card,
+        "non-skip default mode must surface manual approval card"
+    );
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wo089_should_auto_answer_blocks_when_acp_reported_mode_is_plan_even_if_db_is_skip() {
+    use crate::harness::agy::AgyLaunchConfig;
+    use crate::model::{AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS, AGY_MODE_DEFAULT, AGY_MODE_PLAN};
+
+    let (mut worker, thread, now) = agy_worker_with_active_turn();
+    worker
+        .db
+        .update_thread_permission_mode(&thread.id, Some(AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS), now)
+        .unwrap();
+    worker.agy_current_modes.insert(
+        thread.id.clone(),
+        AGY_MODE_DANGEROUSLY_SKIP_PERMISSIONS.to_string(),
+    );
+
+    let dir = std::env::temp_dir().join(format!(
+        "gpui-workbench-wo089-plan-guard-{}-{}",
+        std::process::id(),
+        unix_epoch_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script_path = dir.join("noop-agy.cjs");
+    std::fs::write(
+        &script_path,
+        "process.stdin.resume(); process.stdin.on('end', () => process.exit(0));",
+    )
+    .unwrap();
+    let cfg = AgyLaunchConfig {
+        program: PathBuf::from("node"),
+        args: vec![script_path.to_string_lossy().into_owned()],
+        cwd: Some(dir.clone()),
+        env: Vec::new(),
+    }
+    .with_skip_permissions(true);
+    let client = AgyClient::spawn(&cfg).expect("spawn noop agy");
+    assert!(client.launched_with_skip_permissions());
+
+    client.set_acp_reported_mode(Some(AGY_MODE_DEFAULT));
+    worker.agy_clients.insert(thread.id.clone(), client);
+    assert!(
+        worker.should_auto_answer_agy_permission(&thread.id),
+        "skip client + persisted skip + ACP default must allow auto-answer"
+    );
+
+    worker
+        .agy_clients
+        .get(&thread.id)
+        .unwrap()
+        .set_acp_reported_mode(Some(AGY_MODE_PLAN));
+    assert!(
+        !worker.should_auto_answer_agy_permission(&thread.id),
+        "ACP reported mode `plan` must block auto-answer even when DB is still skip"
+    );
+
+    if let Some(mut c) = worker.agy_clients.remove(&thread.id) {
+        let _ = c.shutdown(Duration::from_secs(2));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -53,6 +53,25 @@ pub const DEFAULT_WRITER_QUEUE_CAPACITY: usize = 256;
 pub const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 1024;
 /// Default RPC timeout for control requests (`initialize`, `session/new`, `session/load`, etc.).
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// Environment variable disabling agy's background auto-updater (`A-03` / P1-6).
+/// Prevents Windows background updater focus-stealing and mid-probe binary replacement.
+pub const AGY_CLI_DISABLE_AUTO_UPDATE_ENV: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
+
+/// Platform-aware probe timeout for agy ACP startup/readiness checks (`A-03` / P1-6).
+/// Windows keeps >= 15s to tolerate slow `agy.exe` cold start and session listing.
+pub const fn agy_probe_timeout_for_platform(is_windows: bool) -> Duration {
+    if is_windows {
+        Duration::from_secs(15)
+    } else {
+        Duration::from_secs(5)
+    }
+}
+
+/// Default agy ACP probe timeout on the current platform (`15s` on Windows, `5s` on Unix).
+pub const DEFAULT_PROBE_TIMEOUT: Duration = agy_probe_timeout_for_platform(cfg!(windows));
+
+/// Default timeout for ACP `initialize` handshake (at least [`DEFAULT_PROBE_TIMEOUT`] and >= 15s on Windows).
+pub const DEFAULT_INITIALIZE_TIMEOUT: Duration = DEFAULT_RPC_TIMEOUT;
 /// Number of recent stderr lines retained for diagnostics without risking pipe deadlock.
 const MAX_STDERR_LINES: usize = 32;
 
@@ -78,17 +97,18 @@ pub struct AgyLaunchConfig {
 }
 
 impl AgyLaunchConfig {
-    /// Builds the standard `agy acp --stdio --dangerously-skip-permissions` launch configuration for `binary_path`.
+    /// Builds the standard `agy acp --stdio` launch configuration for `binary_path`
+    /// (without `--dangerously-skip-permissions`; opt in explicitly via [`Self::with_skip_permissions`]).
+    /// Always injects `AGY_CLI_DISABLE_AUTO_UPDATE=true` to prevent background updater interference.
     pub fn for_binary(binary_path: PathBuf) -> Self {
         Self {
             program: binary_path,
-            args: vec![
-                "acp".to_string(),
-                "--stdio".to_string(),
-                "--dangerously-skip-permissions".to_string(),
-            ],
+            args: vec!["acp".to_string(), "--stdio".to_string()],
             cwd: None,
-            env: Vec::new(),
+            env: vec![(
+                AGY_CLI_DISABLE_AUTO_UPDATE_ENV.to_string(),
+                "true".to_string(),
+            )],
         }
     }
 
@@ -133,13 +153,29 @@ impl AgyLaunchConfig {
     }
 
     /// Inserts or replaces an environment variable passed to the spawned `agy acp --stdio` process.
+    ///
+    /// On Windows, deduplicates ASCII case-variant keys and ignores alternate-case spellings of
+    /// `AGY_CLI_DISABLE_AUTO_UPDATE` so they cannot shadow the canonical uppercase entry.
     pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         let key = key.into();
         let value = value.into();
-        if let Some((_, existing)) = self.env.iter_mut().find(|(k, _)| *k == key) {
-            *existing = value;
-        } else {
+        #[cfg(windows)]
+        {
+            if key.eq_ignore_ascii_case(AGY_CLI_DISABLE_AUTO_UPDATE_ENV)
+                && key != AGY_CLI_DISABLE_AUTO_UPDATE_ENV
+            {
+                return self;
+            }
+            self.env.retain(|(k, _)| !k.eq_ignore_ascii_case(&key));
             self.env.push((key, value));
+        }
+        #[cfg(not(windows))]
+        {
+            if let Some((_, existing)) = self.env.iter_mut().find(|(k, _)| *k == key) {
+                *existing = value;
+            } else {
+                self.env.push((key, value));
+            }
         }
         self
     }
@@ -969,6 +1005,26 @@ impl AgyPermissionRequest {
         }
     }
 
+    /// Selects the preferred option ID for automatic full-access approval (`A-02` / P1-7):
+    /// first `kind == "allow_once"`, falling back to first `kind == "allow_always"`.
+    pub fn select_auto_allow_option_id(&self) -> Option<&str> {
+        self.options
+            .iter()
+            .find(|o| o.kind == "allow_once")
+            .or_else(|| self.options.iter().find(|o| o.kind == "allow_always"))
+            .map(|o| o.option_id.as_str())
+    }
+
+    /// Standard ACP selected response (`{"outcome": {"outcome": "selected", "optionId": ...}}`).
+    pub fn selected_response(option_id: &str) -> ServerRequestResponse {
+        ServerRequestResponse::Result(json!({
+            "outcome": {
+                "outcome": "selected",
+                "optionId": option_id,
+            }
+        }))
+    }
+
     /// Standard ACP cancelled response (`{"outcome": {"outcome": "cancelled"}}`).
     pub fn cancel_response() -> ServerRequestResponse {
         ServerRequestResponse::Result(json!({
@@ -1461,6 +1517,9 @@ pub struct AgyClient {
     launched_with_skip_permissions: bool,
     /// Native ACP `modes.availableModes` IDs reported by `session/new` or `session/load`.
     acp_available_mode_ids: Arc<Mutex<Vec<String>>>,
+    /// Latest session mode ID reported by ACP (`session/new`, `session/load`, `session/set_mode`,
+    /// or `session/update` mode/config updates), used to guard full-access auto-approval against `plan`.
+    acp_reported_mode: Arc<Mutex<Option<String>>>,
     /// Non-zero JSON-RPC request ID while `session/load` is in flight so the reader thread
     /// drops historical transcript replay frames strictly before the `session/load` response
     /// arrives on stdout without touching the bounded event channel.
@@ -1604,6 +1663,7 @@ impl AgyClient {
             pending_server_requests,
             launched_with_skip_permissions,
             acp_available_mode_ids: Arc::new(Mutex::new(Vec::new())),
+            acp_reported_mode: Arc::new(Mutex::new(None)),
             active_session_load_rpc_id,
             next_id: AtomicI64::new(1),
             stderr_lines,
@@ -1616,6 +1676,43 @@ impl AgyClient {
     /// Returns `true` if this `AgyClient` process was spawned with `--dangerously-skip-permissions`.
     pub fn launched_with_skip_permissions(&self) -> bool {
         self.launched_with_skip_permissions
+    }
+
+    /// Returns the latest session mode ID reported by ACP (e.g. `"default"`, `"plan"`, `"auto"`).
+    pub fn acp_reported_mode(&self) -> Option<String> {
+        self.acp_reported_mode
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Updates the cached ACP-reported session mode ID.
+    pub fn set_acp_reported_mode(&self, mode_id: Option<&str>) {
+        if let Ok(mut guard) = self.acp_reported_mode.lock() {
+            *guard = mode_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+    }
+
+    fn record_acp_open_state(&self, parsed: &AgySessionOpenResult) {
+        self.record_acp_available_modes(parsed.modes.as_ref());
+        let mode_from_modes = parsed
+            .modes
+            .as_ref()
+            .and_then(|m| m.current_mode_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mode_from_config = parsed
+            .config_options
+            .iter()
+            .find(|opt| opt.category.as_deref() == Some("mode") || opt.id == "mode")
+            .map(|opt| opt.current_value.trim())
+            .filter(|s| !s.is_empty());
+        if let Some(mode) = mode_from_modes.or(mode_from_config) {
+            self.set_acp_reported_mode(Some(mode));
+        }
     }
 
     fn record_acp_available_modes(&self, modes: Option<&AgyModesState>) {
@@ -1764,6 +1861,14 @@ impl AgyClient {
 
     /// Executes ACP `initialize` handshake and validates `protocolVersion == 1`.
     pub fn initialize(&self) -> Result<AgyInitializeResult, HarnessError> {
+        self.initialize_with_timeout(DEFAULT_INITIALIZE_TIMEOUT)
+    }
+
+    /// Executes ACP `initialize` handshake with an explicit RPC `timeout` and validates `protocolVersion == 1`.
+    pub fn initialize_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<AgyInitializeResult, HarnessError> {
         let params = json!({
             "protocolVersion": AGY_ACP_PROTOCOL_VERSION,
             "clientCapabilities": {
@@ -1775,7 +1880,7 @@ impl AgyClient {
                 "version": env!("CARGO_PKG_VERSION"),
             }
         });
-        let value = self.request("initialize", params, DEFAULT_RPC_TIMEOUT)?;
+        let value = self.request("initialize", params, timeout)?;
         let protocol_version = value
             .get("protocolVersion")
             .and_then(Value::as_u64)
@@ -1886,7 +1991,7 @@ impl AgyClient {
         }
         let value = self.request("session/new", Value::Object(params), DEFAULT_RPC_TIMEOUT)?;
         let parsed = parse_session_open_result(value, None)?;
-        self.record_acp_available_modes(parsed.modes.as_ref());
+        self.record_acp_open_state(&parsed);
         Ok(parsed)
     }
 
@@ -1948,7 +2053,7 @@ impl AgyClient {
             self.request_session_load(Value::Object(params), DEFAULT_RPC_TIMEOUT)?;
         let mut parsed = parse_session_open_result(value, Some(trimmed_sid))?;
         parsed.retained_events = retained_events;
-        self.record_acp_available_modes(parsed.modes.as_ref());
+        self.record_acp_open_state(&parsed);
         Ok(parsed)
     }
 
@@ -2208,6 +2313,7 @@ impl AgyClient {
             }),
             DEFAULT_RPC_TIMEOUT,
         )?;
+        self.set_acp_reported_mode(Some(&effective_mode));
         Ok(())
     }
 
@@ -2228,7 +2334,15 @@ impl AgyClient {
             }),
             DEFAULT_RPC_TIMEOUT,
         )?;
-        Ok(parse_config_options(res.get("configOptions")))
+        let updated = parse_config_options(res.get("configOptions"));
+        if let Some(mode_opt) = updated
+            .iter()
+            .find(|opt| opt.category.as_deref() == Some("mode") || opt.id == "mode")
+            && !mode_opt.current_value.trim().is_empty()
+        {
+            self.set_acp_reported_mode(Some(&mode_opt.current_value));
+        }
+        Ok(updated)
     }
 
     /// Atomically consumes `request_key` and writes its JSON-RPC 2.0 response strictly once.
@@ -2340,6 +2454,77 @@ impl Drop for AgyClient {
     }
 }
 
+/// Normalizes `agy` launch environment variables (`A-03` / P1-6):
+/// - Always ensures `AGY_CLI_DISABLE_AUTO_UPDATE=true` unless already explicitly set under
+///   the canonical uppercase key.
+/// - When `case_insensitive` is `true` (Windows), removes alternate-case variants of
+///   `AGY_CLI_DISABLE_AUTO_UPDATE` so they cannot shadow the canonical key, and deduplicates
+///   same-name case-variant entries (last-write-wins).
+pub(crate) fn normalize_agy_launch_env(
+    raw_env: &[(String, String)],
+    case_insensitive: bool,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::with_capacity(raw_env.len() + 1);
+    for (k, v) in raw_env {
+        if case_insensitive
+            && k.eq_ignore_ascii_case(AGY_CLI_DISABLE_AUTO_UPDATE_ENV)
+            && k != AGY_CLI_DISABLE_AUTO_UPDATE_ENV
+        {
+            continue;
+        }
+        if case_insensitive {
+            out.retain(|(existing_k, _)| !existing_k.eq_ignore_ascii_case(k));
+        } else {
+            out.retain(|(existing_k, _)| existing_k != k);
+        }
+        out.push((k.clone(), v.clone()));
+    }
+    if !out
+        .iter()
+        .any(|(k, _)| k == AGY_CLI_DISABLE_AUTO_UPDATE_ENV)
+    {
+        out.push((
+            AGY_CLI_DISABLE_AUTO_UPDATE_ENV.to_string(),
+            "true".to_string(),
+        ));
+    }
+    out
+}
+
+#[cfg(any(windows, test))]
+fn apply_windows_case_variant_dedup<I>(
+    cmd: &mut Command,
+    normalized_env: &[(String, String)],
+    inherited: I,
+) where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    let inherited_vec: Vec<(std::ffi::OsString, std::ffi::OsString)> =
+        inherited.into_iter().collect();
+    let has_case_collision = inherited_vec.iter().any(|(inherited_k, _)| {
+        let inherited_str = inherited_k.to_string_lossy();
+        normalized_env.iter().any(|(target_k, _)| {
+            inherited_str.eq_ignore_ascii_case(target_k) && inherited_str.as_ref() != target_k
+        })
+    });
+    if !has_case_collision {
+        return;
+    }
+    cmd.env_clear();
+    for (inherited_k, inherited_v) in inherited_vec {
+        if crate::harness::is_foreign_host_env_key(&inherited_k) {
+            continue;
+        }
+        let inherited_str = inherited_k.to_string_lossy();
+        let collides = normalized_env
+            .iter()
+            .any(|(target_k, _)| inherited_str.eq_ignore_ascii_case(target_k));
+        if !collides {
+            cmd.env(inherited_k, inherited_v);
+        }
+    }
+}
+
 pub(crate) fn build_spawn_command(config: &AgyLaunchConfig) -> Command {
     let mut cmd = {
         #[cfg(windows)]
@@ -2369,7 +2554,10 @@ pub(crate) fn build_spawn_command(config: &AgyLaunchConfig) -> Command {
     if let Some(ref cwd) = config.cwd {
         cmd.current_dir(cwd);
     }
-    apply_sanitized_harness_env(&mut cmd, &config.env);
+    let normalized_env = normalize_agy_launch_env(&config.env, cfg!(windows));
+    #[cfg(windows)]
+    apply_windows_case_variant_dedup(&mut cmd, &normalized_env, std::env::vars_os());
+    apply_sanitized_harness_env(&mut cmd, &normalized_env);
     cmd
 }
 
@@ -5502,27 +5690,52 @@ mod tests {
     }
 
     #[test]
-    fn wo061_agy_launch_config_includes_dangerously_skip_permissions() {
+    fn wo061_agy_launch_config_omits_skip_permissions_by_default_and_adds_on_opt_in() {
         let cfg = AgyLaunchConfig::for_binary(PathBuf::from("agy.EXE"));
+        assert_eq!(cfg.args, vec!["acp".to_string(), "--stdio".to_string()]);
+        assert!(!cfg.has_skip_permissions());
+        assert!(
+            cfg.env
+                .iter()
+                .any(|(k, v)| k == AGY_CLI_DISABLE_AUTO_UPDATE_ENV && v == "true"),
+            "default launch config must inject AGY_CLI_DISABLE_AUTO_UPDATE=true, got {:?}",
+            cfg.env
+        );
+        let default_cmd = build_spawn_command(&cfg);
+        let default_args: Vec<String> = default_cmd
+            .get_args()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !default_args
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions"),
+            "default spawn command must NOT include --dangerously-skip-permissions, got {default_args:?}"
+        );
+
+        let opted_in = cfg.clone().with_skip_permissions(true);
         assert_eq!(
-            cfg.args,
+            opted_in.args,
             vec![
                 "acp".to_string(),
                 "--stdio".to_string(),
                 "--dangerously-skip-permissions".to_string(),
             ]
         );
-        let cmd = build_spawn_command(&cfg);
-        let args: Vec<String> = cmd
+        assert!(opted_in.has_skip_permissions());
+        let opted_cmd = build_spawn_command(&opted_in);
+        let opted_args: Vec<String> = opted_cmd
             .get_args()
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
         assert!(
-            args.iter().any(|a| a == "--dangerously-skip-permissions"),
-            "spawn command must include --dangerously-skip-permissions, got {args:?}"
+            opted_args
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions"),
+            "opted-in spawn command must include --dangerously-skip-permissions, got {opted_args:?}"
         );
 
-        let dedup = cfg.clone().with_skip_permissions(true);
+        let dedup = opted_in.clone().with_skip_permissions(true);
         assert_eq!(
             dedup
                 .args
@@ -5531,7 +5744,7 @@ mod tests {
                 .count(),
             1
         );
-        let stripped = cfg.with_skip_permissions(false);
+        let stripped = opted_in.with_skip_permissions(false);
         assert!(
             !stripped
                 .args
@@ -5539,6 +5752,163 @@ mod tests {
                 .any(|a| a == "--dangerously-skip-permissions")
         );
         assert!(!stripped.has_skip_permissions());
+    }
+
+    #[test]
+    fn wo089_agy_windows_env_hygiene_dedup_and_probe_timeout() {
+        // 1. Case-insensitive normalization strips alternate-case auto-update flags,
+        //    injects canonical AGY_CLI_DISABLE_AUTO_UPDATE=true, and deduplicates case variants.
+        let normalized = normalize_agy_launch_env(
+            &[
+                ("agy_cli_disable_auto_update".to_string(), "false".to_string()),
+                ("Agy_Cli_Disable_Auto_Update".to_string(), "0".to_string()),
+                ("CUSTOM_TOKEN".to_string(), "old".to_string()),
+                ("custom_token".to_string(), "new".to_string()),
+            ],
+            true,
+        );
+        assert_eq!(
+            normalized
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(AGY_CLI_DISABLE_AUTO_UPDATE_ENV))
+                .collect::<Vec<_>>(),
+            vec![&(
+                AGY_CLI_DISABLE_AUTO_UPDATE_ENV.to_string(),
+                "true".to_string()
+            )],
+            "canonical AGY_CLI_DISABLE_AUTO_UPDATE=true must not be shadowed by alternate-case keys"
+        );
+        assert_eq!(
+            normalized
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("CUSTOM_TOKEN"))
+                .collect::<Vec<_>>(),
+            vec![&("custom_token".to_string(), "new".to_string())],
+            "same-name case variants must be deduplicated (last-write-wins)"
+        );
+
+        // 2. Inherited Windows alternate-case collision cleanup drops colliding inherited keys
+        //    and foreign CODEXHOST_* keys while preserving canonical uppercase and other vars.
+        let mut cmd = Command::new("agy.EXE");
+        let inherited = vec![
+            (
+                std::ffi::OsString::from("agy_cli_disable_auto_update"),
+                std::ffi::OsString::from("false"),
+            ),
+            (
+                std::ffi::OsString::from("KEEP_VAR"),
+                std::ffi::OsString::from("ok"),
+            ),
+            (
+                std::ffi::OsString::from("CODEXHOST_TOKEN"),
+                std::ffi::OsString::from("strip-me"),
+            ),
+        ];
+        apply_windows_case_variant_dedup(&mut cmd, &normalized, inherited);
+        apply_sanitized_harness_env(&mut cmd, &normalized);
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(
+            envs.iter().any(|(k, v)| k == AGY_CLI_DISABLE_AUTO_UPDATE_ENV
+                && v.as_deref() == Some("true")),
+            "expected canonical AGY_CLI_DISABLE_AUTO_UPDATE=true in command env: {envs:?}"
+        );
+        assert!(
+            !envs.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case(AGY_CLI_DISABLE_AUTO_UPDATE_ENV)
+                    && k != AGY_CLI_DISABLE_AUTO_UPDATE_ENV
+                    && v.is_some()
+            }),
+            "alternate-case inherited key must be removed: {envs:?}"
+        );
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == "KEEP_VAR" && v.as_deref() == Some("ok")),
+            "unrelated inherited vars must be preserved: {envs:?}"
+        );
+        assert!(
+            !envs
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("CODEXHOST_TOKEN") && v.is_some()),
+            "CODEXHOST_* must remain stripped: {envs:?}"
+        );
+
+        // 3. Windows probe and initialize timeouts must be relaxed to >= 15s.
+        assert!(agy_probe_timeout_for_platform(true) >= Duration::from_secs(15));
+        assert_eq!(agy_probe_timeout_for_platform(false), Duration::from_secs(5));
+        assert!(DEFAULT_INITIALIZE_TIMEOUT >= Duration::from_secs(15));
+        #[cfg(windows)]
+        assert!(DEFAULT_PROBE_TIMEOUT >= Duration::from_secs(15));
+    }
+
+    #[test]
+    fn wo089_permission_request_selects_allow_once_then_allow_always() {
+        let base = |options: Vec<AgyPermissionOption>| AgyPermissionRequest {
+            request_id: json!(1),
+            request_key: "k-1".into(),
+            session_id: "s-1".into(),
+            tool_call_id: None,
+            tool_name: "run_command".into(),
+            tool_title: None,
+            tool_kind: Some("execute".into()),
+            command: Some("echo hi".into()),
+            cwd: None,
+            description: None,
+            diff_files: Vec::new(),
+            options,
+        };
+
+        let prefer_once = base(vec![
+            AgyPermissionOption {
+                option_id: "always-1".into(),
+                name: "Allow always".into(),
+                kind: "allow_always".into(),
+            },
+            AgyPermissionOption {
+                option_id: "once-1".into(),
+                name: "Allow once".into(),
+                kind: "allow_once".into(),
+            },
+        ]);
+        assert_eq!(prefer_once.select_auto_allow_option_id(), Some("once-1"));
+
+        let fallback_always = base(vec![
+            AgyPermissionOption {
+                option_id: "reject-1".into(),
+                name: "Reject".into(),
+                kind: "reject_once".into(),
+            },
+            AgyPermissionOption {
+                option_id: "always-1".into(),
+                name: "Allow always".into(),
+                kind: "allow_always".into(),
+            },
+        ]);
+        assert_eq!(
+            fallback_always.select_auto_allow_option_id(),
+            Some("always-1")
+        );
+
+        let none_matching = base(vec![
+            AgyPermissionOption {
+                option_id: "session-1".into(),
+                name: "Allow session".into(),
+                kind: "allow_session".into(),
+            },
+            AgyPermissionOption {
+                option_id: "reject-1".into(),
+                name: "Reject".into(),
+                kind: "reject_once".into(),
+            },
+        ]);
+        assert_eq!(none_matching.select_auto_allow_option_id(), None);
     }
 
     #[test]
