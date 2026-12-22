@@ -5736,19 +5736,6 @@ impl AssistantRowRailMetrics {
     };
 }
 
-#[cfg(test)]
-impl AssistantRowRailMetrics {
-    /// Start `x` of the assistant header icon column relative to `reading_lane` (`-32.0`).
-    const fn header_start_x(self) -> f32 {
-        -self.header_leading_px
-    }
-
-    /// Start `x` of the assistant header label and prose body relative to `reading_lane` (`0.0`).
-    const fn body_start_x(self) -> f32 {
-        -self.header_leading_px + self.body_left_inset_px
-    }
-}
-
 fn transcript_item_rail_leading_px(item: &TranscriptItem, system_row: bool) -> f32 {
     match item {
         TranscriptItem::ToolCall(_) | TranscriptItem::Interaction { .. } => {
@@ -10298,6 +10285,18 @@ mod tests {
         assert_eq!(proj_live.display_row_for_transcript_index(2), None);
         assert_eq!(proj_live.display_row_for_transcript_index(3), Some(2));
         assert!(projection_matches_transcript(&proj_live, &live_turn));
+    }
+
+    impl AssistantRowRailMetrics {
+        /// Start `x` of the assistant header icon column relative to `reading_lane` (`-32.0`).
+        const fn header_start_x(self) -> f32 {
+            -self.header_leading_px
+        }
+
+        /// Start `x` of the assistant header label and prose body relative to `reading_lane` (`0.0`).
+        const fn body_start_x(self) -> f32 {
+            -self.header_leading_px + self.body_left_inset_px
+        }
     }
 
     #[test]
