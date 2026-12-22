@@ -600,7 +600,7 @@ fn reveal_download(path: &Path) -> std::io::Result<&'static str> {
         explorer.arg("/select,").arg(path);
     }
     explorer.spawn()?;
-    Ok("请退出应用，解压下载的 ZIP 包，替换原便携版文件后运行 workbench.exe。")
+    Ok("请退出应用，解压下载的 ZIP 包，替换原便携版文件后运行 sb.exe。")
 }
 
 #[cfg(target_os = "macos")]

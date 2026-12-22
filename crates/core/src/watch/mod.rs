@@ -464,7 +464,7 @@ pub fn format_watch_wake_message(items: &[(WatchRecord, Option<String>)]) -> Str
         String::from("[workbench thread watch] 子会话终止通知\n")
     } else {
         String::from(
-            "[workbench thread watch] Watched child thread(s) reached terminal state. Read each thread's result via `thread_read` (pass `at_seq`/`cursor_seq` to pin the settled `result_cursor_seq`) or `workbench-cli thread read --thread-id <uri> --view result --at-seq <seq>` before continuing:\n",
+            "[workbench thread watch] Watched child thread(s) reached terminal state. Read each thread's result via `thread_read` (pass `at_seq`/`cursor_seq` to pin the settled `result_cursor_seq`) or `sb-cli thread read --thread-id <uri> --view result --at-seq <seq>` before continuing:\n",
         )
     };
     for (watch, title_opt) in items {

@@ -25,7 +25,8 @@ use workbench_core::command::{
     UiCommand,
 };
 use workbench_core::control::{
-    ENV_WORKBENCH_CONTROL_PIPE, ENV_WORKBENCH_SESSION_TOKEN, discover_workbench_cli_binary,
+    ENV_SB_CONTROL_PIPE, ENV_SB_SESSION_TOKEN, ENV_WORKBENCH_CONTROL_PIPE,
+    ENV_WORKBENCH_SESSION_TOKEN, discover_workbench_cli_binary,
 };
 use workbench_core::delegation::{
     DEFAULT_THREAD_READ_MESSAGES_MAX_BYTES, DEFAULT_THREAD_READ_RESULT_MAX_BYTES,
@@ -47,7 +48,7 @@ use workbench_core::model::{
     ToolPayload, ToolStatus, TranscriptItem, append_excerpt_to_draft_text,
     format_manual_thread_excerpt_block,
 };
-use workbench_core::process::{ENV_WORKBENCH_PARENT_PID, discover_pi_binary};
+use workbench_core::process::{ENV_SB_PARENT_PID, ENV_WORKBENCH_PARENT_PID, discover_pi_binary};
 use workbench_core::store::{WorkbenchDb, unix_epoch_ms};
 use workbench_core::theme::ToolCategory;
 
@@ -79,22 +80,22 @@ fn resolve_workbench_cli_bin() -> PathBuf {
                 .and_then(Path::parent)
                 .expect("workspace root");
             let status = Command::new("cargo")
-                .args(["build", "--bin", "workbench-cli"])
+                .args(["build", "--bin", "sb-cli"])
                 .current_dir(workspace_root)
                 .status()
-                .expect("build workbench-cli binary");
-            assert!(status.success(), "cargo build --bin workbench-cli failed");
+                .expect("build sb-cli binary");
+            assert!(status.success(), "cargo build --bin sb-cli failed");
             let candidate = workspace_root
                 .join("target")
                 .join("debug")
                 .join(if cfg!(windows) {
-                    "workbench-cli.exe"
+                    "sb-cli.exe"
                 } else {
-                    "workbench-cli"
+                    "sb-cli"
                 });
             assert!(
                 candidate.is_file(),
-                "expected built workbench-cli binary at {}",
+                "expected built sb-cli binary at {}",
                 candidate.display()
             );
             candidate
@@ -106,17 +107,20 @@ fn run_workbench_cli(pipe_name: &str, token: &str, args: &[&str]) -> (i32, Value
     let bin = resolve_workbench_cli_bin();
     let output = Command::new(bin)
         .args(args)
-        .env(ENV_WORKBENCH_CONTROL_PIPE, pipe_name)
-        .env(ENV_WORKBENCH_SESSION_TOKEN, token)
+        .env(ENV_SB_CONTROL_PIPE, pipe_name)
+        .env(ENV_SB_SESSION_TOKEN, token)
+        .env_remove(ENV_SB_PARENT_PID)
+        .env_remove(ENV_WORKBENCH_CONTROL_PIPE)
+        .env_remove(ENV_WORKBENCH_SESSION_TOKEN)
         .env_remove(ENV_WORKBENCH_PARENT_PID)
         .output()
-        .expect("spawn workbench-cli.exe");
+        .expect("spawn sb-cli.exe");
     let code = output.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let parsed: Value = serde_json::from_str(&stdout).unwrap_or_else(|err| {
         panic!(
-            "workbench-cli stdout was not valid JSON (exit={code}): {err}\nstdout={stdout}\nstderr={stderr}"
+            "sb-cli stdout was not valid JSON (exit={code}): {err}\nstdout={stdout}\nstderr={stderr}"
         )
     });
     (code, parsed, stderr)
@@ -447,10 +451,19 @@ fn m4_09_prompt_uri_injection_thread_read_pagination_and_manual_excerpt_e2e() {
         assert_eq!(remote_json["status_code"], json!(501));
         assert_eq!(remote_json["error"], json!("remote_host_offline"));
 
-        // Verify URI parsing directly.
+        // Verify URI parsing directly (thread://, primary sb://, and legacy workbench://).
         let p_local = parse_thread_reference_target(&format!("thread://{}", ref_thr.id)).unwrap();
         assert_eq!(p_local.thread_id, ref_thr.id);
         assert!(p_local.host_id.is_none());
+        let p_sb =
+            parse_thread_reference_target(&format!("sb://local/threads/{}", ref_thr.id)).unwrap();
+        assert_eq!(p_sb.thread_id, ref_thr.id);
+        assert!(p_sb.host_id.is_none());
+        let p_legacy =
+            parse_thread_reference_target(&format!("workbench://local/threads/{}", ref_thr.id))
+                .unwrap();
+        assert_eq!(p_legacy.thread_id, ref_thr.id);
+        assert!(p_legacy.host_id.is_none());
         let p_remote = parse_thread_reference_target("thread://office-pc/thr-42").unwrap();
         assert_eq!(p_remote.host_id.as_deref(), Some("office-pc"));
         assert_eq!(p_remote.thread_id, "thr-42");
@@ -480,7 +493,7 @@ fn m4_09_prompt_uri_injection_thread_read_pagination_and_manual_excerpt_e2e() {
     assert!(injected_preview.contains(&format!("thread://{ref_tid}")));
     assert!(injected_preview.contains("thread://office-win/thr-remote-88"));
     assert!(injected_preview.contains("thread_read"));
-    assert!(injected_preview.contains("workbench-cli thread read"));
+    assert!(injected_preview.contains("sb-cli thread read"));
     assert!(!injected_preview.contains("最终总结开始"));
     assert!(!injected_preview.contains("第一轮结论"));
     assert!(!injected_preview.contains("total_turns"));
@@ -921,10 +934,18 @@ fn m4_10_codex_pi_agy_three_harness_delegation_and_concurrent_reads_e2e() {
             .unwrap_or_else(|| r"D:\m4-10-three-harness-ws".to_string());
         write_valid_pi_jsonl_v3(&sfile, &sid, &cwd_str);
 
-        let pipe_name = env_lookup(&req.env, ENV_WORKBENCH_CONTROL_PIPE)
-            .expect("Pi must receive WORKBENCH_CONTROL_PIPE");
-        let token = env_lookup(&req.env, ENV_WORKBENCH_SESSION_TOKEN)
-            .expect("Pi must receive WORKBENCH_SESSION_TOKEN");
+        let pipe_name = env_lookup(&req.env, ENV_SB_CONTROL_PIPE)
+            .expect("Pi must receive SB_CONTROL_PIPE");
+        let token = env_lookup(&req.env, ENV_SB_SESSION_TOKEN)
+            .expect("Pi must receive SB_SESSION_TOKEN");
+        assert_eq!(
+            env_lookup(&req.env, ENV_WORKBENCH_CONTROL_PIPE).as_deref(),
+            Some(pipe_name.as_str())
+        );
+        assert_eq!(
+            env_lookup(&req.env, ENV_WORKBENCH_SESSION_TOKEN).as_deref(),
+            Some(token.as_str())
+        );
         if idx == 1 {
             *pi_creds_ref.lock().unwrap() = Some((pipe_name.clone(), token.clone()));
         }
@@ -1069,10 +1090,18 @@ fn m4_10_codex_pi_agy_three_harness_delegation_and_concurrent_reads_e2e() {
     let agy_factory: AgyClientFactory = Arc::new(move |req: &AgySessionLaunchRequest| {
         let idx = agy_spawn_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let sid = format!("agy-m410-sess-{idx}");
-        let pipe_name = env_lookup(&req.env, ENV_WORKBENCH_CONTROL_PIPE)
-            .expect("agy must receive WORKBENCH_CONTROL_PIPE");
-        let token = env_lookup(&req.env, ENV_WORKBENCH_SESSION_TOKEN)
-            .expect("agy must receive WORKBENCH_SESSION_TOKEN");
+        let pipe_name = env_lookup(&req.env, ENV_SB_CONTROL_PIPE)
+            .expect("agy must receive SB_CONTROL_PIPE");
+        let token = env_lookup(&req.env, ENV_SB_SESSION_TOKEN)
+            .expect("agy must receive SB_SESSION_TOKEN");
+        assert_eq!(
+            env_lookup(&req.env, ENV_WORKBENCH_CONTROL_PIPE).as_deref(),
+            Some(pipe_name.as_str())
+        );
+        assert_eq!(
+            env_lookup(&req.env, ENV_WORKBENCH_SESSION_TOKEN).as_deref(),
+            Some(token.as_str())
+        );
         if idx == 1 {
             *agy_creds_ref.lock().unwrap() = Some((pipe_name.clone(), token.clone()));
         }
@@ -1460,10 +1489,18 @@ fn m4_10_pi_jsonl_v3_cold_resume_empty_config_and_post_resume_delegation() {
             (new_sid, new_file)
         };
 
-        let pipe_name = env_lookup(&req.env, ENV_WORKBENCH_CONTROL_PIPE)
-            .expect("Pi must receive WORKBENCH_CONTROL_PIPE");
-        let token = env_lookup(&req.env, ENV_WORKBENCH_SESSION_TOKEN)
-            .expect("Pi must receive WORKBENCH_SESSION_TOKEN");
+        let pipe_name = env_lookup(&req.env, ENV_SB_CONTROL_PIPE)
+            .expect("Pi must receive SB_CONTROL_PIPE");
+        let token = env_lookup(&req.env, ENV_SB_SESSION_TOKEN)
+            .expect("Pi must receive SB_SESSION_TOKEN");
+        assert_eq!(
+            env_lookup(&req.env, ENV_WORKBENCH_CONTROL_PIPE).as_deref(),
+            Some(pipe_name.as_str())
+        );
+        assert_eq!(
+            env_lookup(&req.env, ENV_WORKBENCH_SESSION_TOKEN).as_deref(),
+            Some(token.as_str())
+        );
         let is_cold_resumed_parent = req.session_file.is_some();
 
         let (c2s_read, c2s_write) = std::io::pipe().unwrap();

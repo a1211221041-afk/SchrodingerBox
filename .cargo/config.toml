@@ -1,4 +1,4 @@
 # rust-toolchain.toml pins Rust 1.100.0 and lets rustup select the native host.
-# Windows MSVC release builds still output to target/release/workbench.exe.
+# Windows MSVC release builds still output to target/release/sb.exe.
 [target.x86_64-pc-windows-msvc]
 rustflags = []

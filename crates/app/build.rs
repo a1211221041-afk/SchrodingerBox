@@ -28,7 +28,7 @@ fn main() {
     let res_path = out_dir.join("sb-icon.res");
     write_if_changed(&res_path, &res_bytes);
 
-    // Link the compiled Win32 `.res` into `workbench.exe` (`RT_GROUP_ICON` ID 1).
+    // Link the compiled Win32 `.res` into `sb.exe` (`RT_GROUP_ICON` ID 1).
     println!("cargo:rustc-link-arg-bins={}", res_path.display());
 }
 

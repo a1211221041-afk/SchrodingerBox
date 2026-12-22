@@ -2,7 +2,7 @@
 .SYNOPSIS
     Reproducible M0-12 Release benchmark & Windows Private Working Set sampler for Harness Workbench.
 .DESCRIPTION
-    Executes the compiled Release `workbench.exe` across three real GUI runs with zero Harness
+    Executes the compiled Release `sb.exe` across three real GUI runs with zero Harness
     subprocesses:
       1. Blank/empty state idle Private Working Set (`--scenario empty`)
       2. Full M0 replay state idle Private Working Set (`--scenario default`)
@@ -25,19 +25,19 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 if ([string]::IsNullOrWhiteSpace($BinaryPath)) {
-    $BinaryPath = Join-Path $repoRoot "target\release\workbench.exe"
+    $BinaryPath = Join-Path $repoRoot "target\release\sb.exe"
 }
 if ([string]::IsNullOrWhiteSpace($OutPath)) {
     $OutPath = Join-Path $repoRoot ".workorders\006\m0-metrics.json"
 }
 
 if ($Rebuild -or -not (Test-Path -LiteralPath $BinaryPath)) {
-    Write-Host "[bench-m0-replay] Building Release workbench.exe..."
+    Write-Host "[bench-m0-replay] Building Release sb.exe..."
     Push-Location $repoRoot
     try {
-        cargo build --release --bin workbench
+        cargo build --release --bin sb
         if ($LASTEXITCODE -ne 0) {
-            throw "cargo build --release --bin workbench failed with exit code $LASTEXITCODE"
+            throw "cargo build --release --bin sb failed with exit code $LASTEXITCODE"
         }
     } finally {
         Pop-Location
@@ -64,7 +64,7 @@ function Invoke-WorkbenchRun {
         throw "[$Label] Timed out after ${TimeoutSeconds}s"
     }
     if ($proc.ExitCode -ne 0) {
-        throw "[$Label] workbench.exe exited with code $($proc.ExitCode)"
+        throw "[$Label] sb.exe exited with code $($proc.ExitCode)"
     }
     if (-not (Test-Path -LiteralPath $ExpectedJsonPath)) {
         throw "[$Label] Expected JSON output missing at $ExpectedJsonPath"

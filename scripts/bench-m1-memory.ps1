@@ -4,7 +4,7 @@
 .DESCRIPTION
     1. Generates a real 50-thread x 2,000-item (= 100,000 transcript records) SQLite WAL database
        containing multiple >16 KiB multi-file unified Diffs offloaded into `payload_blobs`.
-    2. Launches a cold Release `workbench.exe` against that 50x2000 database:
+    2. Launches a cold Release `sb.exe` against that 50x2000 database:
          - Samples cold-start Windows `PrivateWorkingSetSize` (zero transcripts loaded)
          - Sequentially switches 10 distinct threads (verifying old view cache eviction <= 1 resident)
          - Expands 5 >16 KiB unified Diffs on demand from `payload_blobs` and records peak Private WS
@@ -30,19 +30,19 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 if ([string]::IsNullOrWhiteSpace($BinaryPath)) {
-    $BinaryPath = Join-Path $repoRoot "target\release\workbench.exe"
+    $BinaryPath = Join-Path $repoRoot "target\release\sb.exe"
 }
 if ([string]::IsNullOrWhiteSpace($OutPath)) {
     $OutPath = Join-Path $repoRoot ".workorders\011\m1-memory-bench.json"
 }
 
 if ($Rebuild -or -not (Test-Path -LiteralPath $BinaryPath)) {
-    Write-Host "[bench-m1-memory] Building Release workbench.exe..."
+    Write-Host "[bench-m1-memory] Building Release sb.exe..."
     Push-Location $repoRoot
     try {
-        cargo build --release --bin workbench
+        cargo build --release --bin sb
         if ($LASTEXITCODE -ne 0) {
-            throw "cargo build --release --bin workbench failed with exit code $LASTEXITCODE"
+            throw "cargo build --release --bin sb failed with exit code $LASTEXITCODE"
         }
     } finally {
         Pop-Location
@@ -74,7 +74,7 @@ function Invoke-WorkbenchRun {
         throw "[$Label] Timed out after ${TimeoutSeconds}s"
     }
     if ($proc.ExitCode -ne 0) {
-        throw "[$Label] workbench.exe exited with code $($proc.ExitCode)"
+        throw "[$Label] sb.exe exited with code $($proc.ExitCode)"
     }
     if (-not (Test-Path -LiteralPath $ExpectedJsonPath)) {
         throw "[$Label] Expected JSON output missing at $ExpectedJsonPath"
@@ -109,11 +109,11 @@ try {
         throw ("Expected >= 5 large Diff blobs (>16 KiB), got count={0}, min_bytes={1}" -f $genReport.large_diff_blob_count, $genReport.min_large_diff_blob_bytes)
     }
 
-    # Step 2: Run cold Release workbench.exe against the 50x2000 DB -> switch 10 threads,
+    # Step 2: Run cold Release sb.exe against the 50x2000 DB -> switch 10 threads,
     # expand 5 >16 KiB Diffs, check reclaim & Job Object zero survivors, wait SettleSecs.
     $benchTimeout = [Math]::Max(90, $SettleSecs + 90)
     $benchRun = Invoke-WorkbenchRun `
-        -Label ("cold Release workbench.exe 50x2000 stress + {0}s settle" -f $SettleSecs) `
+        -Label ("cold Release sb.exe 50x2000 stress + {0}s settle" -f $SettleSecs) `
         -Arguments @(
             "--db-path", $DbPath,
             "--settle-secs", "$SettleSecs",

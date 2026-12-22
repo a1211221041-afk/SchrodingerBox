@@ -28,11 +28,18 @@ use crate::control::{
 use crate::model::HarnessKind;
 use crate::process::discovery::executable_file;
 
-/// Environment variable providing the local control endpoint path to Pi / agy / CLI processes.
+/// Primary environment variable providing the local control endpoint path to Pi / agy / CLI processes.
+pub const ENV_SB_CONTROL_PIPE: &str = "SB_CONTROL_PIPE";
+/// Primary environment variable providing the 256-bit single-session bearer token.
+pub const ENV_SB_SESSION_TOKEN: &str = "SB_SESSION_TOKEN";
+/// Primary environment variable providing the resolved `sb-cli` binary path when available.
+pub const ENV_SB_CLI_PATH: &str = "SB_CLI_PATH";
+
+/// Legacy alias for [`ENV_SB_CONTROL_PIPE`] retained for backwards compatibility.
 pub const ENV_WORKBENCH_CONTROL_PIPE: &str = "WORKBENCH_CONTROL_PIPE";
-/// Environment variable providing the 256-bit single-session bearer token.
+/// Legacy alias for [`ENV_SB_SESSION_TOKEN`] retained for backwards compatibility.
 pub const ENV_WORKBENCH_SESSION_TOKEN: &str = "WORKBENCH_SESSION_TOKEN";
-/// Environment variable providing the resolved `workbench-cli.exe` path when available.
+/// Legacy alias for [`ENV_SB_CLI_PATH`] retained for backwards compatibility.
 pub const ENV_WORKBENCH_CLI_PATH: &str = "WORKBENCH_CLI_PATH";
 
 /// Maximum newline-delimited JSON request frame accepted over the local Named Pipe (256 KiB).
@@ -327,7 +334,7 @@ impl SessionCredentialRegistry {
     }
 }
 
-/// Wire request frame sent by `workbench-cli.exe` over the local control endpoint.
+/// Wire request frame sent by `sb-cli` over the local control endpoint.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PipeControlRequest {
     pub token: String,
@@ -425,34 +432,32 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Attempts to locate the sibling `workbench-cli.exe` binary for environment injection.
-pub fn discover_workbench_cli_binary() -> Option<PathBuf> {
-    if let Some(raw) = std::env::var_os(ENV_WORKBENCH_CLI_PATH) {
+fn discover_cli_binary_with_env_and_dirs(
+    sb_env: Option<&std::ffi::OsStr>,
+    legacy_env: Option<&std::ffi::OsStr>,
+    search_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    for raw in [sb_env, legacy_env].into_iter().flatten() {
+        if raw.is_empty() {
+            continue;
+        }
         let p = PathBuf::from(raw);
         if executable_file(&p) {
             return Some(p);
         }
     }
-    let exe_name = if cfg!(windows) {
+    let primary_name = if cfg!(windows) {
+        "sb-cli.exe"
+    } else {
+        "sb-cli"
+    };
+    let legacy_name = if cfg!(windows) {
         "workbench-cli.exe"
     } else {
         "workbench-cli"
     };
-    if let Ok(current) = std::env::current_exe() {
-        let mut ancestor = current.parent();
-        for _ in 0..5 {
-            let Some(dir) = ancestor else {
-                break;
-            };
-            let candidate = dir.join(exe_name);
-            if executable_file(&candidate) {
-                return Some(candidate);
-            }
-            ancestor = dir.parent();
-        }
-    }
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
+    for exe_name in [primary_name, legacy_name] {
+        for dir in search_dirs {
             let candidate = dir.join(exe_name);
             if executable_file(&candidate) {
                 return Some(candidate);
@@ -460,6 +465,28 @@ pub fn discover_workbench_cli_binary() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Attempts to locate the sibling `sb-cli` binary (with fallback to legacy `workbench-cli`)
+/// for environment injection.
+pub fn discover_workbench_cli_binary() -> Option<PathBuf> {
+    let sb_env = std::env::var_os(ENV_SB_CLI_PATH);
+    let legacy_env = std::env::var_os(ENV_WORKBENCH_CLI_PATH);
+    let mut search_dirs = Vec::new();
+    if let Ok(current) = std::env::current_exe() {
+        let mut ancestor = current.parent();
+        for _ in 0..5 {
+            let Some(dir) = ancestor else {
+                break;
+            };
+            search_dirs.push(dir.to_path_buf());
+            ancestor = dir.parent();
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        search_dirs.extend(std::env::split_paths(&path_var));
+    }
+    discover_cli_binary_with_env_and_dirs(sb_env.as_deref(), legacy_env.as_deref(), &search_dirs)
 }
 
 /// Generates a unique local control endpoint for a `CoreRuntime` instance.
@@ -1683,5 +1710,78 @@ mod tests {
         );
 
         server.shutdown();
+    }
+
+    #[test]
+    fn wo_111_discover_cli_binary_prefers_sb_env_and_bin_with_workbench_fallback() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "sb-cli-discover-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp discover dir");
+
+        let make_exec = |name: &str| -> PathBuf {
+            let p = dir.join(name);
+            std::fs::write(&p, b"#!/bin/sh\n").expect("write dummy cli");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mut perms = std::fs::metadata(&p).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&p, perms).unwrap();
+            }
+            p
+        };
+
+        let env_sb = make_exec("custom-sb-cli.exe");
+        let env_legacy = make_exec("custom-workbench-cli.exe");
+        let bin_legacy = make_exec(if cfg!(windows) {
+            "workbench-cli.exe"
+        } else {
+            "workbench-cli"
+        });
+        let dirs = vec![dir.clone()];
+
+        // 1. SB_CLI_PATH wins over WORKBENCH_CLI_PATH and search directories.
+        assert_eq!(
+            discover_cli_binary_with_env_and_dirs(
+                Some(env_sb.as_os_str()),
+                Some(env_legacy.as_os_str()),
+                &dirs,
+            ),
+            Some(env_sb)
+        );
+
+        // 2. WORKBENCH_CLI_PATH fallback works when SB_CLI_PATH is unset or blank.
+        assert_eq!(
+            discover_cli_binary_with_env_and_dirs(
+                Some(std::ffi::OsStr::new("")),
+                Some(env_legacy.as_os_str()),
+                &dirs,
+            ),
+            Some(env_legacy)
+        );
+
+        // 3. Directory search falls back to legacy workbench-cli when sb-cli is absent.
+        assert_eq!(
+            discover_cli_binary_with_env_and_dirs(None, None, &dirs),
+            Some(bin_legacy)
+        );
+
+        // 4. Once sb-cli exists in search dirs, it takes priority over legacy workbench-cli.
+        let bin_sb = make_exec(if cfg!(windows) {
+            "sb-cli.exe"
+        } else {
+            "sb-cli"
+        });
+        assert_eq!(
+            discover_cli_binary_with_env_and_dirs(None, None, &dirs),
+            Some(bin_sb)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

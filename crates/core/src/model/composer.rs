@@ -352,9 +352,9 @@ pub struct ThreadReference {
 }
 
 impl ThreadReference {
-    /// Canonical local thread URI (`workbench://local/threads/<thread_id>`).
+    /// Canonical local thread URI (`sb://local/threads/<thread_id>`).
     pub fn local_uri(thread_id: &str) -> String {
-        format!("workbench://local/threads/{thread_id}")
+        format!("sb://local/threads/{thread_id}")
     }
 
     /// Canonical short thread URI used in lightweight prompt references and `thread read`

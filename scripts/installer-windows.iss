@@ -39,7 +39,7 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 SetupIconFile={#RepoRoot}\crates\app\assets\sb.ico
-UninstallDisplayIcon={app}\workbench.exe
+UninstallDisplayIcon={app}\sb.exe
 UninstallDisplayName=SchrodingerBox (SB)
 CloseApplications=yes
 RestartApplications=yes
@@ -51,17 +51,22 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
+[InstallDelete]
+Type: files; Name: "{app}\workbench.exe"
+Type: files; Name: "{app}\workbench-cli.exe"
+Type: files; Name: "{app}\workbench-relay.exe"
+
 [Files]
-Source: "{#SourceDir}\workbench.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\workbench-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\workbench-relay.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\sb.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\sb-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\sb-relay.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\assets\*"; DestDir: "{app}\assets"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 
 [Icons]
-Name: "{autoprograms}\SchrodingerBox"; Filename: "{app}\workbench.exe"
-Name: "{autodesktop}\SchrodingerBox"; Filename: "{app}\workbench.exe"; Tasks: desktopicon
+Name: "{autoprograms}\SchrodingerBox"; Filename: "{app}\sb.exe"
+Name: "{autodesktop}\SchrodingerBox"; Filename: "{app}\sb.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\workbench.exe"; Description: "{cm:LaunchProgram,SchrodingerBox}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\sb.exe"; Description: "{cm:LaunchProgram,SchrodingerBox}"; Flags: nowait postinstall skipifsilent
 ; The updater exits before files are replaced, so Restart Manager has no running app to relaunch.
-Filename: "{app}\workbench.exe"; Flags: nowait runasoriginaluser skipifnotsilent
+Filename: "{app}\sb.exe"; Flags: nowait runasoriginaluser skipifnotsilent

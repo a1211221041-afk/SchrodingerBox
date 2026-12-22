@@ -54,10 +54,10 @@ impl Default for CliArgs {
 
 fn usage_text() -> &'static str {
     "\
-workbench-relay - minimal cross-platform opaque WSS relay server
+sb-relay - minimal cross-platform opaque WSS relay server
 
 USAGE:
-    workbench-relay [OPTIONS]
+    sb-relay [OPTIONS]
 
 OPTIONS:
     --listen <ADDR>                     Bind address (default: 0.0.0.0:443)
@@ -245,13 +245,13 @@ async fn main() -> ExitCode {
     let handle = match RelayServer::spawn(config).await {
         Ok(h) => h,
         Err(err) => {
-            eprintln!("error: failed to start workbench-relay: {err}");
+            eprintln!("error: failed to start sb-relay: {err}");
             return ExitCode::FAILURE;
         }
     };
 
     eprintln!(
-        "workbench-relay listening on {} (mode={}, relay_host={})",
+        "sb-relay listening on {} (mode={}, relay_host={})",
         handle.local_addr(),
         mode_label,
         handle.relay_host()

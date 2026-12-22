@@ -35,9 +35,10 @@ pub use oneshot::{
     control_oneshot,
 };
 pub use pipe::{
-    ENV_WORKBENCH_CLI_PATH, ENV_WORKBENCH_CONTROL_PIPE, ENV_WORKBENCH_SESSION_TOKEN,
-    NamedPipeControlServer, PipeControlError, PipeControlRequest, PipeControlResponse,
-    SessionCredential, SessionCredentialRegistry, TokenAuthError, discover_workbench_cli_binary,
+    ENV_SB_CLI_PATH, ENV_SB_CONTROL_PIPE, ENV_SB_SESSION_TOKEN, ENV_WORKBENCH_CLI_PATH,
+    ENV_WORKBENCH_CONTROL_PIPE, ENV_WORKBENCH_SESSION_TOKEN, NamedPipeControlServer,
+    PipeControlError, PipeControlRequest, PipeControlResponse, SessionCredential,
+    SessionCredentialRegistry, TokenAuthError, discover_workbench_cli_binary,
     generate_random_bearer_token_hex, handle_pipe_request_line, next_control_pipe_name,
     send_pipe_control_request, send_raw_pipe_line,
 };

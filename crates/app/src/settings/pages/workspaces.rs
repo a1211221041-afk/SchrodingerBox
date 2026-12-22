@@ -751,7 +751,7 @@ fn render_workspace_detail_pane(
                     div()
                         .text_size(px(theme.typo.caption_size))
                         .text_color(theme.text_faint)
-                        .child("策略由 CoreRuntime 在本地委派、workbench-cli、Codex dynamicTools 与远端 Peer RPC 链路统一强制执行。"),
+                        .child("策略由 CoreRuntime 在本地委派、sb-cli、Codex dynamicTools 与远端 Peer RPC 链路统一强制执行。"),
                 ),
         )
         // Shared workspace whitelist (sole editing point in the entire app)

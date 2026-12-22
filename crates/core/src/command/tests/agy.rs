@@ -4642,6 +4642,22 @@ fn wo061_worktree_forbid_blocks_ancestor_subprojects_injects_instructions_and_re
         .is_none(),
         "git -C <allow_dir> targeting non-forbidden sibling must not be blocked"
     );
+    for cli_wt_cmd in [
+        "sb-cli delegate start --worktree feat-x --prompt test",
+        "$SB_CLI_PATH delegate start --worktree feat-x --prompt test",
+        "workbench-cli delegate start --worktree feat-x --prompt test",
+    ] {
+        assert!(
+            crate::delegation::detect_forbidden_git_worktree_add_command(
+                &db_for_cmd,
+                cli_wt_cmd,
+                Some(&child_ws.to_string_lossy()),
+                Some(&child_ws.to_string_lossy()),
+            )
+            .is_some(),
+            "approval gate helper must block `{cli_wt_cmd}` inside forbidden directory"
+        );
+    }
 
     handle.shutdown();
     let _ = codex_srv.join();
