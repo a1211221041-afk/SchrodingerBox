@@ -1206,7 +1206,7 @@ impl WorkbenchShell {
                     let max_idx = if *is_streaming {
                         0
                     } else {
-                        resolve_assistant_annotation_context(&thread.transcript, id).len()
+                        resolve_numbered_assistant_annotations(&thread.transcript, id).len()
                     };
                     (id.clone(), content.clone(), *is_streaming, max_idx)
                 }
