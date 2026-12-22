@@ -3457,6 +3457,11 @@ impl Render for WorkbenchShell {
         cx.set_global(crate::composer::ComposerCodexRateLimitsState {
             snapshot: self.codex_rate_limits.clone(),
         });
+        let quota_snap_elapsed = self.sync_quota_popover_effects(now, reduce_motion, cx);
+        cx.set_global(crate::composer::usage_bar::ComposerQuotaVisualState {
+            snap_elapsed_secs: quota_snap_elapsed,
+            backcalc_samples: self.quota_backcalc_cache.clone(),
+        });
         let active_harness = self.store.active_harness();
         cx.set_global(ComposerModelSyncState {
             syncing_harness: self
@@ -3575,6 +3580,7 @@ impl Render for WorkbenchShell {
         if ignition_sample.active
             || self.button_sweep.is_active_at(now, reduce_motion)
             || self.turn_start_sweep.is_active_at(now, reduce_motion)
+            || quota_snap_elapsed.is_some()
         {
             window.request_animation_frame();
         }

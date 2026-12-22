@@ -1070,6 +1070,11 @@ pub struct WorkbenchShell {
     toast_undo_tab_pending: bool,
     seen_codex_config_warnings: BTreeSet<String>,
     codex_rate_limits: Option<CodexRateLimitsSnapshot>,
+    quota_snap_played: bool,
+    quota_snap_started_at: Option<Instant>,
+    quota_backcalc_cache: BTreeMap<String, crate::composer::usage_bar::QuotaWindowUsageSample>,
+    quota_backcalc_signature: Option<String>,
+    quota_backcalc_task: Option<Task<()>>,
     forking_in_progress: bool,
     session_tab_menu: Option<session_tabs::SessionTabMenuState>,
     all_tabs_search_input: Entity<InputState>,
@@ -2078,6 +2083,11 @@ impl WorkbenchShell {
             toast_undo_tab_pending: false,
             seen_codex_config_warnings: BTreeSet::new(),
             codex_rate_limits: None,
+            quota_snap_played: false,
+            quota_snap_started_at: None,
+            quota_backcalc_cache: BTreeMap::new(),
+            quota_backcalc_signature: None,
+            quota_backcalc_task: None,
             forking_in_progress: false,
             session_tab_menu: None,
             all_tabs_search_input,
@@ -3440,6 +3450,239 @@ impl WorkbenchShell {
         next.set_harness_enabled(harness, true);
         self.apply_and_persist_bili_config(next, cx);
     }
+
+    fn active_quota_popover_has_used_bar(&self) -> (bool, bool) {
+        if self.store.active_remote_thread.is_some() {
+            return (false, false);
+        }
+        match self.store.active_harness() {
+            HarnessKind::Agy => match self.store.agy_quota.as_ref() {
+                Some(snap) if !snap.buckets.is_empty() => {
+                    let any_used = snap
+                        .buckets
+                        .iter()
+                        .any(|b| b.used_percent > 0 || b.remaining_permille < 1000);
+                    (true, any_used)
+                }
+                _ => (false, false),
+            },
+            HarnessKind::Codex => match self.codex_rate_limits.as_ref() {
+                Some(snap) => {
+                    let windows = [snap.primary.as_ref(), snap.secondary.as_ref()];
+                    let has_data = windows
+                        .iter()
+                        .flatten()
+                        .any(|w| w.used_percent.is_some());
+                    let any_used = windows
+                        .iter()
+                        .flatten()
+                        .any(|w| w.used_percent.is_some_and(|u| u > 0));
+                    (has_data, any_used)
+                }
+                None => (false, false),
+            },
+            HarnessKind::Pi => (false, false),
+        }
+    }
+
+    fn build_active_quota_backcalc_request(
+        &self,
+        now_ms: i64,
+    ) -> Option<(String, Vec<crate::composer::usage_bar::QuotaBackcalcWindowSpec>)> {
+        if self.store.active_remote_thread.is_some() {
+            return None;
+        }
+        let menu_gen = self.composer_menu_gen;
+        match self.store.active_harness() {
+            HarnessKind::Agy => {
+                let snap = self.store.agy_quota.as_ref()?;
+                if snap.buckets.is_empty() {
+                    return None;
+                }
+                let specs =
+                    crate::composer::usage_bar::build_agy_quota_backcalc_specs(snap, now_ms);
+                let mut sig = format!("agy:{menu_gen}:{}", snap.fetched_at_ms);
+                for b in &snap.buckets {
+                    sig.push('|');
+                    sig.push_str(&b.id);
+                    sig.push(':');
+                    if let Some(rt) = b.reset_time.as_deref() {
+                        sig.push_str(rt);
+                    }
+                }
+                Some((sig, specs))
+            }
+            HarnessKind::Codex => {
+                let snap = self.codex_rate_limits.as_ref()?;
+                let specs =
+                    crate::composer::usage_bar::build_codex_quota_backcalc_specs(snap, now_ms);
+                if specs.is_empty() {
+                    return None;
+                }
+                let sig = format!(
+                    "codex:{menu_gen}:{:?}:{:?}",
+                    snap.primary.as_ref().and_then(|w| w.resets_at),
+                    snap.secondary.as_ref().and_then(|w| w.resets_at),
+                );
+                Some((sig, specs))
+            }
+            HarnessKind::Pi => None,
+        }
+    }
+
+    /// Invoked immediately after toggling the session-bottom quota popover trigger (`WO-101`).
+    pub(crate) fn on_quota_popover_toggled(&mut self, cx: &mut Context<Self>) {
+        if self.composer_menu
+            == Some(ComposerPopupMenu::Usage(
+                crate::composer::UsagePopoverKind::Quota,
+            ))
+        {
+            self.trigger_quota_backcalc_refresh(false, cx);
+        } else {
+            self.quota_snap_started_at = None;
+        }
+    }
+
+    /// Invoked when fresh `agy` or `Codex` quota snapshots arrive from `CoreRuntime` (`WO-101`).
+    pub(crate) fn on_quota_snapshot_updated(&mut self, cx: &mut Context<Self>) {
+        if self.composer_menu
+            == Some(ComposerPopupMenu::Usage(
+                crate::composer::UsagePopoverKind::Quota,
+            ))
+        {
+            self.trigger_quota_backcalc_refresh(true, cx);
+        }
+    }
+
+    /// Queries local `usage_analytics` spend for the active quota popover's windows on a background
+    /// thread without blocking UI rendering (`WO-101`).
+    pub(crate) fn trigger_quota_backcalc_refresh(&mut self, force: bool, cx: &mut Context<Self>) {
+        let now_ms = workbench_core::store::unix_epoch_ms();
+        let Some((signature, specs)) = self.build_active_quota_backcalc_request(now_ms) else {
+            return;
+        };
+        if !force && self.quota_backcalc_signature.as_deref() == Some(signature.as_str()) {
+            return;
+        }
+        self.quota_backcalc_signature = Some(signature);
+        let db_path = self.db_path.clone();
+        self.quota_backcalc_task = Some(cx.spawn(async move |weak, cx| {
+            let samples = cx
+                .background_executor()
+                .spawn(async move {
+                    query_quota_windows_backcalc(db_path.as_deref(), &specs, now_ms)
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.quota_backcalc_task = None;
+                for (key, sample) in samples {
+                    this.quota_backcalc_cache.insert(key, sample);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Synchronizes the one-shot first-open quota "Thanos snap" particle effect and ensures
+    /// zero animation frames are scheduled once finished or when the popover closes (`WO-101`).
+    pub(crate) fn sync_quota_popover_effects(
+        &mut self,
+        now: Instant,
+        reduce_motion: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<f32> {
+        let quota_popover_open = self.composer_menu
+            == Some(ComposerPopupMenu::Usage(
+                crate::composer::UsagePopoverKind::Quota,
+            ));
+        if !quota_popover_open {
+            self.quota_snap_started_at = None;
+            return None;
+        }
+        self.trigger_quota_backcalc_refresh(false, cx);
+        let (has_data, any_used) = self.active_quota_popover_has_used_bar();
+        if !self.quota_snap_played && has_data && any_used {
+            self.quota_snap_played = true;
+            if !reduce_motion {
+                self.quota_snap_started_at = Some(now);
+            }
+        }
+        if let Some(started) = self.quota_snap_started_at {
+            let elapsed = now.saturating_duration_since(started).as_secs_f32();
+            if !reduce_motion && elapsed < crate::composer::usage_bar::QUOTA_SNAP_TOTAL_SECS {
+                return Some(elapsed);
+            }
+            self.quota_snap_started_at = None;
+        }
+        None
+    }
+}
+
+fn query_quota_windows_backcalc(
+    db_path: Option<&std::path::Path>,
+    specs: &[crate::composer::usage_bar::QuotaBackcalcWindowSpec],
+    now_ms: i64,
+) -> BTreeMap<String, crate::composer::usage_bar::QuotaWindowUsageSample> {
+    let mut out = BTreeMap::new();
+    let Some(path) = db_path else {
+        return out;
+    };
+    if specs.is_empty() {
+        return out;
+    }
+    let Ok(conn) = workbench_core::usage_analytics::Connection::open(path) else {
+        return out;
+    };
+    let _ = conn.execute_batch("PRAGMA busy_timeout=1500;");
+    if workbench_core::usage_analytics::ensure_usage_ledger_schema(&conn).is_err() {
+        return out;
+    }
+    let mut report_cache: BTreeMap<
+        (HarnessKind, i64, i64),
+        workbench_core::usage_analytics::UsageQueryResult,
+    > = BTreeMap::new();
+    for spec in specs {
+        let range_key = (spec.harness, spec.start_ms, spec.end_ms);
+        if !report_cache.contains_key(&range_key) {
+            let query = workbench_core::usage_analytics::UsageQuery {
+                start_ms: spec.start_ms,
+                end_ms: spec.end_ms,
+                tz_offset_secs: 0,
+                precision: workbench_core::usage_analytics::BucketPrecision::Day,
+                filter: workbench_core::usage_analytics::UsageFilter {
+                    machine: None,
+                    harness: Some(spec.harness.code().to_string()),
+                    model: None,
+                    project: None,
+                },
+            };
+            let Ok(fetched) =
+                workbench_core::usage_analytics::query_usage_analytics(&conn, &query, now_ms)
+            else {
+                continue;
+            };
+            report_cache.insert(range_key, fetched);
+        }
+        let Some(report) = report_cache.get(&range_key) else {
+            continue;
+        };
+        let mut cost_micros: u64 = 0;
+        let mut tokens: u64 = 0;
+        for row in &report.by_model {
+            if spec.model_family.matches_model(&row.key) {
+                cost_micros = cost_micros.saturating_add(row.agg.cost_micros);
+                tokens = tokens.saturating_add(row.agg.total_tokens());
+            }
+        }
+        out.insert(
+            spec.cache_key.clone(),
+            crate::composer::usage_bar::QuotaWindowUsageSample {
+                cost_micros,
+                tokens,
+            },
+        );
+    }
+    out
 }
 
 impl Drop for WorkbenchShell {
