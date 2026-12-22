@@ -3307,15 +3307,17 @@ fn render_context_tab(
                     )
                 })),
         )
-        // Section 2C: Context Offloading (`billion-context` / `bili`) (`WO-023`)
-        .child(context_offload::render_context_offload_section(
-            theme,
-            store,
-            bili_panel,
-            bili_endpoint_input,
-            copied_key,
-            cx,
-        ))
+        // Section 2C: Context Offloading (`billion-context` / `bili`) (`WO-023` / gated by `WO-116`)
+        .when(crate::composer::BILI_CONTEXT_UI_VISIBLE, |col| {
+            col.child(context_offload::render_context_offload_section(
+                theme,
+                store,
+                bili_panel,
+                bili_endpoint_input,
+                copied_key,
+                cx,
+            ))
+        })
         // Section 3: Compact Session Environment + Quick Actions
         .child(
             div()
@@ -4061,5 +4063,32 @@ mod tests {
         }
         assert_eq!(format_tokens_with_commas(128_000), "128,000");
         assert_eq!(format_tokens_with_commas(842), "842");
+    }
+
+    #[test]
+    fn wo_116_right_panel_hides_bili_context_section_when_disabled() {
+        assert!(
+            !crate::composer::BILI_CONTEXT_UI_VISIBLE,
+            "BILI_CONTEXT_UI_VISIBLE must default to false"
+        );
+
+        let src = include_str!("mod.rs");
+        let prod = src.split("#[cfg(test)]").next().expect("prod section");
+        let gate_pos = prod
+            .find(".when(crate::composer::BILI_CONTEXT_UI_VISIBLE,")
+            .expect("right_panel/mod.rs must gate Section 2C on crate::composer::BILI_CONTEXT_UI_VISIBLE");
+        let call_pos = prod
+            .find("context_offload::render_context_offload_section(")
+            .expect("render_context_offload_section call");
+        assert_eq!(
+            prod.matches("context_offload::render_context_offload_section(")
+                .count(),
+            1,
+            "render_context_offload_section should appear exactly once and only inside the BILI_CONTEXT_UI_VISIBLE gate"
+        );
+        assert!(
+            gate_pos < call_pos && call_pos - gate_pos < 120,
+            "context_offload::render_context_offload_section must be directly gated by BILI_CONTEXT_UI_VISIBLE"
+        );
     }
 }
