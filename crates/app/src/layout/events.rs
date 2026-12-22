@@ -1008,6 +1008,9 @@ impl WorkbenchShell {
             } => {
                 self.store
                     .apply_agy_quota_updated(quota, refreshing, error);
+                if !refreshing {
+                    self.on_quota_snapshot_updated(cx);
+                }
                 true
             }
             CoreEvent::BiliServiceStatusUpdated(snapshot) => {
@@ -1917,6 +1920,7 @@ impl WorkbenchShell {
             }
             CoreEvent::CodexRateLimitsUpdated(snapshot) => {
                 self.codex_rate_limits = snapshot;
+                self.on_quota_snapshot_updated(cx);
                 true
             }
             CoreEvent::Error { operation, message } => {
