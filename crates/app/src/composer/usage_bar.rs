@@ -31,6 +31,13 @@ use crate::composer::ComposerPopupMenu;
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
 
+/// Master visibility switch for all user-facing `billion-context` (`bili`) context-offloading
+/// UI elements and settings entry points (`WO-116`).
+///
+/// Underlying Core state machines, protocols, and persisted config remain intact so the UI can be
+/// re-enabled in one place without dead-code churn.
+pub(crate) const BILI_CONTEXT_UI_VISIBLE: bool = false;
+
 /// Which session-bottom detail popover is currently open (`WO-010`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsagePopoverKind {
@@ -1304,7 +1311,11 @@ pub fn build_usage_strip_summary_with_codex_limits(
     let tooltip_text = format!("{compact_text}（点击展开额度与明细）");
 
     let offload_phase = resolve_offload_phase(state);
-    let offload_item = offload_strip_item(state);
+    let offload_item = if BILI_CONTEXT_UI_VISIBLE {
+        offload_strip_item(state)
+    } else {
+        None
+    };
     let offload_tooltip_text = offload_item
         .as_ref()
         .map(|item| format!("{}（点击打开右侧栏上下文卸载）", item.text));
@@ -1426,7 +1437,7 @@ pub fn render_usage_metrics_bar(
     let show_mini_bars = host_width >= 520.0;
     let show_cost_meter = host_width >= 360.0;
     let show_chevron = host_width >= 420.0;
-    let show_offload_hint = host_width >= 480.0;
+    let show_offload_hint = BILI_CONTEXT_UI_VISIBLE && host_width >= 480.0;
     let quota_item = summary.quota_item;
     let quota_remaining_permille = summary.quota_remaining_permille;
     let quota_tooltip = summary.quota_tooltip_text;
@@ -1689,72 +1700,75 @@ pub fn render_usage_metrics_bar(
                     )
                 }),
         )
-        .when_some(offload_item, |bar, item| {
-            let tip = offload_tooltip
-                .clone()
-                .unwrap_or_else(|| format!("{}（点击打开右侧栏上下文卸载）", item.text));
-            let status_text = item
-                .text
-                .strip_prefix("卸载 ")
-                .unwrap_or(&item.text)
-                .to_string();
-            let icon_color = match offload_phase {
-                ContextOffloadPhase::Active { .. } => theme.good_ink,
-                ContextOffloadPhase::ServiceDown
-                | ContextOffloadPhase::Degraded
-                | ContextOffloadPhase::RestartRequired
-                | ContextOffloadPhase::NotRouted => theme.signal_pending_ink,
-                _ => theme.text_muted,
-            };
-            bar.child(
-                div()
-                    .id("btn-composer-usage-offload-toggle")
-                    .h(px(30.))
-                    .flex_shrink_0()
-                    .px(px(8.))
-                    .rounded(theme.r_control)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.hover))
-                    .active(|s| s.bg(theme.active))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                    .capture_any_mouse_down(cx.listener(
-                        |this, event: &MouseDownEvent, window, cx| {
-                            if event.button == MouseButton::Left && !window.has_active_prompt() {
-                                this.toggle_or_open_bili_context_panel(window, cx);
-                                cx.stop_propagation();
-                            }
-                        },
-                    ))
-                    .child(
-                        svg()
-                            .path(IconName::Layers.path())
-                            .size(px(14.))
-                            .flex_shrink_0()
-                            .text_color(icon_color),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(theme.fonts.meta())
-                            .text_color(theme.text_muted)
-                            .whitespace_nowrap()
-                            .child("卸载"),
-                    )
-                    .child(mini_offload_switch(theme, offload_phase))
-                    .child(
-                        div()
-                            .id(SharedString::from(item.id))
-                            .flex_shrink_0()
-                            .font_features(theme.tabular_nums())
-                            .text_size(theme.fonts.meta())
-                            .text_color(tone_color(theme, item.tone))
-                            .whitespace_nowrap()
-                            .child(status_text),
-                    ),
-            )
+        .when(BILI_CONTEXT_UI_VISIBLE, |bar| {
+            bar.when_some(offload_item, |bar, item| {
+                let tip = offload_tooltip
+                    .clone()
+                    .unwrap_or_else(|| format!("{}（点击打开右侧栏上下文卸载）", item.text));
+                let status_text = item
+                    .text
+                    .strip_prefix("卸载 ")
+                    .unwrap_or(&item.text)
+                    .to_string();
+                let icon_color = match offload_phase {
+                    ContextOffloadPhase::Active { .. } => theme.good_ink,
+                    ContextOffloadPhase::ServiceDown
+                    | ContextOffloadPhase::Degraded
+                    | ContextOffloadPhase::RestartRequired
+                    | ContextOffloadPhase::NotRouted => theme.signal_pending_ink,
+                    _ => theme.text_muted,
+                };
+                bar.child(
+                    div()
+                        .id("btn-composer-usage-offload-toggle")
+                        .h(px(30.))
+                        .flex_shrink_0()
+                        .px(px(8.))
+                        .rounded(theme.r_control)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .capture_any_mouse_down(cx.listener(
+                            |this, event: &MouseDownEvent, window, cx| {
+                                if event.button == MouseButton::Left && !window.has_active_prompt()
+                                {
+                                    this.toggle_or_open_bili_context_panel(window, cx);
+                                    cx.stop_propagation();
+                                }
+                            },
+                        ))
+                        .child(
+                            svg()
+                                .path(IconName::Layers.path())
+                                .size(px(14.))
+                                .flex_shrink_0()
+                                .text_color(icon_color),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(theme.fonts.meta())
+                                .text_color(theme.text_muted)
+                                .whitespace_nowrap()
+                                .child("卸载"),
+                        )
+                        .child(mini_offload_switch(theme, offload_phase))
+                        .child(
+                            div()
+                                .id(SharedString::from(item.id))
+                                .flex_shrink_0()
+                                .font_features(theme.tabular_nums())
+                                .text_size(theme.fonts.meta())
+                                .text_color(tone_color(theme, item.tone))
+                                .whitespace_nowrap()
+                                .child(status_text),
+                        ),
+                )
+            })
         })
 }
 
@@ -3697,5 +3711,87 @@ mod tests {
             );
             cursor = start + 5;
         }
+    }
+
+    #[test]
+    fn wo_116_bili_context_ui_hidden_by_default() {
+        use workbench_core::model::BiliOffloadStats;
+
+        assert!(
+            !BILI_CONTEXT_UI_VISIBLE,
+            "bili context offloading UI must be hidden by default"
+        );
+
+        // Even when underlying bili state is active, the strip summary suppresses the offload item
+        // while pure phase helpers (`resolve_offload_phase` / `offload_strip_item`) remain intact.
+        let active_state = ComposerUsageMetricsState {
+            offload: Some(ContextOffloadView {
+                enabled: true,
+                service: BiliServiceStatus::Running {
+                    port: 18787,
+                    version: "0.4.2".into(),
+                },
+                strategy: BiliHarnessStrategy::PiPlugin,
+                harness_enabled: true,
+                needs_engine_restart: false,
+                session: Some(BiliSessionOffload {
+                    route: Some(BiliRouteState::Routed),
+                    stats: Some(BiliOffloadStats {
+                        tokens_before: Some(412_000),
+                        tokens_after: Some(156_000),
+                        folded_ranges: Some(7),
+                        prefix_cache_hit_permille: Some(974),
+                    }),
+                    sampled_at: Some("14:52:30".into()),
+                    phase: None,
+                    native_session_id: None,
+                    source_endpoint: None,
+                }),
+                dashboard_url: Some("http://127.0.0.1:18787/__bili/".into()),
+                refreshing: false,
+                last_error: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_offload_phase(&active_state),
+            ContextOffloadPhase::Active {
+                saved_permille: 621
+            }
+        );
+        assert!(offload_strip_item(&active_state).is_some());
+
+        let summary = build_usage_strip_summary(&active_state);
+        assert!(
+            summary.offload_item.is_none(),
+            "usage strip summary must omit offload_item when BILI_CONTEXT_UI_VISIBLE is false"
+        );
+        assert!(
+            summary.offload_tooltip_text.is_none(),
+            "usage strip summary must omit offload_tooltip_text when BILI_CONTEXT_UI_VISIBLE is false"
+        );
+
+        // Static guard: production render path in `render_usage_metrics_bar` gates offload UI on
+        // `BILI_CONTEXT_UI_VISIBLE`.
+        let raw = include_str!("usage_bar.rs");
+        let prod = raw.split("#[cfg(test)]").next().expect("prod section");
+        let bar_start = prod
+            .find("pub fn render_usage_metrics_bar(")
+            .expect("render_usage_metrics_bar");
+        let bar_end = prod[bar_start..]
+            .find("fn detail_section_heading(")
+            .map(|offset| bar_start + offset)
+            .expect("end of render_usage_metrics_bar");
+        let bar_body = &prod[bar_start..bar_end];
+        let gate_pos = bar_body
+            .find(".when(BILI_CONTEXT_UI_VISIBLE,")
+            .expect("render_usage_metrics_bar must gate offload block with BILI_CONTEXT_UI_VISIBLE");
+        let btn_pos = bar_body
+            .find("btn-composer-usage-offload-toggle")
+            .expect("offload toggle inside gated block");
+        assert!(
+            gate_pos < btn_pos,
+            "btn-composer-usage-offload-toggle must appear inside the BILI_CONTEXT_UI_VISIBLE gate"
+        );
     }
 }
