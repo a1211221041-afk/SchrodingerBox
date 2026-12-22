@@ -41,7 +41,8 @@ use crate::sidebar::{
     render_thread_context_menu, render_workspace_context_menu,
 };
 use crate::theme::{
-    GpuiTheme, SessionNavMode, ToastTone, render_toast_overlay_with_action, toggle_theme_mode,
+    GpuiTheme, SessionNavMode, TOAST_TOP_OFFSET_BELOW_TABS_PX, TOAST_TOP_OFFSET_DEFAULT_PX,
+    ToastTone, render_toast_overlay_with_action_at_top, toggle_theme_mode,
 };
 use crate::thread::annotations::{render_annotation_popover, render_floating_annotate_button};
 use crate::thread::{
@@ -60,6 +61,13 @@ const TREE_WIDTH: f32 = 248.;
 const RAIL_WIDTH: f32 = 56.;
 const MIN_CANVAS: f32 = 720. + 2. * 32.;
 const DOCK_MIN_WIDTH: f32 = RAIL_WIDTH + MIN_CANVAS + DRAWER_WIDTH;
+
+pub(super) const fn main_shell_toast_top_offset_px(session_nav_mode: SessionNavMode) -> f32 {
+    match session_nav_mode {
+        SessionNavMode::Tabs => TOAST_TOP_OFFSET_BELOW_TABS_PX,
+        SessionNavMode::Sidebar => TOAST_TOP_OFFSET_DEFAULT_PX,
+    }
+}
 
 pub(super) fn shell_sidebar_max_width(vw: f32, docked_right_width: f32) -> f32 {
     let min_main = if docked_right_width > 0. {
@@ -3860,6 +3868,7 @@ impl Render for WorkbenchShell {
 
         let ui_prefs = crate::theme::current_ui_preferences(cx);
         let is_tabs_mode = ui_prefs.session_nav_mode == SessionNavMode::Tabs;
+        let toast_top_offset_px = main_shell_toast_top_offset_px(ui_prefs.session_nav_mode);
         let tab_strip_height = if is_tabs_mode {
             super::session_tabs::TAB_STRIP_HEIGHT
         } else {
@@ -4591,7 +4600,7 @@ impl Render for WorkbenchShell {
                         this.undo_last_closed_session_tab(window, cx);
                     })
                 });
-                root.child(render_toast_overlay_with_action(
+                root.child(render_toast_overlay_with_action_at_top(
                     &theme,
                     &item,
                     "main-shell",
@@ -4599,9 +4608,35 @@ impl Render for WorkbenchShell {
                         this.dismiss_toast(cx);
                     }),
                     undo_handler,
+                    toast_top_offset_px,
                 ))
             })
             // Client-side edge/corner resize handles for CSD environments (e.g. GNOME Wayland).
             .children(render_client_resize_handles(window))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::session_tabs::TAB_STRIP_HEIGHT;
+
+    #[test]
+    fn wo_110_main_shell_toast_offset_clears_topbar_and_session_tabs() {
+        let tabs_offset = main_shell_toast_top_offset_px(SessionNavMode::Tabs);
+        let topbar_and_tabs_bottom = TOPBAR_HEIGHT + TAB_STRIP_HEIGHT;
+        assert_eq!(tabs_offset, TOAST_TOP_OFFSET_BELOW_TABS_PX);
+        assert!(
+            tabs_offset > topbar_and_tabs_bottom,
+            "tabs-mode toast top offset ({tabs_offset}) must sit strictly below topbar + tab strip ({topbar_and_tabs_bottom})"
+        );
+        assert!(
+            tabs_offset >= 88.0,
+            "tabs-mode toast top offset ({tabs_offset}) must be at least 88.0px to leave breathing room below tabs"
+        );
+        assert_eq!(
+            main_shell_toast_top_offset_px(SessionNavMode::Sidebar),
+            TOAST_TOP_OFFSET_DEFAULT_PX
+        );
     }
 }
