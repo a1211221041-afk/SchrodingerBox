@@ -9,11 +9,11 @@
 <p>An open, native Rust &amp; GPUI platform for coding agent harnesses.<br>Run different agents side by side in one workspace with unified delegation, approvals, and result collection.</p>
 
 <p>
-  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.1.5"><img alt="Latest Release · v0.1.5" src="https://img.shields.io/badge/Release-v0.1.5-0D9488?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.5/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/tree/v0.1.5/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.5/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.5/Cargo.toml"><img alt="License · MIT" src="https://img.shields.io/badge/License-MIT-0F766E?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.1.6"><img alt="Latest Release · v0.1.6" src="https://img.shields.io/badge/Release-v0.1.6-0D9488?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.6/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/tree/v0.1.6/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.6/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.6/Cargo.toml"><img alt="License · MIT" src="https://img.shields.io/badge/License-MIT-0F766E?style=flat-square"></a>
 </p>
 
 <p>
@@ -94,14 +94,20 @@ Managed sessions talk to the local control pipe through [`sb-cli`](./crates/cli)
 
 ## Install
 
-| Platform | [v0.1.5 downloads](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.5) | Installation |
+| Platform | [v0.1.6 downloads](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.6) | Installation |
 | --- | --- | --- |
-| Windows x64 | [Installer](https://github.com/biground/SchrodingerBox/releases/download/v0.1.5/sb-windows-x64-v0.1.5-setup.exe) · [Portable ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.5/sb-windows-x64-v0.1.5.zip) | Run the installer, or extract the full archive. |
-| Ubuntu / Debian x64 | [Debian package](https://github.com/biground/SchrodingerBox/releases/download/v0.1.5/sb_0.1.5_amd64.deb) | `sudo apt install ./sb_0.1.5_amd64.deb` |
-| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.5/sb-linux-x64-v0.1.5.tar.gz) | Extract the archive and run `./install.sh`. |
-| macOS · Apple Silicon | [Build from source](#build-from-source) | Requires Xcode and its command line tools. |
+| Windows x64 | [Installer](https://github.com/biground/SchrodingerBox/releases/download/v0.1.6/sb-windows-x64-v0.1.6-setup.exe) · [Portable ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.6/sb-windows-x64-v0.1.6.zip) | Run the installer, or extract the full archive. |
+| Ubuntu / Debian x64 | [Debian package](https://github.com/biground/SchrodingerBox/releases/download/v0.1.6/sb_0.1.6_amd64.deb) | `sudo apt install ./sb_0.1.6_amd64.deb` |
+| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.6/sb-linux-x64-v0.1.6.tar.gz) | Extract the archive and run `./install.sh`. |
+| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.6/sb-macos-arm64-v0.1.6.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.6/sb-macos-arm64-v0.1.6.tar.gz) | Extract the ZIP and drag `SchrodingerBox.app` to Applications. Use the tar.gz archive for the CLI and portable binaries. |
 
-Verify downloads against [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.1.5/SHA256SUMS.txt).
+Verify downloads against [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.1.6/SHA256SUMS.txt).
+
+If macOS blocks the unsigned app, verify the download source and checksum before running this command.
+
+```sh
+xattr -dr com.apple.quarantine /Applications/SchrodingerBox.app
+```
 
 ### Quick start
 
@@ -117,8 +123,8 @@ Install Git and rustup; the [toolchain file](./rust-toolchain.toml) pins Rust `1
 git clone https://github.com/biground/SchrodingerBox.git
 cd SchrodingerBox
 
-# Build the desktop app only (Rust crate name: workbench-app)
-cargo build --release -p workbench-app
+# Build the desktop app only
+cargo build -p workbench-app --release
 
 # Build the desktop app, CLI, and relay (outputs in target/release/)
 cargo build --release --workspace --bins --locked
@@ -130,8 +136,6 @@ On macOS, run [`bash scripts/package-macos.sh --arch arm64`](./scripts/package-m
 
 - **Executables:** `sb`, `sb-cli`, `sb-relay` (`sb.exe`, `sb-cli.exe`, `sb-relay.exe` on Windows)
 - **Session control variables:** `SB_CLI_PATH`, `SB_CONTROL_PIPE`, `SB_SESSION_TOKEN`, `SB_PARENT_PID`
-
-> Note: The `v0.1.5` prebuilt packages predate this rename. The executable and environment variable names above apply to current source builds and upcoming releases.
 
 ## Roadmap
 

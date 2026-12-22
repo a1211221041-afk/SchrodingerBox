@@ -9,11 +9,11 @@
 <p>原生 Rust + GPUI 开放式多 Harness 桌面平台。<br>在一个工作区里并行驱动不同 Coding Agent，统一委派、审批与结果回收。</p>
 
 <p>
-  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.1.5"><img alt="Latest Release · v0.1.5" src="https://img.shields.io/badge/Release-v0.1.5-0D9488?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.5/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/tree/v0.1.5/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.5/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.5/Cargo.toml"><img alt="License · MIT" src="https://img.shields.io/badge/License-MIT-0F766E?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.1.6"><img alt="Latest Release · v0.1.6" src="https://img.shields.io/badge/Release-v0.1.6-0D9488?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.6/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/tree/v0.1.6/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.6/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.6/Cargo.toml"><img alt="License · MIT" src="https://img.shields.io/badge/License-MIT-0F766E?style=flat-square"></a>
 </p>
 
 <p>
@@ -94,14 +94,20 @@ flowchart LR
 
 ## 安装
 
-| 平台 | [v0.1.5 预构建包](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.5) | 安装方式 |
+| 平台 | [v0.1.6 预构建包](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.6) | 安装方式 |
 | --- | --- | --- |
-| Windows x64 | [安装程序](https://github.com/biground/SchrodingerBox/releases/download/v0.1.5/sb-windows-x64-v0.1.5-setup.exe) · [便携包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.5/sb-windows-x64-v0.1.5.zip) | 运行安装程序，或完整解压便携包。 |
-| Ubuntu / Debian x64 | [Debian 包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.5/sb_0.1.5_amd64.deb) | `sudo apt install ./sb_0.1.5_amd64.deb` |
-| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.5/sb-linux-x64-v0.1.5.tar.gz) | 解压后在目录内运行 `./install.sh`。 |
-| macOS · Apple Silicon | [从源码构建](#从源码构建) | 需要 Xcode 及命令行工具。 |
+| Windows x64 | [安装程序](https://github.com/biground/SchrodingerBox/releases/download/v0.1.6/sb-windows-x64-v0.1.6-setup.exe) · [便携包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.6/sb-windows-x64-v0.1.6.zip) | 运行安装程序，或完整解压便携包。 |
+| Ubuntu / Debian x64 | [Debian 包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.6/sb_0.1.6_amd64.deb) | `sudo apt install ./sb_0.1.6_amd64.deb` |
+| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.6/sb-linux-x64-v0.1.6.tar.gz) | 解压后在目录内运行 `./install.sh`。 |
+| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.6/sb-macos-arm64-v0.1.6.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.6/sb-macos-arm64-v0.1.6.tar.gz) | 解压 ZIP，将 `SchrodingerBox.app` 拖入「应用程序」。命令行工具和便携版请下载 tar.gz。 |
 
-下载后可用 [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.1.5/SHA256SUMS.txt) 校验文件完整性。
+下载后可用 [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.1.6/SHA256SUMS.txt) 校验文件完整性。
+
+若 macOS 拦截未签名的应用，确认下载来源并校验文件后，可执行以下命令。
+
+```sh
+xattr -dr com.apple.quarantine /Applications/SchrodingerBox.app
+```
 
 ### 快速开始
 
@@ -117,8 +123,8 @@ flowchart LR
 git clone https://github.com/biground/SchrodingerBox.git
 cd SchrodingerBox
 
-# 仅构建桌面端（Rust crate 名为 workbench-app）
-cargo build --release -p workbench-app
+# 仅构建桌面端
+cargo build -p workbench-app --release
 
 # 同时构建桌面端、CLI 与中继（产物位于 target/release/）
 cargo build --release --workspace --bins --locked
@@ -130,8 +136,6 @@ macOS 在完成全量构建后，可运行 [`bash scripts/package-macos.sh --arc
 
 - **可执行文件**：`sb`、`sb-cli`、`sb-relay`（Windows 对应 `sb.exe`、`sb-cli.exe`、`sb-relay.exe`）
 - **会话控制变量**：`SB_CLI_PATH`、`SB_CONTROL_PIPE`、`SB_SESSION_TOKEN`、`SB_PARENT_PID`
-
-> 注：`v0.1.5` 预构建包发布早于此次命令与环境变量更名，上述命名适用于当前源码构建及后续版本。
 
 ## 路线图
 
