@@ -2451,6 +2451,28 @@ impl CoreWorker {
                 self.handle_test_bili_endpoint(endpoint);
                 Ok(None)
             }
+            UiCommand::AskBtwSideExplain {
+                request_id,
+                thread_id,
+                workspace_path,
+                harness,
+                model_id,
+                prompt,
+            } => {
+                self.handle_ask_btw_side_explain(
+                    request_id,
+                    thread_id,
+                    workspace_path,
+                    harness,
+                    model_id,
+                    prompt,
+                );
+                Ok(None)
+            }
+            UiCommand::CancelBtwSideExplain { request_id } => {
+                self.handle_cancel_btw_side_explain(request_id);
+                Ok(None)
+            }
             UiCommand::SubmitPrompt { .. }
             | UiCommand::SubmitAnnotatedPrompt { .. }
             | UiCommand::SubmitMediaPrompt { .. }

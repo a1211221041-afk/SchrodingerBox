@@ -2158,6 +2158,35 @@ impl WorkbenchShell {
                 self.watchdog_alerts = alerts;
                 true
             }
+            CoreEvent::BtwExplainDelta {
+                request_id,
+                thread_id: _,
+                delta,
+            } => {
+                let mut applied = false;
+                for sess in self.btw_sessions.values_mut() {
+                    if sess.apply_delta(&request_id, &delta) {
+                        applied = true;
+                        break;
+                    }
+                }
+                applied
+            }
+            CoreEvent::BtwExplainFinished {
+                request_id,
+                thread_id: _,
+                ok,
+                error,
+            } => {
+                let mut applied = false;
+                for sess in self.btw_sessions.values_mut() {
+                    if sess.apply_finished(&request_id, ok, error.clone()) {
+                        applied = true;
+                        break;
+                    }
+                }
+                applied
+            }
             CoreEvent::ShutdownComplete => false,
         }
     }

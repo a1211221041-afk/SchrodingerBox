@@ -162,6 +162,8 @@ mod protocol;
 pub use protocol::*;
 mod agy;
 mod bili;
+mod btw;
+pub use btw::{BtwPromptExcerpt, BtwPromptHistoryTurn, build_btw_explain_prompt};
 mod codex;
 mod codex_events;
 mod dispatch;
@@ -861,6 +863,8 @@ impl CoreRuntime {
         let peer_disable_direct_for_test = config.peer_disable_direct_for_test;
         let bili_config = config.bili_config.clone();
         let agy_native_home = config.agy_native_home.clone();
+        let codex_mode = config.codex_mode.clone();
+        let pi_mode = config.pi_mode.clone();
         let agy_quota_mode = config.agy_mode.clone();
         let agy_native_reader = agy_native_reader
             .unwrap_or_else(|| Arc::new(FsAgyNativeStateReader::new(config.agy_native_home)));
@@ -907,6 +911,8 @@ impl CoreRuntime {
                     agy_idle_reclaim_timeout,
                     watchdog,
                     agy_native_home,
+                    codex_mode,
+                    pi_mode,
                     agy_quota_mode,
                     agy_native_reader,
                     agy_wake_poll_interval,
@@ -1426,6 +1432,19 @@ enum WorkerAsyncResult {
     BiliEndpointTested {
         feedback: BiliActionFeedback,
     },
+    /// Streaming text chunk from an isolated `/btw` sidebar explanation process (`WO-120B`).
+    BtwExplainDelta {
+        request_id: String,
+        thread_id: String,
+        delta: String,
+    },
+    /// Terminal completion signal from an isolated `/btw` sidebar explanation process (`WO-120B`).
+    BtwExplainFinished {
+        request_id: String,
+        thread_id: String,
+        ok: bool,
+        error: Option<String>,
+    },
 }
 
 enum LocalSessionPreparedItem {
@@ -1517,7 +1536,11 @@ struct CoreWorker {
     pi_factory: Option<PiClientFactory>,
     agy_factory: Option<AgyClientFactory>,
     agy_native_home: Option<PathBuf>,
+    codex_mode: CoreCodexMode,
+    pi_mode: CorePiMode,
     agy_quota_mode: CoreAgyMode,
+    btw_tasks: HashMap<String, btw::ActiveBtwTask>,
+    btw_finished_workers: Vec<JoinHandle<()>>,
     agy_quota: Option<crate::model::AgyQuotaSnapshot>,
     agy_quota_in_flight: bool,
     agy_quota_worker: Option<JoinHandle<()>>,

@@ -1313,9 +1313,12 @@ pub struct WorkbenchShell {
     annotation_popover: Option<PendingAnnotationPopover>,
     next_annotation_seq: u64,
     /// Per-thread in-memory `/btw` sidebar explain collection queue (`WO-120A` / `WO-120B`).
-    /// Strictly zero network requests while collecting; `WO-120B` takes over execution.
+    /// Strictly zero network requests while collecting; `WO-120B` executes isolated side sessions.
     btw_queues: BTreeMap<String, Vec<BtwQueueItem>>,
+    /// Per-thread isolated `/btw` sidebar explain session state (`WO-120B`).
+    btw_sessions: BTreeMap<String, crate::right_panel::BtwSessionState>,
     next_btw_seq: u64,
+    next_btw_request_seq: u64,
     /// Per-thread collapsed state for the redesigned composer Annotation Shelf (`WO-120A`).
     annotation_shelf_collapsed: BTreeSet<String>,
     /// Expanded state keys (`{item_id}:{idx}`) for collapsible quoted excerpts in sent user bubbles.
@@ -2353,7 +2356,9 @@ impl WorkbenchShell {
             annotation_popover: None,
             next_annotation_seq: 1,
             btw_queues: BTreeMap::new(),
+            btw_sessions: BTreeMap::new(),
             next_btw_seq: 1,
+            next_btw_request_seq: 1,
             annotation_shelf_collapsed: BTreeSet::new(),
             expanded_sent_annotation_quotes: BTreeSet::new(),
             composer_menu: None,
@@ -2661,6 +2666,11 @@ impl WorkbenchShell {
                 .editors
                 .values()
                 .any(|(_, ta)| ta.read(cx).is_composing())
+            || self.btw_sessions.values().any(|sess| {
+                sess.follow_up_input.read(cx).is_composing()
+                    || sess.queue_question_input.read(cx).is_composing()
+                    || sess.item_question_input.read(cx).is_composing()
+            })
     }
 
     pub fn show_toast(

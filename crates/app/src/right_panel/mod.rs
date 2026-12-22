@@ -5,8 +5,14 @@
 //! - Preserves `RightPanelTab` enum compatibility and lightweight pending-approval handling without
 //!   redundant workspace file-tree / diff / child-compare / duplicate annotation or queue panels.
 
+pub mod btw;
 pub mod context_offload;
 pub mod files;
+
+pub use btw::{
+    BTW_CONCLUSION_TARGET_ID, BtwChatMessage, BtwMessageRole, BtwPanelMode, BtwSessionState,
+    build_main_thread_context_snapshot,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -303,6 +309,7 @@ pub struct RightPanelRenderProps<'a> {
     pub bili_endpoint_input: &'a gpui::Entity<gpui_component::input::InputState>,
     pub copied_key: Option<&'a str>,
     pub btw_queue: &'a [crate::thread::annotations::BtwQueueItem],
+    pub btw_session: Option<&'a BtwSessionState>,
     pub focus_rings: &'a crate::theme::FocusRingRegistry,
     pub shell: WeakEntity<WorkbenchShell>,
 }
@@ -1437,13 +1444,21 @@ pub fn render_right_panel(
                 .child(render_background_page(theme, &props, cx));
         }
         InspectorPage::Explain => {
-            let subtitle = if props.btw_queue.is_empty() {
-                Some("不污染主会话 · 先收集片段".to_string())
-            } else {
-                Some(format!(
+            let subtitle = match props.btw_session.map(|s| s.mode) {
+                Some(BtwPanelMode::Session) => {
+                    let snap = props
+                        .btw_session
+                        .map(|s| s.snapshot_item_count)
+                        .unwrap_or(0);
+                    Some(format!("独立只读会话 · 快照 @ 第 {snap} 条 · 不写入主历史"))
+                }
+                _ if props.btw_queue.is_empty() => {
+                    Some("不污染主会话 · 先收集片段再发送".to_string())
+                }
+                _ => Some(format!(
                     "已收集 {} 条片段 · 尚未发送 · 不污染主会话",
                     props.btw_queue.len()
-                ))
+                )),
             };
             return panel
                 .child(render_subpage_header(
@@ -1454,18 +1469,30 @@ pub fn render_right_panel(
                     &back_fh,
                     cx,
                 ))
-                .child(render_btw_explain_queue_page(theme, props.btw_queue, cx));
+                .child(btw::render_btw_explain_page(
+                    theme,
+                    store,
+                    props.btw_queue,
+                    props.btw_session,
+                    cx,
+                ));
         }
         InspectorPage::Library | InspectorPage::Context => {}
     }
 
     let pending_list = requests(store);
 
-    // 1. Clean 2-tab permanent header bar (`文件库` | `上下文` + collapse button)
+    // 1. Clean 2-tab permanent header bar (`文件库` | `上下文` + lightweight `/btw` capsule + collapse button)
+    let btw_badge_count = props.btw_queue.len();
+    let btw_session_active = props
+        .btw_session
+        .is_some_and(BtwSessionState::has_active_session);
     panel = panel.child(render_permanent_tab_bar(
         theme,
         props.inspector_page,
         &library_entity,
+        btw_badge_count,
+        btw_session_active,
         props.focus_rings,
         cx,
     ));
@@ -1571,245 +1598,19 @@ pub fn render_right_panel(
     panel
 }
 
-/// Renders the `/btw` isolated sidebar explain collection queue preview (`WO-120A`).
-/// Collecting items performs zero network requests; full session execution is wired by `WO-120B`.
-fn render_btw_explain_queue_page(
+fn render_permanent_tab_bar(
     theme: &GpuiTheme,
-    items: &[crate::thread::annotations::BtwQueueItem],
+    active_page: InspectorPage,
+    library_entity: &Entity<files::LibraryPanelState>,
+    btw_badge_count: usize,
+    btw_session_active: bool,
+    focus_rings: &crate::theme::FocusRingRegistry,
     cx: &mut Context<WorkbenchShell>,
 ) -> impl IntoElement {
     let aside = theme.aside_accent();
     let aside_soft = theme.aside_soft();
     let aside_border = theme.aside_border();
-
-    div()
-        .id("right-panel-btw-queue-page")
-        .flex_1()
-        .min_h(px(0.))
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .px(px(14.))
-                .py(px(10.))
-                .border_b_1()
-                .border_color(theme.line)
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .px(px(6.))
-                                        .py(px(1.))
-                                        .rounded(px(5.))
-                                        .bg(aside_soft)
-                                        .border_1()
-                                        .border_color(aside_border)
-                                        .font(theme.fonts.mono_font.clone())
-                                        .text_size(theme.fonts.meta())
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(aside)
-                                        .child("/btw"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(theme.fonts.caption())
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme.text)
-                                        .child(format!("待解释收集队列（{}）", items.len())),
-                                ),
-                        )
-                        .when(!items.is_empty(), |row| {
-                            row.child(
-                                div()
-                                    .id("btn-btw-queue-clear")
-                                    .h(px(24.))
-                                    .px(px(8.))
-                                    .rounded(theme.r_chip)
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme.hover))
-                                    .flex()
-                                    .items_center()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.clear_btw_queue(cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(theme.fonts.meta())
-                                            .text_color(theme.text_muted)
-                                            .child("清空"),
-                                    ),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .text_size(theme.fonts.meta())
-                        .text_color(theme.text_faint)
-                        .child("收集阶段绝不发送请求；支持跨消息连续收集后统一在独立旁白会话中解释。"),
-                ),
-        )
-        .child(
-            scroll("btw-queue-scroll-list")
-                .when(items.is_empty(), |list| {
-                    list.child(
-                        div()
-                            .mt(px(20.))
-                            .px(px(16.))
-                            .py(px(18.))
-                            .rounded(px(10.))
-                            .bg(theme.bg)
-                            .border_1()
-                            .border_color(aside_border)
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                svg()
-                                    .path(IconName::Sparkles.path())
-                                    .size(px(22.))
-                                    .text_color(aside),
-                            )
-                            .child(
-                                div()
-                                    .text_size(theme.fonts.caption())
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme.text)
-                                    .child("解释队列为空"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(theme.fonts.meta())
-                                    .text_color(theme.text_faint)
-                                    .child("在对话中划词并点击悬浮胶囊的「侧栏解释」(B) 即可加入。"),
-                            ),
-                    )
-                })
-                .children(items.iter().enumerate().map(|(idx, item)| {
-                    let jump_id = item.id.clone();
-                    let remove_id = item.id.clone();
-                    let quote_text = item.quote.clone();
-                    let source_label = item.source_label.clone();
-                    div()
-                        .id(SharedString::from(format!("btw-queue-item-{idx}")))
-                        .w_full()
-                        .p(px(10.))
-                        .rounded(px(10.))
-                        .bg(theme.bg)
-                        .border_1()
-                        .border_color(theme.line_strong)
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("btn-btw-jump-{idx}")))
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .cursor_pointer()
-                                        .hover(|s| s.text_color(aside))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.jump_to_btw_queue_item(&jump_id, cx);
-                                        }))
-                                        .child(
-                                            div()
-                                                .h(px(17.))
-                                                .min_w(px(18.))
-                                                .px(px(4.))
-                                                .rounded(px(4.))
-                                                .bg(aside)
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .flex_shrink_0()
-                                                .child(
-                                                    div()
-                                                        .font(theme.fonts.mono_font.clone())
-                                                        .font_features(theme.tabular_nums())
-                                                        .text_size(theme.fonts.meta())
-                                                        .font_weight(gpui::FontWeight::BOLD)
-                                                        .text_color(gpui::Hsla::from(gpui::rgb(
-                                                            0x18181B,
-                                                        )))
-                                                        .child(format!("{}", idx + 1)),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(theme.fonts.meta())
-                                                .text_color(theme.text_muted)
-                                                .truncate()
-                                                .child(format!("{source_label} ↗")),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("btn-btw-remove-{idx}")))
-                                        .w(px(22.))
-                                        .h(px(22.))
-                                        .rounded(theme.r_chip)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(theme.hover))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.remove_btw_queue_item(remove_id.clone(), cx);
-                                        }))
-                                        .child(
-                                            svg()
-                                                .path(IconName::X.path())
-                                                .size(px(12.))
-                                                .text_color(theme.text_faint),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .pl(px(8.))
-                                .border_l_2()
-                                .border_color(aside_border)
-                                .text_size(theme.fonts.caption())
-                                .text_color(theme.text)
-                                .line_clamp(3)
-                                .child(quote_text),
-                        )
-                })),
-        )
-}
-
-fn render_permanent_tab_bar(
-    theme: &GpuiTheme,
-    active_page: InspectorPage,
-    library_entity: &Entity<files::LibraryPanelState>,
-    focus_rings: &crate::theme::FocusRingRegistry,
-    cx: &mut Context<WorkbenchShell>,
-) -> impl IntoElement {
+    let show_btw_badge = btw_badge_count > 0 || btw_session_active;
     div()
         .id("right-panel-v7-tabs")
         .h(px(48.))
@@ -1897,6 +1698,73 @@ fn render_permanent_tab_bar(
                 });
             crate::theme::with_neutral_focus(tab_el, &fh, theme)
         }))
+        .child(
+            div()
+                .id("btn-right-open-btw")
+                .h(px(28.))
+                .px(px(8.))
+                .flex_shrink_0()
+                .rounded(px(7.))
+                .bg(if show_btw_badge {
+                    aside_soft
+                } else {
+                    theme.panel.opacity(0.0)
+                })
+                .border_1()
+                .border_color(if show_btw_badge {
+                    aside_border
+                } else {
+                    theme.line
+                })
+                .cursor_pointer()
+                .hover(|s| s.bg(aside_soft))
+                .active(|s| s.bg(theme.active))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_btw_panel(window, cx);
+                }))
+                .child(
+                    svg()
+                        .path(IconName::Sparkles.path())
+                        .size(px(12.))
+                        .text_color(aside),
+                )
+                .child(
+                    div()
+                        .font(theme.fonts.mono_font.clone())
+                        .text_size(theme.fonts.meta())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(aside)
+                        .child("/btw"),
+                )
+                .when(btw_badge_count > 0, |pill| {
+                    pill.child(
+                        div()
+                            .h(px(15.))
+                            .min_w(px(15.))
+                            .px(px(4.))
+                            .rounded_full()
+                            .bg(aside)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .font(theme.fonts.mono_font.clone())
+                                    .font_features(theme.tabular_nums())
+                                    .text_size(px(9.5))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(gpui::Hsla::from(gpui::rgb(0x18181B)))
+                                    .child(format!("{btw_badge_count}")),
+                            ),
+                    )
+                })
+                .when(btw_badge_count == 0 && btw_session_active, |pill| {
+                    pill.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(aside))
+                }),
+        )
         .child(
             div()
                 .id("btn-close-right-panel")
@@ -4349,5 +4217,113 @@ mod tests {
             gate_pos < call_pos && call_pos - gate_pos < 120,
             "context_offload::render_context_offload_section must be directly gated by BILI_CONTEXT_UI_VISIBLE"
         );
+    }
+
+    #[test]
+    fn wo_120b_btw_panel_queue_and_session_lifecycle_transitions() {
+        // Guardrail: Permanent right-panel tabs MUST stay exactly 2 (`Library`, `Context`).
+        assert_eq!(InspectorPage::PERMANENT.len(), 2);
+        assert_eq!(
+            InspectorPage::PERMANENT,
+            [InspectorPage::Library, InspectorPage::Context]
+        );
+        assert!(!InspectorPage::Explain.is_permanent());
+
+        let mut store = WorkbenchStore::with_demo_data();
+        let active_key = store.active_composer_draft_key();
+        let initial_transcript_len = store
+            .active_display_thread()
+            .map(|t| t.transcript.len())
+            .unwrap_or(0);
+
+        let (snap_count, snap_text) =
+            build_main_thread_context_snapshot(store.active_display_thread());
+        assert!(snap_count >= initial_transcript_len);
+
+        // Stage 1 (Queue): starts empty with zero in-flight request.
+        let mut session = BtwSessionState::new_for_test();
+        assert_eq!(session.mode, BtwPanelMode::Queue);
+        assert!(!session.has_active_session());
+        assert!(!session.is_streaming());
+
+        let collected = vec![crate::thread::annotations::BtwQueueItem {
+            id: "btw-1".into(),
+            target_item_id: "msg-2".into(),
+            source_start: 0,
+            source_end: 24,
+            quote: "evict_for_thread_switch 只在切换时清空缓存".into(),
+            source_label: "助手 · 第 2 条".into(),
+            extra_ranges: Vec::new(),
+            question: "后台 delta 会绕过吗？".into(),
+        }];
+
+        // Transition Queue -> Session on explicit send.
+        let prompt = session.start_explain_session(
+            "btw-req-1".into(),
+            collected,
+            "请简明解释缓存失效根因",
+            snap_count,
+            snap_text,
+            HarnessKind::Codex,
+        );
+        assert_eq!(session.mode, BtwPanelMode::Session);
+        assert!(session.has_active_session());
+        assert!(session.is_streaming());
+        assert_eq!(session.snapshot_item_count, snap_count);
+        assert_eq!(session.collected_snapshot.len(), 1);
+        assert_eq!(session.messages.len(), 2);
+        assert!(prompt.contains("仅作独立只读解释与答疑"));
+        assert!(prompt.contains("后台 delta 会绕过吗？"));
+
+        // Streaming delta accumulation ignores mismatched request IDs and appends matching chunks.
+        assert!(!session.apply_delta("stale-req", "ignored"));
+        assert!(session.apply_delta("btw-req-1", "核心根因："));
+        assert!(session.apply_delta("btw-req-1", "写入入口未校验 active_thread_id。"));
+        assert_eq!(
+            session.messages.last().unwrap().content,
+            "核心根因：写入入口未校验 active_thread_id。"
+        );
+
+        // Finish stream cleanly.
+        assert!(!session.apply_finished("stale-req", true, None));
+        assert!(session.apply_finished("btw-req-1", true, None));
+        assert!(!session.is_streaming());
+        assert!(!session.messages.last().unwrap().streaming);
+        assert!(session.last_error.is_none());
+
+        // Cite latest conclusion back into main composer as a pure quote-only DraftAnnotation.
+        let quote_ann = session
+            .build_conclusion_quote_annotation("btw-cite-1".into())
+            .expect("conclusion quote");
+        assert!(quote_ann.is_quote_only());
+        assert_eq!(quote_ann.target_item_id, BTW_CONCLUSION_TARGET_ID);
+        assert!(quote_ann.quote.contains("active_thread_id"));
+
+        store.upsert_draft_annotation(active_key.as_deref(), quote_ann);
+        let draft_anns = store.draft_annotations_for(active_key.as_deref());
+        assert!(draft_anns.iter().any(|a| a.id == "btw-cite-1" && a.is_quote_only()));
+
+        // Zero main-session transcript pollution.
+        assert_eq!(
+            store
+                .active_display_thread()
+                .map(|t| t.transcript.len())
+                .unwrap_or(0),
+            initial_transcript_len
+        );
+
+        // Multi-turn follow-up then close & clear cancels in-flight request and resets to Queue.
+        let follow_prompt = session.append_follow_up("btw-req-2".into(), "归档线程也需要拦吗？");
+        assert!(follow_prompt.contains("旁白助手：核心根因：写入入口未校验 active_thread_id。"));
+        assert!(follow_prompt.contains("归档线程也需要拦吗？"));
+        assert_eq!(session.messages.len(), 4);
+        assert!(session.is_streaming());
+
+        let cancelled_id = session.reset_and_clear();
+        assert_eq!(cancelled_id.as_deref(), Some("btw-req-2"));
+        assert_eq!(session.mode, BtwPanelMode::Queue);
+        assert!(session.messages.is_empty());
+        assert!(session.collected_snapshot.is_empty());
+        assert!(!session.has_active_session());
     }
 }

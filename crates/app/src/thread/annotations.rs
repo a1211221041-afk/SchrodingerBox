@@ -47,6 +47,7 @@ pub fn classify_annotation_reachability(
     }
     if workbench_core::model::parse_file_preview_annotation_target(&ann.target_item_id).is_some()
         || DiffAnchor::decode(ann).is_some()
+        || ann.target_item_id == crate::right_panel::BTW_CONCLUSION_TARGET_ID
     {
         return AnnotationReachability::Ready;
     }
@@ -1099,6 +1100,8 @@ pub struct BtwQueueItem {
     pub quote: String,
     pub source_label: String,
     pub extra_ranges: Vec<AnnotationSourceSpan>,
+    /// Optional per-excerpt follow-up question attached before sending (`WO-120B`).
+    pub question: String,
 }
 
 impl BtwQueueItem {

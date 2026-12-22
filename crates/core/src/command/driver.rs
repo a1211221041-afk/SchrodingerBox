@@ -876,6 +876,21 @@ impl CoreWorker {
                 self.prune_finished_bili_workers();
                 self.emit(CoreEvent::BiliActionFeedback(feedback));
             }
+            WorkerAsyncResult::BtwExplainDelta {
+                request_id,
+                thread_id,
+                delta,
+            } => {
+                self.handle_btw_async_delta(request_id, thread_id, delta);
+            }
+            WorkerAsyncResult::BtwExplainFinished {
+                request_id,
+                thread_id,
+                ok,
+                error,
+            } => {
+                self.handle_btw_async_finished(request_id, thread_id, ok, error);
+            }
         }
     }
 
@@ -903,6 +918,8 @@ pub(super) fn run_worker_loop(
     agy_idle_reclaim_timeout: Option<Duration>,
     watchdog: Watchdog,
     agy_native_home: Option<PathBuf>,
+    codex_mode: CoreCodexMode,
+    pi_mode: CorePiMode,
     agy_quota_mode: CoreAgyMode,
     agy_native_reader: Arc<dyn AgyNativeStateReader>,
     agy_wake_poll_interval: Duration,
@@ -1017,7 +1034,11 @@ pub(super) fn run_worker_loop(
         pi_factory,
         agy_factory,
         agy_native_home,
+        codex_mode,
+        pi_mode,
         agy_quota_mode,
+        btw_tasks: HashMap::new(),
+        btw_finished_workers: Vec::new(),
         agy_quota: None,
         agy_quota_in_flight: false,
         agy_quota_worker: None,
@@ -1322,6 +1343,7 @@ pub(super) fn run_worker_loop(
                 worker.stop_relay_registration();
                 worker.stop_peer_server();
                 drop(worker.async_result_rx.take());
+                worker.shutdown_btw_tasks();
                 worker.shutdown_local_session_workers();
                 worker.shutdown_bili();
                 worker.shutdown_codex();
@@ -1458,6 +1480,7 @@ pub(super) fn run_worker_loop(
             worker.stop_relay_registration();
             worker.stop_peer_server();
             drop(worker.async_result_rx.take());
+            worker.shutdown_btw_tasks();
             worker.shutdown_local_session_workers();
             worker.shutdown_bili();
             worker.shutdown_codex();

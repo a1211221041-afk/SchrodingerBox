@@ -838,8 +838,9 @@ pub enum SettingsEvent {
 
 /// Returns `true` ONLY for Core events relevant to Settings pages.
 ///
-/// Explicitly rejects `StreamTextDelta`, `ReasoningDelta`, `ToolOutputDelta`, transcript updates,
-/// search results, and turn-level streaming traffic (`V4-24`, P0 Red Line 7).
+/// Explicitly rejects `StreamTextDelta`, `ReasoningDelta`, `ToolOutputDelta`, `BtwExplainDelta`,
+/// `BtwExplainFinished`, transcript updates, search results, and turn-level streaming traffic
+/// (`V4-24`, P0 Red Line 7, `WO-120B`).
 pub fn should_forward_core_event(event: &CoreEvent) -> bool {
     match event {
         CoreEvent::InitialStateLoaded(_)
@@ -1279,6 +1280,17 @@ mod tests {
                 thread_id: "thr-1".into(),
                 item_id: "item-3".into(),
                 delta: "stdout".into(),
+            },
+            CoreEvent::BtwExplainDelta {
+                request_id: "btw-req-1".into(),
+                thread_id: "thr-1".into(),
+                delta: "side explain chunk".into(),
+            },
+            CoreEvent::BtwExplainFinished {
+                request_id: "btw-req-1".into(),
+                thread_id: "thr-1".into(),
+                ok: true,
+                error: None,
             },
             CoreEvent::TranscriptItemAppended {
                 thread_id: "thr-1".into(),
