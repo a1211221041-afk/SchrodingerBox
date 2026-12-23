@@ -1130,35 +1130,68 @@ impl CoreWorker {
                     );
                 }
 
-                self.handle_command(UiCommand::SubmitPrompt {
-                    workspace_id: target_meta.workspace_id.clone(),
-                    thread_id: Some(target_meta.id.clone()),
-                    content: message.to_string(),
-                    harness: target_meta.harness,
-                    model_id: target_meta.model_id.clone(),
-                    thinking_level: target_meta.thinking_level,
-                    origin: SubmitOrigin::Delegation {
-                        request_id: target_meta
-                            .delegation_request_id
-                            .clone()
-                            .unwrap_or_else(|| format!("thread-send-{caller_thread_id}-{now}")),
-                        parent_thread_id: caller_thread_id.to_string(),
-                    },
-                    references: Vec::new(),
-                });
-                let latest_seq = self
-                    .db
-                    .load_transcript_tail(&target_meta.id, 1)
-                    .ok()
-                    .and_then(|p| p.latest_seq);
-                SessionToolReply::ok(serde_json::json!({
-                    "ok": true,
-                    "caller_thread_id": caller_thread_id,
-                    "caller_principal": caller_principal,
-                    "thread_id": target_meta.id,
-                    "harness": target_meta.harness.code(),
-                    "latest_seq": latest_seq,
-                }))
+                let target_is_busy = matches!(target_meta.state, ThreadRunState::Running { .. })
+                    || target_meta.has_pending_interactions()
+                    || self.is_thread_busy_for_watch_wake(&target_meta.id, target_meta.harness);
+                if self.long_session_policy.enabled && target_is_busy {
+                    let sender_label = if caller_meta.title.trim().is_empty() {
+                        caller_thread_id.to_string()
+                    } else {
+                        format!("{} ({caller_thread_id})", caller_meta.title.trim())
+                    };
+                    let outcome = self.thread_mailbox.enqueue(
+                        target_meta.id.clone(),
+                        sender_label,
+                        message.to_string(),
+                        now,
+                    );
+                    let latest_seq = self
+                        .db
+                        .load_transcript_tail(&target_meta.id, 1)
+                        .ok()
+                        .and_then(|p| p.latest_seq);
+                    SessionToolReply::ok(serde_json::json!({
+                        "ok": true,
+                        "queued": true,
+                        "mailbox_queue_len": outcome.queue_len,
+                        "evicted_oldest": outcome.evicted_oldest,
+                        "caller_thread_id": caller_thread_id,
+                        "caller_principal": caller_principal,
+                        "thread_id": target_meta.id,
+                        "harness": target_meta.harness.code(),
+                        "latest_seq": latest_seq,
+                    }))
+                } else {
+                    self.handle_command(UiCommand::SubmitPrompt {
+                        workspace_id: target_meta.workspace_id.clone(),
+                        thread_id: Some(target_meta.id.clone()),
+                        content: message.to_string(),
+                        harness: target_meta.harness,
+                        model_id: target_meta.model_id.clone(),
+                        thinking_level: target_meta.thinking_level,
+                        origin: SubmitOrigin::Delegation {
+                            request_id: target_meta
+                                .delegation_request_id
+                                .clone()
+                                .unwrap_or_else(|| format!("thread-send-{caller_thread_id}-{now}")),
+                            parent_thread_id: caller_thread_id.to_string(),
+                        },
+                        references: Vec::new(),
+                    });
+                    let latest_seq = self
+                        .db
+                        .load_transcript_tail(&target_meta.id, 1)
+                        .ok()
+                        .and_then(|p| p.latest_seq);
+                    SessionToolReply::ok(serde_json::json!({
+                        "ok": true,
+                        "caller_thread_id": caller_thread_id,
+                        "caller_principal": caller_principal,
+                        "thread_id": target_meta.id,
+                        "harness": target_meta.harness.code(),
+                        "latest_seq": latest_seq,
+                    }))
+                }
             }
             SessionControlCommand::ThreadCancel => {
                 let reason = arguments

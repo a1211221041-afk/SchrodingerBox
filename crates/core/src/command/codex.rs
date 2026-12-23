@@ -1331,6 +1331,48 @@ impl CoreWorker {
         client.thread_unarchive(sid).is_ok()
     }
 
+    /// Gracefully detaches a single Codex thread's native session mappings for seamless native
+    /// session relay (`WO-126`) without affecting the shared `CodexClient` or any other thread.
+    pub(super) fn detach_codex_session_for_relay(
+        &mut self,
+        local_tid: &str,
+        native_sid: Option<&str>,
+        now: i64,
+    ) {
+        self.codex_hosted_threads.remove(local_tid);
+        self.compacting_threads.remove(local_tid);
+        self.interrupting_turns.remove(local_tid);
+        self.active_background_tasks.remove(local_tid);
+        self.pending_disconnect_checks.remove(local_tid);
+        self.pending_disconnect_retries.remove(local_tid);
+        self.last_completed_turn_ids.remove(local_tid);
+        self.codex_last_billed_totals.remove(local_tid);
+
+        let mut detached_sids: Vec<String> = self
+            .native_to_local_thread
+            .iter()
+            .filter(|(_, tid)| tid.as_str() == local_tid)
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        if let Some(sid) = native_sid.map(str::trim).filter(|s| !s.is_empty())
+            && !detached_sids.iter().any(|existing| existing == sid)
+        {
+            detached_sids.push(sid.to_string());
+        }
+        for sid in &detached_sids {
+            self.attached_native_threads.remove(sid);
+            self.native_to_local_thread.remove(sid);
+        }
+        if !detached_sids.is_empty() {
+            let _ = self.db.append_journal_event(
+                Some(local_tid),
+                "codex.thread.seamless_relay_detached",
+                &serde_json::json!({ "detached_native_session_ids": detached_sids }).to_string(),
+                now,
+            );
+        }
+    }
+
     /// Best-effort invokes Codex native `thread/name/set` when a Codex client is active (`WO-007`).
     pub(super) fn best_effort_codex_rename_thread(
         &self,

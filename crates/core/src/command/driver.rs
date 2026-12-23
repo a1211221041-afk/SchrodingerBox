@@ -1276,6 +1276,7 @@ pub(super) fn run_worker_loop(
         local_session_workers: Vec::new(),
         long_session_policy: initial_long_session_policy,
         long_session_states: HashMap::new(),
+        thread_mailbox: long_session::ThreadMailbox::new(),
     };
 
     if let Some(listen_addr) = peer_listen_addr {
