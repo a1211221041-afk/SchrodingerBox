@@ -1,12 +1,12 @@
-//! Per-peer fine-grained authorization model, `PeerContext`, and `wbpair2:` permissioned
-//! pairing code codec (`WO-119A-1`).
+//! Per-peer fine-grained authorization model, `PeerContext`, and `sbpair2:` permissioned
+//! pairing code codec (`WO-119A-1` / `WO-130`).
 //!
 //! Security invariants:
 //! - Default-deny: a paired peer without an active [`PeerPermissionGrant`] is denied all
 //!   business RPCs.
 //! - [`PeerContext`] is constructed exclusively by the server from an authenticated mTLS stream
 //!   (`stream.peer()`) and deliberately does NOT implement `Deserialize`.
-//! - `wbpair2:` codes carry a 32-byte CSPRNG secret (redacted from `Debug` output) and a
+//! - `sbpair2:` codes carry a 32-byte CSPRNG secret (redacted from `Debug` output) and a
 //!   non-leaking count/tag summary + deterministic `grant_digest`; local filesystem paths are
 //!   never encoded into pairing codes.
 
@@ -25,11 +25,13 @@ use super::policy::validate_opaque_remote_id;
 use super::PeerError;
 use crate::model::HarnessKind;
 
-/// String prefix identifying version-2 permissioned out-of-band Workbench pairing codes.
-pub const PAIRING_V2_PREFIX: &str = "wbpair2:";
+/// String prefix identifying version-2 permissioned out-of-band SchrodingerBox pairing codes.
+pub const PAIRING_V2_PREFIX: &str = "sbpair2:";
+/// Legacy version-2 pairing code prefix accepted for backward-compatible decoding.
+pub const LEGACY_PAIRING_V2_PREFIX: &str = "wbpair2:";
 /// Wire schema version embedded inside [`PairingV2Payload`].
 pub const PAIRING_V2_VERSION: u8 = 2;
-/// Maximum allowed length of a `wbpair2:` pairing code string before decoding (16 KiB).
+/// Maximum allowed length of an `sbpair2:` pairing code string before decoding (16 KiB).
 const MAX_PAIRING_V2_CODE_LEN: usize = 16 * 1024;
 /// Maximum allowed model identifier length inside a grant draft.
 const MAX_MODEL_ID_LEN: usize = 256;
@@ -636,7 +638,94 @@ fn validate_pairing_v2_payload(payload: &PairingV2Payload) -> Result<(), PeerErr
     Ok(())
 }
 
-/// Encodes a validated [`PairingV2Payload`] into a `wbpair2:<base64url>` pairing code.
+/// Single-shot remote enrollment request sent over `sb-pair/1` TLS 1.3 (`WO-130`).
+///
+/// Security invariant: deliberately omits `peer_host_id` and `peer_cert_fp`; the desktop host
+/// derives both exclusively from the verified TLS 1.3 client certificate.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerInviteRedeemRequest {
+    pub invite_id: String,
+    pub secret_b64: String,
+    pub peer_display_name: String,
+}
+
+impl fmt::Debug for PeerInviteRedeemRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PeerInviteRedeemRequest")
+            .field("invite_id", &self.invite_id)
+            .field("secret_b64", &"<redacted>")
+            .field("peer_display_name", &self.peer_display_name)
+            .finish()
+    }
+}
+
+/// Single-shot remote enrollment response returned over `sb-pair/1` TLS 1.3 (`WO-130`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerInviteRedeemResponse {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_cert_fp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_version: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl PeerInviteRedeemResponse {
+    #[allow(clippy::too_many_arguments)]
+    pub fn ok(
+        invite_id: String,
+        peer_host_id: String,
+        peer_cert_fp: String,
+        grant_version: i64,
+        grant_digest: String,
+        issuer_host_id: String,
+        issuer_name: String,
+    ) -> Self {
+        Self {
+            ok: true,
+            invite_id: Some(invite_id),
+            peer_host_id: Some(peer_host_id),
+            peer_cert_fp: Some(peer_cert_fp),
+            grant_version: Some(grant_version),
+            grant_digest: Some(grant_digest),
+            issuer_host_id: Some(issuer_host_id),
+            issuer_name: Some(issuer_name),
+            error_code: None,
+            message: None,
+        }
+    }
+
+    pub fn err(error_code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            invite_id: None,
+            peer_host_id: None,
+            peer_cert_fp: None,
+            grant_version: None,
+            grant_digest: None,
+            issuer_host_id: None,
+            issuer_name: None,
+            error_code: Some(error_code.into()),
+            message: Some(message.into()),
+        }
+    }
+}
+
+/// Encodes a validated [`PairingV2Payload`] into an `sbpair2:<base64url>` pairing code.
 pub fn encode_pairing_v2_code(payload: &PairingV2Payload) -> Result<String, PeerError> {
     let mut normalized = payload.clone();
     normalized.invite_id = normalized.invite_id.trim().to_string();
@@ -650,7 +739,7 @@ pub fn encode_pairing_v2_code(payload: &PairingV2Payload) -> Result<String, Peer
     validate_pairing_v2_payload(&normalized)?;
 
     let json = serde_json::to_vec(&normalized).map_err(|err| {
-        PeerError::InvalidInput(format!("failed to serialize wbpair2 payload: {err}"))
+        PeerError::InvalidInput(format!("failed to serialize sbpair2 payload: {err}"))
     })?;
     Ok(format!(
         "{PAIRING_V2_PREFIX}{}",
@@ -658,24 +747,28 @@ pub fn encode_pairing_v2_code(payload: &PairingV2Payload) -> Result<String, Peer
     ))
 }
 
-/// Decodes and structurally validates a `wbpair2:<base64url>` permissioned pairing code.
+/// Decodes and structurally validates an `sbpair2:<base64url>` (or legacy `wbpair2:<base64url>`)
+/// permissioned pairing code.
 pub fn decode_pairing_v2_code(code: &str) -> Result<PairingV2Payload, PeerError> {
     let trimmed = code.trim();
     if trimmed.len() > MAX_PAIRING_V2_CODE_LEN {
         return Err(PeerError::InvalidInput(
-            "wbpair2 pairing code exceeds maximum length".into(),
+            "sbpair2 pairing code exceeds maximum length".into(),
         ));
     }
-    let Some(encoded) = trimmed.strip_prefix(PAIRING_V2_PREFIX) else {
+    let Some(encoded) = trimmed
+        .strip_prefix(PAIRING_V2_PREFIX)
+        .or_else(|| trimmed.strip_prefix(LEGACY_PAIRING_V2_PREFIX))
+    else {
         return Err(PeerError::InvalidInput(format!(
-            "wbpair2 pairing code must start with '{PAIRING_V2_PREFIX}'"
+            "sbpair2 pairing code must start with '{PAIRING_V2_PREFIX}' or '{LEGACY_PAIRING_V2_PREFIX}'"
         )));
     };
     let json_bytes = URL_SAFE_NO_PAD.decode(encoded.as_bytes()).map_err(|err| {
-        PeerError::InvalidInput(format!("invalid wbpair2 base64url payload: {err}"))
+        PeerError::InvalidInput(format!("invalid sbpair2 base64url payload: {err}"))
     })?;
     let mut payload: PairingV2Payload = serde_json::from_slice(&json_bytes)
-        .map_err(|err| PeerError::InvalidInput(format!("invalid wbpair2 JSON: {err}")))?;
+        .map_err(|err| PeerError::InvalidInput(format!("invalid sbpair2 JSON: {err}")))?;
     payload.invite_id = payload.invite_id.trim().to_string();
     payload.secret = payload.secret.trim().to_ascii_lowercase();
     payload.issuer_host_id = validate_host_id(&payload.issuer_host_id)?;

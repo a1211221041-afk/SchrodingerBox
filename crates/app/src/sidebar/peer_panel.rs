@@ -1097,7 +1097,7 @@ fn render_paired_peers_card(
                     .border_color(theme.line)
                     .text_size(px(theme.typo.caption_size))
                     .text_color(theme.text_faint)
-                    .child("尚未配对远程主机，粘贴对端 wbpair1: 配对码即可建立双向 mTLS 信任。"),
+                    .child("尚未配对远程主机，粘贴对端 sbpair2: 或 sbpair1: 配对码即可建立双向 mTLS 信任。"),
             )
         })
         .children(store.paired_peers.iter().enumerate().map(|(idx, peer)| {

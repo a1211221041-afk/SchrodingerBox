@@ -2211,3 +2211,263 @@ fn wo_119c2_remote_list_dir_read_file_and_list_changes_enforce_grants_and_sandbo
     server.shutdown_sync();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wo_130_sbpair2_prefix_and_legacy_wbpair2_compat() {
+    use workbench_core::peer::{
+        LEGACY_PAIRING_CODE_PREFIX, LEGACY_PAIRING_V2_PREFIX, PAIRING_CODE_PREFIX,
+        PAIRING_CODE_VERSION, PAIRING_V2_VERSION, PairingPayload, PairingV2Payload,
+        PairingV2Summary, decode_pairing_code, encode_pairing_code, encode_pairing_v2_code,
+    };
+
+    assert_eq!(PAIRING_V2_PREFIX, "sbpair2:");
+    assert_eq!(LEGACY_PAIRING_V2_PREFIX, "wbpair2:");
+    assert_eq!(PAIRING_CODE_PREFIX, "sbpair1:");
+    assert_eq!(LEGACY_PAIRING_CODE_PREFIX, "wbpair1:");
+
+    let host = HostIdentity::generate_ephemeral().expect("host identity");
+    let draft = make_draft(
+        &["sws-compat-1"],
+        HarnessKind::Codex,
+        &["gpt-5.4"],
+        PeerCapabilities::read_only(),
+    );
+    let secret = generate_pairing_v2_secret_hex().expect("secret");
+    let payload_v2 = PairingV2Payload {
+        version: PAIRING_V2_VERSION,
+        invite_id: "inv-compat-1".into(),
+        secret,
+        issuer_host_id: host.host_id().to_string(),
+        issuer_display_name: "Compat Desktop".into(),
+        issuer_fp: host.cert_sha256().to_string(),
+        endpoints: vec!["100.64.0.42:41234".into()],
+        relay_url: Some("wss://relay.example.com/ws".into()),
+        expires_at_ms: 1_900_000_000_000,
+        summary: PairingV2Summary::from_draft(&draft),
+        grant_digest: draft.digest_hex(),
+    };
+
+    let code_v2 = encode_pairing_v2_code(&payload_v2).expect("encode sbpair2");
+    assert!(code_v2.starts_with("sbpair2:"));
+    assert_eq!(
+        decode_pairing_v2_code(&code_v2).expect("decode sbpair2"),
+        payload_v2
+    );
+
+    let legacy_v2 = format!(
+        "wbpair2:{}",
+        code_v2.strip_prefix("sbpair2:").expect("sbpair2 prefix")
+    );
+    assert_eq!(
+        decode_pairing_v2_code(&legacy_v2).expect("decode legacy wbpair2"),
+        payload_v2
+    );
+
+    let payload_v1 = PairingPayload {
+        version: PAIRING_CODE_VERSION,
+        host_id: host.host_id().to_string(),
+        display_name: "Compat Desktop".into(),
+        cert_sha256: host.cert_sha256().to_string(),
+        endpoints: vec!["100.64.0.42:41234".into()],
+        relay_url: None,
+        expires_at_ms: 1_900_000_000_000,
+        nonce: "a".repeat(64),
+    };
+    let code_v1 = encode_pairing_code(&payload_v1).expect("encode sbpair1");
+    assert!(code_v1.starts_with("sbpair1:"));
+    assert_eq!(
+        decode_pairing_code(&code_v1).expect("decode sbpair1"),
+        payload_v1
+    );
+    let legacy_v1 = format!(
+        "wbpair1:{}",
+        code_v1.strip_prefix("sbpair1:").expect("sbpair1 prefix")
+    );
+    assert_eq!(
+        decode_pairing_code(&legacy_v1).expect("decode legacy wbpair1"),
+        payload_v1
+    );
+}
+
+#[test]
+fn wo_130_sbpair2_remote_enrollment_over_tls_and_mtls_followup() {
+    use std::sync::Arc;
+    use workbench_core::peer::{
+        LivePeerTrustStore, PAIRING_V2_VERSION, PairingV2Payload, PairingV2Summary,
+        PeerMtlsConnector, RelayTlsConfig, TrustedPeer, redeem_peer_invite_over_tls,
+    };
+
+    let dir = temp_test_dir("wo130-enrollment");
+    let (server, server_id, server_addr) = spawn_peer_node(&dir, "desktop-host");
+    let _proj_id = open_and_share_workspace(&server, &dir.join("mobile-ws"), "sws-mobile-1");
+
+    let mobile_identity = HostIdentity::generate_ephemeral().expect("mobile identity");
+    let draft = make_draft(
+        &["sws-mobile-1"],
+        HarnessKind::Codex,
+        &["gpt-5.4"],
+        PeerCapabilities::read_only(),
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio test rt");
+
+    // 1. Before any invite is issued, sb-pair/1 must be rejected at TLS ALPN gate.
+    let server_summary = server.host_identity_summary().expect("host identity summary");
+    let bogus_invite = PairingV2Payload {
+        version: PAIRING_V2_VERSION,
+        invite_id: "inv-none".into(),
+        secret: generate_pairing_v2_secret_hex().expect("secret"),
+        issuer_host_id: server_id.clone(),
+        issuer_display_name: "Desktop".into(),
+        issuer_fp: server_summary.cert_sha256.clone(),
+        endpoints: vec![server_addr.to_string()],
+        relay_url: None,
+        expires_at_ms: unix_epoch_ms() + 120_000,
+        summary: PairingV2Summary::from_draft(&draft),
+        grant_digest: draft.digest_hex(),
+    };
+    let rejected_no_invite = rt.block_on(redeem_peer_invite_over_tls(
+        &mobile_identity,
+        &bogus_invite,
+        "iPhone 16 Pro",
+        &RelayTlsConfig::SystemRoots,
+    ));
+    assert!(
+        rejected_no_invite.is_err(),
+        "sb-pair/1 must close connection when no active invite exists"
+    );
+
+    // 2. Issue two active sbpair2: invites: inv_1 for redemption, inv_2 kept active so replay of
+    //    inv_1 reaches the transactional redeem handler and returns `invite_already_redeemed`.
+    server
+        .try_send(UiCommand::GeneratePermissionedPairingCode {
+            draft: draft.clone(),
+            ttl_ms: Some(120_000),
+        })
+        .unwrap();
+    let (inv_1_id, inv_1_code, inv_1_digest) =
+        recv_matching(&server, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::PermissionedPairingCodeGenerated {
+                invite_id,
+                code,
+                grant_digest,
+                ..
+            } => Some((invite_id, code, grant_digest)),
+            _ => None,
+        });
+    assert!(inv_1_code.starts_with(PAIRING_V2_PREFIX));
+    let mut decoded_inv_1 = decode_pairing_v2_code(&inv_1_code).expect("decode inv_1");
+    decoded_inv_1.endpoints = vec![server_addr.to_string()];
+
+    server
+        .try_send(UiCommand::GeneratePermissionedPairingCode {
+            draft: draft.clone(),
+            ttl_ms: Some(120_000),
+        })
+        .unwrap();
+    let inv_2_id = recv_matching(&server, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PermissionedPairingCodeGenerated { invite_id, .. }
+            if invite_id != inv_1_id =>
+        {
+            Some(invite_id)
+        }
+        _ => None,
+    });
+
+    // 3. First-time enrollment over sb-pair/1 succeeds for unpaired mobile device.
+    let redeem_ok = rt
+        .block_on(redeem_peer_invite_over_tls(
+            &mobile_identity,
+            &decoded_inv_1,
+            "iPhone 16 Pro",
+            &RelayTlsConfig::SystemRoots,
+        ))
+        .expect("first-time sb-pair/1 enrollment succeeds");
+    assert!(redeem_ok.ok, "expected ok=true, got {redeem_ok:?}");
+    assert_eq!(redeem_ok.invite_id.as_deref(), Some(inv_1_id.as_str()));
+    assert_eq!(
+        redeem_ok.peer_host_id.as_deref(),
+        Some(mobile_identity.host_id())
+    );
+    assert_eq!(
+        redeem_ok.peer_cert_fp.as_deref(),
+        Some(mobile_identity.cert_sha256())
+    );
+    assert_eq!(redeem_ok.grant_version, Some(1));
+    assert_eq!(redeem_ok.grant_digest.as_deref(), Some(inv_1_digest.as_str()));
+    assert_eq!(redeem_ok.issuer_host_id.as_deref(), Some(server_id.as_str()));
+
+    // Verify Core emitted PeerPaired with empty reverse endpoints (mobile is dial-out only).
+    let paired_record = recv_matching(&server, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PeerPaired { peer, .. } if peer.host_id == mobile_identity.host_id() => {
+            Some(peer)
+        }
+        _ => None,
+    });
+    assert!(paired_record.endpoints.is_empty());
+    assert!(paired_record.relay_url.is_none());
+
+    // 4. Replaying the exact same invite is rejected with `invite_already_redeemed`.
+    let replay_resp = rt
+        .block_on(redeem_peer_invite_over_tls(
+            &mobile_identity,
+            &decoded_inv_1,
+            "iPhone 16 Pro",
+            &RelayTlsConfig::SystemRoots,
+        ))
+        .expect("replay request returns structured error response");
+    assert!(!replay_resp.ok);
+    assert_eq!(
+        replay_resp.error_code.as_deref(),
+        Some("invite_already_redeemed")
+    );
+
+    // Cancel inv_2 so zero active invites remain.
+    server
+        .try_send(UiCommand::CancelPeerInvite {
+            invite_id: inv_2_id.clone(),
+        })
+        .unwrap();
+    let _ = recv_matching(&server, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PeerInviteCancelled { invite_id, .. } if invite_id == inv_2_id => Some(()),
+        _ => None,
+    });
+
+    // 5. Immediately connect over everyday `workbench-peer/1` mTLS using the exact same mobile
+    //    certificate and call METHOD_LIST_SHARED_WORKSPACES successfully.
+    let mobile_trust = LivePeerTrustStore::new();
+    mobile_trust
+        .upsert_active_peer(TrustedPeer {
+            host_id: decoded_inv_1.issuer_host_id.clone(),
+            display_name: decoded_inv_1.issuer_display_name.clone(),
+            cert_sha256: decoded_inv_1.issuer_fp.clone(),
+        })
+        .expect("pin desktop host in mobile trust store");
+    let connector = PeerMtlsConnector::new(mobile_identity.clone(), Arc::new(mobile_trust));
+
+    let shared_resp = rt.block_on(async {
+        let client = PeerRpcClient::connect_tcp(
+            &connector,
+            &decoded_inv_1.issuer_host_id,
+            &server_addr.to_string(),
+        )
+        .await
+        .expect("everyday workbench-peer/1 mTLS connect succeeds after enrollment");
+        client
+            .list_shared_workspaces()
+            .await
+            .expect("METHOD_LIST_SHARED_WORKSPACES succeeds")
+    });
+    assert_eq!(shared_resp.host_id, server_id);
+    assert_eq!(shared_resp.workspaces.len(), 1);
+    assert_eq!(
+        shared_resp.workspaces[0].shared_workspace_id,
+        "sws-mobile-1"
+    );
+
+    server.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}

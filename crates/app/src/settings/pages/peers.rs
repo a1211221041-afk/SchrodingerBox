@@ -1,20 +1,24 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px, svg,
+    Bounds, Context, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
+    StatefulInteractiveElement, Styled, Window, canvas, div, fill, point,
+    prelude::FluentBuilder as _, px, rgb, size, svg,
 };
 use gpui_component::input::Input;
 use gpui_kit_assets::IconName;
 use workbench_core::model::{HarnessKind, ModelOption, PeerConnectionStatus};
 use workbench_core::peer::grant::{
-    PAIRING_V2_PREFIX, PeerCapabilities, PeerCapabilityKind, PeerGrantDraft, PeerPermissionGrant,
-    decode_pairing_v2_code, validate_grant_draft,
+    LEGACY_PAIRING_V2_PREFIX, PAIRING_V2_PREFIX, PeerCapabilities, PeerCapabilityKind,
+    PeerGrantDraft, PeerPermissionGrant, decode_pairing_v2_code, validate_grant_draft,
 };
-use workbench_core::peer::{IssuedPairingCode, PAIRING_CODE_PREFIX, decode_pairing_code};
+use workbench_core::peer::{
+    IssuedPairingCode, LEGACY_PAIRING_CODE_PREFIX, PAIRING_CODE_PREFIX, decode_pairing_code,
+};
 use workbench_core::store::unix_epoch_ms;
 use workbench_core::theme::SignalPriority;
 
+use crate::settings::qr::{QR_QUIET_ZONE_MODULES, QrCode};
 use crate::settings::state::GeneratedPermissionedInvite;
 use crate::settings::{SettingsSection, SettingsSnapshot, SettingsWindow};
 use crate::sidebar::peer_panel::{
@@ -371,7 +375,8 @@ impl PeerGrantDraftState {
     }
 }
 
-/// Real-time local preview produced from user-pasted `wbpair2:` or `wbpair1:` pairing codes.
+/// Real-time local preview produced from user-pasted `sbpair2:` / `sbpair1:` (and legacy
+/// `wbpair2:` / `wbpair1:`) pairing codes.
 ///
 /// Security invariant: deliberately omits `secret` and `nonce` fields so secrets can never be
 /// formatted or rendered anywhere in UI previews or logs.
@@ -426,14 +431,14 @@ fn format_capability_tags(tags: &[String]) -> String {
         .join(" / ")
 }
 
-/// Locally parses a pasted `wbpair2:` or `wbpair1:` pairing code for live UI verification
-/// without leaking any embedded secret or nonce (`WO-119A-2`).
+/// Locally parses a pasted `sbpair2:` / `sbpair1:` (or legacy `wbpair2:` / `wbpair1:`) pairing
+/// code for live UI verification without leaking any embedded secret or nonce (`WO-119A-2`/`WO-130`).
 pub fn parse_pairing_code_preview(raw: &str, now_ms: i64) -> PairingCodePreview {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return PairingCodePreview::Empty;
     }
-    if trimmed.starts_with(PAIRING_V2_PREFIX) {
+    if trimmed.starts_with(PAIRING_V2_PREFIX) || trimmed.starts_with(LEGACY_PAIRING_V2_PREFIX) {
         match decode_pairing_v2_code(trimmed) {
             Ok(payload) => PairingCodePreview::ValidV2 {
                 invite_id: payload.invite_id,
@@ -451,10 +456,12 @@ pub fn parse_pairing_code_preview(raw: &str, now_ms: i64) -> PairingCodePreview 
                 endpoint_count: payload.endpoints.len(),
             },
             Err(err) => PairingCodePreview::Invalid {
-                message: format!("wbpair2 配对码校验失败：{err}"),
+                message: format!("sbpair2 配对码校验失败：{err}"),
             },
         }
-    } else if trimmed.starts_with(PAIRING_CODE_PREFIX) {
+    } else if trimmed.starts_with(PAIRING_CODE_PREFIX)
+        || trimmed.starts_with(LEGACY_PAIRING_CODE_PREFIX)
+    {
         match decode_pairing_code(trimmed) {
             Ok(payload) => PairingCodePreview::ValidV1 {
                 host_id: payload.host_id,
@@ -466,12 +473,13 @@ pub fn parse_pairing_code_preview(raw: &str, now_ms: i64) -> PairingCodePreview 
                 endpoint_count: payload.endpoints.len(),
             },
             Err(err) => PairingCodePreview::Invalid {
-                message: format!("wbpair1 配对码校验失败：{err}"),
+                message: format!("sbpair1 配对码校验失败：{err}"),
             },
         }
     } else {
         PairingCodePreview::Invalid {
-            message: "配对码格式无效：必须以 wbpair2: 或 wbpair1: 开头".to_string(),
+            message: "配对码格式无效：必须以 sbpair2: 或 sbpair1: 开头（兼容旧版 wbpair2:/wbpair1:）"
+                .to_string(),
         }
     }
 }
@@ -1474,7 +1482,7 @@ fn render_permissioned_pairing_card(
                         }),
                 ),
         )
-        // Secondary collapsible: Legacy wbpair1 pairing code (zero inbound grant)
+        // Secondary collapsible: Legacy sbpair1 pairing code (zero inbound grant)
         .child(
             div()
                 .rounded(theme.r_control)
@@ -1518,7 +1526,7 @@ fn render_permissioned_pairing_card(
                                         .text_size(px(theme.typo.caption_size))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme.text_muted)
-                                        .child("兼容旧版 wbpair1 基础配对码（配对后默认零入站授权）"),
+                                        .child("兼容基础 sbpair1 配对码（配对后默认零入站授权）"),
                                 ),
                         )
                         .child(
@@ -1572,9 +1580,9 @@ fn render_permissioned_pairing_card(
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(theme.text)
                                                 .child(if issued_legacy_code.is_some() {
-                                                    "重新生成 wbpair1 配对码"
+                                                    "重新生成 sbpair1 配对码"
                                                 } else {
-                                                    "生成 wbpair1 配对码"
+                                                    "生成 sbpair1 配对码"
                                                 }),
                                         ),
                                 )
@@ -1652,6 +1660,118 @@ fn truncate_code_preview(full_code: &str) -> String {
     }
 }
 
+fn render_qr_matrix_card(theme: &GpuiTheme, code: &str) -> impl IntoElement {
+    match QrCode::encode(code.as_bytes()) {
+        Ok(qr) => {
+            let total_modules = qr.size() + QR_QUIET_ZONE_MODULES * 2;
+            let module_px = (256.0_f32 / total_modules as f32).floor().clamp(2.0, 4.0);
+            let canvas_px = total_modules as f32 * module_px;
+            let qr_version = qr.version();
+            let qr_size = qr.size();
+
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .w(px(canvas_px))
+                        .h(px(canvas_px))
+                        .rounded(theme.r_control)
+                        .overflow_hidden()
+                        .bg(rgb(0xFFFFFF))
+                        .border_1()
+                        .border_color(theme.line_strong)
+                        .flex_shrink_0()
+                        .child(
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds: Bounds<Pixels>, _, window: &mut Window, _| {
+                                    window.paint_quad(fill(bounds, rgb(0xFFFFFF)));
+                                    let x0 = f32::from(bounds.origin.x);
+                                    let y0 = f32::from(bounds.origin.y);
+                                    let w = f32::from(bounds.size.width);
+                                    let h = f32::from(bounds.size.height);
+                                    let total = (qr.size() + QR_QUIET_ZONE_MODULES * 2) as f32;
+                                    if total <= 0.0 || w <= 0.0 || h <= 0.0 {
+                                        return;
+                                    }
+                                    let cell = (w.min(h) / total).floor().max(1.0);
+                                    let drawn = cell * total;
+                                    let ox = x0 + ((w - drawn) * 0.5).floor();
+                                    let oy = y0 + ((h - drawn) * 0.5).floor();
+                                    let dark = rgb(0x000000);
+                                    let n = qr.size();
+                                    for y in 0..n {
+                                        let mut x = 0usize;
+                                        while x < n {
+                                            if !qr.get(x, y) {
+                                                x += 1;
+                                                continue;
+                                            }
+                                            let run_start = x;
+                                            while x < n && qr.get(x, y) {
+                                                x += 1;
+                                            }
+                                            let run_len = x - run_start;
+                                            let rect = Bounds::new(
+                                                point(
+                                                    px(ox + (QR_QUIET_ZONE_MODULES + run_start) as f32 * cell),
+                                                    px(oy + (QR_QUIET_ZONE_MODULES + y) as f32 * cell),
+                                                ),
+                                                size(px(run_len as f32 * cell), px(cell)),
+                                            );
+                                            window.paint_quad(fill(rect, dark));
+                                        }
+                                    }
+                                },
+                            )
+                            .size_full(),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.ui_sm_size))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child("移动端扫码配对"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(theme.text_muted)
+                                .child("使用手机端 SchrodingerBox 扫描此二维码，或复制下方 sbpair2: 配对码手动粘贴完成首次加密登记。"),
+                        )
+                        .child(
+                            div()
+                                .font(theme.fonts.mono_font.clone())
+                                .text_size(px(theme.typo.caption_size))
+                                .text_color(theme.text_faint)
+                                .child(format!("QR v{qr_version} · {qr_size}×{qr_size} · 静区 4 模块")),
+                        ),
+                )
+        }
+        Err(err) => div()
+            .px(px(9.))
+            .py(px(7.))
+            .rounded(theme.r_control)
+            .bg(theme.inset)
+            .border_1()
+            .border_color(theme.line)
+            .text_size(px(theme.typo.caption_size))
+            .text_color(theme.text_muted)
+            .child(format!("配对码过长暂无法生成二维码，请直接复制下方文本：{err}")),
+    }
+}
+
 fn render_generated_v2_invite_box(
     theme: &GpuiTheme,
     invite: &GeneratedPermissionedInvite,
@@ -1709,9 +1829,9 @@ fn render_generated_v2_invite_box(
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(sig.ink)
                                         .child(if expired {
-                                            "wbpair2 已过期"
+                                            "sbpair2 已过期"
                                         } else {
-                                            "wbpair2 生效中"
+                                            "sbpair2 生效中"
                                         }),
                                 ),
                         )
@@ -1742,6 +1862,9 @@ fn render_generated_v2_invite_box(
                 .text_color(theme.text_muted)
                 .child(invite.summary_text.clone()),
         )
+        .when(!expired, |col| {
+            col.child(render_qr_matrix_card(theme, &full_code))
+        })
         .child(
             div()
                 .px(px(9.))
@@ -1874,7 +1997,7 @@ fn render_consume_pairing_card(
                                     .text_size(px(theme.typo.ui_sm_size))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme.text)
-                                    .child("粘贴对端 wbpair2: 或 wbpair1: 配对码"),
+                                    .child("粘贴对端 sbpair2: 或 sbpair1: 配对码"),
                             ),
                     )
                     .child(
@@ -2016,9 +2139,9 @@ fn render_consume_pairing_card(
                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                                         .text_color(sig.ink)
                                                         .child(if expired {
-                                                            "wbpair2 分权限邀请（已过期）"
+                                                            "sbpair2 分权限邀请（已过期）"
                                                         } else {
-                                                            "wbpair2 分权限邀请（本地核验通过）"
+                                                            "sbpair2 分权限邀请（本地核验通过）"
                                                         }),
                                                 ),
                                         )
@@ -2116,9 +2239,9 @@ fn render_consume_pairing_card(
                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                                         .text_color(sig.ink)
                                                         .child(if expired {
-                                                            "wbpair1 基础配对码（已过期）"
+                                                            "sbpair1 基础配对码（已过期）"
                                                         } else {
-                                                            "wbpair1 基础配对码（默认零入站授权）"
+                                                            "sbpair1 基础配对码（默认零入站授权）"
                                                         }),
                                                 ),
                                         )
@@ -3361,7 +3484,18 @@ mod tests {
             summary: PairingV2Summary::from_draft(&draft),
             grant_digest: draft.digest_hex(),
         };
-        let code = encode_pairing_v2_code(&payload).expect("encode wbpair2");
+        let code = encode_pairing_v2_code(&payload).expect("encode sbpair2");
+        assert!(code.starts_with(PAIRING_V2_PREFIX));
+
+        // Legacy wbpair2: prefix remains accepted by preview parser.
+        let legacy_code = format!(
+            "{LEGACY_PAIRING_V2_PREFIX}{}",
+            code.strip_prefix(PAIRING_V2_PREFIX).unwrap()
+        );
+        assert!(matches!(
+            parse_pairing_code_preview(&legacy_code, expires_at_ms - 60_000),
+            PairingCodePreview::ValidV2 { expired: false, .. }
+        ));
 
         // Valid unexpired preview.
         let preview = parse_pairing_code_preview(&code, expires_at_ms - 60_000);
@@ -3418,7 +3552,9 @@ mod tests {
         // Invalid prefix / corrupted payload return clear Chinese errors.
         for bad in [
             "random-invalid-code",
+            "sbpair2:!!!not-base64!!!",
             "wbpair2:!!!not-base64!!!",
+            "sbpair1:e30",
             "wbpair1:e30",
         ] {
             match parse_pairing_code_preview(bad, 1_000) {

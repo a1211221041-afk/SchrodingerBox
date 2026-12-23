@@ -1664,7 +1664,7 @@ impl WorkbenchShell {
         });
         let pairing_code_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("粘贴对端 wbpair1:... 配对码")
+                .placeholder("粘贴对端 sbpair2:... 或 sbpair1:... 配对码")
                 .clean_on_escape()
         });
         let relay_url_input = cx.new(|cx| {

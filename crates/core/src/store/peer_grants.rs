@@ -488,6 +488,22 @@ impl WorkbenchDb {
         Ok(changed > 0)
     }
 
+    /// Returns `true` iff at least one unconsumed, unexpired (`status = 'active'` and
+    /// `expires_at_ms > now_ms`) permissioned pairing invite exists in `peer_invites` (`WO-130`).
+    pub fn has_active_peer_invite(&self, now_ms: i64) -> Result<bool, StoreError> {
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM peer_invites
+                 WHERE status = 'active' AND expires_at_ms > ?1
+                 LIMIT 1",
+                params![now_ms],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    }
+
     /// Atomically verifies and redeems a one-time `wbpair2:` invite inside a single write
     /// transaction:
     /// - Validates `status = 'active'`, `now_ms < expires_at_ms`, `secret_hash`, and `grant_digest`.

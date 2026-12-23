@@ -1,4 +1,5 @@
 pub mod pages;
+pub mod qr;
 pub mod state;
 pub mod updater;
 
@@ -367,7 +368,7 @@ impl SettingsWindow {
         });
         let pairing_code_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("粘贴对端 wbpair2:... 或 wbpair1:... 配对码")
+                .placeholder("粘贴对端 sbpair2:... 或 sbpair1:... 配对码")
                 .clean_on_escape()
         });
         let mut grant_manual_model_inputs = BTreeMap::new();
@@ -2716,7 +2717,7 @@ impl SettingsWindow {
                 self.show_toast(
                     crate::theme::ToastTone::Info,
                     format!(
-                        "已本地核验「{display_name}」（{host_id} · 指纹 {fingerprint_prefix_12}…）分权限凭证：{workspace_count} 个工作区 · {harness_count} 个引擎 · {model_count} 个模型 · {capability_summary}。当前消费通道仅支持 wbpair1 自动写库，wbpair2 远端兑换通道接入后可直接完成配对。"
+                        "已本地核验「{display_name}」（{host_id} · 指纹 {fingerprint_prefix_12}…）分权限凭证：{workspace_count} 个工作区 · {harness_count} 个引擎 · {model_count} 个模型 · {capability_summary}。桌面消费框当前仅用于 sbpair1 本地写库，移动端请扫码或走 sbpair2 远端握手完成首次配对。"
                     ),
                     cx,
                 );

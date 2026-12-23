@@ -160,8 +160,147 @@ impl CoreWorker {
                     self.handle_peer_rpc_call(&ctx, &method, params, now),
                 ))
             }
+            ControlRequest::HasActivePeerInvite => Ok(ControlResponse::HasActivePeerInvite(
+                self.db.has_active_peer_invite(now).unwrap_or(false),
+            )),
+            ControlRequest::RedeemPeerInviteEnrollment {
+                invite_id,
+                secret,
+                peer_host_id,
+                peer_cert_fp,
+                peer_display_name,
+            } => Ok(ControlResponse::PeerInviteRedeemed(
+                self.handle_redeem_peer_invite_enrollment(
+                    invite_id,
+                    secret,
+                    peer_host_id,
+                    peer_cert_fp,
+                    peer_display_name,
+                    now,
+                ),
+            )),
         };
         let _ = reply_tx.send(response);
+    }
+
+    fn handle_redeem_peer_invite_enrollment(
+        &mut self,
+        invite_id: String,
+        secret: String,
+        peer_host_id: String,
+        peer_cert_fp: String,
+        peer_display_name: String,
+        now: i64,
+    ) -> crate::peer::PeerInviteRedeemResponse {
+        use crate::peer::{PeerInviteRedeemResponse, constant_time_eq_ascii};
+
+        let invite_id = invite_id.trim().to_string();
+        if invite_id.is_empty() {
+            return PeerInviteRedeemResponse::err(
+                "invalid_request",
+                "invite_id must not be empty",
+            );
+        }
+        let peer_display_name = peer_display_name.trim().to_string();
+        if peer_display_name.is_empty() {
+            return PeerInviteRedeemResponse::err(
+                "invalid_request",
+                "peer_display_name must not be empty",
+            );
+        }
+
+        let invite = match self.db.get_peer_invite(&invite_id) {
+            Ok(Some(inv)) => inv,
+            Ok(None) => {
+                return PeerInviteRedeemResponse::err(
+                    "invite_not_found",
+                    format!("peer invite '{invite_id}' not found"),
+                );
+            }
+            Err(err) => {
+                return PeerInviteRedeemResponse::err("store_error", err.to_string());
+            }
+        };
+
+        if invite.issuer_host_id != self.host_identity.host_id()
+            || !constant_time_eq_ascii(&invite.issuer_fp, self.host_identity.cert_sha256())
+        {
+            return PeerInviteRedeemResponse::err(
+                "issuer_mismatch",
+                "invite does not belong to this host identity",
+            );
+        }
+
+        let redeem_params = crate::store::RedeemPeerInviteParams {
+            invite_id: invite.invite_id.clone(),
+            secret,
+            grant_digest: invite.grant_digest.clone(),
+            peer_host_id: peer_host_id.clone(),
+            peer_display_name,
+            peer_fp: peer_cert_fp.clone(),
+            peer_endpoints: Vec::new(),
+            peer_relay_url: None,
+        };
+
+        let grant = match self.db.redeem_peer_invite_tx(&redeem_params, now) {
+            Ok(grant) => grant,
+            Err(err) => {
+                let msg = err.to_string();
+                let code = if msg.contains("invite_expired") {
+                    "invite_expired"
+                } else if msg.contains("invite_cancelled") {
+                    "invite_cancelled"
+                } else if msg.contains("invite_already_redeemed") {
+                    "invite_already_redeemed"
+                } else if msg.contains("invite_secret_mismatch") {
+                    "secret_mismatch"
+                } else if msg.contains("peer_revoked") {
+                    "peer_revoked"
+                } else if msg.contains("peer_fingerprint_mismatch") {
+                    "peer_fingerprint_mismatch"
+                } else if msg.contains("peer_fingerprint_conflict") {
+                    "peer_fingerprint_conflict"
+                } else if msg.contains("self_pairing_forbidden") {
+                    "self_pairing_forbidden"
+                } else if msg.contains("grant_digest_mismatch") {
+                    "grant_digest_mismatch"
+                } else if msg.contains("workspace_not_shared") {
+                    "workspace_not_shared"
+                } else if msg.contains("invite_not_found") {
+                    "invite_not_found"
+                } else {
+                    "redeem_failed"
+                };
+                return PeerInviteRedeemResponse::err(code, msg);
+            }
+        };
+
+        let _ = self.peer_trust_store.sync_from_db(&self.db);
+        if let Ok(peers) = self.db.list_paired_peers(true)
+            && let Some(peer) = peers.iter().find(|p| p.host_id == peer_host_id).cloned()
+        {
+            self.emit(CoreEvent::PeerPaired { peer, peers });
+        }
+        self.emit(CoreEvent::PeerGrantUpdated {
+            grant: grant.clone(),
+        });
+
+        let issuer_name = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.host_identity.host_id().to_string());
+
+        PeerInviteRedeemResponse::ok(
+            invite.invite_id,
+            peer_host_id,
+            peer_cert_fp,
+            grant.version,
+            grant.digest_hex(),
+            self.host_identity.host_id().to_string(),
+            issuer_name,
+        )
     }
 
     pub(super) fn build_session_control_env(

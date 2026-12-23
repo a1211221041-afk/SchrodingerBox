@@ -10,18 +10,25 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
+use tokio_rustls::TlsConnector;
 
+use super::grant::{PairingV2Payload, PeerInviteRedeemRequest, PeerInviteRedeemResponse};
+use super::identity::{HostIdentity, encode_lower_hex};
 use super::mtls::{
-    AuthenticatedClientStream, AuthenticatedServerStream, PeerMtlsAcceptor, PeerMtlsConnector,
+    AcceptedPeerStream, AuthenticatedClientStream, AuthenticatedServerStream, PeerMtlsAcceptor,
+    PeerMtlsConnector, build_pair_enrollment_client_config, peer_server_name,
 };
 use super::policy::audit_remote_json_value;
+use super::relay_client::{RelayTlsConfig, open_relay_dial_stream};
 use super::rpc::{
     AuthorizedThreadViewSnapshot, ListRemoteThreadsParams, ListRemoteThreadsResponse,
     ListSharedWorkspacesResponse, METHOD_AUTHORIZE_THREAD_VIEW, METHOD_CREATE_THREAD,
@@ -54,6 +61,9 @@ use crate::model::TranscriptPage;
 use crate::store::unix_epoch_ms;
 
 const DEFAULT_RPC_CALL_TIMEOUT: Duration = Duration::from_secs(15);
+const PAIR_ENROLLMENT_MAX_FRAME_BYTES: usize = 16 * 1024;
+const PAIR_ENROLLMENT_TIMEOUT: Duration = Duration::from_secs(15);
+const PAIR_ENROLLMENT_DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_VIEW_SUBSCRIPTION_CAPACITY: usize = 64;
 const MAX_VIEW_SUBSCRIPTION_CAPACITY: usize = 1024;
 const STREAM_WRITE_QUEUE_CAPACITY: usize = 128;
@@ -174,6 +184,43 @@ impl PeerRpcBackend {
             ),
         }
     }
+
+    pub(crate) async fn has_active_peer_invite(&self) -> bool {
+        matches!(
+            self.control
+                .call_async(ControlRequest::HasActivePeerInvite)
+                .await,
+            Ok(ControlResponse::HasActivePeerInvite(true))
+        )
+    }
+
+    pub(crate) async fn redeem_peer_invite_enrollment(
+        &self,
+        invite_id: String,
+        secret: String,
+        peer_host_id: String,
+        peer_cert_fp: String,
+        peer_display_name: String,
+    ) -> PeerInviteRedeemResponse {
+        match self
+            .control
+            .call_async(ControlRequest::RedeemPeerInviteEnrollment {
+                invite_id,
+                secret,
+                peer_host_id,
+                peer_cert_fp,
+                peer_display_name,
+            })
+            .await
+        {
+            Ok(ControlResponse::PeerInviteRedeemed(resp)) => resp,
+            Ok(_) => PeerInviteRedeemResponse::err(
+                "internal_error",
+                "unexpected control response for RedeemPeerInviteEnrollment",
+            ),
+            Err(err) => PeerInviteRedeemResponse::err("control_error", err.to_string()),
+        }
+    }
 }
 
 struct ActiveRemoteViewSub {
@@ -181,8 +228,292 @@ struct ActiveRemoteViewSub {
     task: JoinHandle<()>,
 }
 
-/// Performs an mTLS server handshake over any generic async stream `S` and serves Peer RPC
-/// frames until EOF or error. Reused identically by M6 Tailscale TCP and M7 Relay tunnels.
+fn decode_hex_32(hex: &str) -> Result<[u8; 32], PeerError> {
+    let trimmed = hex.trim();
+    if trimmed.len() != 64 {
+        return Err(PeerError::InvalidInput(
+            "pairing secret must be 64 hex characters".into(),
+        ));
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = (bytes[i * 2] as char)
+            .to_digit(16)
+            .ok_or_else(|| PeerError::InvalidInput("invalid hex in pairing secret".into()))?;
+        let lo = (bytes[i * 2 + 1] as char)
+            .to_digit(16)
+            .ok_or_else(|| PeerError::InvalidInput("invalid hex in pairing secret".into()))?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Ok(out)
+}
+
+fn encode_pairing_secret_b64(secret_hex: &str) -> Result<String, PeerError> {
+    let raw = decode_hex_32(secret_hex)?;
+    Ok(URL_SAFE_NO_PAD.encode(raw))
+}
+
+fn decode_pairing_secret_b64(secret_b64: &str) -> Result<String, PeerError> {
+    let trimmed = secret_b64.trim();
+    let decoded = URL_SAFE_NO_PAD
+        .decode(trimmed.as_bytes())
+        .or_else(|_| URL_SAFE.decode(trimmed.as_bytes()))
+        .or_else(|_| STANDARD.decode(trimmed.as_bytes()))
+        .map_err(|err| PeerError::InvalidInput(format!("invalid secret_b64: {err}")))?;
+    if decoded.len() == 32 {
+        return Ok(encode_lower_hex(&decoded));
+    }
+    if decoded.len() == 64 && decoded.iter().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(String::from_utf8_lossy(&decoded).to_ascii_lowercase());
+    }
+    Err(PeerError::InvalidInput(
+        "secret_b64 must decode to 32 raw bytes".into(),
+    ))
+}
+
+async fn read_bounded_json_frame<R, T>(reader: &mut R, max_bytes: usize) -> Result<T, PeerError>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    let mut len_buf = [0u8; 4];
+    reader
+        .read_exact(&mut len_buf)
+        .await
+        .map_err(|err| PeerError::Io(format!("failed reading enrollment frame length: {err}")))?;
+    let frame_len = u32::from_be_bytes(len_buf) as usize;
+    if frame_len == 0 || frame_len > max_bytes {
+        return Err(PeerError::InvalidInput(format!(
+            "enrollment frame length {frame_len} out of bounds (1..={max_bytes})"
+        )));
+    }
+    let mut payload = vec![0u8; frame_len];
+    reader
+        .read_exact(&mut payload)
+        .await
+        .map_err(|err| PeerError::Io(format!("failed reading enrollment frame body: {err}")))?;
+    serde_json::from_slice(&payload)
+        .map_err(|err| PeerError::InvalidInput(format!("invalid enrollment JSON frame: {err}")))
+}
+
+async fn write_bounded_json_frame<W, T>(
+    writer: &mut W,
+    value: &T,
+    max_bytes: usize,
+) -> Result<(), PeerError>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let payload = serde_json::to_vec(value)
+        .map_err(|err| PeerError::InvalidInput(format!("encode enrollment JSON frame: {err}")))?;
+    if payload.is_empty() || payload.len() > max_bytes {
+        return Err(PeerError::InvalidInput(format!(
+            "enrollment response frame length {} out of bounds (1..={max_bytes})",
+            payload.len()
+        )));
+    }
+    let len_buf = (payload.len() as u32).to_be_bytes();
+    writer
+        .write_all(&len_buf)
+        .await
+        .map_err(|err| PeerError::Io(format!("write enrollment frame length failed: {err}")))?;
+    writer
+        .write_all(&payload)
+        .await
+        .map_err(|err| PeerError::Io(format!("write enrollment frame body failed: {err}")))?;
+    writer
+        .flush()
+        .await
+        .map_err(|err| PeerError::Io(format!("flush enrollment frame failed: {err}")))?;
+    Ok(())
+}
+
+/// Handles a single-shot `sb-pair/1` remote enrollment exchange over a verified TLS 1.3 stream,
+/// then immediately closes the stream. Never enters everyday Peer RPC dispatch (`WO-130`).
+pub async fn handle_pair_enrollment_stream<S>(
+    mut stream: tokio_rustls::server::TlsStream<S>,
+    peer_host_id: String,
+    peer_cert_fp: String,
+    backend: Arc<PeerRpcBackend>,
+) -> Result<(), PeerError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let result = tokio::time::timeout(PAIR_ENROLLMENT_TIMEOUT, async {
+        let req: PeerInviteRedeemRequest =
+            match read_bounded_json_frame(&mut stream, PAIR_ENROLLMENT_MAX_FRAME_BYTES).await {
+                Ok(req) => req,
+                Err(err) => {
+                    let resp = PeerInviteRedeemResponse::err("invalid_request", err.to_string());
+                    let _ = write_bounded_json_frame(
+                        &mut stream,
+                        &resp,
+                        PAIR_ENROLLMENT_MAX_FRAME_BYTES,
+                    )
+                    .await;
+                    let _ = stream.shutdown().await;
+                    return Err(err);
+                }
+            };
+
+        let resp = match decode_pairing_secret_b64(&req.secret_b64) {
+            Ok(secret_hex) => {
+                backend
+                    .redeem_peer_invite_enrollment(
+                        req.invite_id,
+                        secret_hex,
+                        peer_host_id,
+                        peer_cert_fp,
+                        req.peer_display_name,
+                    )
+                    .await
+            }
+            Err(err) => PeerInviteRedeemResponse::err("secret_mismatch", err.to_string()),
+        };
+
+        write_bounded_json_frame(&mut stream, &resp, PAIR_ENROLLMENT_MAX_FRAME_BYTES).await?;
+        let _ = stream.shutdown().await;
+        Ok(())
+    })
+    .await;
+
+    match result {
+        Ok(inner) => inner,
+        Err(_) => {
+            let _ = stream.shutdown().await;
+            Err(PeerError::Io(
+                "sb-pair/1 enrollment stream timed out".into(),
+            ))
+        }
+    }
+}
+
+/// Redeems a decoded `sbpair2:` invite over an already-connected raw async stream `S`
+/// (direct TCP or WSS `sb-relay` `WsOpaqueStream`) using the `sb-pair/1` TLS 1.3 handshake (`WO-130`).
+pub async fn redeem_peer_invite_over_stream<S>(
+    identity: &HostIdentity,
+    invite: &PairingV2Payload,
+    device_name: &str,
+    raw_stream: S,
+) -> Result<PeerInviteRedeemResponse, PeerError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let display_name = device_name.trim();
+    if display_name.is_empty() {
+        return Err(PeerError::InvalidInput(
+            "device_name must not be empty".into(),
+        ));
+    }
+    let config = Arc::new(build_pair_enrollment_client_config(
+        identity,
+        &invite.issuer_host_id,
+        &invite.issuer_fp,
+    )?);
+    let connector = TlsConnector::from(config);
+    let server_name = peer_server_name(&invite.issuer_host_id)?;
+    let secret_b64 = encode_pairing_secret_b64(&invite.secret)?;
+
+    tokio::time::timeout(PAIR_ENROLLMENT_TIMEOUT, async {
+        let mut tls = connector.connect(server_name, raw_stream).await.map_err(|err| {
+            let is_tls_error = err
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+                .is_some();
+            if is_tls_error {
+                PeerError::TrustRejected(format!("sb-pair/1 TLS handshake failed: {err}"))
+            } else {
+                PeerError::Io(format!("sb-pair/1 transport failed during handshake: {err}"))
+            }
+        })?;
+
+        let req = PeerInviteRedeemRequest {
+            invite_id: invite.invite_id.clone(),
+            secret_b64,
+            peer_display_name: display_name.to_string(),
+        };
+        write_bounded_json_frame(&mut tls, &req, PAIR_ENROLLMENT_MAX_FRAME_BYTES).await?;
+        let resp: PeerInviteRedeemResponse =
+            read_bounded_json_frame(&mut tls, PAIR_ENROLLMENT_MAX_FRAME_BYTES).await?;
+        let _ = tls.shutdown().await;
+        Ok(resp)
+    })
+    .await
+    .map_err(|_| PeerError::Io("sb-pair/1 enrollment request timed out".into()))?
+}
+
+/// Redeems a decoded `sbpair2:` invite over TLS (`sb-pair/1`), trying direct TCP endpoints first
+/// and automatically falling back to `invite.relay_url` (`WSS /dial/<issuer_host_id>`) when
+/// direct endpoints are unavailable (`WO-130`).
+pub async fn redeem_peer_invite_over_tls(
+    identity: &HostIdentity,
+    invite: &PairingV2Payload,
+    device_name: &str,
+    relay_tls: &RelayTlsConfig,
+) -> Result<PeerInviteRedeemResponse, PeerError> {
+    let mut last_direct_err: Option<PeerError> = None;
+
+    for ep in &invite.endpoints {
+        let trimmed = ep.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let tcp = match tokio::time::timeout(
+            PAIR_ENROLLMENT_DIRECT_CONNECT_TIMEOUT,
+            TcpStream::connect(trimmed),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(err)) => {
+                last_direct_err = Some(PeerError::Io(format!(
+                    "connect to invite endpoint '{trimmed}' failed: {err}"
+                )));
+                continue;
+            }
+            Err(_) => {
+                last_direct_err = Some(PeerError::Io(format!(
+                    "connect to invite endpoint '{trimmed}' timed out"
+                )));
+                continue;
+            }
+        };
+        let _ = tcp.set_nodelay(true);
+        match redeem_peer_invite_over_stream(identity, invite, device_name, tcp).await {
+            Ok(resp) => return Ok(resp),
+            Err(err @ PeerError::TrustRejected(_)) => return Err(err),
+            Err(err) => last_direct_err = Some(err),
+        }
+    }
+
+    if let Some(relay_url) = invite
+        .relay_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let stream =
+            open_relay_dial_stream(relay_url, &invite.issuer_host_id, relay_tls).await?;
+        return redeem_peer_invite_over_stream(identity, invite, device_name, stream).await;
+    }
+
+    if let Some(err) = last_direct_err {
+        return Err(err);
+    }
+
+    Err(PeerError::Io(format!(
+        "invite '{}' has no reachable endpoints or relay_url",
+        invite.invite_id
+    )))
+}
+
+/// Performs an ALPN-routed TLS 1.3 server handshake over any generic async stream `S`
+/// (reused identically by M6 Tailscale TCP and M7 Relay WSS tunnels):
+/// - `workbench-peer/1` -> everyday mTLS Peer RPC (`serve_mtls_stream`)
+/// - `sb-pair/1` -> single-shot first-time enrollment (`handle_pair_enrollment_stream`) ONLY when
+///   an active unconsumed invite exists on this host.
 pub async fn accept_and_serve_stream<S>(
     acceptor: &PeerMtlsAcceptor,
     raw_stream: S,
@@ -191,8 +522,20 @@ pub async fn accept_and_serve_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let authed = acceptor.accept(raw_stream).await?;
-    serve_mtls_stream(authed, backend).await
+    let backend_check = Arc::clone(&backend);
+    match acceptor
+        .accept_alpn(raw_stream, move || async move {
+            backend_check.has_active_peer_invite().await
+        })
+        .await?
+    {
+        AcceptedPeerStream::PeerRpc(authed) => serve_mtls_stream(authed, backend).await,
+        AcceptedPeerStream::PairEnrollment {
+            stream,
+            peer_host_id,
+            peer_cert_fp,
+        } => handle_pair_enrollment_stream(stream, peer_host_id, peer_cert_fp, backend).await,
+    }
 }
 
 /// Serves multiplexed Peer RPC frames on an already-authenticated mTLS server stream `S`.

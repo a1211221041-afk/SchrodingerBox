@@ -429,7 +429,7 @@ pub(crate) fn extract_remote_error_host_id(operation: &str) -> Option<String> {
     None
 }
 
-/// Latest generated `wbpair2:` permissioned pairing invite tracked by Settings (`WO-119A-2`).
+/// Latest generated `sbpair2:` permissioned pairing invite tracked by Settings (`WO-119A-2`/`WO-130`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GeneratedPermissionedInvite {
     pub invite_id: String,
@@ -439,7 +439,7 @@ pub struct GeneratedPermissionedInvite {
     pub summary_text: String,
 }
 
-/// Formats a human-readable non-leaking summary for a `wbpair2:` code without exposing its secret.
+/// Formats a human-readable non-leaking summary for an `sbpair2:` code without exposing its secret.
 pub fn format_permissioned_invite_summary_from_code(code: &str) -> String {
     match decode_pairing_v2_code(code) {
         Ok(payload) => {
@@ -1784,7 +1784,7 @@ mod tests {
         use workbench_core::peer::{IssuedPairingCode, PairingPayload};
 
         let issued = IssuedPairingCode {
-            code: "wbpair1:test".into(),
+            code: "sbpair1:test".into(),
             payload: PairingPayload {
                 version: 1,
                 host_id: "wb-local".into(),

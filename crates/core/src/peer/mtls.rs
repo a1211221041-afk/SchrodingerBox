@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
@@ -30,7 +31,7 @@ use rustls::{
 };
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio_rustls::{TlsAcceptor, TlsConnector, client, server};
+use tokio_rustls::{LazyConfigAcceptor, TlsAcceptor, TlsConnector, client, server};
 use webpki::{EndEntityCert, KeyUsage, anchor_from_trusted_cert};
 
 use super::identity::{normalize_sha256_hex, peer_dns_name, sha256_hex};
@@ -39,6 +40,35 @@ use crate::store::WorkbenchDb;
 
 /// ALPN protocol negotiated for Workbench peer-to-peer mTLS streams.
 pub const PEER_ALPN_PROTOCOL: &[u8] = b"workbench-peer/1";
+/// ALPN protocol negotiated exclusively for first-time `sbpair2:` remote enrollment streams (`WO-130`).
+pub const PAIR_ALPN_PROTOCOL: &[u8] = b"sb-pair/1";
+
+/// RFC 8410 Ed25519 SubjectPublicKeyInfo inner DER prefix (AlgorithmIdentifier + BIT STRING header).
+const ED25519_SPKI_INNER_PREFIX: [u8; 10] = [
+    0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+
+/// Derives `(peer_host_id, peer_cert_fp)` directly from a self-signed Ed25519 X.509 certificate.
+///
+/// Used by `sb-pair/1` remote enrollment so caller identity is cryptographically bound to the
+/// verified TLS 1.3 client certificate and never trusted from request JSON.
+pub fn derive_peer_identity_from_cert_der(
+    cert_der: &CertificateDer<'_>,
+) -> Result<(String, String), PeerError> {
+    let anchor = anchor_from_trusted_cert(cert_der).map_err(|err| {
+        PeerError::TrustRejected(format!("failed to parse peer X.509 certificate: {err:?}"))
+    })?;
+    let spki = anchor.subject_public_key_info.as_ref();
+    if spki.len() != 42 || spki[..10] != ED25519_SPKI_INNER_PREFIX {
+        return Err(PeerError::TrustRejected(
+            "peer certificate must use an Ed25519 public key".into(),
+        ));
+    }
+    let pub_raw = &spki[10..42];
+    let host_id = format!("wb-{}", &sha256_hex(pub_raw)[..16]);
+    let cert_fp = sha256_hex(cert_der.as_ref());
+    Ok((host_id, cert_fp))
+}
 
 /// Authenticated identity of an active (unrevoked) paired peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -427,6 +457,224 @@ impl ClientCertVerifier for PinnedClientCertVerifier {
     }
 }
 
+/// Custom `ServerCertVerifier` for first-time `sb-pair/1` enrollment: strictly pins the server's
+/// `issuer_host_id` + `issuer_cert_fp` from the decoded `sbpair2:` invite code.
+#[derive(Debug)]
+struct PinnedFingerprintServerCertVerifier {
+    expected_host_id: String,
+    expected_cert_fp: String,
+    provider: Arc<CryptoProvider>,
+}
+
+impl PinnedFingerprintServerCertVerifier {
+    fn new(
+        expected_host_id: String,
+        expected_cert_fp: String,
+        provider: Arc<CryptoProvider>,
+    ) -> Self {
+        Self {
+            expected_host_id,
+            expected_cert_fp,
+            provider,
+        }
+    }
+}
+
+impl ServerCertVerifier for PinnedFingerprintServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        let actual_fp = sha256_hex(end_entity.as_ref());
+        if !constant_time_eq_ascii(&self.expected_cert_fp, &actual_fp) {
+            return Err(TlsError::InvalidCertificate(CertificateError::UnknownIssuer));
+        }
+        let expected_name = peer_server_name(&self.expected_host_id)
+            .map_err(|_| TlsError::InvalidCertificate(CertificateError::NotValidForName))?;
+        if server_name != &expected_name {
+            return Err(TlsError::InvalidCertificate(CertificateError::NotValidForName));
+        }
+
+        verify_self_signed_pinned_cert(
+            end_entity,
+            intermediates,
+            now,
+            KeyUsage::server_auth(),
+            &self.provider,
+            Some(server_name),
+        )?;
+
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        Err(TlsError::PeerIncompatible(PeerIncompatible::Tls12NotOffered))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Custom `ClientCertVerifier` for first-time `sb-pair/1` enrollment: requires a valid SB-format
+/// self-signed Ed25519 client certificate and verifies TLS 1.3 `CertificateVerify` proof of key
+/// possession without querying `PeerTrustStore` (since the enrolling device is not paired yet).
+#[derive(Debug)]
+struct EnrollmentClientCertVerifier {
+    provider: Arc<CryptoProvider>,
+}
+
+impl EnrollmentClientCertVerifier {
+    fn new(provider: Arc<CryptoProvider>) -> Self {
+        Self { provider }
+    }
+}
+
+impl ClientCertVerifier for EnrollmentClientCertVerifier {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        true
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, TlsError> {
+        let (derived_host_id, _) = derive_peer_identity_from_cert_der(end_entity)
+            .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
+        let expected_name = peer_server_name(&derived_host_id)
+            .map_err(|_| TlsError::InvalidCertificate(CertificateError::NotValidForName))?;
+
+        verify_self_signed_pinned_cert(
+            end_entity,
+            intermediates,
+            now,
+            KeyUsage::client_auth(),
+            &self.provider,
+            Some(&expected_name),
+        )?;
+
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        Err(TlsError::PeerIncompatible(PeerIncompatible::Tls12NotOffered))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Builds a hardened TLS 1.3-only [`ServerConfig`] for first-time `sb-pair/1` remote enrollment.
+pub fn build_pair_enrollment_server_config(
+    identity: &HostIdentity,
+) -> Result<ServerConfig, PeerError> {
+    let provider = ring_crypto_provider();
+    let verifier = Arc::new(EnrollmentClientCertVerifier::new(Arc::clone(&provider)));
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|err| {
+            PeerError::Crypto(format!("failed to set TLS 1.3 on pair server config: {err}"))
+        })?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(vec![identity.cert_der()], identity.private_key_der())
+        .map_err(|err| {
+            PeerError::Crypto(format!("failed to load pair server cert/key: {err}"))
+        })?;
+
+    config.session_storage = Arc::new(NoServerSessionStorage {});
+    config.ticketer = Arc::new(NoTicketer);
+    config.send_tls13_tickets = 0;
+    config.max_early_data_size = 0;
+    config.alpn_protocols = vec![PAIR_ALPN_PROTOCOL.to_vec()];
+    Ok(config)
+}
+
+/// Builds a hardened TLS 1.3-only [`ClientConfig`] for first-time `sb-pair/1` remote enrollment,
+/// strictly pinning the desktop issuer's `expected_host_id` and `expected_cert_fp`.
+pub fn build_pair_enrollment_client_config(
+    identity: &HostIdentity,
+    expected_host_id: &str,
+    expected_cert_fp: &str,
+) -> Result<ClientConfig, PeerError> {
+    let expected_host_id = super::identity::validate_host_id(expected_host_id)?;
+    let expected_cert_fp = normalize_sha256_hex(expected_cert_fp)?;
+    let provider = ring_crypto_provider();
+    let verifier = Arc::new(PinnedFingerprintServerCertVerifier::new(
+        expected_host_id,
+        expected_cert_fp,
+        Arc::clone(&provider),
+    ));
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|err| {
+            PeerError::Crypto(format!("failed to set TLS 1.3 on pair client config: {err}"))
+        })?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_client_auth_cert(vec![identity.cert_der()], identity.private_key_der())
+        .map_err(|err| {
+            PeerError::Crypto(format!("failed to load pair client cert/key: {err}"))
+        })?;
+
+    config.resumption = Resumption::disabled();
+    config.enable_early_data = false;
+    config.alpn_protocols = vec![PAIR_ALPN_PROTOCOL.to_vec()];
+    Ok(config)
+}
+
 /// Builds a hardened TLS 1.3-only mTLS [`ServerConfig`] with pinned client fingerprint checking,
 /// disabled session resumption, and disabled 0-RTT early data.
 pub fn build_mtls_server_config(
@@ -576,10 +824,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for AuthenticatedClientStream
     }
 }
 
+/// Result of ALPN-routed TLS server acceptance (`WO-130`).
+pub enum AcceptedPeerStream<S> {
+    /// Authenticated everyday `workbench-peer/1` mTLS stream.
+    PeerRpc(AuthenticatedServerStream<S>),
+    /// First-time `sb-pair/1` remote enrollment stream with cryptographically verified client cert.
+    PairEnrollment {
+        stream: server::TlsStream<S>,
+        peer_host_id: String,
+        peer_cert_fp: String,
+    },
+}
+
 /// Reusable server-side mTLS acceptor (supports both Tailscale TCP and Relay WSS byte streams).
 #[derive(Clone)]
 pub struct PeerMtlsAcceptor {
     config: Arc<ServerConfig>,
+    pair_config: Arc<ServerConfig>,
     acceptor: TlsAcceptor,
     trust_store: Arc<dyn PeerTrustStore>,
 }
@@ -590,9 +851,11 @@ impl PeerMtlsAcceptor {
         trust_store: Arc<dyn PeerTrustStore>,
     ) -> Result<Self, PeerError> {
         let config = Arc::new(build_mtls_server_config(identity, Arc::clone(&trust_store))?);
+        let pair_config = Arc::new(build_pair_enrollment_server_config(identity)?);
         let acceptor = TlsAcceptor::from(Arc::clone(&config));
         Ok(Self {
             config,
+            pair_config,
             acceptor,
             trust_store,
         })
@@ -600,6 +863,10 @@ impl PeerMtlsAcceptor {
 
     pub fn server_config(&self) -> &ServerConfig {
         &self.config
+    }
+
+    pub fn pair_server_config(&self) -> &ServerConfig {
+        &self.pair_config
     }
 
     /// Performs a TLS 1.3 mTLS server handshake over any generic async byte stream `S`.
@@ -632,6 +899,112 @@ impl PeerMtlsAcceptor {
             })?;
 
         Ok(AuthenticatedServerStream { inner: tls, peer })
+    }
+
+    /// Reads the TLS `ClientHello` via [`LazyConfigAcceptor`] and strictly routes by ALPN:
+    /// - `workbench-peer/1` -> everyday mTLS (`PeerTrustStore` enforced; never falls back to pairing)
+    /// - `sb-pair/1` -> first-time enrollment ONLY when `allow_pair_enrollment()` returns `true`
+    /// - any other or missing ALPN -> immediately rejected and closed.
+    pub async fn accept_alpn<S, F, Fut>(
+        &self,
+        stream: S,
+        allow_pair_enrollment: F,
+    ) -> Result<AcceptedPeerStream<S>, PeerError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        let start = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream)
+            .await
+            .map_err(|err| {
+                PeerError::TrustRejected(format!("TLS ClientHello inspection failed: {err}"))
+            })?;
+
+        let (has_peer_alpn, has_pair_alpn) = {
+            let ch = start.client_hello();
+            let mut peer = false;
+            let mut pair = false;
+            if let Some(alpns) = ch.alpn() {
+                for proto in alpns {
+                    if proto == PEER_ALPN_PROTOCOL {
+                        peer = true;
+                    } else if proto == PAIR_ALPN_PROTOCOL {
+                        pair = true;
+                    }
+                }
+            }
+            (peer, pair)
+        };
+
+        if has_peer_alpn {
+            let tls = start
+                .into_stream(Arc::clone(&self.config))
+                .await
+                .map_err(|err| {
+                    PeerError::TrustRejected(format!("mTLS server handshake failed: {err}"))
+                })?;
+
+            let cert = tls
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|certs| certs.first())
+                .ok_or_else(|| {
+                    PeerError::TrustRejected("client presented no certificate during mTLS".into())
+                })?;
+            let fp = sha256_hex(cert.as_ref());
+            let peer = self
+                .trust_store
+                .lookup_active_peer_by_fingerprint(&fp)
+                .ok_or_else(|| {
+                    PeerError::TrustRejected(format!(
+                        "client certificate fingerprint {fp} is not an active paired peer"
+                    ))
+                })?;
+
+            return Ok(AcceptedPeerStream::PeerRpc(AuthenticatedServerStream {
+                inner: tls,
+                peer,
+            }));
+        }
+
+        if has_pair_alpn {
+            if !allow_pair_enrollment().await {
+                return Err(PeerError::TrustRejected(
+                    "sb-pair/1 rejected: no active pairing invite available".into(),
+                ));
+            }
+            let tls = start
+                .into_stream(Arc::clone(&self.pair_config))
+                .await
+                .map_err(|err| {
+                    PeerError::TrustRejected(format!(
+                        "sb-pair/1 enrollment handshake failed: {err}"
+                    ))
+                })?;
+
+            let cert = tls
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|certs| certs.first())
+                .ok_or_else(|| {
+                    PeerError::TrustRejected(
+                        "client presented no certificate during sb-pair/1 enrollment".into(),
+                    )
+                })?;
+            let (peer_host_id, peer_cert_fp) = derive_peer_identity_from_cert_der(cert)?;
+            return Ok(AcceptedPeerStream::PairEnrollment {
+                stream: tls,
+                peer_host_id,
+                peer_cert_fp,
+            });
+        }
+
+        Err(PeerError::TrustRejected(
+            "TLS connection rejected: missing or unsupported ALPN protocol".into(),
+        ))
     }
 }
 

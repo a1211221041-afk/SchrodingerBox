@@ -23,6 +23,7 @@ use crate::delegation::{
     NativeAcceptanceEvidence, RegisterDelegationOutcome, RegisterDelegationRequest,
 };
 use crate::model::HarnessKind;
+use crate::peer::PeerInviteRedeemResponse;
 use crate::watch::{
     RegisterWatchOutcome, RegisterWatchRequest, WatchError, WatchListFilter, WatchRecord,
 };
@@ -158,6 +159,19 @@ pub enum ControlRequest {
         method: String,
         params: Value,
     },
+    /// Checks whether at least one active (unconsumed, unexpired) `sbpair2:` invite exists (`WO-130`).
+    HasActivePeerInvite,
+    /// Atomically redeems a first-time `sbpair2:` remote enrollment over `sb-pair/1` (`WO-130`).
+    ///
+    /// `peer_host_id` and `peer_cert_fp` MUST be derived exclusively from the verified TLS 1.3
+    /// client certificate, never from untrusted client JSON fields.
+    RedeemPeerInviteEnrollment {
+        invite_id: String,
+        secret: String,
+        peer_host_id: String,
+        peer_cert_fp: String,
+        peer_display_name: String,
+    },
 }
 
 /// Structured reply returned by `CoreWorker` for [`ControlRequest::PeerRpcCall`] (`M6-04`).
@@ -228,6 +242,8 @@ pub enum ControlResponse {
     WatchesUpdated(Vec<WatchRecord>),
     SessionToolResult(SessionToolReply),
     PeerRpcResult(PeerRpcControlReply),
+    HasActivePeerInvite(bool),
+    PeerInviteRedeemed(PeerInviteRedeemResponse),
 }
 
 /// Error returned by [`ControlClient`] RPC calls.
