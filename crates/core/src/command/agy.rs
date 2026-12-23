@@ -1462,6 +1462,7 @@ impl CoreWorker {
             }
             Err((err, attempted)) => {
                 self.clear_child_turn_activity(&thread.id);
+                self.on_long_session_compaction_finished(&thread.id, false, now);
                 let idle = ThreadRunState::Idle;
                 let _ = self.db.update_thread_state_and_metrics(
                     &thread.id,

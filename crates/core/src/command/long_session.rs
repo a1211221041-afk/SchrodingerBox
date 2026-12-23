@@ -566,7 +566,8 @@ impl CoreWorker {
                 (
                     phase,
                     st.compaction_count,
-                    self.long_session_policy.inject_fact_files,
+                    self.long_session_policy.enabled
+                        && self.long_session_policy.inject_fact_files,
                 )
             } else {
                 st.phase = LongSessionPhase::Normal;
