@@ -6744,26 +6744,27 @@ fn render_remote_workspace_section(
         .into_any_element()
 }
 
-/// Floating opaque hover action capsule on every sidebar thread row (`WO-018`):
-/// - Pin / Unpin toggle (`IconName::Pin` / `IconName::PinOff`);
-/// - Detach from parent tree (`IconName::Unlink`) for nested children (`depth > 0`);
-/// - Reattach to parent tree (`IconName::Link`) for detached top-level sub-sessions.
+/// Compact Scheme A hover action overlay (`WO-133`) anchored inside the metadata zone
+/// (`.absolute().right_0()`, flush against the left edge of the dedicated status column so
+/// status glyphs are never occluded).
+///
+/// Renders at most 2 compact actions with a soft left `linear_gradient` fade over the title tail:
+/// - More actions (`IconName::Ellipsis`) opening the full thread context menu (pin/unpin,
+///   detach/reattach, reference, fork, rename, archive, unread toggles).
+/// - Pin / Unpin (`IconName::Pin` / `IconName::PinOff`) aligned in-place with the resting pin mark.
 #[allow(clippy::too_many_arguments)]
 fn render_thread_hover_actions(
     theme: &GpuiTheme,
     id_suffix: &str,
     group_name: SharedString,
     pref_key: String,
+    context_ref: ThreadReference,
     is_pinned: bool,
-    has_parent_thread: bool,
-    is_detached: bool,
-    depth: usize,
+    row_hover_bg: gpui::Hsla,
+    btn_hover_bg: gpui::Hsla,
     cx: &mut Context<WorkbenchShell>,
 ) -> AnyElement {
-    let pin_key = pref_key.clone();
-    let detach_key = pref_key;
-    let show_detach = depth > 0;
-    let show_reattach = depth == 0 && has_parent_thread && is_detached;
+    let pin_key = pref_key;
     let pin_icon = if is_pinned {
         IconName::PinOff
     } else {
@@ -6773,84 +6774,61 @@ fn render_thread_hover_actions(
 
     div()
         .absolute()
-        .right(px(4.))
+        .right_0()
         .top_0()
         .bottom_0()
         .flex()
+        .flex_row()
         .items_center()
         .opacity(0.)
         .group_hover(group_name, |s| s.opacity(1.))
         .child(
             div()
-                .h(px(24.))
-                .px(px(2.))
-                .rounded(px(6.))
-                .bg(theme.raised)
-                .border_1()
-                .border_color(theme.line_strong)
-                .shadow(theme.sh_xs.clone())
+                .w(px(20.))
+                .h_full()
+                .flex_shrink_0()
+                .bg(gpui::linear_gradient(
+                    90.,
+                    gpui::linear_color_stop(row_hover_bg.opacity(0.), 0.),
+                    gpui::linear_color_stop(row_hover_bg, 1.),
+                )),
+        )
+        .child(
+            div()
+                .h_full()
+                .bg(row_hover_bg)
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(1.))
-                .when(show_detach, |pill| {
-                    let key = detach_key.clone();
-                    pill.child(
-                        div()
-                            .id(SharedString::from(format!("btn-row-detach-{id_suffix}")))
-                            .size(px(20.))
-                            .rounded(px(4.))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(theme.hover))
-                            .active(|s| s.bg(theme.active))
-                            .tooltip(|window, cx| {
-                                Tooltip::new("独立出会话树（转为顶级会话）").build(window, cx)
-                            })
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_thread_detached(key.clone(), cx);
-                                cx.stop_propagation();
-                            }))
-                            .child(
-                                svg()
-                                    .path(IconName::Unlink.path())
-                                    .size(px(12.))
-                                    .text_color(theme.text_muted),
-                            ),
-                    )
-                })
-                .when(show_reattach, |pill| {
-                    let key = detach_key.clone();
-                    pill.child(
-                        div()
-                            .id(SharedString::from(format!("btn-row-reattach-{id_suffix}")))
-                            .size(px(20.))
-                            .rounded(px(4.))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(theme.hover))
-                            .active(|s| s.bg(theme.active))
-                            .tooltip(|window, cx| {
-                                Tooltip::new("恢复归属父会话").build(window, cx)
-                            })
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_thread_detached(key.clone(), cx);
-                                cx.stop_propagation();
-                            }))
-                            .child(
-                                svg()
-                                    .path(IconName::Link.path())
-                                    .size(px(12.))
-                                    .text_color(theme.text_muted),
-                            ),
-                    )
-                })
+                .child(
+                    div()
+                        .id(SharedString::from(format!("btn-row-more-{id_suffix}")))
+                        .size(px(20.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(move |s| s.bg(btn_hover_bg))
+                        .active(|s| s.bg(theme.active))
+                        .tooltip(|window, cx| Tooltip::new("更多操作").build(window, cx))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                            this.open_thread_context_menu(
+                                context_ref.clone(),
+                                event.position(),
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }))
+                        .child(
+                            svg()
+                                .path(IconName::Ellipsis.path())
+                                .size(px(13.))
+                                .text_color(theme.text_muted),
+                        ),
+                )
                 .child(
                     div()
                         .id(SharedString::from(format!("btn-row-pin-{id_suffix}")))
@@ -6860,7 +6838,7 @@ fn render_thread_hover_actions(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .hover(|s| s.bg(theme.hover))
+                        .hover(move |s| s.bg(btn_hover_bg))
                         .active(|s| s.bg(theme.active))
                         .tooltip(move |window, cx| Tooltip::new(pin_tip).build(window, cx))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -6880,6 +6858,90 @@ fn render_thread_hover_actions(
                         ),
                 ),
         )
+        .into_any_element()
+}
+
+/// Scheme A metadata + in-place hover swap slot (`WO-133`).
+///
+/// Resting metadata (family chip, resting pin mark) stays in normal flow and fades to `opacity(0.)`
+/// on `group_hover` so title truncation never shifts, while `render_thread_hover_actions` fades in
+/// flush to the right edge of this `.relative()` slot without ever encroaching on the status column.
+#[allow(clippy::too_many_arguments)]
+fn render_thread_meta_and_hover_zone(
+    theme: &GpuiTheme,
+    id_suffix: &str,
+    row_group: SharedString,
+    pref_key: String,
+    context_ref: ThreadReference,
+    is_pinned: bool,
+    row_hover_bg: gpui::Hsla,
+    btn_hover_bg: gpui::Hsla,
+    rest_children: Vec<AnyElement>,
+    cx: &mut Context<WorkbenchShell>,
+) -> AnyElement {
+    let has_rest = !rest_children.is_empty();
+    div()
+        .relative()
+        .flex_shrink_0()
+        .min_h(px(22.))
+        .flex()
+        .flex_row()
+        .items_center()
+        .when(has_rest, |zone| {
+            zone.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.))
+                    .group_hover(row_group.clone(), |s| s.opacity(0.))
+                    .children(rest_children),
+            )
+        })
+        .child(render_thread_hover_actions(
+            theme,
+            id_suffix,
+            row_group,
+            pref_key,
+            context_ref,
+            is_pinned,
+            row_hover_bg,
+            btn_hover_bg,
+            cx,
+        ))
+        .into_any_element()
+}
+
+/// Scheme A dedicated trailing status column (`WO-133`).
+///
+/// Strictly separated from the metadata/hover slot with fixed `14px` width (`min_w(14px)` when
+/// multi-pending count widens it) so status indicators vertically align across rows and are never
+/// covered by hover actions.
+fn render_dedicated_status_column(
+    row_group: SharedString,
+    trailing_status: Option<AnyElement>,
+    is_hover_only_done: bool,
+    is_wide_pending: bool,
+) -> AnyElement {
+    div()
+        .when(!is_wide_pending, |el| el.w(px(14.)))
+        .when(is_wide_pending, |el| el.min_w(px(14.)))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .when_some(trailing_status, |el, slot| {
+            if is_hover_only_done {
+                el.child(
+                    div()
+                        .opacity(0.)
+                        .group_hover(row_group, |s| s.opacity(0.8))
+                        .child(slot),
+                )
+            } else {
+                el.child(slot)
+            }
+        })
         .into_any_element()
 }
 
@@ -7048,6 +7110,7 @@ fn render_remote_host_root_row(
 
     let thread_ref = remote.to_reference();
     let ctx_ref = thread_ref.clone();
+    let more_ctx_ref = thread_ref.clone();
     let drag_theme = theme.clone();
     let drag_host_label = host_display_name.to_string();
     let weak_shell = cx.weak_entity();
@@ -7104,7 +7167,7 @@ fn render_remote_host_root_row(
         }
     }
     if has_parent && is_detached {
-        tooltip.push_str("\n已独立为顶级会话 · 右键或悬停可恢复归属父会话");
+        tooltip.push_str("\n已独立为顶级会话 · 右键或点击更多可恢复归属父会话");
     }
     let row_status = resolve_row_status(
         trailing_pending,
@@ -7202,15 +7265,104 @@ fn render_remote_host_root_row(
     };
 
     let trailing_status = render_status_slot(theme, row_status, is_offline);
+    let is_wide_pending = matches!(row_status, SidebarRowStatus::Pending { count } if count > 1);
+    let row_hover_bg = if is_selected {
+        theme.raised
+    } else {
+        theme.hover
+    };
+    let btn_hover_bg = if is_selected {
+        theme.hover
+    } else {
+        theme.active
+    };
     let cleaned_title = strip_sidebar_markdown_bold(&remote.title);
     let show_expanded_family_chip = node.child_count > 0 && collapsed_chip.is_none();
+    let mut meta_rest_children: Vec<AnyElement> = Vec::new();
+    if let Some(chip_model) = collapsed_chip {
+        let key = collapse_key_for_chip.clone();
+        let tip = chip_tip.clone();
+        meta_rest_children.push(
+            div()
+                .id(SharedString::from(format!(
+                    "chip-remote-children-{row_scope}-{host_idx}-{family_idx}-{}",
+                    remote.thread_id
+                )))
+                .flex_shrink_0()
+                .cursor_pointer()
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_parent_thread_collapsed(key.clone(), cx);
+                    cx.stop_propagation();
+                }))
+                .child(render_parent_child_chip(
+                    theme,
+                    &chip_model,
+                    false,
+                    false,
+                    badge_ring,
+                    is_offline,
+                ))
+                .into_any_element(),
+        );
+    } else if show_expanded_family_chip {
+        let key = collapse_key_for_chip.clone();
+        let tip = chip_tip.clone();
+        let total = node.descendant_count.max(node.child_count);
+        meta_rest_children.push(
+            div()
+                .id(SharedString::from(format!(
+                    "chip-remote-family-{row_scope}-{host_idx}-{family_idx}-{}",
+                    remote.thread_id
+                )))
+                .flex_shrink_0()
+                .cursor_pointer()
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_parent_thread_collapsed(key.clone(), cx);
+                    cx.stop_propagation();
+                }))
+                .child(render_expanded_family_chip(theme, total, is_offline))
+                .into_any_element(),
+        );
+    }
+    if is_pinned && in_pinned_section {
+        meta_rest_children.push(
+            svg()
+                .path(IconName::Pin.path())
+                .size(px(11.))
+                .flex_shrink_0()
+                .text_color(theme.brand)
+                .into_any_element(),
+        );
+    }
+    let meta_zone = render_thread_meta_and_hover_zone(
+        theme,
+        &id_suffix,
+        row_group.clone(),
+        pref_key,
+        more_ctx_ref,
+        is_pinned,
+        row_hover_bg,
+        btn_hover_bg,
+        meta_rest_children,
+        cx,
+    );
+    let status_col = render_dedicated_status_column(
+        row_group.clone(),
+        trailing_status,
+        false,
+        is_wide_pending,
+    );
 
     div()
         .id(SharedString::from(format!(
             "remote-thread-row-{row_scope}-{host_idx}-{family_idx}-{}",
             remote.thread_id
         )))
-        .group(row_group.clone())
+        .group(row_group)
         .relative()
         .w_full()
         .flex_shrink_0()
@@ -7323,64 +7475,16 @@ fn render_remote_host_root_row(
                         .line_clamp(1)
                         .child(cleaned_title),
                 )
-                .when_some(collapsed_chip, |row, chip_model| {
-                    let key = collapse_key_for_chip.clone();
-                    let tip = chip_tip.clone();
-                    row.child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "chip-remote-children-{row_scope}-{host_idx}-{family_idx}-{}",
-                                remote.thread_id
-                            )))
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_parent_thread_collapsed(key.clone(), cx);
-                                cx.stop_propagation();
-                            }))
-                            .child(render_parent_child_chip(
-                                theme,
-                                &chip_model,
-                                false,
-                                false,
-                                badge_ring,
-                                is_offline,
-                            )),
-                    )
-                })
-                .when(show_expanded_family_chip, |row| {
-                    let key = collapse_key_for_chip.clone();
-                    let tip = chip_tip.clone();
-                    let total = node.descendant_count.max(node.child_count);
-                    row.child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "chip-remote-family-{row_scope}-{host_idx}-{family_idx}-{}",
-                                remote.thread_id
-                            )))
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_parent_thread_collapsed(key.clone(), cx);
-                                cx.stop_propagation();
-                            }))
-                            .child(render_expanded_family_chip(theme, total, is_offline)),
-                    )
-                })
-                .when(is_pinned && in_pinned_section, |row| {
-                    row.child(
-                        svg()
-                            .path(IconName::Pin.path())
-                            .size(px(11.))
-                            .flex_shrink_0()
-                            .text_color(theme.brand),
-                    )
-                })
-                .when_some(trailing_status, |row, slot| row.pr(px(2.)).child(slot)),
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(meta_zone)
+                        .child(status_col),
+                ),
         )
         .when(show_host_chip, |col| {
             col.child(
@@ -7400,17 +7504,6 @@ fn render_remote_host_root_row(
                     )),
             )
         })
-        .child(render_thread_hover_actions(
-            theme,
-            &id_suffix,
-            row_group,
-            pref_key,
-            is_pinned,
-            has_parent,
-            is_detached,
-            0,
-            cx,
-        ))
         .into_any_element()
 }
 
@@ -8250,7 +8343,7 @@ fn render_local_root_row(
         }
     }
     if has_parent && is_detached {
-        tooltip.push_str("\n已独立为顶级会话 · 右键或悬停可恢复归属父会话");
+        tooltip.push_str("\n已独立为顶级会话 · 右键或点击更多可恢复归属父会话");
     }
     if let Some(hit) = &click_body_hit {
         tooltip.push_str(&format!("\n{}", hit.snippet));
@@ -8274,6 +8367,7 @@ fn render_local_root_row(
 
     let thread_ref = thread.to_reference();
     let ctx_ref = thread_ref.clone();
+    let more_ctx_ref = thread_ref.clone();
     let drag_theme = theme.clone();
     let weak_shell = cx.weak_entity();
     let row_scope = if in_pinned_section { "pin" } else { "ws" };
@@ -8354,16 +8448,103 @@ fn render_local_root_row(
     };
 
     let trailing_status = render_status_slot(theme, row_status, false);
+    let is_wide_pending = matches!(row_status, SidebarRowStatus::Pending { count } if count > 1);
+    let row_hover_bg = if is_selected {
+        theme.raised
+    } else {
+        theme.hover
+    };
+    let btn_hover_bg = if is_selected {
+        theme.hover
+    } else {
+        theme.active
+    };
     let (cleaned_title, cleaned_highlights) =
         strip_sidebar_markdown_bold_with_highlights(&thread.title, highlights);
     let show_expanded_family_chip = node.child_count > 0 && collapsed_chip.is_none();
+    let mut meta_rest_children: Vec<AnyElement> = Vec::new();
+    if let Some(chip_model) = collapsed_chip {
+        let id = thread.id.clone();
+        let tip = chip_tip.clone();
+        meta_rest_children.push(
+            div()
+                .id(SharedString::from(format!(
+                    "chip-local-children-{row_scope}-{id}"
+                )))
+                .flex_shrink_0()
+                .cursor_pointer()
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_parent_thread_collapsed(id.clone(), cx);
+                    cx.stop_propagation();
+                }))
+                .child(render_parent_child_chip(
+                    theme,
+                    &chip_model,
+                    false,
+                    false,
+                    badge_ring,
+                    false,
+                ))
+                .into_any_element(),
+        );
+    } else if show_expanded_family_chip {
+        let id = thread.id.clone();
+        let tip = chip_tip.clone();
+        let total = node.descendant_count.max(node.child_count);
+        meta_rest_children.push(
+            div()
+                .id(SharedString::from(format!(
+                    "chip-local-family-{row_scope}-{id}"
+                )))
+                .flex_shrink_0()
+                .cursor_pointer()
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_parent_thread_collapsed(id.clone(), cx);
+                    cx.stop_propagation();
+                }))
+                .child(render_expanded_family_chip(theme, total, false))
+                .into_any_element(),
+        );
+    }
+    if is_pinned && in_pinned_section {
+        meta_rest_children.push(
+            svg()
+                .path(IconName::Pin.path())
+                .size(px(11.))
+                .flex_shrink_0()
+                .text_color(theme.brand)
+                .into_any_element(),
+        );
+    }
+    let meta_zone = render_thread_meta_and_hover_zone(
+        theme,
+        &id_suffix,
+        row_group.clone(),
+        pref_key,
+        more_ctx_ref,
+        is_pinned,
+        row_hover_bg,
+        btn_hover_bg,
+        meta_rest_children,
+        cx,
+    );
+    let status_col = render_dedicated_status_column(
+        row_group.clone(),
+        trailing_status,
+        false,
+        is_wide_pending,
+    );
 
     div()
         .id(SharedString::from(format!(
             "thread-row-{row_scope}-{}",
             thread.id
         )))
-        .group(row_group.clone())
+        .group(row_group)
         .relative()
         .w_full()
         .min_h(px(32.))
@@ -8472,62 +8653,16 @@ fn render_local_root_row(
                             &cleaned_highlights,
                         )),
                 )
-                .when_some(collapsed_chip, |row, chip_model| {
-                    let id = thread.id.clone();
-                    let tip = chip_tip.clone();
-                    row.child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "chip-local-children-{row_scope}-{id}"
-                            )))
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_parent_thread_collapsed(id.clone(), cx);
-                                cx.stop_propagation();
-                            }))
-                            .child(render_parent_child_chip(
-                                theme,
-                                &chip_model,
-                                false,
-                                false,
-                                badge_ring,
-                                false,
-                            )),
-                    )
-                })
-                .when(show_expanded_family_chip, |row| {
-                    let id = thread.id.clone();
-                    let tip = chip_tip.clone();
-                    let total = node.descendant_count.max(node.child_count);
-                    row.child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "chip-local-family-{row_scope}-{id}"
-                            )))
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_parent_thread_collapsed(id.clone(), cx);
-                                cx.stop_propagation();
-                            }))
-                            .child(render_expanded_family_chip(theme, total, false)),
-                    )
-                })
-                .when(is_pinned && in_pinned_section, |row| {
-                    row.child(
-                        svg()
-                            .path(IconName::Pin.path())
-                            .size(px(11.))
-                            .flex_shrink_0()
-                            .text_color(theme.brand),
-                    )
-                })
-                .when_some(trailing_status, |row, slot| row.pr(px(2.)).child(slot)),
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(meta_zone)
+                        .child(status_col),
+                ),
         )
         .when(show_workspace_subline, |col| {
             col.child(
@@ -8556,17 +8691,6 @@ fn render_local_root_row(
                     ),
             )
         })
-        .child(render_thread_hover_actions(
-            theme,
-            &id_suffix,
-            row_group,
-            pref_key,
-            is_pinned,
-            has_parent,
-            is_detached,
-            0,
-            cx,
-        ))
         .into_any_element()
 }
 
@@ -8576,7 +8700,7 @@ fn render_local_child_row(
     store: &WorkbenchStore,
     node: &SidebarTreeNode<'_>,
     pinned_threads: &BTreeSet<String>,
-    detached_threads: &BTreeSet<String>,
+    _detached_threads: &BTreeSet<String>,
     unread_threads: &BTreeMap<String, TurnOutcome>,
     last_turn_outcomes: &BTreeMap<String, TurnOutcome>,
     cx: &mut Context<WorkbenchShell>,
@@ -8588,7 +8712,6 @@ fn render_local_child_row(
         && store.active_thread_id.as_deref() == Some(thread.id.as_str());
     let pref_key = local_thread_pref_key(&thread.id);
     let is_pinned = pinned_threads.contains(&pref_key);
-    let is_detached = detached_threads.contains(&pref_key);
     let own_unread = unread_threads.get(&pref_key).copied();
     let own_last_outcome = last_turn_outcomes.get(&pref_key).copied();
     let id_suffix = format!("loc-child-{}", thread.id);
@@ -8651,10 +8774,22 @@ fn render_local_child_row(
 
     let thread_ref = thread.to_reference();
     let ctx_ref = thread_ref.clone();
+    let more_ctx_ref = thread_ref.clone();
     let drag_theme = theme.clone();
     let weak_shell = cx.weak_entity();
     let trailing_status = render_status_slot(theme, row_status, false);
     let is_hover_only_done = row_status == SidebarRowStatus::ReadDoneChild;
+    let is_wide_pending = matches!(row_status, SidebarRowStatus::Pending { count } if count > 1);
+    let row_hover_bg = if is_selected {
+        theme.active
+    } else {
+        theme.hover
+    };
+    let btn_hover_bg = if is_selected {
+        theme.raised
+    } else {
+        theme.active
+    };
     let geometry = compute_descendant_row_geometry(node.depth, &node.ancestor_continuations);
 
     let chevron_slot: AnyElement = if node.child_count > 0 {
@@ -8717,9 +8852,39 @@ fn render_local_child_row(
             .into_any_element()
     };
 
+    let mut meta_rest_children: Vec<AnyElement> = Vec::new();
+    if is_pinned {
+        meta_rest_children.push(
+            svg()
+                .path(IconName::Pin.path())
+                .size(px(10.5))
+                .flex_shrink_0()
+                .text_color(theme.brand)
+                .into_any_element(),
+        );
+    }
+    let meta_zone = render_thread_meta_and_hover_zone(
+        theme,
+        &id_suffix,
+        row_group.clone(),
+        pref_key,
+        more_ctx_ref,
+        is_pinned,
+        row_hover_bg,
+        btn_hover_bg,
+        meta_rest_children,
+        cx,
+    );
+    let status_col = render_dedicated_status_column(
+        row_group.clone(),
+        trailing_status,
+        is_hover_only_done,
+        is_wide_pending,
+    );
+
     let row_card = div()
         .id(SharedString::from(format!("thread-row-child-{}", thread.id)))
-        .group(row_group.clone())
+        .group(row_group)
         .relative()
         .w_full()
         .min_w(px(0.))
@@ -8808,38 +8973,16 @@ fn render_local_child_row(
                     &cleaned_highlights,
                 )),
         )
-        .when(is_pinned, |row| {
-            row.child(
-                svg()
-                    .path(IconName::Pin.path())
-                    .size(px(10.5))
-                    .flex_shrink_0()
-                    .text_color(theme.brand),
-            )
-        })
-        .when_some(trailing_status, |row, slot| {
-            if is_hover_only_done {
-                row.child(
-                    div()
-                        .opacity(0.)
-                        .group_hover(row_group.clone(), |s| s.opacity(0.8))
-                        .child(slot),
-                )
-            } else {
-                row.child(slot)
-            }
-        })
-        .child(render_thread_hover_actions(
-            theme,
-            &id_suffix,
-            row_group,
-            pref_key,
-            is_pinned,
-            true,
-            is_detached,
-            node.depth,
-            cx,
-        ))
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .child(meta_zone)
+                .child(status_col),
+        )
         .into_any_element();
 
     wrap_descendant_row_with_guides(theme, &geometry, row_card)
@@ -8919,7 +9062,7 @@ fn render_remote_child_row(
     node: &SidebarRemoteTreeNode<'_>,
     child_idx: usize,
     pinned_threads: &BTreeSet<String>,
-    detached_threads: &BTreeSet<String>,
+    _detached_threads: &BTreeSet<String>,
     unread_threads: &BTreeMap<String, TurnOutcome>,
     last_turn_outcomes: &BTreeMap<String, TurnOutcome>,
     cx: &mut Context<WorkbenchShell>,
@@ -8939,7 +9082,6 @@ fn render_remote_child_row(
     });
     let pref_key = remote_thread_pref_key(&remote.host_id, &remote.thread_id);
     let is_pinned = pinned_threads.contains(&pref_key);
-    let is_detached = detached_threads.contains(&pref_key);
     let own_unread = unread_threads.get(&pref_key).copied();
     let own_last_outcome = last_turn_outcomes.get(&pref_key).copied();
     let is_offline = matches!(
@@ -8993,11 +9135,23 @@ fn render_remote_child_row(
 
     let thread_ref = remote.to_reference();
     let ctx_ref = thread_ref.clone();
+    let more_ctx_ref = thread_ref.clone();
     let drag_theme = theme.clone();
     let drag_host_label = host_display_name.to_string();
     let weak_shell = cx.weak_entity();
     let trailing_status = render_status_slot(theme, row_status, is_offline);
     let is_hover_only_done = row_status == SidebarRowStatus::ReadDoneChild;
+    let is_wide_pending = matches!(row_status, SidebarRowStatus::Pending { count } if count > 1);
+    let row_hover_bg = if is_selected {
+        theme.active
+    } else {
+        theme.hover
+    };
+    let btn_hover_bg = if is_selected {
+        theme.raised
+    } else {
+        theme.active
+    };
     let geometry = compute_descendant_row_geometry(node.depth, &node.ancestor_continuations);
 
     let chevron_slot: AnyElement = if node.child_count > 0 {
@@ -9065,12 +9219,42 @@ fn render_remote_child_row(
             .into_any_element()
     };
 
+    let mut meta_rest_children: Vec<AnyElement> = Vec::new();
+    if is_pinned {
+        meta_rest_children.push(
+            svg()
+                .path(IconName::Pin.path())
+                .size(px(10.5))
+                .flex_shrink_0()
+                .text_color(theme.brand)
+                .into_any_element(),
+        );
+    }
+    let meta_zone = render_thread_meta_and_hover_zone(
+        theme,
+        &id_suffix,
+        row_group.clone(),
+        pref_key,
+        more_ctx_ref,
+        is_pinned,
+        row_hover_bg,
+        btn_hover_bg,
+        meta_rest_children,
+        cx,
+    );
+    let status_col = render_dedicated_status_column(
+        row_group.clone(),
+        trailing_status,
+        is_hover_only_done,
+        is_wide_pending,
+    );
+
     let row_card = div()
         .id(SharedString::from(format!(
             "{id_prefix}-row-{child_idx}-{}",
             remote.thread_id
         )))
-        .group(row_group.clone())
+        .group(row_group)
         .relative()
         .w_full()
         .min_w(px(0.))
@@ -9166,38 +9350,16 @@ fn render_remote_child_row(
                 .line_clamp(1)
                 .child(cleaned_title),
         )
-        .when(is_pinned, |row| {
-            row.child(
-                svg()
-                    .path(IconName::Pin.path())
-                    .size(px(10.5))
-                    .flex_shrink_0()
-                    .text_color(theme.brand),
-            )
-        })
-        .when_some(trailing_status, |row, slot| {
-            if is_hover_only_done {
-                row.child(
-                    div()
-                        .opacity(0.)
-                        .group_hover(row_group.clone(), |s| s.opacity(0.8))
-                        .child(slot),
-                )
-            } else {
-                row.child(slot)
-            }
-        })
-        .child(render_thread_hover_actions(
-            theme,
-            &id_suffix,
-            row_group,
-            pref_key,
-            is_pinned,
-            true,
-            is_detached,
-            node.depth,
-            cx,
-        ))
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .child(meta_zone)
+                .child(status_col),
+        )
         .into_any_element();
 
     wrap_descendant_row_with_guides(theme, &geometry, row_card)
@@ -9227,9 +9389,20 @@ fn render_remote_pending_row(
         entry.thread_title.clone(),
         entry.harness,
     );
+    let more_ctx_ref = ctx_ref.clone();
     let row_scope = if is_pinned { "pin" } else { "ws" };
     let id_suffix = format!("rem-pend-{row_scope}-{row_idx}-{}", entry.thread_id);
     let row_group = SharedString::from(format!("thr-grp-{id_suffix}"));
+    let row_hover_bg = if is_selected {
+        theme.raised
+    } else {
+        theme.hover
+    };
+    let btn_hover_bg = if is_selected {
+        theme.hover
+    } else {
+        theme.active
+    };
     let tooltip = format!(
         "{}\n远端主机：{} ({} · {})\n{}",
         entry.thread_title,
@@ -9238,13 +9411,66 @@ fn render_remote_pending_row(
         entry.transport.label(),
         entry.first_summary
     );
+    let mut meta_rest_children: Vec<AnyElement> = Vec::new();
+    if is_pinned {
+        meta_rest_children.push(
+            svg()
+                .path(IconName::Pin.path())
+                .size(px(11.))
+                .flex_shrink_0()
+                .text_color(theme.brand)
+                .into_any_element(),
+        );
+    }
+    let meta_zone = render_thread_meta_and_hover_zone(
+        theme,
+        &id_suffix,
+        row_group.clone(),
+        pref_key,
+        more_ctx_ref,
+        is_pinned,
+        row_hover_bg,
+        btn_hover_bg,
+        meta_rest_children,
+        cx,
+    );
+    let pending_status_slot = div()
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(3.))
+        .child(
+            svg()
+                .path(IconName::ShieldCheck.path())
+                .size(px(13.5))
+                .text_color(theme.signal_pending_ink),
+        )
+        .when(entry.pending_count > 1, |el| {
+            el.child(
+                div()
+                    .font(theme.fonts.mono_font.clone())
+                    .font_features(theme.tabular_nums())
+                    .text_size(theme.fonts.micro_label())
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.signal_pending_ink)
+                    .child(entry.pending_count.to_string()),
+            )
+        })
+        .into_any_element();
+    let status_col = render_dedicated_status_column(
+        row_group.clone(),
+        Some(pending_status_slot),
+        false,
+        entry.pending_count > 1,
+    );
 
     div()
         .id(SharedString::from(format!(
             "remote-pending-row-{row_scope}-{row_idx}-{}",
             entry.thread_id
         )))
-        .group(row_group.clone())
+        .group(row_group)
         .relative()
         .w_full()
         .flex_shrink_0()
@@ -9277,7 +9503,7 @@ fn render_remote_pending_row(
                 .child(selection_mark(theme))
         })
         .when(!is_selected, |row| {
-            row.hover(|s| s.bg(theme.ghost_hover()).text_color(theme.text))
+            row.hover(|s| s.bg(theme.hover).text_color(theme.text))
         })
         .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
         .on_mouse_down(
@@ -9317,39 +9543,15 @@ fn render_remote_pending_row(
                         .line_clamp(1)
                         .child(entry.thread_title.clone()),
                 )
-                .when(is_pinned, |row| {
-                    row.child(
-                        svg()
-                            .path(IconName::Pin.path())
-                            .size(px(11.))
-                            .flex_shrink_0()
-                            .text_color(theme.brand),
-                    )
-                })
                 .child(
                     div()
                         .flex_shrink_0()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(3.))
-                        .child(
-                            svg()
-                                .path(IconName::ShieldCheck.path())
-                                .size(px(13.5))
-                                .text_color(theme.signal_pending_ink),
-                        )
-                        .when(entry.pending_count > 1, |el| {
-                            el.child(
-                                div()
-                                    .font(theme.fonts.mono_font.clone())
-                                    .font_features(theme.tabular_nums())
-                                    .text_size(theme.fonts.micro_label())
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.signal_pending_ink)
-                                    .child(entry.pending_count.to_string()),
-                            )
-                        }),
+                        .gap(px(4.))
+                        .child(meta_zone)
+                        .child(status_col),
                 ),
         )
         .when(show_host_chip, |col| {
@@ -9362,17 +9564,6 @@ fn render_remote_pending_row(
                 entry.transport,
             )))
         })
-        .child(render_thread_hover_actions(
-            theme,
-            &id_suffix,
-            row_group,
-            pref_key,
-            is_pinned,
-            false,
-            false,
-            0,
-            cx,
-        ))
         .into_any_element()
 }
 
@@ -15490,5 +15681,107 @@ mod tests {
         assert!(thread_prod.contains("\"btn-quick-ws-uncategorized\""));
         assert!(thread_prod.contains("\"btn-empty-no-workspace\""));
         assert!(thread_prod.contains("归入未分类"));
+    }
+
+    #[test]
+    fn wo_133_sidebar_row_scheme_a_separates_status_column_and_hover_actions() {
+        let src = include_str!("mod.rs").replace("\r\n", "\n");
+        let (prod_src, _) = src
+            .split_once("\nmod tests {")
+            .expect("sidebar/mod.rs must contain top-level `mod tests {`");
+
+        // 1. Hover overlay is anchored flush right inside the metadata slot with a soft left
+        //    linear_gradient fade and at most 2 compact actions (`⋯` more menu + `📌` pin toggle).
+        let hover_start = prod_src
+            .find("\nfn render_thread_hover_actions(")
+            .expect("render_thread_hover_actions must exist");
+        let hover_end = prod_src[hover_start..]
+            .find("\nfn render_thread_meta_and_hover_zone(")
+            .map(|off| hover_start + off)
+            .expect("render_thread_meta_and_hover_zone follows render_thread_hover_actions");
+        let hover_src = &prod_src[hover_start..hover_end];
+
+        assert!(hover_src.contains(".absolute()"));
+        assert!(hover_src.contains(".right_0()"));
+        assert!(!hover_src.contains(".right(px(4.))"));
+        assert!(hover_src.contains("gpui::linear_gradient("));
+        assert!(hover_src.contains("btn-row-more-"));
+        assert!(hover_src.contains("IconName::Ellipsis"));
+        assert!(hover_src.contains("open_thread_context_menu("));
+        assert!(hover_src.contains("btn-row-pin-"));
+        assert!(hover_src.contains("IconName::PinOff"));
+        assert!(hover_src.contains("IconName::Pin"));
+        assert!(!hover_src.contains("btn-row-detach-"));
+        assert!(!hover_src.contains("btn-row-reattach-"));
+
+        // 2. Metadata zone uses `.relative()`, fades resting metadata to `opacity(0.)` on
+        //    `group_hover`, and houses `render_thread_hover_actions` inside itself.
+        let meta_start = prod_src
+            .find("\nfn render_thread_meta_and_hover_zone(")
+            .expect("render_thread_meta_and_hover_zone must exist");
+        let meta_end = prod_src[meta_start..]
+            .find("\nfn render_dedicated_status_column(")
+            .map(|off| meta_start + off)
+            .expect("render_dedicated_status_column follows render_thread_meta_and_hover_zone");
+        let meta_src = &prod_src[meta_start..meta_end];
+
+        assert!(meta_src.contains(".relative()"));
+        assert!(meta_src.contains(".group_hover(row_group.clone(), |s| s.opacity(0.))"));
+        assert!(meta_src.contains("render_thread_hover_actions("));
+
+        // 3. Dedicated trailing status column is strictly outside the hover overlay with `14px`
+        //    alignment width and `flex_shrink_0()`.
+        let status_start = prod_src
+            .find("\nfn render_dedicated_status_column(")
+            .expect("render_dedicated_status_column must exist");
+        let status_end = prod_src[status_start..]
+            .find("\nfn render_remote_host_family(")
+            .map(|off| status_start + off)
+            .expect("render_remote_host_family follows render_dedicated_status_column");
+        let status_src = &prod_src[status_start..status_end];
+
+        assert!(status_src.contains(".w(px(14.))"));
+        assert!(status_src.contains(".min_w(px(14.))"));
+        assert!(status_src.contains(".flex_shrink_0()"));
+        assert!(!status_src.contains("render_thread_hover_actions("));
+
+        // 4. All 5 sidebar thread row renderers delegate to Scheme A's separated metadata zone and
+        //    dedicated status column instead of attaching hover actions directly to the outer row.
+        assert_eq!(
+            prod_src.matches("render_thread_hover_actions(").count(),
+            2,
+            "render_thread_hover_actions should only appear at its definition and inside render_thread_meta_and_hover_zone"
+        );
+        assert_eq!(
+            prod_src.matches("render_thread_meta_and_hover_zone(").count(),
+            6,
+            "definition + 5 sidebar row renderers"
+        );
+        assert_eq!(
+            prod_src.matches("render_dedicated_status_column(").count(),
+            6,
+            "definition + 5 sidebar row renderers"
+        );
+
+        // 5. Right-click / More context menu retains all thread actions without feature loss.
+        let ctx_start = prod_src
+            .find("\npub fn render_thread_context_menu(")
+            .expect("render_thread_context_menu must exist");
+        let ctx_src = &prod_src[ctx_start..];
+        for required_id in [
+            "\"btn-ctx-toggle-unread\"",
+            "\"btn-ctx-mark-children-read\"",
+            "\"btn-ctx-pin-thread\"",
+            "\"btn-ctx-detach-thread\"",
+            "\"btn-ctx-reference-thread\"",
+            "\"btn-ctx-fork-thread\"",
+            "\"btn-ctx-rename-thread\"",
+            "\"btn-ctx-archive-thread\"",
+        ] {
+            assert!(
+                ctx_src.contains(required_id),
+                "context menu must preserve action `{required_id}`"
+            );
+        }
     }
 }
