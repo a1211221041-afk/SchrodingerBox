@@ -9396,7 +9396,7 @@ fn render_remote_pending_row(
     let row_hover_bg = if is_selected {
         theme.raised
     } else {
-        theme.ghost_hover()
+        theme.hover
     };
     let btn_hover_bg = if is_selected {
         theme.hover
@@ -9503,7 +9503,7 @@ fn render_remote_pending_row(
                 .child(selection_mark(theme))
         })
         .when(!is_selected, |row| {
-            row.hover(|s| s.bg(theme.ghost_hover()).text_color(theme.text))
+            row.hover(|s| s.bg(theme.hover).text_color(theme.text))
         })
         .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
         .on_mouse_down(
