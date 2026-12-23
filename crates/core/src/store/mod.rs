@@ -68,6 +68,9 @@ pub const PREF_SLASH_PROMPT_TEMPLATES: &str = "slash_prompt_templates";
 pub const PREF_HARNESS_DEFAULTS: &str = "harness_defaults";
 /// Preference key in `app_preferences` storing the long-session auto-maintenance policy (`WO-125`).
 pub const PREF_LONG_SESSION_POLICY_JSON: &str = "long_session_policy_json";
+/// Preference key in `app_preferences` storing sorted unique local thread IDs with long-session
+/// auto-maintenance enabled (`WO-127`).
+pub const PREF_LONG_SESSION_ENABLED_THREADS_JSON: &str = "long_session_enabled_threads_json";
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -4721,6 +4724,54 @@ impl WorkbenchDb {
         Ok(normalized)
     }
 
+    /// Reads sorted, deduplicated local thread IDs with long-session auto-maintenance enabled (`WO-127`).
+    ///
+    /// Missing keys, empty strings, or corrupted JSON safely fall back to an empty list.
+    pub fn get_long_session_enabled_threads(&self) -> Result<Vec<String>, StoreError> {
+        let Some(raw) = self.get_preference(PREF_LONG_SESSION_ENABLED_THREADS_JSON)? else {
+            return Ok(Vec::new());
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Ok(parsed) = serde_json::from_str::<Vec<String>>(trimmed) else {
+            return Ok(Vec::new());
+        };
+        let mut set = std::collections::BTreeSet::new();
+        for id in parsed {
+            let clean = id.trim();
+            if !clean.is_empty() {
+                set.insert(clean.to_string());
+            }
+        }
+        Ok(set.into_iter().collect())
+    }
+
+    /// Toggles long-session auto-maintenance for `thread_id` and persists the sorted unique list (`WO-127`).
+    pub fn set_thread_long_session_enabled(
+        &mut self,
+        thread_id: &str,
+        enabled: bool,
+        now_ms: i64,
+    ) -> Result<Vec<String>, StoreError> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Err(StoreError::InvalidInput("thread_id must not be empty".into()));
+        }
+        let mut set: std::collections::BTreeSet<String> =
+            self.get_long_session_enabled_threads()?.into_iter().collect();
+        if enabled {
+            set.insert(tid.to_string());
+        } else {
+            set.remove(tid);
+        }
+        let list: Vec<String> = set.into_iter().collect();
+        let encoded = serde_json::to_string(&list)?;
+        self.set_preference(PREF_LONG_SESSION_ENABLED_THREADS_JSON, &encoded, now_ms)?;
+        Ok(list)
+    }
+
     /// Reads the persisted default cloud Relay WSS URL from `app_preferences` (`M7-03`).
     pub fn get_peer_relay_url(&self) -> Result<Option<String>, StoreError> {
         let raw = self.get_preference(PREF_PEER_RELAY_URL)?;
@@ -5530,6 +5581,7 @@ impl WorkbenchDb {
         let slash_templates = self.load_slash_templates()?;
         let harness_defaults = self.load_harness_defaults()?;
         let long_session_policy = self.get_long_session_policy()?;
+        let long_session_enabled_threads = self.get_long_session_enabled_threads()?;
         Ok(InitialStoreSnapshot {
             projects,
             threads_page,
@@ -5547,6 +5599,7 @@ impl WorkbenchDb {
             slash_templates,
             harness_defaults,
             long_session_policy,
+            long_session_enabled_threads,
         })
     }
 

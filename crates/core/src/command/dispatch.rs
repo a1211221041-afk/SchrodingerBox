@@ -64,7 +64,7 @@ impl CoreWorker {
             && self.has_harness_factory(effective_harness)
             && let Some(snapshot) = self.take_pending_fact_snapshot_for_dispatch(
                 &submitted_thread.id,
-                self.long_session_policy.enabled,
+                self.is_long_session_enabled_for_thread(&submitted_thread.id),
             )
         {
             if harness_prompt.trim().is_empty() {
@@ -1837,15 +1837,32 @@ impl CoreWorker {
                 .set_long_session_policy(policy, now)
                 .map(|saved| {
                     self.long_session_policy = saved.clone();
-                    if !saved.enabled {
-                        for st in self.long_session_states.values_mut() {
+                    Some(CoreEvent::LongSessionPolicyUpdated(saved))
+                })
+                .map_err(|e| e.to_string()),
+            UiCommand::SetThreadLongSessionEnabled { thread_id, enabled } => self
+                .db
+                .set_thread_long_session_enabled(&thread_id, enabled, now)
+                .map(|enabled_list| {
+                    self.long_session_enabled_threads = enabled_list.into_iter().collect();
+                    if !enabled {
+                        let emit_normal = self.long_session_states.get_mut(&thread_id).map(|st| {
+                            let was_non_normal = !matches!(st.phase, LongSessionPhase::Normal);
                             st.pending_fact_snapshot = None;
                             st.auto_compacting = false;
                             st.phase = LongSessionPhase::Normal;
+                            (was_non_normal, st.compaction_count)
+                        });
+                        self.thread_mailbox.remove_thread(&thread_id);
+                        if let Some((true, compaction_count)) = emit_normal {
+                            self.emit(CoreEvent::LongSessionPhaseUpdated {
+                                thread_id: thread_id.clone(),
+                                phase: LongSessionPhase::Normal,
+                                compaction_count,
+                            });
                         }
-                        self.thread_mailbox.clear();
                     }
-                    Some(CoreEvent::LongSessionPolicyUpdated(saved))
+                    Some(CoreEvent::ThreadLongSessionEnabledUpdated { thread_id, enabled })
                 })
                 .map_err(|e| e.to_string()),
             UiCommand::SeamlessRelayThread { thread_id } => {
@@ -2561,6 +2578,9 @@ impl CoreWorker {
                         for meta in &subtree_metas {
                             self.thread_mailbox.remove_thread(&meta.id);
                             self.long_session_states.remove(&meta.id);
+                            if self.long_session_enabled_threads.remove(&meta.id) {
+                                let _ = self.db.set_thread_long_session_enabled(&meta.id, false, now);
+                            }
                             self.record_delegation_terminal_for_child(
                                 &meta.id,
                                 DelegationPhase::Cancelled,

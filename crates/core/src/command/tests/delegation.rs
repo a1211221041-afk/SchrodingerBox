@@ -1965,6 +1965,7 @@ fn m4_03_stale_generation_cancelled_turn_and_r018_resend_race_guards() {
         local_session_cancel: Arc::new(AtomicBool::new(false)),
         local_session_workers: Vec::new(),
         long_session_policy: Default::default(),
+        long_session_enabled_threads: HashSet::new(),
         long_session_states: HashMap::new(),
         thread_mailbox: long_session::ThreadMailbox::new(),
     };

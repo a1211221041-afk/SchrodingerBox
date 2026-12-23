@@ -1133,7 +1133,7 @@ impl CoreWorker {
                 let target_is_busy = matches!(target_meta.state, ThreadRunState::Running { .. })
                     || target_meta.has_pending_interactions()
                     || self.is_thread_busy_for_watch_wake(&target_meta.id, target_meta.harness);
-                if self.long_session_policy.enabled && target_is_busy {
+                if self.is_long_session_enabled_for_thread(&target_meta.id) && target_is_busy {
                     let sender_label = if caller_meta.title.trim().is_empty() {
                         caller_thread_id.to_string()
                     } else {

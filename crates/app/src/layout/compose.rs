@@ -1106,9 +1106,9 @@ impl WorkbenchShell {
         }
     }
 
-    /// Closes `ComposerPopupMenu::Usage(UsagePopoverKind::Quota)` if the active session no longer
-    /// supports account quota display (e.g. switched to Pi, a remote thread, or Codex without a
-    /// rate-limit snapshot yet).
+    /// Closes `ComposerPopupMenu::Usage(UsagePopoverKind::Quota)` or `LongSessionHelp` if the
+    /// active session no longer supports that popover (e.g. switched to Pi, a remote thread, an
+    /// unsaved draft, or Codex without a rate-limit snapshot yet).
     pub(super) fn close_unsupported_usage_quota_popover_if_needed(&mut self) -> bool {
         let supports_quota = self.store.active_remote_thread.is_none()
             && match self.store.active_harness() {
@@ -1119,8 +1119,13 @@ impl WorkbenchShell {
                     .is_some_and(|snap| !snap.is_empty()),
                 HarnessKind::Pi => false,
             };
-        if self.composer_menu == Some(ComposerPopupMenu::Usage(UsagePopoverKind::Quota))
-            && !supports_quota
+        let supports_long_session =
+            !self.store.is_remote_composer_target() && self.store.active_thread_id.is_some();
+        if (self.composer_menu == Some(ComposerPopupMenu::Usage(UsagePopoverKind::Quota))
+            && !supports_quota)
+            || (self.composer_menu
+                == Some(ComposerPopupMenu::Usage(UsagePopoverKind::LongSessionHelp))
+                && !supports_long_session)
         {
             self.composer_menu = None;
             true
@@ -1707,7 +1712,26 @@ impl WorkbenchShell {
         cx.notify();
     }
 
-    /// Toggles or mutually switches between the independent `Quota` and `Context` usage popovers.
+    /// Toggles long-session auto-maintenance for the active local thread only (`WO-127`).
+    pub fn toggle_active_thread_long_session(&mut self, cx: &mut Context<Self>) {
+        if self.store.is_remote_composer_target() {
+            return;
+        }
+        let Some(thread_id) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        let next_enabled = !self.store.is_thread_long_session_enabled(&thread_id);
+        self.store
+            .apply_thread_long_session_enabled(thread_id.clone(), next_enabled);
+        self.dispatch_core_command(UiCommand::SetThreadLongSessionEnabled {
+            thread_id,
+            enabled: next_enabled,
+        });
+        cx.notify();
+    }
+
+    /// Toggles or mutually switches between the independent `Quota`, `Context`, and
+    /// `LongSessionHelp` usage popovers.
     pub fn toggle_usage_popover(&mut self, kind: UsagePopoverKind, cx: &mut Context<Self>) {
         self.cold_start_ignition.interrupt();
         self.slash_menu_manual_open = false;
@@ -1724,10 +1748,13 @@ impl WorkbenchShell {
                 .as_ref()
                 .is_some_and(|snap| !snap.is_empty());
         let supports_quota = is_agy_local || is_codex_local_with_quota;
-        let next = crate::composer::usage_bar::next_menu_after_usage_trigger(
+        let supports_long_session =
+            !self.store.is_remote_composer_target() && self.store.active_thread_id.is_some();
+        let next = crate::composer::usage_bar::next_menu_after_usage_trigger_with_long_session(
             self.composer_menu,
             kind,
             supports_quota,
+            supports_long_session,
         );
         if next.is_some() && next != self.composer_menu {
             self.composer_menu_gen = self.composer_menu_gen.saturating_add(1);

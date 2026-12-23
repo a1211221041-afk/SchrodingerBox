@@ -546,6 +546,19 @@ pub fn build_seamless_relay_brief(
 }
 
 impl CoreWorker {
+    /// Returns whether long-session auto-maintenance is enabled for `thread_id` (`WO-127`).
+    pub(super) fn is_long_session_enabled_for_thread(&self, thread_id: &str) -> bool {
+        self.long_session_enabled_threads.contains(thread_id)
+    }
+
+    /// Builds an effective policy snapshot for `thread_id` whose `enabled` flag reflects the
+    /// per-thread opt-in set (`WO-127`).
+    fn effective_long_session_policy_for_thread(&self, thread_id: &str) -> LongSessionPolicyConfig {
+        let mut policy = self.long_session_policy.clone().normalized();
+        policy.enabled = self.is_long_session_enabled_for_thread(thread_id);
+        policy
+    }
+
     pub(super) fn is_long_session_auto_compacting(&self, thread_id: &str) -> bool {
         self.long_session_states
             .get(thread_id)
@@ -560,8 +573,8 @@ impl CoreWorker {
             .and_then(|st| st.pending_fact_snapshot.take())
     }
 
-    /// Consumes `pending_fact_snapshot` for prompt dispatch: allowed whenever
-    /// `long_session_policy.enabled == true`, or when an explicit manual `SeamlessRelayThread`
+    /// Consumes `pending_fact_snapshot` for prompt dispatch: allowed whenever per-thread
+    /// auto-maintenance is enabled for `thread_id`, or when an explicit manual `SeamlessRelayThread`
     /// staged a `<seamless_context_handover>` brief.
     pub(super) fn take_pending_fact_snapshot_for_dispatch(
         &mut self,
@@ -789,9 +802,12 @@ impl CoreWorker {
     }
 
     /// Dispatches the next bounded FIFO batch from [`ThreadMailbox`] once `thread_id` is idle
-    /// (`WO-126`). Strictly no-ops when `long_session_policy.enabled == false` or queue is empty.
+    /// (`WO-126`/`WO-127`). Strictly no-ops when auto-maintenance is disabled for `thread_id`
+    /// or the queue is empty.
     pub(super) fn drain_thread_mailbox_on_idle(&mut self, thread_id: &str, now: i64) -> bool {
-        if !self.long_session_policy.enabled || !self.thread_mailbox.has_pending(thread_id) {
+        if !self.is_long_session_enabled_for_thread(thread_id)
+            || !self.thread_mailbox.has_pending(thread_id)
+        {
             return false;
         }
         if self
@@ -845,14 +861,14 @@ impl CoreWorker {
 
     /// Records fresh context utilization telemetry and advances the safe-point state machine.
     ///
-    /// Strict zero-overhead guard: returns immediately when `long_session_policy.enabled == false`.
+    /// Strict zero-overhead guard: returns immediately when auto-maintenance is disabled for `thread_id`.
     pub(super) fn on_long_session_usage_updated(
         &mut self,
         thread_id: &str,
         usage_permille: Option<u16>,
         now: i64,
     ) {
-        if !self.long_session_policy.enabled {
+        if !self.is_long_session_enabled_for_thread(thread_id) {
             return;
         }
         if let Some(permille) = usage_permille {
@@ -885,11 +901,11 @@ impl CoreWorker {
     }
 
     /// Evaluates whether `thread_id` should enter `Draining`, trigger legal `/compact`, or perform
-    /// an in-place seamless native session relay (`WO-126`).
+    /// an in-place seamless native session relay (`WO-126`/`WO-127`).
     ///
-    /// Strictly no-ops with zero DB reads or side effects when `long_session_policy.enabled == false`.
+    /// Strictly no-ops with zero DB reads or side effects when auto-maintenance is disabled for `thread_id`.
     pub(super) fn maybe_advance_long_session(&mut self, thread_id: &str, now: i64) {
-        if !self.long_session_policy.enabled {
+        if !self.is_long_session_enabled_for_thread(thread_id) {
             return;
         }
         if self
@@ -938,8 +954,9 @@ impl CoreWorker {
             (already, cooldown, count)
         };
 
+        let effective_policy = self.effective_long_session_policy_for_thread(thread_id);
         let decision = evaluate_safe_point_action(
-            &self.long_session_policy,
+            &effective_policy,
             SafePointEvalInput {
                 usage_permille,
                 active_child_count,
@@ -1072,7 +1089,7 @@ impl CoreWorker {
                 (
                     phase,
                     st.compaction_count,
-                    self.long_session_policy.enabled
+                    self.long_session_enabled_threads.contains(thread_id)
                         && self.long_session_policy.inject_fact_files,
                 )
             } else {
@@ -1547,6 +1564,7 @@ mod tests {
             local_session_cancel: Arc::new(AtomicBool::new(false)),
             local_session_workers: Vec::new(),
             long_session_policy: policy,
+            long_session_enabled_threads: HashSet::new(),
             long_session_states: HashMap::new(),
             thread_mailbox: ThreadMailbox::new(),
         };
@@ -1929,13 +1947,8 @@ mod tests {
         )
         .expect("mark child running");
 
-        let (mut worker, _sub) = build_test_worker(
-            db,
-            LongSessionPolicyConfig {
-                enabled: true,
-                ..LongSessionPolicyConfig::default()
-            },
-        );
+        let (mut worker, _sub) = build_test_worker(db, LongSessionPolicyConfig::default());
+        worker.long_session_enabled_threads.insert(child.id.clone());
         let reply1 = worker.handle_session_control_tool(
             &parent.id,
             HarnessKind::Codex,
@@ -2003,8 +2016,8 @@ mod tests {
             other => panic!("expected UserMessage from mailbox drain, got {other:?}"),
         }
 
-        // Disabled policy keeps original immediate-submit behavior with zero mailbox queuing.
-        worker.long_session_policy.enabled = false;
+        // Disabling per-thread auto-maintenance keeps original immediate-submit behavior with zero mailbox queuing.
+        worker.long_session_enabled_threads.remove(&child.id);
         worker
             .db
             .update_thread_state_and_metrics(
@@ -2038,6 +2051,251 @@ mod tests {
                 .items
                 .len(),
             2
+        );
+    }
+
+    #[test]
+    fn wo_127_per_thread_long_session_toggle_isolates_threads_and_defaults_off() {
+        let mut db = WorkbenchDb::open_in_memory().expect("open in-memory db");
+        let now = 1_700_000_100_000i64;
+        let ws = db
+            .open_or_create_project("/tmp/wo127-per-thread", now)
+            .expect("open project");
+        let thread_a = db
+            .create_thread(&ws.id, "会话 A", HarnessKind::Codex, None, None, Some("sess-a"), now)
+            .expect("create thread A");
+        let thread_b = db
+            .create_thread(&ws.id, "会话 B", HarnessKind::Codex, None, None, Some("sess-b"), now)
+            .expect("create thread B");
+        let thread_c = db
+            .create_thread(&ws.id, "会话 C", HarnessKind::Codex, None, None, Some("sess-c"), now)
+            .expect("create thread C");
+        let child_a = db
+            .create_thread(&ws.id, "子会话 A1", HarnessKind::Codex, None, None, None, now)
+            .expect("create child A1");
+        let child_b = db
+            .create_thread(&ws.id, "子会话 B1", HarnessKind::Codex, None, None, None, now)
+            .expect("create child B1");
+        let sender = db
+            .create_thread(&ws.id, "监督父会话", HarnessKind::Codex, None, None, None, now)
+            .expect("create sender");
+        db.set_thread_lineage(&thread_a.id, Some(&sender.id), None, now)
+            .expect("set lineage A");
+        db.set_thread_lineage(&thread_b.id, Some(&sender.id), None, now)
+            .expect("set lineage B");
+
+        // 1. Default off in SQLite & WorkbenchStore; sorted deduplicated persistence works.
+        assert!(
+            db.get_long_session_enabled_threads()
+                .expect("default enabled threads")
+                .is_empty()
+        );
+        let snap_default = db.load_initial_snapshot(50, now).expect("initial snapshot");
+        assert!(snap_default.long_session_enabled_threads.is_empty());
+
+        let mut ui_store = crate::model::WorkbenchStore::empty_for_persistence();
+        ui_store.apply_initial_snapshot(snap_default);
+        assert!(!ui_store.is_thread_long_session_enabled(&thread_a.id));
+        ui_store.apply_thread_long_session_enabled(thread_a.id.clone(), true);
+        assert!(ui_store.is_thread_long_session_enabled(&thread_a.id));
+        assert!(!ui_store.is_thread_long_session_enabled(&thread_b.id));
+        ui_store.apply_thread_long_session_enabled(thread_a.id.clone(), false);
+        assert!(!ui_store.is_thread_long_session_enabled(&thread_a.id));
+
+        // Arm one active child watch on A and one on B so both sit in soft-threshold draining band.
+        for (parent_id, target_id) in [(&thread_a.id, &child_a.id), (&thread_b.id, &child_b.id)] {
+            let _ = register_watch(
+                &mut db,
+                &RegisterWatchRequest {
+                    delegation_request_id: None,
+                    target_thread_id: target_id.clone(),
+                    target_host_id: None,
+                    notify_thread_id: parent_id.clone(),
+                    timeout_ms: None,
+                },
+                None,
+                now + 5,
+            )
+            .expect("register watch");
+        }
+
+        // Legacy global `policy.enabled` stays `false`; activation is strictly per-thread!
+        let (mut worker, sub) = build_test_worker(db, LongSessionPolicyConfig::default());
+        assert!(!worker.long_session_policy.enabled);
+
+        // Enable A and C via UiCommand; keep B disabled.
+        worker.handle_command(UiCommand::SetThreadLongSessionEnabled {
+            thread_id: thread_a.id.clone(),
+            enabled: true,
+        });
+        worker.handle_command(UiCommand::SetThreadLongSessionEnabled {
+            thread_id: thread_c.id.clone(),
+            enabled: true,
+        });
+        assert!(worker.is_long_session_enabled_for_thread(&thread_a.id));
+        assert!(!worker.is_long_session_enabled_for_thread(&thread_b.id));
+        assert!(worker.is_long_session_enabled_for_thread(&thread_c.id));
+        let persisted = worker
+            .db
+            .get_long_session_enabled_threads()
+            .expect("reload enabled threads");
+        let mut expected = vec![thread_a.id.clone(), thread_c.id.clone()];
+        expected.sort();
+        assert_eq!(persisted, expected);
+        let _ = sub.drain_ready();
+
+        // 2. High context usage (78%) with active child watch: ONLY A enters Draining; B has zero side effects.
+        worker.on_long_session_usage_updated(&thread_a.id, Some(780), now + 20);
+        worker.on_long_session_usage_updated(&thread_b.id, Some(780), now + 21);
+        assert!(matches!(
+            worker.long_session_states.get(&thread_a.id).map(|s| &s.phase),
+            Some(LongSessionPhase::Draining {
+                usage_permille: 780,
+                active_children: 1
+            })
+        ));
+        assert!(
+            !worker.long_session_states.contains_key(&thread_b.id),
+            "disabled thread B must have zero runtime state side effects"
+        );
+
+        // 3. Hard-threshold + compaction_count >= relay threshold: ONLY A triggers seamless relay; B untouched.
+        if let Some(st) = worker.long_session_states.get_mut(&thread_a.id) {
+            st.compaction_count = 3;
+        }
+        worker.on_long_session_usage_updated(&thread_a.id, Some(900), now + 30);
+        worker.on_long_session_usage_updated(&thread_b.id, Some(900), now + 31);
+        assert_eq!(
+            worker
+                .db
+                .get_thread_metadata(&thread_a.id, now + 32)
+                .expect("meta A")
+                .expect("A exists")
+                .native_session_id,
+            None,
+            "enabled thread A should seamlessly relay and clear native_session_id"
+        );
+        assert_eq!(
+            worker
+                .db
+                .get_thread_metadata(&thread_b.id, now + 32)
+                .expect("meta B")
+                .expect("B exists")
+                .native_session_id
+                .as_deref(),
+            Some("sess-b"),
+            "disabled thread B must keep its native session untouched"
+        );
+
+        // 4. Busy external thread_send: A queues in mailbox (non-preemptive), B submits immediately.
+        for tid in [&thread_a.id, &thread_b.id] {
+            worker
+                .db
+                .update_thread_state_and_metrics(
+                    tid,
+                    &ThreadRunState::Running {
+                        action_summary: "busy".into(),
+                    },
+                    &TurnMetrics::empty(),
+                    now + 40,
+                )
+                .expect("mark busy");
+        }
+        let send_a = worker.handle_session_control_tool(
+            &sender.id,
+            HarnessKind::Codex,
+            &format!("thread:{}", sender.id),
+            SessionControlCommand::ThreadSend,
+            &serde_json::json!({ "thread_id": thread_a.id, "message": "给 A 的信箱消息" }),
+            now + 41,
+        );
+        assert!(send_a.ok);
+        assert_eq!(send_a.body.get("queued").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(worker.thread_mailbox.pending_len(&thread_a.id), 1);
+
+        let send_b = worker.handle_session_control_tool(
+            &sender.id,
+            HarnessKind::Codex,
+            &format!("thread:{}", sender.id),
+            SessionControlCommand::ThreadSend,
+            &serde_json::json!({ "thread_id": thread_b.id, "message": "给 B 的直发消息" }),
+            now + 42,
+        );
+        assert!(send_b.ok);
+        assert_eq!(send_b.body.get("queued"), None);
+        assert_eq!(worker.thread_mailbox.pending_len(&thread_b.id), 0);
+
+        // 5. Stage runtime state & mailbox on BOTH A and C, then disable A -> ONLY A is cleaned, C is untouched.
+        {
+            let st_a = worker.long_session_states.entry(thread_a.id.clone()).or_default();
+            st_a.auto_compacting = true;
+            st_a.phase = LongSessionPhase::Compacting { usage_permille: 860 };
+            st_a.pending_fact_snapshot = Some("<workspace_fact_snapshot>\nA\n</workspace_fact_snapshot>".into());
+        }
+        {
+            let st_c = worker.long_session_states.entry(thread_c.id.clone()).or_default();
+            st_c.auto_compacting = true;
+            st_c.phase = LongSessionPhase::Draining {
+                usage_permille: 770,
+                active_children: 1,
+            };
+            st_c.pending_fact_snapshot = Some("<workspace_fact_snapshot>\nC\n</workspace_fact_snapshot>".into());
+        }
+        worker
+            .thread_mailbox
+            .enqueue(thread_c.id.clone(), "peer", "C 的排队消息", now + 45);
+        let _ = sub.drain_ready();
+
+        worker.handle_command(UiCommand::SetThreadLongSessionEnabled {
+            thread_id: thread_a.id.clone(),
+            enabled: false,
+        });
+        assert!(!worker.is_long_session_enabled_for_thread(&thread_a.id));
+        let st_a = worker.long_session_states.get(&thread_a.id).expect("state A");
+        assert!(!st_a.auto_compacting);
+        assert_eq!(st_a.phase, LongSessionPhase::Normal);
+        assert_eq!(st_a.pending_fact_snapshot, None);
+        assert_eq!(worker.thread_mailbox.pending_len(&thread_a.id), 0);
+
+        // Thread C must be 100% preserved!
+        assert!(worker.is_long_session_enabled_for_thread(&thread_c.id));
+        let st_c = worker.long_session_states.get(&thread_c.id).expect("state C");
+        assert!(st_c.auto_compacting);
+        assert_eq!(
+            st_c.phase,
+            LongSessionPhase::Draining {
+                usage_permille: 770,
+                active_children: 1,
+            }
+        );
+        assert!(st_c.pending_fact_snapshot.is_some());
+        assert_eq!(worker.thread_mailbox.pending_len(&thread_c.id), 1);
+
+        let disable_events: Vec<CoreEvent> = sub
+            .drain_ready()
+            .into_iter()
+            .filter_map(|f| match f {
+                SubscriberFrame::Event(ev) => Some(ev.event),
+                SubscriberFrame::Lagged { .. } => None,
+            })
+            .collect();
+        assert!(disable_events.iter().any(|ev| matches!(
+            ev,
+            CoreEvent::ThreadLongSessionEnabledUpdated { thread_id, enabled: false }
+                if thread_id == &thread_a.id
+        )));
+
+        // 6. Archiving C removes C from persisted enabled threads cleanly.
+        worker.handle_command(UiCommand::ArchiveThread {
+            thread_id: thread_c.id.clone(),
+        });
+        assert!(!worker.is_long_session_enabled_for_thread(&thread_c.id));
+        assert!(
+            worker
+                .db
+                .get_long_session_enabled_threads()
+                .expect("enabled threads after archive")
+                .is_empty()
         );
     }
 }

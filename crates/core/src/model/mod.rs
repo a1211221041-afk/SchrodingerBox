@@ -15,7 +15,7 @@ pub mod slash;
 pub mod transcript;
 pub mod usage;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -728,10 +728,14 @@ const fn default_inject_fact_files() -> bool {
     true
 }
 
-/// Persisted long-session auto-maintenance policy (`WO-125`, disabled by default).
+/// Persisted long-session auto-maintenance parameters (`WO-125`/`WO-127`).
+///
+/// Runtime activation is controlled strictly per thread via `long_session_enabled_threads`
+/// (every thread defaults to off). `enabled` is retained solely for backward-compatible
+/// deserialization of legacy preferences.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LongSessionPolicyConfig {
-    /// Master opt-in switch. MUST default to `false` so existing behavior is 100% untouched.
+    /// Legacy opt-in flag retained for backward-compatible deserialization (defaults to `false`).
     #[serde(default)]
     pub enabled: bool,
     /// Soft threshold in permille (`500..=900`, default `750` = `75%`).
@@ -835,9 +839,12 @@ pub struct InitialStoreSnapshot {
     /// Per-harness default model & thinking level persisted in `app_preferences` (`WO-012`).
     #[serde(default)]
     pub harness_defaults: BTreeMap<HarnessKind, HarnessDefaultConfig>,
-    /// Persisted long-session auto-maintenance policy (`WO-125`, disabled by default).
+    /// Persisted long-session auto-maintenance parameters (`WO-125`).
     #[serde(default)]
     pub long_session_policy: LongSessionPolicyConfig,
+    /// Persisted local thread IDs with long-session auto-maintenance enabled (`WO-127`).
+    #[serde(default)]
+    pub long_session_enabled_threads: Vec<String>,
 }
 
 /// Per-harness default model ID and default thinking level persisted in SQLite `app_preferences`
@@ -2376,8 +2383,12 @@ pub struct WorkbenchStore {
     /// Explicit user toggle for optional close-to-tray background host mode (`M5-04`).
     /// Defaults to `false` (`LifecycleMode::DesktopCoupled`).
     pub background_host_mode: bool,
-    /// Persisted long-session auto-maintenance policy (`WO-125`, disabled by default).
+    /// Persisted long-session auto-maintenance parameters (`WO-125`).
     pub long_session_policy: LongSessionPolicyConfig,
+    /// Local thread IDs with long-session auto-maintenance enabled (`WO-127`, default empty).
+    pub long_session_enabled_threads: HashSet<String>,
+    /// Live per-thread long-session maintenance phase (`WO-125`/`WO-127`).
+    pub long_session_phases: HashMap<String, LongSessionPhase>,
     /// Local host cryptographic identity summary loaded from `CoreRuntime` (`M6-01`).
     pub local_host_identity: Option<HostIdentitySummary>,
     /// Persisted paired remote peers hydrated from SQLite `paired_peers` (`M6-01`).
@@ -2486,6 +2497,8 @@ impl WorkbenchStore {
             payload_slices: BTreeMap::new(),
             background_host_mode: false,
             long_session_policy: LongSessionPolicyConfig::default(),
+            long_session_enabled_threads: HashSet::new(),
+            long_session_phases: HashMap::new(),
             local_host_identity: None,
             paired_peers: Vec::new(),
             shared_workspaces: Vec::new(),
@@ -2568,6 +2581,8 @@ impl WorkbenchStore {
             payload_slices: BTreeMap::new(),
             background_host_mode: false,
             long_session_policy: LongSessionPolicyConfig::default(),
+            long_session_enabled_threads: HashSet::new(),
+            long_session_phases: HashMap::new(),
             local_host_identity: None,
             paired_peers: Vec::new(),
             shared_workspaces: Vec::new(),
@@ -3271,6 +3286,8 @@ impl WorkbenchStore {
             payload_slices: BTreeMap::new(),
             background_host_mode: false,
             long_session_policy: LongSessionPolicyConfig::default(),
+            long_session_enabled_threads: HashSet::new(),
+            long_session_phases: HashMap::new(),
             local_host_identity: None,
             paired_peers: Vec::new(),
             shared_workspaces: Vec::new(),
@@ -4513,6 +4530,13 @@ impl WorkbenchStore {
         self.thread_forks = snapshot.thread_forks;
         self.background_host_mode = snapshot.background_host_mode;
         self.long_session_policy = snapshot.long_session_policy.normalized();
+        self.long_session_enabled_threads = snapshot
+            .long_session_enabled_threads
+            .into_iter()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect();
+        self.long_session_phases.clear();
         self.local_host_identity = snapshot.local_host_identity;
         self.paired_peers = snapshot.paired_peers;
         self.shared_workspaces = snapshot.shared_workspaces;
@@ -4535,6 +4559,43 @@ impl WorkbenchStore {
     /// Replaces the cached long-session auto-maintenance policy after Core persistence (`WO-125`).
     pub fn apply_long_session_policy_updated(&mut self, policy: LongSessionPolicyConfig) {
         self.long_session_policy = policy.normalized();
+    }
+
+    /// Returns whether long-session auto-maintenance is enabled for `thread_id` (`WO-127`).
+    pub fn is_thread_long_session_enabled(&self, thread_id: &str) -> bool {
+        self.long_session_enabled_threads.contains(thread_id)
+    }
+
+    /// Applies a per-thread long-session auto-maintenance toggle (`WO-127`).
+    pub fn apply_thread_long_session_enabled(&mut self, thread_id: String, enabled: bool) {
+        let trimmed = thread_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if enabled {
+            self.long_session_enabled_threads
+                .insert(trimmed.to_string());
+        } else {
+            self.long_session_enabled_threads.remove(trimmed);
+            self.long_session_phases.remove(trimmed);
+        }
+    }
+
+    /// Updates the cached runtime maintenance phase for `thread_id` (`WO-127`).
+    pub fn apply_long_session_phase_updated(&mut self, thread_id: String, phase: LongSessionPhase) {
+        if matches!(phase, LongSessionPhase::Normal) {
+            self.long_session_phases.remove(&thread_id);
+        } else {
+            self.long_session_phases.insert(thread_id, phase);
+        }
+    }
+
+    /// Returns the live maintenance phase for `thread_id`, defaulting to `Normal` (`WO-127`).
+    pub fn thread_long_session_phase(&self, thread_id: &str) -> LongSessionPhase {
+        self.long_session_phases
+            .get(thread_id)
+            .cloned()
+            .unwrap_or(LongSessionPhase::Normal)
     }
 
     /// Updates workspace-cached (and optionally live thread-scoped) `agy` slash commands (`V3-10`).
@@ -10956,6 +11017,7 @@ mod tests {
             slash_templates: Vec::new(),
             harness_defaults: BTreeMap::new(),
             long_session_policy: LongSessionPolicyConfig::default(),
+            long_session_enabled_threads: Vec::new(),
         };
 
         store.apply_initial_snapshot(snapshot);

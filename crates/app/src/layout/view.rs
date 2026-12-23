@@ -496,6 +496,34 @@ impl WorkbenchShell {
         }
     }
 
+    pub(super) fn build_composer_long_session_state(
+        &self,
+    ) -> crate::composer::ComposerLongSessionState {
+        let policy = self.store.long_session_policy.clone().normalized();
+        if self.store.is_remote_composer_target() {
+            return crate::composer::ComposerLongSessionState {
+                thread_id: None,
+                enabled: false,
+                phase: workbench_core::model::LongSessionPhase::Normal,
+                policy,
+            };
+        }
+        let thread_id = self.store.active_thread_id.clone();
+        let (enabled, phase) = match thread_id.as_deref() {
+            Some(tid) => (
+                self.store.is_thread_long_session_enabled(tid),
+                self.store.thread_long_session_phase(tid),
+            ),
+            None => (false, workbench_core::model::LongSessionPhase::Normal),
+        };
+        crate::composer::ComposerLongSessionState {
+            thread_id,
+            enabled,
+            phase,
+            policy,
+        }
+    }
+
     pub(super) fn is_lightbox_open(&self, cx: &gpui::App) -> bool {
         self.right_files.lightbox.read(cx).is_open() || self.table_lightbox.read(cx).is_open()
     }
@@ -3403,8 +3431,9 @@ impl Render for WorkbenchShell {
         cx.set_global(self.build_composer_agy_mode_state());
         // Auto-close an invisible `Quota` popover if the active session no longer supports agy quota.
         self.close_unsupported_usage_quota_popover_if_needed();
-        // Synchronize the session-bottom usage/quota/perf/cache/cost snapshot (`WO-007`, `WO-091`).
+        // Synchronize the session-bottom usage/quota/perf/cache/cost & per-thread maintenance snapshot (`WO-007`, `WO-091`, `WO-127`).
         cx.set_global(self.build_composer_usage_metrics_state());
+        cx.set_global(self.build_composer_long_session_state());
         cx.set_global(crate::composer::ComposerCodexRateLimitsState {
             snapshot: self.codex_rate_limits.clone(),
         });

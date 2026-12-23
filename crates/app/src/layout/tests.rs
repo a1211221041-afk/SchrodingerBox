@@ -76,6 +76,7 @@ fn shell_store_hydrates_background_host_mode_and_isolates_close_policy() {
         slash_templates: Vec::new(),
         harness_defaults: BTreeMap::new(),
         long_session_policy: Default::default(),
+        long_session_enabled_threads: Vec::new(),
     };
     store.apply_initial_snapshot(snap);
     assert!(store.background_host_mode);

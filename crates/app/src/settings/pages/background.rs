@@ -295,33 +295,6 @@ fn long_session_card(
         ))
     };
 
-    let mut master_toggle = render_segmented_tray(theme);
-    for (id, label, enabled) in [
-        ("long-session-master-off", "关闭（默认）", false),
-        ("long-session-master-on", "开启", true),
-    ] {
-        let mut next = current.clone();
-        next.enabled = enabled;
-        master_toggle = master_toggle.child(choice(id, label, current.enabled == enabled, next));
-    }
-
-    let section = render_inspector_section(
-        theme,
-        "超长会话自动保养（默认关闭）",
-        Some("仅在主会话空闲且在途子任务收尾的安全点调用官方 /compact，绝不篡改请求流；关闭时 100% 保持原行为"),
-    )
-    .child(render_inspector_row(
-        theme,
-        "启用安全点主动压缩与无感换棒",
-        Some("关闭状态下零主动压缩、零状态变更与零额外开销".into()),
-        master_toggle,
-        !current.enabled,
-    ));
-
-    if !current.enabled {
-        return section;
-    }
-
     let mut threshold_pills = render_segmented_tray(theme);
     for (id, label, compact_permille, hard_permille) in [
         ("long-session-threshold-650", "65%", 650u16, 750u16),
@@ -366,28 +339,32 @@ fn long_session_card(
             fact_pills.child(choice(id, label, current.inject_fact_files == inject, next));
     }
 
-    section
-        .child(render_inspector_row(
-            theme,
-            "触发压缩水位",
-            Some("达到软水位且有在途子任务时先排空等待；达到硬水位（+10%）且主会话空闲时强制执行压缩".into()),
-            threshold_pills,
-            false,
-        ))
-        .child(render_inspector_row(
-            theme,
-            "累计压缩换棒阈值",
-            Some("单会话累计安全点压缩达到该次数后标记进入无感换棒就绪（供 WO-126 接管）".into()),
-            relay_pills,
-            false,
-        ))
-        .child(render_inspector_row(
-            theme,
-            "压缩后自动注入工作区事实摘要",
-            Some("只读提取 .workorders 铁律与进度摘要（≤4 KiB），在下条提示前缀自动注入一次；非工单目录静默跳过".into()),
-            fact_pills,
-            true,
-        ))
+    render_inspector_section(
+        theme,
+        "超长会话自动保养参数（按会话在底部栏开启）",
+        Some("请在各会话底部用量条右侧按需开启，所有会话默认关闭。以下参数对已开启保养的会话生效，仅在安全点调用官方 /compact，绝不篡改请求流。"),
+    )
+    .child(render_inspector_row(
+        theme,
+        "触发压缩水位",
+        Some("达到软水位且有在途子任务时先排空等待；达到硬水位（+10%）且主会话空闲时强制执行压缩".into()),
+        threshold_pills,
+        false,
+    ))
+    .child(render_inspector_row(
+        theme,
+        "累计压缩换棒阈值",
+        Some("单会话累计安全点压缩达到该次数后自动执行无感换棒，底层切换全新清醒会话并保留聊天历史与子会话监听".into()),
+        relay_pills,
+        false,
+    ))
+    .child(render_inspector_row(
+        theme,
+        "压缩后自动注入工作区事实摘要",
+        Some("只读提取 .workorders 铁律与进度摘要（≤4 KiB），在下条提示前缀自动注入一次；非工单目录静默跳过".into()),
+        fact_pills,
+        true,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
