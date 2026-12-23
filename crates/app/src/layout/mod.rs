@@ -1843,9 +1843,9 @@ impl WorkbenchShell {
                         this.on_composer_draft_changed(text, cx);
                     }
                     InputEvent::PressEnter { secondary, shift } => {
-                        let (is_composing, has_text) = {
+                        let (is_composing, textarea_text) = {
                             let snapshot = state.read(cx);
-                            (snapshot.is_composing(), !snapshot.value().trim().is_empty())
+                            (snapshot.is_composing(), snapshot.value().to_string())
                         };
                         if is_composing
                             || this.is_lightbox_open(cx)
@@ -1894,27 +1894,17 @@ impl WorkbenchShell {
                             return;
                         }
                         let active_draft_key = this.store.active_composer_draft_key();
-                        let has_annotations = !this
-                            .store
-                            .draft_annotations_for(active_draft_key.as_deref())
-                            .is_empty();
-                        let has_images = !this
-                            .store
-                            .draft_images_for(active_draft_key.as_deref())
-                            .is_empty();
-                        let has_files = !this
-                            .store
-                            .draft_files_for(active_draft_key.as_deref())
-                            .is_empty();
-                        let has_confirmed_slash = this.active_confirmed_slash_command().is_some();
+                        let has_submittable = compose::has_submittable_draft_content(
+                            &textarea_text,
+                            this.store.draft_annotations_for(active_draft_key.as_deref()),
+                            this.store.draft_images_for(active_draft_key.as_deref()),
+                            this.store.draft_files_for(active_draft_key.as_deref()),
+                            this.active_confirmed_slash_command().is_some(),
+                        );
                         let action = decide_composer_enter_action(
                             is_composing,
                             *shift,
-                            has_text
-                                || has_annotations
-                                || has_images
-                                || has_files
-                                || has_confirmed_slash,
+                            has_submittable,
                         );
                         if action == ComposerEnterAction::Submit {
                             this.submit_composer(window, cx);

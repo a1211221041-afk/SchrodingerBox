@@ -6527,8 +6527,20 @@ impl WorkbenchStore {
         references: Vec<ThreadReference>,
         images: Vec<ImageAttachment>,
     ) -> Option<String> {
+        self.begin_optimistic_new_thread_with_media(raw_content, references, Vec::new(), images)
+    }
+
+    /// Inserts an immediate 0ms optimistic placeholder thread for an empty-state local submission
+    /// supporting text, inline annotations, and/or attached local images (`WO-033`/`V3-14`/`WO-134`).
+    pub fn begin_optimistic_new_thread_with_media(
+        &mut self,
+        raw_content: &str,
+        references: Vec<ThreadReference>,
+        annotations: Vec<DraftAnnotation>,
+        images: Vec<ImageAttachment>,
+    ) -> Option<String> {
         let content = raw_content.trim();
-        if content.is_empty() && images.is_empty() {
+        if content.is_empty() && annotations.is_empty() && images.is_empty() {
             return None;
         }
         let temp_id = format!("{}{}", Self::OPTIMISTIC_THREAD_ID_PREFIX, self.next_thread_seq);
@@ -6537,6 +6549,20 @@ impl WorkbenchStore {
         let now_ms = crate::store::unix_epoch_ms();
         let title_source = if !content.is_empty() {
             content.to_string()
+        } else if !annotations.is_empty() {
+            annotations
+                .first()
+                .map(|ann| {
+                    let note = ann.note.trim();
+                    if !note.is_empty() {
+                        note.to_string()
+                    } else if !ann.quote.trim().is_empty() {
+                        ann.quote.trim().to_string()
+                    } else {
+                        "批注".to_string()
+                    }
+                })
+                .unwrap_or_else(|| "批注".to_string())
         } else if images.len() == 1 {
             format!("截图 · {}", images[0].display_name())
         } else {
@@ -6571,7 +6597,7 @@ impl WorkbenchStore {
                     crate::store::format_transcript_timestamp_label(now_ms, now_ms)
                 },
                 references,
-                Vec::new(),
+                annotations,
                 images,
             )],
             archived_history_pages: Vec::new(),
@@ -9136,16 +9162,31 @@ impl WorkbenchStore {
             return Some(thread_id);
         }
 
+        let annotations = self.draft_annotations_for(None).to_vec();
         let images = self.draft_images_for(None).to_vec();
         let files = self.draft_files_for(None).to_vec();
         let composed = compose_prompt_with_file_paths(content, &files);
-        if composed.trim().is_empty() && images.is_empty() {
+        if composed.trim().is_empty() && annotations.is_empty() && images.is_empty() {
             return None;
         }
         let thread_id = format!("thr-new-{}", self.next_thread_seq);
         self.next_thread_seq += 1;
         let title_source = if !content.is_empty() {
             content.to_string()
+        } else if !annotations.is_empty() {
+            annotations
+                .first()
+                .map(|ann| {
+                    let note = ann.note.trim();
+                    if !note.is_empty() {
+                        note.to_string()
+                    } else if !ann.quote.trim().is_empty() {
+                        ann.quote.trim().to_string()
+                    } else {
+                        "批注".to_string()
+                    }
+                })
+                .unwrap_or_else(|| "批注".to_string())
         } else if !files.is_empty() {
             if files.len() == 1 {
                 files[0].display_name()
@@ -9185,7 +9226,7 @@ impl WorkbenchStore {
                 composed,
                 "刚刚",
                 references,
-                Vec::new(),
+                annotations,
                 images,
             )],
             archived_history_pages: Vec::new(),

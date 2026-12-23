@@ -2086,7 +2086,7 @@ pub fn render_composer_card(
                                 .text_size(px(theme.typo.ui_sm_size))
                                 .hover(|s| s.bg(theme.hover))
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.submit_or_steer_all_queued(window, cx)
+                                    this.enqueue_composer_draft(window, cx)
                                 }))
                                 .child(COMPOSER_QUEUE_TOOLTIP),
                         )
