@@ -2,6 +2,22 @@
 
 [简体中文](./README.md) · [English](./README.en.md) · [GitHub Releases](https://github.com/biground/SchrodingerBox/releases)
 
+## [0.1.8] - 2026-12-23
+
+| 简体中文 | English |
+| --- | --- |
+| **一次性配对码** — 在「设置 → 多主机与中继」选择工作区目录、引擎和模型，套用权限预设或逐项授权，再生成一次性 `wbpair2:` 配对码。粘贴即可预览权限摘要。在线修改或撤销授权会立即断开受影响的订阅。 | **Single-use pairing codes** — In **Settings → Multi-host & relay**, select workspace directories, harnesses, and models. Choose a preset or individual permissions and generate a single-use `wbpair2:` code. Paste it to preview the grant. Editing or revoking a grant immediately ends affected subscriptions. |
+| **远端文件沙箱** — 右栏可只读浏览授权工作区的文件树、预览文件并查看已确认的变更。`scoped_fs` 默认拒绝越界访问，错误信息不暴露宿主机绝对路径。 | **Remote file sandbox** — Browse the file tree, preview files, and view confirmed changes in the read-only right panel. `scoped_fs` denies access outside authorized workspaces by default and keeps absolute host paths out of error messages. |
+| **远端会话** — 点击侧栏远端工作区旁的 `+` 即可新建会话。可停止当前回合、查看会话支持的选项并调整模型和思考强度，本地默认值保持不变。历史记录支持分页，提示词导航条（Prompt Rail）按主机隔离。输入框会阻止将本地绝对路径附加到远端提示词。 | **Remote sessions** — Click `+` beside a remote workspace to start a session. Stop a running turn, inspect the session’s capabilities, or change its model and reasoning effort without changing local defaults. History loads in pages, and each host has its own Prompt Rail. The composer blocks local absolute paths in remote prompts. |
+| **流式输出** — 服务端在入队前按 `thread_id` 过滤事件，按 33 ms 窗口合并增量，每批最多 16 KiB，保留完整 UTF-8 字符。遇到控制事件立即发送。客户端每 16 ms 批量渲染，目标为 60 fps。断线或滞后后重新同步时保留待处理交互。 | **Streaming output** — The server filters events by `thread_id` before enqueueing and batches deltas over 33 ms, up to 16 KiB per batch without splitting UTF-8 characters. Control events trigger an immediate flush. The client renders batches every 16 ms, targeting 60 fps. Pending interactions survive resync after lag or disconnection. |
+| **长会话保养** — 仅本地会话可用，默认关闭。在输入框底部用量条最右侧点击「保养」，仅对当前会话生效。点击 `?` 可查看原理和当前阈值，跳转至「设置 → 后台与托盘」调整共享的压缩水位、换棒阈值和事实摘要开关。 | **Long-session maintenance** — Off by default and available per local session. Toggle **Maintenance** (`保养`) at the far right of the usage bar below the composer. Click `?` to see how it works, check current thresholds, and open **Settings → Background & tray** to adjust the shared compaction threshold, number of compactions before handoff, and fact snapshot option. |
+| **安全点压缩** — 上下文用量达到默认 75% 后，工作台等待子任务与审批收尾，再通过引擎官方协议压缩。达到硬水位（默认 85%）时，主会话空闲且无待处理交互即可压缩。开启事实摘要后，工作台会从 `.workorders` 提取最多 4 KiB 的摘要，仅附在下一条提示词前。 | **Safe-point compaction** — At 75% context usage by default, the workbench waits for child tasks and approvals to finish before requesting native compaction. At the hard threshold (85% by default), it can proceed while children are still running if the parent is idle with no pending interactions. An optional workspace summary from `.workorders` (up to 4 KiB) is prepended to the next prompt only. |
+| **原地换棒** — 默认累计压缩 3 次后，下次满足保养条件时切换到全新的引擎会话。逻辑会话 ID、完整 SQLite 历史和已注册的子会话监听保持不变。界面沿用「正在压缩整理上下文…」和「上下文压缩已完成」两条提示。 | **Session handoff** — After three compactions by default, the next eligible maintenance cycle starts a fresh native session. The logical session ID, full SQLite history, and pending child watches stay intact. The UI shows the usual compaction progress and completion messages. |
+| **非抢占收件箱** — 会话忙碌时，外部控制消息先进入容量有限的先进先出队列，待会话空闲后按顺序投递，不打断当前回合。 | **Non-interrupting inbox** — A bounded FIFO queue holds incoming control messages while a session is busy and delivers them in order when it becomes idle, without interrupting the current turn. |
+| **移除外部上下文代理** — 已移除 `bili`（Billion Context）集成及其设置入口。旧版偏好中的相关字段不再生效。工作台仅通过官方 CLI 协议调度，不拦截或改写 Harness 发往模型服务的请求。 | **External context proxy removed** — Removed the `bili` (Billion Context) integration and its settings. Legacy preferences for it are ignored. The workbench uses official CLI protocols and leaves requests from harnesses to model providers untouched. |
+
+[0.1.8]: https://github.com/biground/SchrodingerBox/releases/tag/v0.1.8
+
 ## [v0.1.7](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.7)
 
 | 简体中文 | English |

@@ -9,11 +9,11 @@
 <p>原生 Rust + GPUI 开放式多 Harness 桌面平台。<br>在一个工作区里并行驱动不同 Coding Agent，统一委派、审批与结果回收。</p>
 
 <p>
-  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.1.7"><img alt="Latest Release · v0.1.7" src="https://img.shields.io/badge/Release-v0.1.7-0D9488?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.7/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/tree/v0.1.7/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.7/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.7/Cargo.toml"><img alt="License · MIT" src="https://img.shields.io/badge/License-MIT-0F766E?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.1.8"><img alt="Latest Release · v0.1.8" src="https://img.shields.io/badge/Release-v0.1.8-0D9488?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.8/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/tree/v0.1.8/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.8/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.8/Cargo.toml"><img alt="License · MIT" src="https://img.shields.io/badge/License-MIT-0F766E?style=flat-square"></a>
 </p>
 
 <p>
@@ -36,7 +36,7 @@
 
 ---
 
-SchrodingerBox（`sb`）不绑定单一模型或厂商 CLI，而是通过统一的 Harness 适配层将不同的 Coding Agent 纳入同一工作区。每条会话可独立选择引擎，共享同一套会话树、子会话委派、人工审批与本地索引机制。
+SchrodingerBox（`sb`）是多引擎桌面工作台，通过各引擎的官方 CLI 协议调度 Coding Agent，不拦截或改写 Harness 发往模型服务的请求。每条会话可独立选择引擎，共用会话树、子会话委派、人工审批与本地索引。
 
 | Harness | 接入协议 | 适配器 | 状态 |
 | --- | --- | --- | --- |
@@ -52,7 +52,9 @@ SchrodingerBox（`sb`）不绑定单一模型或厂商 CLI，而是通过统一�
 - **引用、批注与侧栏解释** — 选中正文即可引用、批注，或用 `/btw` 在独立的只读会话中追问。侧栏对话不写入主会话历史，可按需将结论引用回主会话。
 - **本地检索与用量账本** — 内置 SQLite FTS5 全文索引，覆盖用户消息与助手最终回复；本地用量账本按时间窗口汇总 Token 与估算费用，支持导出 CSV。
 - **后台看门狗巡检** — 自动发现长时间停滞的会话，并可调用模型二次复核；正在等待人工审批的会话不会计入超时。
-- **跨主机双向协同** — 已配对主机间可双向委派任务，访问范围严格限定在显式共享的工作区内；优先经 Tailscale + mTLS 直连，网络受限时自动回落至端到端加密中继。
+- **按权限配对** — 在「设置 → 多主机与中继」选择工作区目录、引擎、模型和允许的操作，生成一次性 `wbpair2:` 配对码。对端粘贴后即可预览权限摘要。你可以随时修改或撤销授权。
+- **远端会话与文件** — 在侧栏点击远端工作区旁的 `+` 新建会话，实时查看输出、停止当前任务或调整该会话的模型与思考强度。右栏可在授权目录内只读浏览文件、预览内容并查看已确认的变更。
+- **长会话自动保养** — 本地会话默认关闭保养。点击输入框底部用量条最右侧的「保养」即可为当前会话开启。按默认设置，上下文用量达到 75% 后，工作台会在安全点压缩上下文。累计压缩 3 次后，下一次保养会切换到新的引擎会话，保留原会话 ID、聊天记录和子会话监听。点击 `?` 可查看当前阈值并进入设置。
 - **安全的应用内更新** — 启动时可自动检查新版本，下载安装包后强制对照发布清单校验 SHA-256。
 
 ## 架构
@@ -91,18 +93,20 @@ flowchart LR
     class More future
 ```
 
-托管会话通过 [`sb-cli`](./crates/cli) 访问本地控制接口，完成子会话委派、状态读取与 Watch 注册。[`sb-relay`](./crates/relay) 是可独立部署的轻量中继，只转发加密帧；主机间通信全程采用 TLS 1.3 双向认证（mTLS）。
+托管会话通过 [`sb-cli`](./crates/cli) 访问本地控制接口，完成子会话委派、状态读取与 Watch 注册。
+
+配对主机可双向委派任务，优先经 Tailscale 直连，并使用 TLS 1.3 双向认证（mTLS）。直连受限时，主机自动改用端到端加密中继。[`sb-relay`](./crates/relay) 可独立部署，只转发加密帧。
 
 ## 安装
 
-| 平台 | [v0.1.7 预构建包](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.7) | 安装方式 |
+| 平台 | [v0.1.8 预构建包](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.8) | 安装方式 |
 | --- | --- | --- |
-| Windows x64 | [安装程序](https://github.com/biground/SchrodingerBox/releases/download/v0.1.7/sb-windows-x64-v0.1.7-setup.exe) · [便携包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.7/sb-windows-x64-v0.1.7.zip) | 运行安装程序，或完整解压便携包。 |
-| Ubuntu / Debian x64 | [Debian 包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.7/sb_0.1.7_amd64.deb) | `sudo apt install ./sb_0.1.7_amd64.deb` |
-| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.7/sb-linux-x64-v0.1.7.tar.gz) | 解压后在目录内运行 `./install.sh`。 |
-| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.7/sb-macos-arm64-v0.1.7.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.7/sb-macos-arm64-v0.1.7.tar.gz) | 解压 ZIP，将 `SchrodingerBox.app` 拖入「应用程序」。命令行工具和便携版请下载 tar.gz。 |
+| Windows x64 | [安装程序](https://github.com/biground/SchrodingerBox/releases/download/v0.1.8/sb-windows-x64-v0.1.8-setup.exe) · [便携包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.8/sb-windows-x64-v0.1.8.zip) | 运行安装程序，或完整解压便携包。 |
+| Ubuntu / Debian x64 | [Debian 包](https://github.com/biground/SchrodingerBox/releases/download/v0.1.8/sb_0.1.8_amd64.deb) | `sudo apt install ./sb_0.1.8_amd64.deb` |
+| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.8/sb-linux-x64-v0.1.8.tar.gz) | 解压后在目录内运行 `./install.sh`。 |
+| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.8/sb-macos-arm64-v0.1.8.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.8/sb-macos-arm64-v0.1.8.tar.gz) | 解压 ZIP，将 `SchrodingerBox.app` 拖入「应用程序」。命令行工具和便携版请下载 tar.gz。 |
 
-下载后可用 [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.1.7/SHA256SUMS.txt) 校验文件完整性。
+下载后可用 [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.1.8/SHA256SUMS.txt) 校验文件完整性。
 
 若 macOS 拦截未签名的应用，确认下载来源并校验文件后，可执行以下命令。
 

@@ -9,11 +9,11 @@
 <p>An open, native Rust &amp; GPUI platform for coding agent harnesses.<br>Run different agents side by side in one workspace with unified delegation, approvals, and result collection.</p>
 
 <p>
-  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.1.7"><img alt="Latest Release · v0.1.7" src="https://img.shields.io/badge/Release-v0.1.7-0D9488?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.7/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/tree/v0.1.7/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.7/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
-  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.7/Cargo.toml"><img alt="License · MIT" src="https://img.shields.io/badge/License-MIT-0F766E?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/releases/tag/v0.1.8"><img alt="Latest Release · v0.1.8" src="https://img.shields.io/badge/Release-v0.1.8-0D9488?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.8/rust-toolchain.toml"><img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-B45309?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/tree/v0.1.8/third_party/gpui-pre"><img alt="GPUI 0.3.16" src="https://img.shields.io/badge/GPUI-0.3.16-635BDB?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.8/.github/workflows/release.yml"><img alt="Windows · Linux · macOS" src="https://img.shields.io/badge/Platform-Windows_%7C_Linux_%7C_macOS-334155?style=flat-square"></a>
+  <a href="https://github.com/biground/SchrodingerBox/blob/v0.1.8/Cargo.toml"><img alt="License · MIT" src="https://img.shields.io/badge/License-MIT-0F766E?style=flat-square"></a>
 </p>
 
 <p>
@@ -36,7 +36,7 @@
 
 ---
 
-SchrodingerBox (`sb`) is an open multi-harness platform rather than a wrapper for a single vendor CLI. Pick a harness per session while sharing one session tree, delegation protocol, approval flow, and local store across all of them.
+SchrodingerBox (`sb`) is a desktop workbench that schedules coding agents through each harness’s official CLI protocol. It leaves requests from the harness to the model provider untouched. Choose a harness for each session and share one session tree, delegation workflow, approval flow, and local search index.
 
 | Harness | Protocol | Adapter | Status |
 | --- | --- | --- | --- |
@@ -52,7 +52,9 @@ SchrodingerBox (`sb`) is an open multi-harness platform rather than a wrapper fo
 - **Quotes, annotations & side conversations** — Select text to quote it, annotate it, or ask follow-up questions in a separate read-only `/btw` session. The exchange stays out of the main session history. You can quote the conclusion back in the main session.
 - **Local search & usage ledger** — SQLite FTS5 indexes user prompts and final assistant replies locally. Track token counts and estimated spend across custom date ranges, then export to CSV.
 - **Background watchdog** — Detects stalled sessions and can ask a model for a second opinion. Sessions waiting on human approval are exempt from timeouts.
-- **Two-way multi-host delegation** — Paired machines can delegate tasks to each other's explicitly shared workspaces, connecting directly over Tailscale with mTLS and falling back to an end-to-end encrypted relay when needed.
+- **Pairing with permissions** — In **Settings → Multi-host & relay** (`多主机与中继`), choose workspace directories, harnesses, models, and allowed actions. Generate a single-use `wbpair2:` code that the other host can paste to preview the permissions. Edit or revoke access at any time.
+- **Remote sessions & files** — Click `+` next to a remote workspace in the sidebar to start a session. Follow streaming output, stop a running turn, or change the model and reasoning effort for that session. The right panel offers read-only browsing, file previews, and a list of confirmed changes within authorized directories.
+- **Long-session maintenance** — Off by default. Turn on **Maintenance** (`保养`) at the far right of the usage bar below the composer for an individual local session. By default, compaction runs at a safe point once context usage reaches 75%. After three compactions, the next maintenance cycle starts a fresh native session while keeping the same session ID, history, and child watches. Click `?` to see the current thresholds and open settings.
 - **Verified in-app updates** — Checks for new releases on startup and verifies downloaded installers against published SHA-256 checksums.
 
 ## Architecture
@@ -91,18 +93,20 @@ flowchart LR
     class More future
 ```
 
-Managed sessions talk to the local control pipe through [`sb-cli`](./crates/cli) to delegate child sessions, read state, and register watches. [`sb-relay`](./crates/relay) is an optional standalone relay that forwards encrypted frames only; peer hosts authenticate with mutual TLS 1.3.
+Managed sessions talk to the local control pipe through [`sb-cli`](./crates/cli) to delegate child sessions, read state, and register watches.
+
+Paired hosts can delegate tasks in both directions. They connect directly over Tailscale with mutual TLS 1.3 and fall back to an end-to-end encrypted relay when needed. [`sb-relay`](./crates/relay) can run independently and forwards only encrypted frames.
 
 ## Install
 
-| Platform | [v0.1.7 downloads](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.7) | Installation |
+| Platform | [v0.1.8 downloads](https://github.com/biground/SchrodingerBox/releases/tag/v0.1.8) | Installation |
 | --- | --- | --- |
-| Windows x64 | [Installer](https://github.com/biground/SchrodingerBox/releases/download/v0.1.7/sb-windows-x64-v0.1.7-setup.exe) · [Portable ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.7/sb-windows-x64-v0.1.7.zip) | Run the installer, or extract the full archive. |
-| Ubuntu / Debian x64 | [Debian package](https://github.com/biground/SchrodingerBox/releases/download/v0.1.7/sb_0.1.7_amd64.deb) | `sudo apt install ./sb_0.1.7_amd64.deb` |
-| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.7/sb-linux-x64-v0.1.7.tar.gz) | Extract the archive and run `./install.sh`. |
-| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.7/sb-macos-arm64-v0.1.7.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.7/sb-macos-arm64-v0.1.7.tar.gz) | Extract the ZIP and drag `SchrodingerBox.app` to Applications. Use the tar.gz archive for the CLI and portable binaries. |
+| Windows x64 | [Installer](https://github.com/biground/SchrodingerBox/releases/download/v0.1.8/sb-windows-x64-v0.1.8-setup.exe) · [Portable ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.8/sb-windows-x64-v0.1.8.zip) | Run the installer, or extract the full archive. |
+| Ubuntu / Debian x64 | [Debian package](https://github.com/biground/SchrodingerBox/releases/download/v0.1.8/sb_0.1.8_amd64.deb) | `sudo apt install ./sb_0.1.8_amd64.deb` |
+| Linux x64 | [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.8/sb-linux-x64-v0.1.8.tar.gz) | Extract the archive and run `./install.sh`. |
+| macOS · Apple Silicon (arm64) | [App ZIP](https://github.com/biground/SchrodingerBox/releases/download/v0.1.8/sb-macos-arm64-v0.1.8.zip) · [tar.gz](https://github.com/biground/SchrodingerBox/releases/download/v0.1.8/sb-macos-arm64-v0.1.8.tar.gz) | Extract the ZIP and drag `SchrodingerBox.app` to Applications. Use the tar.gz archive for the CLI and portable binaries. |
 
-Verify downloads against [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.1.7/SHA256SUMS.txt).
+Verify downloads against [SHA256SUMS.txt](https://github.com/biground/SchrodingerBox/releases/download/v0.1.8/SHA256SUMS.txt).
 
 If macOS blocks the unsigned app, verify the download source and checksum before running this command.
 
