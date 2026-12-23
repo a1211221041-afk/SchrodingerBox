@@ -36,6 +36,7 @@ use crate::lifecycle::BackgroundTasksState;
 const TASK_LOG_READ_CHUNK_BYTES: usize = 64 * 1024;
 const TASK_OUTPUT_LIMIT_BYTES: usize = 64 * 1024;
 const SPAWN_MARKER_LOWER: &str = "tool is running as a background task with task id:";
+const STILL_RUNNING_NOTICE_PREFIX_LOWER: &str = "background command is still running";
 const RESTART_NOTICE_MARKER_LOWER: &str =
     "[notice] all your subagents and background tasks have been stopped due to server restart";
 
@@ -134,6 +135,16 @@ pub struct AgyBackgroundTaskSettlement {
     pub result_text: String,
 }
 
+/// Non-terminal `[Message]` emitted by a background task (`sender=<sid>/task-<N>`),
+/// such as a one-shot `schedule(DurationSeconds)` timer firing with `content=<Prompt>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgyBackgroundTaskMessage {
+    pub task_id: String,
+    pub task_number: String,
+    pub step_index: u64,
+    pub content: String,
+}
+
 /// Autonomous wake assistant reply parsed from native `transcript.jsonl`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgyWakeReply {
@@ -147,6 +158,8 @@ pub struct AgyWakeReply {
 pub struct AgyNativeTranscriptSnapshot {
     pub fingerprint: Option<String>,
     pub settlements: Vec<AgyBackgroundTaskSettlement>,
+    pub task_messages: Vec<AgyBackgroundTaskMessage>,
+    pub latest_server_restart_step: Option<u64>,
     pub wake_replies: Vec<AgyWakeReply>,
     pub max_step_index: Option<u64>,
 }
@@ -334,6 +347,32 @@ pub fn extract_killed_background_task_id(tool_name: &str, args: Option<&Value>) 
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
     Some(task_id.to_string())
+}
+
+/// Detects whether a completed `manage_task(Action="list")` call reported that no background tasks
+/// are currently running, enabling fallback reconciliation of stale tracked tasks.
+pub fn is_manage_task_list_empty(
+    tool_name: &str,
+    args: Option<&Value>,
+    output: &str,
+) -> bool {
+    if compact_tool_name(tool_name) != "managetask" {
+        return false;
+    }
+    let Some(unwrapped) = unwrap_args_object(args, 0) else {
+        return false;
+    };
+    let Some(action) = read_arg(&unwrapped, &["Action", "action"]).and_then(Value::as_str) else {
+        return false;
+    };
+    if !action.trim().eq_ignore_ascii_case("list") {
+        return false;
+    }
+    let lower = output.to_ascii_lowercase();
+    lower.contains("no background tasks")
+        || lower.contains("no active background tasks")
+        || lower.contains("no running background tasks")
+        || lower.contains("no running tasks")
 }
 
 fn find_uuid_in_text(text: &str) -> Option<String> {
@@ -632,29 +671,61 @@ fn parse_settlement_block(block: &str) -> Option<(String, String, BackgroundTask
     Some((task_id, task_number, kind, result_text))
 }
 
-/// Parses background task settlement events (`finished` / `cancelled`) from a native
-/// `transcript.jsonl` `SYSTEM_MESSAGE` entry.
-pub fn parse_background_task_settlements(
+fn extract_message_content(block: &str) -> String {
+    let lower = block.to_ascii_lowercase();
+    let mut search_start = 0usize;
+    while let Some(rel) = lower[search_start..].find("content=") {
+        let pos = search_start + rel;
+        let boundary_ok = pos == 0 || !block.as_bytes()[pos - 1].is_ascii_alphanumeric();
+        if boundary_ok {
+            let raw_after = &block[pos + "content=".len()..];
+            let cut = raw_after
+                .to_ascii_lowercase()
+                .find("</system_message>")
+                .unwrap_or(raw_after.len());
+            return raw_after[..cut].trim().to_string();
+        }
+        search_start = pos + "content=".len();
+    }
+    let cut = lower.find("</system_message>").unwrap_or(block.len());
+    block[..cut].trim().to_string()
+}
+
+fn parse_task_message_block(block: &str) -> Option<(String, String, String)> {
+    let (task_id, task_number) = find_sender_task_id(block)?;
+    let content = extract_message_content(block);
+    // `run_command` with `NotificationTimeoutSeconds` emits intermediate progress reminders
+    // (`Background command is still running after 300s: ...`), which are NOT terminal settlements.
+    if content
+        .to_ascii_lowercase()
+        .starts_with(STILL_RUNNING_NOTICE_PREFIX_LOWER)
+    {
+        return None;
+    }
+    Some((task_id, task_number, content))
+}
+
+fn parse_background_task_system_message(
     entry: &Value,
     expected_session_id: Option<&str>,
-) -> Vec<AgyBackgroundTaskSettlement> {
+) -> (Vec<AgyBackgroundTaskSettlement>, Vec<AgyBackgroundTaskMessage>) {
     if entry.get("type").and_then(Value::as_str) != Some("SYSTEM_MESSAGE") {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     if let Some(status) = entry.get("status").and_then(Value::as_str)
         && status != "DONE"
     {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let Some(step_index) = entry.get("step_index").and_then(Value::as_u64) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let Some(content) = entry
         .get("content")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
 
     // Split on `[Message] ` boundaries while keeping each message block intact.
@@ -670,26 +741,49 @@ pub fn parse_background_task_settlements(
 
     let expected_prefix = expected_session_id.map(|sid| format!("{sid}/task-"));
     let mut settlements = Vec::new();
+    let mut task_messages = Vec::new();
     for block in blocks {
-        let Some((task_id, task_number, kind, result_text)) = parse_settlement_block(block) else {
-            continue;
-        };
-        if let Some(ref prefix) = expected_prefix
-            && !task_id.starts_with(prefix.as_str())
-        {
+        if let Some((task_id, task_number, kind, result_text)) = parse_settlement_block(block) {
+            if let Some(ref prefix) = expected_prefix
+                && !task_id.starts_with(prefix.as_str())
+            {
+                continue;
+            }
+            let exit_code = extract_exit_code(&result_text);
+            settlements.push(AgyBackgroundTaskSettlement {
+                task_id,
+                task_number,
+                step_index,
+                kind,
+                exit_code,
+                result_text,
+            });
             continue;
         }
-        let exit_code = extract_exit_code(&result_text);
-        settlements.push(AgyBackgroundTaskSettlement {
-            task_id,
-            task_number,
-            step_index,
-            kind,
-            exit_code,
-            result_text,
-        });
+        if let Some((task_id, task_number, msg_content)) = parse_task_message_block(block) {
+            if let Some(ref prefix) = expected_prefix
+                && !task_id.starts_with(prefix.as_str())
+            {
+                continue;
+            }
+            task_messages.push(AgyBackgroundTaskMessage {
+                task_id,
+                task_number,
+                step_index,
+                content: msg_content,
+            });
+        }
     }
-    settlements
+    (settlements, task_messages)
+}
+
+/// Parses background task settlement events (`finished` / `cancelled`) from a native
+/// `transcript.jsonl` `SYSTEM_MESSAGE` entry.
+pub fn parse_background_task_settlements(
+    entry: &Value,
+    expected_session_id: Option<&str>,
+) -> Vec<AgyBackgroundTaskSettlement> {
+    parse_background_task_system_message(entry, expected_session_id).0
 }
 
 fn is_server_restart_notice(entry: &Value) -> bool {
@@ -740,6 +834,8 @@ fn parse_native_transcript(
     }
 
     let mut settlements = Vec::new();
+    let mut task_messages = Vec::new();
+    let mut latest_server_restart_step = None;
     let mut wake_steps = Vec::new();
     let mut in_autonomous_wake = false;
     let max_step_index = by_step.keys().next_back().copied();
@@ -752,14 +848,18 @@ fn parse_native_transcript(
             }
             "SYSTEM_MESSAGE" => {
                 if is_server_restart_notice(&entry) {
+                    latest_server_restart_step = Some(step_index);
+                    in_autonomous_wake = false;
                     continue;
                 }
-                let parsed = parse_background_task_settlements(&entry, expected_session_id);
-                let triggers_wake = parsed.is_empty()
-                    || parsed
+                let (parsed_settlements, parsed_messages) =
+                    parse_background_task_system_message(&entry, expected_session_id);
+                let triggers_wake = parsed_settlements.is_empty()
+                    || parsed_settlements
                         .iter()
                         .any(|s| s.kind == BackgroundTaskSettlementKind::Finished);
-                settlements.extend(parsed);
+                settlements.extend(parsed_settlements);
+                task_messages.extend(parsed_messages);
                 if triggers_wake {
                     in_autonomous_wake = true;
                 }
@@ -796,6 +896,8 @@ fn parse_native_transcript(
     Ok(AgyNativeTranscriptSnapshot {
         fingerprint: None,
         settlements,
+        task_messages,
+        latest_server_restart_step,
         wake_replies,
         max_step_index,
     })
@@ -1135,6 +1237,24 @@ impl AgyBackgroundTracker {
         self.active_tasks.remove(task_id)
     }
 
+    /// Removes and settles all active background tasks (e.g. when `manage_task(list)` confirms
+    /// no running tasks or when a server restart notice arrives).
+    pub fn clear_all_tasks(&mut self) -> Vec<TrackedBackgroundTask> {
+        let removed: Vec<TrackedBackgroundTask> =
+            std::mem::take(&mut self.active_tasks).into_values().collect();
+        for task in &removed {
+            self.settled_task_ids.insert(task.task_id.clone());
+        }
+        removed
+    }
+
+    /// Removes and settles all active background tasks and running subagents after a server restart.
+    pub fn clear_all_for_restart(&mut self) -> (Vec<TrackedBackgroundTask>, Vec<TrackedSubagent>) {
+        let tasks = self.clear_all_tasks();
+        let subagents = self.kill_subagents(&KilledAgySubagents::All);
+        (tasks, subagents)
+    }
+
     /// Registers a newly spawned subagent unless already tracked or settled.
     pub fn track_subagent(&mut self, subagent: TrackedSubagent) -> bool {
         if self.running_subagents.contains_key(&subagent.subagent_id)
@@ -1245,6 +1365,7 @@ pub struct AgyWakeObserver {
     last_poll_at: Option<Instant>,
     published_settlement_keys: HashSet<String>,
     published_wake_steps: HashSet<u64>,
+    last_handled_restart_step: Option<u64>,
     last_native_status: AgyNativeStatus,
 }
 
@@ -1265,6 +1386,7 @@ impl AgyWakeObserver {
             last_poll_at: None,
             published_settlement_keys: HashSet::new(),
             published_wake_steps: HashSet::new(),
+            last_handled_restart_step: None,
             last_native_status: AgyNativeStatus::Unknown,
         }
     }
@@ -1279,6 +1401,11 @@ impl AgyWakeObserver {
                 self.published_settlement_keys
                     .insert(settlement_dedup_key(&settlement.task_id, settlement.step_index));
             }
+            for msg in snap.task_messages {
+                self.published_settlement_keys
+                    .insert(settlement_dedup_key(&msg.task_id, msg.step_index));
+            }
+            self.last_handled_restart_step = snap.latest_server_restart_step;
             for reply in snap.wake_replies {
                 self.published_wake_steps.insert(reply.step_index);
             }
@@ -1461,6 +1588,82 @@ impl AgyWakeObserver {
                     settlement,
                     tracked,
                 });
+            }
+
+            // One-shot `schedule(DurationSeconds)` timers fire with a plain `[Message]`
+            // (`sender=<sid>/task-<N> ... content=<Prompt>`) rather than `finished with result:`.
+            // Only settle tasks that are actively tracked as non-command (`!is_command`) so
+            // `run_command` progress reminders and untracked recurring cron schedules are never
+            // misclassified.
+            for msg in snapshot.task_messages {
+                let is_tracked_oneshot = tracker
+                    .active_tasks()
+                    .get(&msg.task_id)
+                    .is_some_and(|tracked| !tracked.is_command);
+                if !is_tracked_oneshot {
+                    continue;
+                }
+                let dedup = settlement_dedup_key(&msg.task_id, msg.step_index);
+                if !self.published_settlement_keys.insert(dedup) {
+                    continue;
+                }
+                if !has_active_foreground_turn {
+                    self.expect_wake(Some(msg.step_index), wake_window, now);
+                }
+                let tracked = tracker.settle_task(&msg.task_id);
+                outcome.settled_tasks.push(AgySettledTaskEvent {
+                    settlement: AgyBackgroundTaskSettlement {
+                        task_id: msg.task_id,
+                        task_number: msg.task_number,
+                        step_index: msg.step_index,
+                        kind: BackgroundTaskSettlementKind::Finished,
+                        exit_code: None,
+                        result_text: msg.content,
+                    },
+                    tracked,
+                });
+            }
+
+            if let Some(restart_step) = snapshot.latest_server_restart_step
+                && self
+                    .last_handled_restart_step
+                    .is_none_or(|prev| restart_step > prev)
+            {
+                self.last_handled_restart_step = Some(restart_step);
+                let (cleared_tasks, cleared_subagents) = tracker.clear_all_for_restart();
+                for tracked in cleared_tasks {
+                    let dedup = settlement_dedup_key(&tracked.task_id, restart_step);
+                    self.published_settlement_keys.insert(dedup);
+                    let settlement = AgyBackgroundTaskSettlement {
+                        task_id: tracked.task_id.clone(),
+                        task_number: tracked.task_number.clone(),
+                        step_index: restart_step,
+                        kind: BackgroundTaskSettlementKind::Cancelled,
+                        exit_code: None,
+                        result_text: "服务端重启，后台任务已终止".to_string(),
+                    };
+                    outcome.settled_tasks.push(AgySettledTaskEvent {
+                        settlement,
+                        tracked: Some(tracked),
+                    });
+                }
+                for subagent in cleared_subagents {
+                    outcome.settled_subagents.push(AgySettledSubagentEvent {
+                        subagent,
+                        succeeded: false,
+                    });
+                }
+                if self
+                    .expect_wake_after_step
+                    .is_some_and(|expected| expected <= restart_step)
+                {
+                    self.expect_wake_after_step = None;
+                }
+                if native_status != AgyNativeStatus::Running && !tracker.has_active_work() {
+                    self.observing = false;
+                    self.deadline = None;
+                    self.saw_native_running = false;
+                }
             }
 
             if !has_active_foreground_turn {
@@ -2136,6 +2339,8 @@ mod tests {
                 exit_code: Some(0),
                 result_text: "done".into(),
             }],
+            task_messages: Vec::new(),
+            latest_server_restart_step: None,
             wake_replies: Vec::new(),
             max_step_index: Some(5),
         });
@@ -2190,5 +2395,302 @@ mod tests {
         );
         assert!(o5.settled_tasks.is_empty());
         assert!(o5.wake_replies.is_empty());
+    }
+
+    #[test]
+    fn oneshot_schedule_timer_message_settles_tracked_timer_and_ignores_command_still_running_notice() {
+        use std::sync::Mutex;
+
+        let jsonl = [
+            json!({
+                "step_index": 10,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": "[Message] timestamp=2026-12-23T03:47:30Z sender=sess-1/task-101 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 300s: cargo test"
+            })
+            .to_string(),
+            json!({
+                "step_index": 11,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": "[Message] timestamp=2026-12-23T03:47:30Z sender=sess-1/task-4010 priority=MESSAGE_PRIORITY_HIGH content=检查子任务进度"
+            })
+            .to_string(),
+            json!({
+                "step_index": 12,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "定时器已触发，继续检查。"
+            })
+            .to_string(),
+            json!({
+                "step_index": 13,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": "[Message] timestamp=2026-12-23T03:52:30Z sender=sess-1/task-999 priority=MESSAGE_PRIORITY_HIGH content=recurring cron tick"
+            })
+            .to_string(),
+        ]
+        .join("\n");
+
+        let snap = parse_native_transcript_jsonl(&jsonl, Some("sess-1"));
+        assert!(snap.settlements.is_empty());
+        // `task-101` still-running progress reminder MUST be excluded; `task-4010` and `task-999` parsed.
+        assert_eq!(snap.task_messages.len(), 2);
+        assert_eq!(snap.task_messages[0].task_id, "sess-1/task-4010");
+        assert_eq!(snap.task_messages[0].content, "检查子任务进度");
+        assert_eq!(snap.task_messages[1].task_id, "sess-1/task-999");
+        assert_eq!(snap.wake_replies.len(), 1);
+        assert_eq!(snap.wake_replies[0].step_index, 12);
+
+        struct MockReader {
+            status: Mutex<AgyNativeStatus>,
+            fingerprint: Mutex<Option<String>>,
+            snapshot: Mutex<Option<AgyNativeTranscriptSnapshot>>,
+        }
+        impl AgyNativeStateReader for MockReader {
+            fn read_conversation_status(&self, _: &str) -> AgyNativeStatus {
+                *self.status.lock().unwrap()
+            }
+            fn read_subagent_status(&self, _: &str, _: &str) -> AgyNativeSubagentStatus {
+                AgyNativeSubagentStatus::Unknown
+            }
+            fn read_session_fingerprint(&self, _: &str) -> Option<String> {
+                self.fingerprint.lock().unwrap().clone()
+            }
+            fn read_task_log_delta(&self, _: &str, _: &str, _: u64) -> Option<(String, u64)> {
+                None
+            }
+            fn read_transcript_snapshot(&self, _: &str) -> Option<AgyNativeTranscriptSnapshot> {
+                self.snapshot.lock().unwrap().clone()
+            }
+        }
+
+        // Also inject a generic non-still-running message for command `task-101` to prove
+        // the `!tracked.is_command` guard prevents settling `run_command` via plain `[Message]`.
+        let mut snap_with_cmd_msg = snap;
+        snap_with_cmd_msg.task_messages.push(AgyBackgroundTaskMessage {
+            task_id: "sess-1/task-101".into(),
+            task_number: "101".into(),
+            step_index: 14,
+            content: "custom intermediate message".into(),
+        });
+
+        let reader = MockReader {
+            status: Mutex::new(AgyNativeStatus::Running),
+            fingerprint: Mutex::new(Some("fp-timer-1".into())),
+            snapshot: Mutex::new(Some(snap_with_cmd_msg)),
+        };
+        let mut tracker = AgyBackgroundTracker::new();
+        tracker.track_task(TrackedBackgroundTask {
+            task_id: "sess-1/task-4010".into(),
+            task_number: "4010".into(),
+            tool_item_id: "tool-timer".into(),
+            tool_name: "schedule".into(),
+            summary: "timer".into(),
+            command: None,
+            cwd: None,
+            is_command: false,
+            log_offset: 0,
+            accumulated_output: String::new(),
+            started_at: Instant::now(),
+        });
+        tracker.track_task(TrackedBackgroundTask {
+            task_id: "sess-1/task-101".into(),
+            task_number: "101".into(),
+            tool_item_id: "tool-cmd".into(),
+            tool_name: "run_command".into(),
+            summary: "cargo test".into(),
+            command: Some("cargo test".into()),
+            cwd: None,
+            is_command: true,
+            log_offset: 0,
+            accumulated_output: String::new(),
+            started_at: Instant::now(),
+        });
+
+        let mut observer = AgyWakeObserver::new();
+        let now = Instant::now();
+        let outcome = observer.poll(
+            "sess-1",
+            &reader,
+            &mut tracker,
+            false,
+            Duration::from_secs(30),
+            now,
+        );
+        // Only the tracked one-shot timer (`task-4010`) must settle.
+        assert_eq!(outcome.settled_tasks.len(), 1);
+        assert_eq!(outcome.settled_tasks[0].settlement.task_id, "sess-1/task-4010");
+        assert_eq!(
+            outcome.settled_tasks[0].settlement.kind,
+            BackgroundTaskSettlementKind::Finished
+        );
+        assert_eq!(outcome.settled_tasks[0].settlement.exit_code, None);
+        assert_eq!(outcome.settled_tasks[0].settlement.result_text, "检查子任务进度");
+        assert!(outcome.settled_tasks[0].tracked.is_some());
+        // `task-101` (`is_command == true`) must remain active.
+        assert_eq!(tracker.active_task_count(), 1);
+        assert!(tracker.active_tasks().contains_key("sess-1/task-101"));
+        assert!(observer.is_observing());
+    }
+
+    #[test]
+    fn server_restart_notice_clears_stale_tasks_and_subagents_without_affecting_post_baseline_tasks() {
+        use std::sync::Mutex;
+
+        let jsonl = [
+            json!({
+                "step_index": 20,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": "[Notice] All your subagents and background tasks have been stopped due to server restart."
+            })
+            .to_string(),
+            json!({
+                "step_index": 21,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Should not be treated as autonomous wake reply after restart notice"
+            })
+            .to_string(),
+        ]
+        .join("\n");
+
+        let snap = parse_native_transcript_jsonl(&jsonl, Some("sess-r"));
+        assert_eq!(snap.latest_server_restart_step, Some(20));
+        assert!(snap.wake_replies.is_empty());
+
+        struct MockReader {
+            status: Mutex<AgyNativeStatus>,
+            fingerprint: Mutex<Option<String>>,
+            snapshot: Mutex<Option<AgyNativeTranscriptSnapshot>>,
+        }
+        impl AgyNativeStateReader for MockReader {
+            fn read_conversation_status(&self, _: &str) -> AgyNativeStatus {
+                *self.status.lock().unwrap()
+            }
+            fn read_subagent_status(&self, _: &str, _: &str) -> AgyNativeSubagentStatus {
+                AgyNativeSubagentStatus::Running
+            }
+            fn read_session_fingerprint(&self, _: &str) -> Option<String> {
+                self.fingerprint.lock().unwrap().clone()
+            }
+            fn read_task_log_delta(&self, _: &str, _: &str, _: u64) -> Option<(String, u64)> {
+                None
+            }
+            fn read_transcript_snapshot(&self, _: &str) -> Option<AgyNativeTranscriptSnapshot> {
+                self.snapshot.lock().unwrap().clone()
+            }
+        }
+
+        let reader = MockReader {
+            status: Mutex::new(AgyNativeStatus::Idle),
+            fingerprint: Mutex::new(Some("fp-r-1".into())),
+            snapshot: Mutex::new(Some(snap)),
+        };
+
+        // 1. Live poll receives restart notice -> clears stale task & subagent and exits observing.
+        let mut tracker = AgyBackgroundTracker::new();
+        tracker.track_task(TrackedBackgroundTask {
+            task_id: "sess-r/task-1".into(),
+            task_number: "1".into(),
+            tool_item_id: "tool-1".into(),
+            tool_name: "schedule".into(),
+            summary: "timer".into(),
+            command: None,
+            cwd: None,
+            is_command: false,
+            log_offset: 0,
+            accumulated_output: String::new(),
+            started_at: Instant::now(),
+        });
+        tracker.track_subagent(TrackedSubagent {
+            subagent_id: "sub-1".into(),
+            tool_item_id: "tool-sub".into(),
+            description: "research".into(),
+            role: None,
+            started_at: Instant::now(),
+        });
+        let mut observer = AgyWakeObserver::new();
+        let now = Instant::now();
+        observer.expect_wake(Some(15), Duration::from_secs(30), now);
+
+        let outcome = observer.poll(
+            "sess-r",
+            &reader,
+            &mut tracker,
+            false,
+            Duration::from_secs(30),
+            now,
+        );
+        assert_eq!(outcome.settled_tasks.len(), 1);
+        assert_eq!(
+            outcome.settled_tasks[0].settlement.kind,
+            BackgroundTaskSettlementKind::Cancelled
+        );
+        assert_eq!(outcome.settled_subagents.len(), 1);
+        assert!(!outcome.settled_subagents[0].succeeded);
+        assert!(!tracker.has_active_work());
+        assert!(!observer.is_observing());
+
+        // 2. Cold-resume `seed_baseline` remembers historical restart step 20 and does NOT clear
+        // a newly spawned task on the subsequent poll.
+        let mut resumed_observer = AgyWakeObserver::new();
+        resumed_observer.seed_baseline(&reader, "sess-r");
+        let mut resumed_tracker = AgyBackgroundTracker::new();
+        resumed_tracker.track_task(TrackedBackgroundTask {
+            task_id: "sess-r/task-2".into(),
+            task_number: "2".into(),
+            tool_item_id: "tool-2".into(),
+            tool_name: "run_command".into(),
+            summary: "build".into(),
+            command: Some("build".into()),
+            cwd: None,
+            is_command: true,
+            log_offset: 0,
+            accumulated_output: String::new(),
+            started_at: Instant::now(),
+        });
+        *reader.fingerprint.lock().unwrap() = Some("fp-r-2".into());
+        let o2 = resumed_observer.poll(
+            "sess-r",
+            &reader,
+            &mut resumed_tracker,
+            false,
+            Duration::from_secs(30),
+            now + Duration::from_secs(1),
+        );
+        assert!(o2.settled_tasks.is_empty());
+        assert_eq!(resumed_tracker.active_task_count(), 1);
+    }
+
+    #[test]
+    fn detects_manage_task_list_empty_and_ignores_non_empty_or_other_actions() {
+        assert!(is_manage_task_list_empty(
+            "manage_task",
+            Some(&json!({ "Action": "list" })),
+            "No background tasks are currently running."
+        ));
+        assert!(is_manage_task_list_empty(
+            "default_api:manage_task",
+            Some(&json!({ "action": "LIST" })),
+            "No active background tasks."
+        ));
+        assert!(!is_manage_task_list_empty(
+            "manage_task",
+            Some(&json!({ "Action": "list" })),
+            "sess-1/task-7 (running)"
+        ));
+        assert!(!is_manage_task_list_empty(
+            "manage_task",
+            Some(&json!({ "Action": "status", "TaskId": "sess-1/task-7" })),
+            "No background tasks are currently running."
+        ));
+        assert!(!is_manage_task_list_empty(
+            "run_command",
+            Some(&json!({ "Action": "list" })),
+            "No background tasks are currently running."
+        ));
     }
 }

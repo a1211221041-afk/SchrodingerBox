@@ -7537,6 +7537,54 @@ fn wo068_agy_tracked_subagent_and_command_keep_distinct_cards() {
 }
 
 #[test]
+fn wo128_agy_manage_task_list_empty_reconciles_stale_tasks_without_clearing_subagents() {
+    let (mut worker, tid) = start_agy_command(AgyNativeStatus::Idle);
+    let command = only_agy_tool(&worker, &tid);
+    worker.handle_agy_event(
+        tid.clone(),
+        agy_tool_event(serde_json::json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "tc-bg-1",
+            "status": "completed",
+            "rawOutput": "Tool is running as a background task with task id: native-agy-final/task-1"
+        })),
+    );
+    worker.handle_agy_event(
+        tid.clone(),
+        agy_tool_event(serde_json::json!({
+            "sessionUpdate": "tool_call", "toolCallId": "tc-sub",
+            "name": "invoke_subagent", "status": "completed",
+            "rawOutput": {"conversationId": "child-1"}
+        })),
+    );
+    complete_agy_prompt(&mut worker, &tid);
+    assert_eq!(worker.agy_background_trackers[&tid].active_task_count(), 1);
+    assert_eq!(
+        worker.agy_background_trackers[&tid].running_subagent_count(),
+        1
+    );
+
+    worker.handle_agy_event(
+        tid.clone(),
+        agy_tool_event(serde_json::json!({
+            "sessionUpdate": "tool_call", "toolCallId": "list-1",
+            "name": "manage_task", "status": "completed",
+            "rawInput": {"Action": "list"},
+            "rawOutput": "No background tasks are currently running."
+        })),
+    );
+    assert_eq!(worker.agy_background_trackers[&tid].active_task_count(), 0);
+    assert_eq!(
+        worker.agy_background_trackers[&tid].running_subagent_count(),
+        1
+    );
+    let page = worker.db.load_transcript_tail(&tid, 20).unwrap();
+    assert!(page.items.iter().any(|item| matches!(
+        &item.item, TranscriptItem::ToolCall(tool)
+            if tool.id == command.id && tool.status == ToolStatus::Succeeded
+    )));
+}
+
+#[test]
 fn wo_007_r007_final_prompt_completed_commits_immediately_and_survives_select_thread_supersede() {
     use crate::harness::agy::{AgyEvent, AgyPromptUsage};
 

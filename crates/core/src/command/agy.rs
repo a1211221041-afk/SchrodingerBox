@@ -2238,6 +2238,42 @@ impl CoreWorker {
                             );
                             self.emit_agy_background_status(&local_tid, None);
                         }
+                    } else if tool_succeeded
+                        && crate::harness::agy_background::is_manage_task_list_empty(
+                            merged_update.display_name(),
+                            merged_update.args.as_ref(),
+                            &output_text,
+                        )
+                    {
+                        let cleared = self
+                            .agy_background_trackers
+                            .get_mut(&local_tid)
+                            .map(AgyBackgroundTracker::clear_all_tasks)
+                            .unwrap_or_default();
+                        if !cleared.is_empty() {
+                            for tracked in cleared {
+                                let mut out = tracked.accumulated_output.clone();
+                                if !out.is_empty() && !out.ends_with('\n') {
+                                    out.push('\n');
+                                }
+                                out.push_str("[已通过 manage_task(list) 确认无活跃后台任务并自动核销]");
+                                self.settle_agy_detached_task_card(
+                                    &local_tid,
+                                    &tracked,
+                                    ToolStatus::Succeeded,
+                                    tracked.is_command.then_some(0),
+                                    out,
+                                    now,
+                                );
+                                let _ = self.db.append_journal_event(
+                                    Some(&local_tid),
+                                    "agy.background_task.reconciled_empty_list",
+                                    &serde_json::json!({ "task_id": tracked.task_id }).to_string(),
+                                    now,
+                                );
+                            }
+                            self.emit_agy_background_status(&local_tid, None);
+                        }
                     } else if !tool_failed
                         && let Some(sub) = detect_agy_subagent_spawn(
                             merged_update.display_name(),
@@ -3223,7 +3259,7 @@ impl CoreWorker {
                 let detail = if settled_sub.succeeded {
                     format!("子代理 {} 已执行完成（CASCADE_RUN_STATUS_IDLE）", settled_sub.subagent.subagent_id)
                 } else {
-                    format!("子代理 {} 归属核验异常已结清", settled_sub.subagent.subagent_id)
+                    format!("子代理 {} 已终止或归属核验异常已结清", settled_sub.subagent.subagent_id)
                 };
                 self.settle_agy_subagent_card(
                     &local_tid,
