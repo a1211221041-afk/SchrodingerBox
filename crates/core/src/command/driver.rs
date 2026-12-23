@@ -1156,6 +1156,11 @@ pub(super) fn run_worker_loop(
     };
 
     let initial_long_session_policy = db.get_long_session_policy().unwrap_or_default();
+    let initial_long_session_enabled_threads: HashSet<String> = db
+        .get_long_session_enabled_threads()
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
     let (async_result_tx, async_result_rx) = flume::bounded::<WorkerAsyncResult>(128);
 
     let mut worker = CoreWorker {
@@ -1275,6 +1280,7 @@ pub(super) fn run_worker_loop(
         local_session_cancel: Arc::new(AtomicBool::new(false)),
         local_session_workers: Vec::new(),
         long_session_policy: initial_long_session_policy,
+        long_session_enabled_threads: initial_long_session_enabled_threads,
         long_session_states: HashMap::new(),
         thread_mailbox: long_session::ThreadMailbox::new(),
     };

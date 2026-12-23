@@ -1647,8 +1647,10 @@ struct CoreWorker {
     local_session_cancel: Arc<AtomicBool>,
     /// Dedicated background worker handles for local-session scan/import (decoupled from Codex).
     local_session_workers: Vec<JoinHandle<()>>,
-    /// Persisted long-session auto-maintenance policy (`WO-125`, disabled by default).
+    /// Persisted long-session auto-maintenance parameters (`WO-125`).
     long_session_policy: LongSessionPolicyConfig,
+    /// Persisted set of local thread IDs with long-session auto-maintenance enabled (`WO-127`).
+    long_session_enabled_threads: HashSet<String>,
     /// Per-thread safe-point maintenance state (`WO-125`/`WO-126`).
     long_session_states: HashMap<String, long_session::LongSessionRuntimeState>,
     /// Bounded non-preemptive FIFO mailbox for busy local threads (`WO-126`).

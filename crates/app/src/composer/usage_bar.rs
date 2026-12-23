@@ -16,27 +16,30 @@ use std::collections::BTreeMap;
 use gpui::{
     Bounds, Context, Corners, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div,
-    fill, point, prelude::FluentBuilder, px, size,
+    fill, point, prelude::FluentBuilder, px, size, svg,
 };
 use gpui_component::tooltip::Tooltip;
+use gpui_kit_assets::IconName;
 use workbench_core::model::{
-    AgyQuotaSnapshot,
-    CodexRateLimitWindow, CodexRateLimitsSnapshot, HarnessKind, QuotaBucket, QuotaPeriodKind,
-    SessionUsageSnapshot, TurnMetrics, format_compact_tokens, format_cost_micros,
-    format_duration_ms, format_permille_percent, format_speed_x10,
+    AgyQuotaSnapshot, CodexRateLimitWindow, CodexRateLimitsSnapshot, HarnessKind,
+    LongSessionPhase, LongSessionPolicyConfig, QuotaBucket, QuotaPeriodKind, SessionUsageSnapshot,
+    TurnMetrics, format_compact_tokens, format_cost_micros, format_duration_ms,
+    format_permille_percent, format_speed_x10,
 };
 
 use crate::composer::ComposerPopupMenu;
 use crate::layout::WorkbenchShell;
 use crate::theme::GpuiTheme;
 
-/// Which session-bottom detail popover is currently open (`WO-010`).
+/// Which session-bottom detail popover is currently open (`WO-010`, `WO-127`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsagePopoverKind {
     /// `agy` account quota breakdown across model groups.
     Quota,
     /// Context window, performance, cache hit rate, and token/cost breakdown.
     Context,
+    /// Per-thread long-session auto-maintenance explanation popover (`WO-127`).
+    LongSessionHelp,
 }
 
 /// Per-render snapshot synchronized via `cx.set_global` from `WorkbenchShell::render` for the
@@ -62,6 +65,55 @@ pub struct ComposerCodexRateLimitsState {
 }
 
 impl gpui::Global for ComposerCodexRateLimitsState {}
+
+/// Per-render per-thread long-session auto-maintenance snapshot synchronized via `cx.set_global`
+/// from `WorkbenchShell::render` (`WO-127`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ComposerLongSessionState {
+    /// Active local thread ID (`None` for remote sessions or unsaved new-session drafts).
+    pub thread_id: Option<String>,
+    /// Whether long-session auto-maintenance is enabled for `thread_id`.
+    pub enabled: bool,
+    /// Live safe-point maintenance phase for `thread_id`.
+    pub phase: LongSessionPhase,
+    /// Shared global maintenance parameters (thresholds & relay count) shown in the help popover.
+    pub policy: LongSessionPolicyConfig,
+}
+
+impl ComposerLongSessionState {
+    /// Returns whether the per-thread long-session toggle & `?` help button should be shown
+    /// (strictly visible for existing local threads only; hidden for remote sessions & drafts).
+    pub fn is_visible(&self, is_remote: bool) -> bool {
+        !is_remote
+            && self
+                .thread_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty())
+    }
+
+    /// Concise status text rendered beside the capsule switch on the bottom usage bar.
+    pub fn status_label(&self) -> &'static str {
+        if !self.enabled {
+            return "未开";
+        }
+        match self.phase {
+            LongSessionPhase::Draining { .. } => "排空中",
+            LongSessionPhase::Compacting { .. } => "压缩中",
+            LongSessionPhase::Normal | LongSessionPhase::ReadyForSeamlessRelay { .. } => "已开",
+        }
+    }
+
+    /// True when the active enabled thread is currently draining children or compacting.
+    pub fn is_active_maintenance(&self) -> bool {
+        self.enabled
+            && matches!(
+                self.phase,
+                LongSessionPhase::Draining { .. } | LongSessionPhase::Compacting { .. }
+            )
+    }
+}
+
+impl gpui::Global for ComposerLongSessionState {}
 
 /// Local usage cost & token aggregate observed inside one quota window (`WO-101`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -639,12 +691,27 @@ pub fn resolve_active_usage_popover(
     open_menu: Option<ComposerPopupMenu>,
     supports_agy_quota: bool,
 ) -> Option<UsagePopoverKind> {
+    resolve_active_usage_popover_with_long_session(open_menu, supports_agy_quota, true)
+}
+
+/// Resolves the currently visible usage popover kind, additionally suppressing
+/// `LongSessionHelp` when the active composer target is not an existing local thread (`WO-127`).
+pub fn resolve_active_usage_popover_with_long_session(
+    open_menu: Option<ComposerPopupMenu>,
+    supports_quota: bool,
+    supports_long_session: bool,
+) -> Option<UsagePopoverKind> {
     match open_menu {
-        Some(ComposerPopupMenu::Usage(UsagePopoverKind::Quota)) if supports_agy_quota => {
+        Some(ComposerPopupMenu::Usage(UsagePopoverKind::Quota)) if supports_quota => {
             Some(UsagePopoverKind::Quota)
         }
         Some(ComposerPopupMenu::Usage(UsagePopoverKind::Context)) => {
             Some(UsagePopoverKind::Context)
+        }
+        Some(ComposerPopupMenu::Usage(UsagePopoverKind::LongSessionHelp))
+            if supports_long_session =>
+        {
+            Some(UsagePopoverKind::LongSessionHelp)
         }
         _ => None,
     }
@@ -660,7 +727,21 @@ pub fn next_menu_after_usage_trigger(
     target: UsagePopoverKind,
     supports_agy_quota: bool,
 ) -> Option<ComposerPopupMenu> {
-    if target == UsagePopoverKind::Quota && !supports_agy_quota {
+    next_menu_after_usage_trigger_with_long_session(current, target, supports_agy_quota, true)
+}
+
+/// Pure state transition for clicking any session-bottom usage popover trigger (`Quota`,
+/// `Context`, or `LongSessionHelp`), enforcing local-thread gating on `LongSessionHelp` (`WO-127`).
+pub fn next_menu_after_usage_trigger_with_long_session(
+    current: Option<ComposerPopupMenu>,
+    target: UsagePopoverKind,
+    supports_quota: bool,
+    supports_long_session: bool,
+) -> Option<ComposerPopupMenu> {
+    if target == UsagePopoverKind::Quota && !supports_quota {
+        return None;
+    }
+    if target == UsagePopoverKind::LongSessionHelp && !supports_long_session {
         return None;
     }
     let desired = ComposerPopupMenu::Usage(target);
@@ -697,6 +778,7 @@ pub const fn usage_popover_title_for_harness(
         (UsagePopoverKind::Quota, HarnessKind::Codex) => "账户额度（Codex）",
         (UsagePopoverKind::Quota, HarnessKind::Pi) => "账户额度（Pi）",
         (UsagePopoverKind::Context, _) => "上下文与会话明细",
+        (UsagePopoverKind::LongSessionHelp, _) => "超长会话自动保养（仅当前会话）",
     }
 }
 
@@ -710,6 +792,7 @@ pub fn compute_usage_popover_bounds(
     let max_width = match kind {
         UsagePopoverKind::Quota => 400.0,
         UsagePopoverKind::Context => 440.0,
+        UsagePopoverKind::LongSessionHelp => 440.0,
     };
     let w = host_width.min(max_width).max(0.0);
     let h = max_height.max(0.0);
@@ -1205,8 +1288,45 @@ fn mini_meter_bar(theme: &GpuiTheme, ratio: f32, fill_color: gpui::Hsla) -> impl
         )
 }
 
+fn mini_long_session_switch(
+    theme: &GpuiTheme,
+    enabled: bool,
+    active_maintenance: bool,
+) -> impl IntoElement {
+    let (track_bg, track_border, knob_color) = if !enabled {
+        (theme.active, theme.line_strong, theme.text_faint)
+    } else if active_maintenance {
+        (
+            theme.signal_pending.opacity(0.16),
+            theme.signal_pending.opacity(0.68),
+            theme.signal_pending,
+        )
+    } else {
+        (
+            theme.signal_success.opacity(0.16),
+            theme.signal_success.opacity(0.70),
+            theme.signal_success,
+        )
+    };
+    div()
+        .w(px(28.))
+        .h(px(16.))
+        .px(px(2.))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(track_bg)
+        .border_1()
+        .border_color(track_border)
+        .flex()
+        .items_center()
+        .when(enabled, |el| el.justify_end())
+        .when(!enabled, |el| el.justify_start())
+        .child(div().size(px(10.)).rounded_full().bg(knob_color))
+}
+
 /// Renders the Scheme A integrated dock footer telemetry strip (`WO-104`) with 3 core meters
-/// (`额度` for local agy/Codex, `上下文`, `费用`).
+/// (`额度` for local agy/Codex, `上下文`, `费用`) and the right-side per-thread long-session
+/// auto-maintenance toggle + `?` help trigger (`WO-127`).
 ///
 /// Trigger clicks are handled in `capture_any_mouse_down` (left button only) with
 /// `cx.stop_propagation()`, and this footer is mounted inside the Unified Dock BEFORE the usage
@@ -1222,9 +1342,15 @@ pub fn render_usage_metrics_bar(
     let codex_rate_limits = cx
         .try_global::<ComposerCodexRateLimitsState>()
         .and_then(|st| st.snapshot.clone());
+    let long_session = cx
+        .try_global::<ComposerLongSessionState>()
+        .cloned()
+        .unwrap_or_default();
     let summary = build_usage_strip_summary_with_codex_limits(state, codex_rate_limits.as_ref());
     let quota_open = open_popover == Some(UsagePopoverKind::Quota);
     let context_open = open_popover == Some(UsagePopoverKind::Context);
+    let long_session_help_open = open_popover == Some(UsagePopoverKind::LongSessionHelp);
+    let show_long_session_controls = long_session.is_visible(state.is_remote);
     let show_mini_bars = host_width >= 520.0;
     let show_cost_meter = host_width >= 360.0;
     let show_chevron = host_width >= 420.0;
@@ -1487,6 +1613,116 @@ pub fn render_usage_metrics_bar(
                     )
                 }),
         )
+        .when(show_long_session_controls, |bar| {
+            let ls_enabled = long_session.enabled;
+            let ls_active = long_session.is_active_maintenance();
+            let ls_status_text = long_session.status_label();
+            let ls_status_color = if !ls_enabled {
+                theme.text_faint
+            } else if ls_active {
+                theme.signal_pending_ink
+            } else {
+                theme.signal_success_ink
+            };
+            let toggle_tip = if ls_enabled {
+                "当前会话已开启超长会话自动保养（点击关闭，不影响其他会话）"
+            } else {
+                "当前会话未开启超长会话自动保养（点击仅对本会话开启，默认关闭）"
+            };
+            bar.child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .id("btn-composer-usage-long-session-toggle")
+                            .h(px(30.))
+                            .flex_shrink_0()
+                            .px(px(6.))
+                            .rounded(theme.r_control)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(toggle_tip).build(window, cx)
+                            })
+                            .capture_any_mouse_down(cx.listener(
+                                |this, event: &MouseDownEvent, window, cx| {
+                                    if event.button == MouseButton::Left
+                                        && !window.has_active_prompt()
+                                    {
+                                        this.toggle_active_thread_long_session(cx);
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .text_color(theme.text_muted)
+                                    .whitespace_nowrap()
+                                    .child("保养"),
+                            )
+                            .child(mini_long_session_switch(theme, ls_enabled, ls_active))
+                            .child(
+                                div()
+                                    .id("usage-strip-long-session-status")
+                                    .flex_shrink_0()
+                                    .text_size(px(theme.typo.caption_size))
+                                    .text_color(ls_status_color)
+                                    .whitespace_nowrap()
+                                    .child(ls_status_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-composer-usage-long-session-help")
+                            .size(px(26.))
+                            .flex_shrink_0()
+                            .rounded(theme.r_control)
+                            .when(long_session_help_open, |el| el.bg(theme.active))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .active(|s| s.bg(theme.active))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .tooltip(|window, cx| {
+                                Tooltip::new("了解超长会话自动保养原理").build(window, cx)
+                            })
+                            .capture_any_mouse_down(cx.listener(
+                                |this, event: &MouseDownEvent, window, cx| {
+                                    if event.button == MouseButton::Left
+                                        && !window.has_active_prompt()
+                                    {
+                                        this.toggle_usage_popover(
+                                            UsagePopoverKind::LongSessionHelp,
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
+                            .child(
+                                svg()
+                                    .path(IconName::Info.path())
+                                    .size(px(14.))
+                                    .flex_shrink_0()
+                                    .text_color(if long_session_help_open {
+                                        theme.text
+                                    } else {
+                                        theme.text_muted
+                                    }),
+                            ),
+                    ),
+            )
+        })
 }
 
 fn detail_section_heading(theme: &GpuiTheme, title: &'static str) -> impl IntoElement {
@@ -1752,13 +1988,15 @@ pub fn render_usage_metrics_popover(
     let popover_id = match kind {
         UsagePopoverKind::Quota => "composer-usage-quota-popover",
         UsagePopoverKind::Context => "composer-usage-context-popover",
+        UsagePopoverKind::LongSessionHelp => "composer-usage-long-session-help-popover",
     };
 
     let mut card = div()
         .id(popover_id)
         .absolute()
         .bottom_full()
-        .left_0()
+        .when(kind == UsagePopoverKind::LongSessionHelp, |el| el.right_0())
+        .when(kind != UsagePopoverKind::LongSessionHelp, |el| el.left_0())
         .mb(px(6.))
         .occlude()
         .w(px(popover_w))
@@ -1783,6 +2021,17 @@ pub fn render_usage_metrics_popover(
     card = match kind {
         UsagePopoverKind::Quota => card.child(render_quota_popover_body(theme, state, cx)),
         UsagePopoverKind::Context => card.child(render_context_popover_body(theme, state)),
+        UsagePopoverKind::LongSessionHelp => {
+            let long_session = cx
+                .try_global::<ComposerLongSessionState>()
+                .cloned()
+                .unwrap_or_default();
+            card.child(render_long_session_help_popover_body(
+                theme,
+                &long_session,
+                cx,
+            ))
+        }
     };
 
     card
@@ -2378,6 +2627,212 @@ fn render_context_popover_body(
                     .child(note),
             )
         })
+}
+
+fn render_long_session_help_item(
+    theme: &GpuiTheme,
+    index: &'static str,
+    heading: &'static str,
+    body: String,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .p(px(8.))
+        .rounded(theme.r_control)
+        .bg(theme.inset)
+        .border_1()
+        .border_color(theme.line)
+        .flex()
+        .items_start()
+        .gap(px(8.))
+        .child(
+            div()
+                .size(px(20.))
+                .mt(px(1.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(theme.active)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(theme.typo.caption_size))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.text)
+                .child(index),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(theme.typo.caption_size))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .child(heading),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(theme.text_muted)
+                        .child(body),
+                ),
+        )
+}
+
+fn render_long_session_help_popover_body(
+    theme: &GpuiTheme,
+    state: &ComposerLongSessionState,
+    cx: &mut Context<WorkbenchShell>,
+) -> impl IntoElement {
+    let policy = state.policy.clone().normalized();
+    let threshold_pct = policy.compact_threshold_permille / 10;
+    let relay_count = policy.seamless_relay_after_compactions;
+    let badge_text = if state.enabled {
+        match state.phase {
+            LongSessionPhase::Draining { .. } => "已开启 · 排空中",
+            LongSessionPhase::Compacting { .. } => "已开启 · 压缩中",
+            LongSessionPhase::Normal | LongSessionPhase::ReadyForSeamlessRelay { .. } => "已开启",
+        }
+    } else {
+        "未开启"
+    };
+    let (badge_bg, badge_border, badge_fg) = if !state.enabled {
+        (theme.inset, theme.line, theme.text_muted)
+    } else if state.is_active_maintenance() {
+        (
+            theme.signal_pending.opacity(0.14),
+            theme.signal_pending.opacity(0.55),
+            theme.signal_pending_ink,
+        )
+    } else {
+        (
+            theme.signal_success.opacity(0.14),
+            theme.signal_success.opacity(0.55),
+            theme.signal_success_ink,
+        )
+    };
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        // Header row
+        .child(
+            div()
+                .w_full()
+                .pb(px(6.))
+                .border_b_1()
+                .border_color(theme.line)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .text_size(px(theme.typo.ui_sm_size))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .truncate()
+                        .child(usage_popover_title(UsagePopoverKind::LongSessionHelp)),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded_full()
+                        .bg(badge_bg)
+                        .border_1()
+                        .border_color(badge_border)
+                        .text_size(px(theme.typo.caption_size))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(badge_fg)
+                        .whitespace_nowrap()
+                        .child(badge_text),
+                ),
+        )
+        // 3 concise plain-language explanations with live policy thresholds
+        .child(render_long_session_help_item(
+            theme,
+            "1",
+            "安全点自动压缩",
+            format!(
+                "上下文达到 {threshold_pct}% 时，先等手头子任务收尾，再通过引擎官方 /compact 自动压缩，并自动带入最新工作区事实摘要（零代理、零封号风险）。"
+            ),
+        ))
+        .child(render_long_session_help_item(
+            theme,
+            "2",
+            "无感换棒",
+            format!(
+                "累计压缩满 {relay_count} 次后，界面仍显示压缩中，但底层悄悄切换为全新清醒会话，完整保留聊天历史与子会话监听，既防长聊跑偏又大幅省缓存费。"
+            ),
+        ))
+        .child(render_long_session_help_item(
+            theme,
+            "3",
+            "非抢占收件箱",
+            "会话忙碌时收到的外部控制消息先入信箱排队，等当前步完成后再有序投递，不半道打断思路。"
+                .to_string(),
+        ))
+        // Footer row with Settings -> Background jump action
+        .child(
+            div()
+                .w_full()
+                .pt(px(6.))
+                .border_t_1()
+                .border_color(theme.line)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(theme.typo.caption_size))
+                        .text_color(theme.text_muted)
+                        .child("全局触发阈值可在 设置 → 后台与托盘 调整"),
+                )
+                .child(
+                    div()
+                        .id("btn-long-session-help-open-settings")
+                        .flex_shrink_0()
+                        .px(px(10.))
+                        .h(px(28.))
+                        .rounded(theme.r_control)
+                        .bg(theme.inset)
+                        .border_1()
+                        .border_color(theme.line_strong)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .active(|s| s.bg(theme.active))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dismiss_usage_popover(cx);
+                            this.open_settings(
+                                Some(crate::settings::SettingsSection::Background),
+                                cx,
+                            );
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(theme.typo.caption_size))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .whitespace_nowrap()
+                                .child("调整参数"),
+                        ),
+                ),
+        )
 }
 
 #[cfg(test)]
@@ -3071,5 +3526,129 @@ mod tests {
             );
             cursor = start + 5;
         }
+    }
+
+    #[test]
+    fn wo_127_usage_bar_exposes_per_thread_toggle_and_help_popover_for_local_threads_only() {
+        // 1. Visibility: existing local thread shows toggle & help; remote & unsaved draft hide them.
+        let local_off = ComposerLongSessionState {
+            thread_id: Some("thr-local-1".into()),
+            enabled: false,
+            phase: LongSessionPhase::Normal,
+            policy: LongSessionPolicyConfig::default(),
+        };
+        assert!(local_off.is_visible(false));
+        assert!(!local_off.is_visible(true), "remote session must hide long-session controls");
+        assert_eq!(local_off.status_label(), "未开");
+        assert!(!local_off.is_active_maintenance());
+
+        let draft_no_thread = ComposerLongSessionState {
+            thread_id: None,
+            enabled: false,
+            phase: LongSessionPhase::Normal,
+            policy: LongSessionPolicyConfig::default(),
+        };
+        assert!(
+            !draft_no_thread.is_visible(false),
+            "unsaved new-session draft must hide per-thread toggle"
+        );
+
+        // 2. Status labels for enabled, draining, and compacting phases.
+        let local_on = ComposerLongSessionState {
+            enabled: true,
+            ..local_off.clone()
+        };
+        assert_eq!(local_on.status_label(), "已开");
+        assert!(!local_on.is_active_maintenance());
+
+        let local_draining = ComposerLongSessionState {
+            phase: LongSessionPhase::Draining {
+                usage_permille: 780,
+                active_children: 2,
+            },
+            ..local_on.clone()
+        };
+        assert_eq!(local_draining.status_label(), "排空中");
+        assert!(local_draining.is_active_maintenance());
+
+        let local_compacting = ComposerLongSessionState {
+            phase: LongSessionPhase::Compacting { usage_permille: 860 },
+            ..local_on.clone()
+        };
+        assert_eq!(local_compacting.status_label(), "压缩中");
+        assert!(local_compacting.is_active_maintenance());
+
+        // 3. Popover state transitions & remote suppression for UsagePopoverKind::LongSessionHelp.
+        let open_help = next_menu_after_usage_trigger_with_long_session(
+            None,
+            UsagePopoverKind::LongSessionHelp,
+            true,
+            true,
+        );
+        assert_eq!(
+            open_help,
+            Some(ComposerPopupMenu::Usage(UsagePopoverKind::LongSessionHelp))
+        );
+        assert_eq!(
+            resolve_active_usage_popover_with_long_session(open_help, true, true),
+            Some(UsagePopoverKind::LongSessionHelp)
+        );
+        // Switching to remote or unsaved draft auto-suppresses LongSessionHelp.
+        assert_eq!(
+            resolve_active_usage_popover_with_long_session(open_help, true, false),
+            None
+        );
+        assert_eq!(
+            next_menu_after_usage_trigger_with_long_session(
+                None,
+                UsagePopoverKind::LongSessionHelp,
+                true,
+                false,
+            ),
+            None
+        );
+        // Mutual exclusion with Context & Quota + click-again toggle-off + mouse-down-out close.
+        let switched_ctx = next_menu_after_usage_trigger_with_long_session(
+            open_help,
+            UsagePopoverKind::Context,
+            true,
+            true,
+        );
+        assert_eq!(
+            switched_ctx,
+            Some(ComposerPopupMenu::Usage(UsagePopoverKind::Context))
+        );
+        assert_eq!(
+            next_menu_after_usage_trigger_with_long_session(
+                open_help,
+                UsagePopoverKind::LongSessionHelp,
+                true,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            next_menu_after_usage_popover_mouse_down_out(open_help),
+            None
+        );
+        assert_eq!(
+            usage_popover_title(UsagePopoverKind::LongSessionHelp),
+            "超长会话自动保养（仅当前会话）"
+        );
+        assert_eq!(
+            compute_usage_popover_bounds(UsagePopoverKind::LongSessionHelp, 600.0, 320.0),
+            (440.0, 320.0)
+        );
+
+        // 4. Static wiring guard: per-thread toggle, `?` help trigger, settings jump & explicit svg color.
+        let raw = include_str!("usage_bar.rs");
+        let prod = raw.split("#[cfg(test)]").next().expect("prod section");
+        assert!(prod.contains("btn-composer-usage-long-session-toggle"));
+        assert!(prod.contains("btn-composer-usage-long-session-help"));
+        assert!(prod.contains("btn-long-session-help-open-settings"));
+        assert!(prod.contains("composer-usage-long-session-help-popover"));
+        assert!(prod.contains("this.toggle_active_thread_long_session(cx)"));
+        assert!(prod.contains("UsagePopoverKind::LongSessionHelp"));
+        assert!(prod.contains("SettingsSection::Background"));
     }
 }

@@ -585,8 +585,13 @@ pub enum UiCommand {
     SetBackgroundHostMode {
         enabled: bool,
     },
-    /// Normalizes, persists, and broadcasts the long-session auto-maintenance policy (`WO-125`).
+    /// Normalizes, persists, and broadcasts the long-session auto-maintenance parameters (`WO-125`).
     UpdateLongSessionPolicy(LongSessionPolicyConfig),
+    /// Enables or disables long-session auto-maintenance for a single local thread (`WO-127`).
+    SetThreadLongSessionEnabled {
+        thread_id: String,
+        enabled: bool,
+    },
     /// Manually triggers an in-place seamless native session relay for an idle local thread
     /// (`WO-126`), preserving the logical thread, transcript history, and armed watches.
     SeamlessRelayThread {
@@ -902,6 +907,7 @@ impl UiCommand {
             Self::ExtractThreadReferenceExcerpt { .. } => "ExtractThreadReferenceExcerpt",
             Self::SetBackgroundHostMode { .. } => "SetBackgroundHostMode",
             Self::UpdateLongSessionPolicy(_) => "UpdateLongSessionPolicy",
+            Self::SetThreadLongSessionEnabled { .. } => "SetThreadLongSessionEnabled",
             Self::SeamlessRelayThread { .. } => "SeamlessRelayThread",
             Self::GetLocalHostIdentity => "GetLocalHostIdentity",
             Self::GeneratePairingCode { .. } => "GeneratePairingCode",
@@ -1188,6 +1194,11 @@ pub enum CoreEvent {
     },
     /// Persisted long-session auto-maintenance policy updated (`WO-125`).
     LongSessionPolicyUpdated(LongSessionPolicyConfig),
+    /// Per-thread long-session auto-maintenance toggle persisted (`WO-127`).
+    ThreadLongSessionEnabledUpdated {
+        thread_id: String,
+        enabled: bool,
+    },
     /// Per-thread long-session safe-point maintenance phase updated (`WO-125`).
     LongSessionPhaseUpdated {
         thread_id: String,

@@ -13590,6 +13590,7 @@ mod tests {
             slash_templates: Vec::new(),
             harness_defaults: BTreeMap::new(),
             long_session_policy: Default::default(),
+            long_session_enabled_threads: Vec::new(),
         });
 
         // 2. Hydration delivers `thr-old-55` + active child `thr-old-56` (and ignores archived `thr-archived-99`).

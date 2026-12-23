@@ -1179,9 +1179,20 @@ impl WorkbenchShell {
             }
             CoreEvent::LongSessionPolicyUpdated(policy) => {
                 self.store.apply_long_session_policy_updated(policy);
-                false
+                true
             }
-            CoreEvent::LongSessionPhaseUpdated { .. } => false,
+            CoreEvent::ThreadLongSessionEnabledUpdated { thread_id, enabled } => {
+                self.store
+                    .apply_thread_long_session_enabled(thread_id, enabled);
+                true
+            }
+            CoreEvent::LongSessionPhaseUpdated {
+                thread_id, phase, ..
+            } => {
+                let is_active = self.store.active_thread_id.as_deref() == Some(thread_id.as_str());
+                self.store.apply_long_session_phase_updated(thread_id, phase);
+                is_active
+            }
             CoreEvent::LocalHostIdentityLoaded(identity) => {
                 self.store.set_local_host_identity(identity);
                 true
@@ -2044,6 +2055,10 @@ impl WorkbenchShell {
                     .unwrap_or_else(|| "会话".to_string());
                 let child_count = archived_thread_ids.len().saturating_sub(1);
                 self.queued_messages.clear_threads(&archived_thread_ids);
+                for tid in &archived_thread_ids {
+                    self.store
+                        .apply_thread_long_session_enabled(tid.clone(), false);
+                }
                 let archived_keys: Vec<String> = archived_thread_ids
                     .iter()
                     .map(|id| crate::theme::local_thread_pref_key(id))

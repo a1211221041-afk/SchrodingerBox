@@ -7,8 +7,8 @@ pub mod slash;
 pub mod usage_bar;
 
 pub use usage_bar::{
-    COMPOSER_USAGE_BAR_HEIGHT, ComposerCodexRateLimitsState, ComposerUsageMetricsState,
-    UsagePopoverKind,
+    COMPOSER_USAGE_BAR_HEIGHT, ComposerCodexRateLimitsState, ComposerLongSessionState,
+    ComposerUsageMetricsState, UsagePopoverKind,
 };
 
 // Borderless Textarea still applies Size::default().input_py() on both edges.
@@ -1280,6 +1280,9 @@ fn menu_button(
         ComposerPopupMenu::Usage(UsagePopoverKind::Context) => {
             "查看上下文与会话明细".to_string()
         }
+        ComposerPopupMenu::Usage(UsagePopoverKind::LongSessionHelp) => {
+            "了解超长会话自动保养原理".to_string()
+        }
         _ => label.to_string(),
     };
     div()
@@ -1666,9 +1669,14 @@ pub fn render_composer_card(
     let codex_rate_limits = cx
         .try_global::<ComposerCodexRateLimitsState>()
         .and_then(|st| st.snapshot.clone());
-    let active_usage_popover = usage_bar::resolve_active_usage_popover(
+    let long_session_state = cx
+        .try_global::<ComposerLongSessionState>()
+        .cloned()
+        .unwrap_or_default();
+    let active_usage_popover = usage_bar::resolve_active_usage_popover_with_long_session(
         props.open_menu,
         usage_metrics_state.supports_quota_popover(codex_rate_limits.as_ref()),
+        long_session_state.is_visible(usage_metrics_state.is_remote),
     );
     let popover_viewport = cx
         .try_global::<ComposerPopoverViewportState>()
