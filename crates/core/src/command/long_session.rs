@@ -1,5 +1,6 @@
-//! Long-session safe-point draining, legal proactive compaction, and bounded workspace fact
-//! snapshot extraction (`WO-125`, disabled by default via [`LongSessionPolicyConfig::enabled`]).
+//! Long-session safe-point draining, legal proactive compaction, bounded workspace fact
+//! snapshot extraction (`WO-125`), in-place seamless native session relay, and non-preemptive
+//! FIFO thread mailbox (`WO-126`, disabled by default via [`LongSessionPolicyConfig::enabled`]).
 
 use std::path::Path;
 
@@ -9,9 +10,21 @@ use super::*;
 pub const LONG_SESSION_COMPACT_COOLDOWN_MS: i64 = 60_000;
 /// Strict UTF-8 byte ceiling for the wrapped `<workspace_fact_snapshot>` block.
 pub const MAX_WORKSPACE_FACT_SNAPSHOT_BYTES: usize = 4096;
+/// Strict UTF-8 byte ceiling for the recent user/assistant conversation summary inside a
+/// seamless relay handover brief (`WO-126`).
+pub const MAX_RELAY_TRANSCRIPT_EXCERPT_BYTES: usize = 6144;
+/// Strict UTF-8 byte ceiling for the complete `<seamless_context_handover>` brief (`WO-126`).
+pub const MAX_SEAMLESS_RELAY_BRIEF_BYTES: usize = 10 * 1024;
+/// Maximum queued messages retained per thread in [`ThreadMailbox`] (`WO-126`).
+pub const MAX_THREAD_MAILBOX_MESSAGES: usize = 32;
+/// Maximum UTF-8 bytes merged into a single idle-drain batch from [`ThreadMailbox`] (`WO-126`).
+pub const MAX_THREAD_MAILBOX_BATCH_BYTES: usize = 32 * 1024;
 
+const RELAY_RECENT_MESSAGE_LIMIT: usize = 6;
 const FACT_SNAPSHOT_OPEN_TAG: &str = "<workspace_fact_snapshot>\n";
 const FACT_SNAPSHOT_CLOSE_TAG: &str = "\n</workspace_fact_snapshot>";
+const RELAY_HANDOVER_OPEN_TAG: &str = "<seamless_context_handover>\n";
+const RELAY_HANDOVER_CLOSE_TAG: &str = "\n</seamless_context_handover>";
 const AUTO_STATUS_START_MARKER: &str = "<!-- AUTO_STATUS_START -->";
 const AUTO_STATUS_END_MARKER: &str = "<!-- AUTO_STATUS_END -->";
 
@@ -75,12 +88,141 @@ pub fn evaluate_safe_point_action(
 pub(super) struct LongSessionRuntimeState {
     pub phase: LongSessionPhase,
     pub compaction_count: u32,
+    /// Monotonically incremented each time this logical thread performs a seamless native session
+    /// relay (`WO-126`).
+    pub session_epoch: u64,
     pub last_compact_at_ms: Option<i64>,
     pub last_usage_permille: Option<u16>,
-    /// True while a WO-125 automated safe-point `/compact` turn is in flight.
+    /// True while a WO-125 automated safe-point `/compact` or WO-126 seamless relay is in flight.
     pub auto_compacting: bool,
-    /// One-shot `<workspace_fact_snapshot>` injected once into the next outgoing prompt.
+    /// One-shot `<workspace_fact_snapshot>` or `<seamless_context_handover>` injected once into
+    /// the next outgoing prompt.
     pub pending_fact_snapshot: Option<String>,
+}
+
+/// One queued inbound message stored inside [`ThreadMailbox`] (`WO-126`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedMailboxMessage {
+    pub sender_label: String,
+    pub message: String,
+    pub enqueued_at_ms: i64,
+}
+
+/// Result returned by [`ThreadMailbox::enqueue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MailboxEnqueueOutcome {
+    /// Current queued message count for `thread_id` after enqueueing (`<= MAX_THREAD_MAILBOX_MESSAGES`).
+    pub queue_len: usize,
+    /// True when the per-thread queue was full and the oldest message was evicted to stay bounded.
+    pub evicted_oldest: bool,
+}
+
+/// Bounded per-thread FIFO inbox preventing mid-turn preemption when control-plane `thread_send`
+/// messages arrive while a local thread is busy (`WO-126`).
+#[derive(Debug, Default)]
+pub struct ThreadMailbox {
+    queues: HashMap<String, VecDeque<QueuedMailboxMessage>>,
+}
+
+impl ThreadMailbox {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends a message to `thread_id`'s bounded FIFO queue (max [`MAX_THREAD_MAILBOX_MESSAGES`]).
+    /// When the queue is already full, evicts the oldest entry first so memory remains bounded.
+    pub fn enqueue(
+        &mut self,
+        thread_id: impl Into<String>,
+        sender_label: impl Into<String>,
+        message: impl Into<String>,
+        now_ms: i64,
+    ) -> MailboxEnqueueOutcome {
+        let tid = thread_id.into();
+        let queue = self.queues.entry(tid).or_default();
+        let mut evicted_oldest = false;
+        while queue.len() >= MAX_THREAD_MAILBOX_MESSAGES {
+            let _ = queue.pop_front();
+            evicted_oldest = true;
+        }
+        queue.push_back(QueuedMailboxMessage {
+            sender_label: sender_label.into(),
+            message: message.into(),
+            enqueued_at_ms: now_ms,
+        });
+        MailboxEnqueueOutcome {
+            queue_len: queue.len(),
+            evicted_oldest,
+        }
+    }
+
+    /// Drains as many leading FIFO messages as fit within `max_bytes` (strict UTF-8 boundary),
+    /// leaving any overflow queued for subsequent idle turns.
+    pub fn drain_next_batch(&mut self, thread_id: &str, max_bytes: usize) -> Option<String> {
+        let queue = self.queues.get_mut(thread_id)?;
+        if queue.is_empty() {
+            self.queues.remove(thread_id);
+            return None;
+        }
+        let budget = max_bytes.max(1);
+        const SEP: &str = "\n\n---\n\n";
+        let mut out = String::new();
+
+        while let Some(front) = queue.front() {
+            let formatted = format_mailbox_entry(front);
+            if out.is_empty() {
+                let _ = queue.pop_front();
+                if formatted.len() <= budget {
+                    out.push_str(&formatted);
+                } else {
+                    out.push_str(&truncate_utf8_with_ellipsis(&formatted, budget));
+                    break;
+                }
+            } else if out.len() + SEP.len() + formatted.len() <= budget {
+                let _ = queue.pop_front();
+                out.push_str(SEP);
+                out.push_str(&formatted);
+            } else {
+                break;
+            }
+        }
+
+        if queue.is_empty() {
+            self.queues.remove(thread_id);
+        }
+
+        if out.is_empty() {
+            None
+        } else {
+            debug_assert!(out.len() <= budget);
+            Some(out)
+        }
+    }
+
+    pub fn pending_len(&self, thread_id: &str) -> usize {
+        self.queues.get(thread_id).map_or(0, VecDeque::len)
+    }
+
+    pub fn has_pending(&self, thread_id: &str) -> bool {
+        self.pending_len(thread_id) > 0
+    }
+
+    pub fn remove_thread(&mut self, thread_id: &str) {
+        self.queues.remove(thread_id);
+    }
+
+    pub fn clear(&mut self) {
+        self.queues.clear();
+    }
+}
+
+fn format_mailbox_entry(entry: &QueuedMailboxMessage) -> String {
+    let sender = entry.sender_label.trim();
+    if sender.is_empty() {
+        format!("[mailbox]\n{}", entry.message.trim())
+    } else {
+        format!("[mailbox from {sender}]\n{}", entry.message.trim())
+    }
 }
 
 fn truncate_utf8_with_ellipsis(raw: &str, max_bytes: usize) -> String {
@@ -315,6 +457,94 @@ pub fn build_workspace_fact_snapshot(workspace_path: &Path) -> Option<String> {
     Some(wrapped)
 }
 
+fn format_recent_transcript_excerpt(
+    db: &WorkbenchDb,
+    thread_id: &str,
+    max_bytes: usize,
+) -> Option<String> {
+    if max_bytes == 0 {
+        return None;
+    }
+    let budget = max_bytes.min(MAX_RELAY_TRANSCRIPT_EXCERPT_BYTES);
+    let view = db
+        .read_thread_messages(
+            thread_id,
+            None,
+            None,
+            RELAY_RECENT_MESSAGE_LIMIT,
+            RELAY_RECENT_MESSAGE_LIMIT * 4096,
+        )
+        .ok()?;
+    if view.messages.is_empty() {
+        return None;
+    }
+
+    let formatted_entries: Vec<String> = view
+        .messages
+        .iter()
+        .map(|msg| format!("[{}] {}", msg.role, msg.content.trim()))
+        .collect();
+    let joined_full = formatted_entries.join("\n\n");
+    if joined_full.len() <= budget {
+        return Some(joined_full);
+    }
+
+    let count = formatted_entries.len().max(1);
+    let sep_overhead = count.saturating_sub(1) * 2;
+    let per_entry_budget = budget.saturating_sub(sep_overhead) / count;
+    let bounded = formatted_entries
+        .iter()
+        .map(|entry| truncate_utf8_with_ellipsis(entry, per_entry_budget.max(1)))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    Some(truncate_utf8_with_ellipsis(&bounded, budget))
+}
+
+/// Read-only builder assembling a strictly UTF-8 bounded (`<= 10 KiB`)
+/// `<seamless_context_handover>...</seamless_context_handover>` brief for in-place native session
+/// rotation (`WO-126`).
+///
+/// Combines up to the 6 most recent key user/assistant `transcript_items` (`<= 6144` bytes) with
+/// the optional authoritative `.workorders/` workspace fact snapshot (`<= 4096` bytes).
+pub fn build_seamless_relay_brief(
+    db: &WorkbenchDb,
+    thread_id: &str,
+    workspace_path: Option<&Path>,
+) -> String {
+    const INTRO: &str =
+        "以下为当前逻辑会话上下文整理后的精炼交接摘要，请无缝延续既有任务、约束与对话语境：";
+    const TRANSCRIPT_HEADER: &str = "### 近期关键对话摘录\n";
+
+    let inner_budget = MAX_SEAMLESS_RELAY_BRIEF_BYTES
+        .saturating_sub(RELAY_HANDOVER_OPEN_TAG.len() + RELAY_HANDOVER_CLOSE_TAG.len());
+    let fact_snapshot = workspace_path.and_then(build_workspace_fact_snapshot);
+
+    let reserved_for_intro_and_facts = INTRO.len()
+        + fact_snapshot
+            .as_ref()
+            .map_or(0, |fact| fact.len().saturating_add(2));
+    let transcript_section_budget = inner_budget
+        .saturating_sub(reserved_for_intro_and_facts)
+        .saturating_sub(2);
+    let transcript_body_budget = transcript_section_budget
+        .saturating_sub(TRANSCRIPT_HEADER.len())
+        .min(MAX_RELAY_TRANSCRIPT_EXCERPT_BYTES);
+
+    let mut sections: Vec<String> = vec![INTRO.to_string()];
+    if let Some(excerpt) = format_recent_transcript_excerpt(db, thread_id, transcript_body_budget) {
+        sections.push(format!("{TRANSCRIPT_HEADER}{excerpt}"));
+    }
+    if let Some(fact) = fact_snapshot {
+        sections.push(fact);
+    }
+
+    let assembled = sections.join("\n\n");
+    let inner = truncate_utf8_with_ellipsis(&assembled, inner_budget);
+    let wrapped = format!("{RELAY_HANDOVER_OPEN_TAG}{inner}{RELAY_HANDOVER_CLOSE_TAG}");
+    debug_assert!(wrapped.len() <= MAX_SEAMLESS_RELAY_BRIEF_BYTES);
+    wrapped
+}
+
 impl CoreWorker {
     pub(super) fn is_long_session_auto_compacting(&self, thread_id: &str) -> bool {
         self.long_session_states
@@ -322,12 +552,295 @@ impl CoreWorker {
             .is_some_and(|st| st.auto_compacting)
     }
 
-    /// Consumes and returns the one-shot workspace fact snapshot prepared for `thread_id`,
-    /// clearing it immediately so it is never injected twice.
+    /// Consumes and returns the one-shot workspace fact snapshot or seamless relay handover brief
+    /// prepared for `thread_id`, clearing it immediately so it is never injected twice.
     pub(super) fn take_pending_fact_snapshot(&mut self, thread_id: &str) -> Option<String> {
         self.long_session_states
             .get_mut(thread_id)
             .and_then(|st| st.pending_fact_snapshot.take())
+    }
+
+    /// Consumes `pending_fact_snapshot` for prompt dispatch: allowed whenever
+    /// `long_session_policy.enabled == true`, or when an explicit manual `SeamlessRelayThread`
+    /// staged a `<seamless_context_handover>` brief.
+    pub(super) fn take_pending_fact_snapshot_for_dispatch(
+        &mut self,
+        thread_id: &str,
+        policy_enabled: bool,
+    ) -> Option<String> {
+        let allow = policy_enabled
+            || self
+                .long_session_states
+                .get(thread_id)
+                .and_then(|st| st.pending_fact_snapshot.as_deref())
+                .is_some_and(|snapshot| snapshot.starts_with(RELAY_HANDOVER_OPEN_TAG));
+        if !allow {
+            return None;
+        }
+        self.take_pending_fact_snapshot(thread_id)
+    }
+
+    /// Performs an in-place seamless native session relay for an idle local thread (`WO-126`).
+    ///
+    /// Preserves the logical `thread_id`, sidebar entry, full `transcript_items`, and armed
+    /// `delegation_watches`, while gracefully detaching the bloated native session, resetting
+    /// `native_session_id = NULL` and `context_used_tokens = NULL`, incrementing `session_epoch`,
+    /// staging a one-shot `<seamless_context_handover>` brief, and presenting a clean
+    /// 「正在压缩整理上下文…」→「上下文压缩已完成」UX transition.
+    pub(super) fn execute_seamless_session_relay(&mut self, thread_id: &str, now: i64) -> bool {
+        if self
+            .db
+            .get_thread_archived_at_ms(thread_id)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return false;
+        }
+        let Some(meta) = self.db.get_thread_metadata(thread_id, now).ok().flatten() else {
+            return false;
+        };
+        let thread_is_idle = matches!(meta.state, ThreadRunState::Idle | ThreadRunState::Completed)
+            && !meta.has_pending_interactions()
+            && !self.is_thread_busy_for_watch_wake(thread_id, meta.harness);
+        if !thread_is_idle {
+            return false;
+        }
+
+        let usage_permille = self
+            .long_session_states
+            .get(thread_id)
+            .and_then(|st| st.last_usage_permille)
+            .or_else(|| {
+                self.db
+                    .load_thread_usage_metrics(thread_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|u| u.context_usage_permille)
+            })
+            .unwrap_or(0);
+        let prev_compaction_count = self
+            .long_session_states
+            .get(thread_id)
+            .map_or(0, |st| st.compaction_count);
+
+        // 1. Emit the seamless "Compacting" status so the UI shows the same clean experience.
+        let compacting_state = ThreadRunState::Running {
+            action_summary: "正在压缩整理上下文…".to_string(),
+        };
+        let _ = self.db.update_thread_state_and_metrics(
+            thread_id,
+            &compacting_state,
+            &meta.turn_metrics,
+            now,
+        );
+        self.emit(CoreEvent::ThreadStateUpdated {
+            thread_id: thread_id.to_string(),
+            state: compacting_state,
+            turn_metrics: meta.turn_metrics.clone(),
+        });
+        let compacting_phase = LongSessionPhase::Compacting { usage_permille };
+        {
+            let st = self
+                .long_session_states
+                .entry(thread_id.to_string())
+                .or_default();
+            st.auto_compacting = true;
+            st.phase = compacting_phase.clone();
+        }
+        self.emit(CoreEvent::LongSessionPhaseUpdated {
+            thread_id: thread_id.to_string(),
+            phase: compacting_phase,
+            compaction_count: prev_compaction_count,
+        });
+
+        // 2. Build bounded `<seamless_context_handover>` brief (recent transcript + workspace facts).
+        let workspace_path = if self.long_session_policy.inject_fact_files {
+            self.db
+                .get_thread_working_dir(thread_id)
+                .ok()
+                .flatten()
+                .or_else(|| self.db.get_project_path(&meta.workspace_id).ok().flatten())
+        } else {
+            None
+        };
+        let handover_brief =
+            build_seamless_relay_brief(&self.db, thread_id, workspace_path.as_deref().map(Path::new));
+
+        // 3. Increment monotonic `session_epoch`.
+        let new_epoch = {
+            let st = self
+                .long_session_states
+                .entry(thread_id.to_string())
+                .or_default();
+            st.session_epoch = st.session_epoch.saturating_add(1);
+            st.session_epoch
+        };
+
+        // 4. Gracefully detach / tear down ONLY this thread's old native engine session.
+        match meta.harness {
+            HarnessKind::Codex => {
+                self.detach_codex_session_for_relay(
+                    thread_id,
+                    meta.native_session_id.as_deref(),
+                    now,
+                );
+            }
+            HarnessKind::Pi => {
+                self.shutdown_pi_session_for_relay(thread_id, now);
+            }
+            HarnessKind::Agy => {
+                self.shutdown_agy_session_for_relay(thread_id, now);
+            }
+        }
+
+        // 5. Reset `native_session_id = NULL` and context watermark in SQLite while preserving
+        //    all transcript history, watches, title, workspace, and model/thinking settings.
+        if let Err(err) = self.db.clear_thread_native_session_for_relay(thread_id, now) {
+            if let Some(st) = self.long_session_states.get_mut(thread_id) {
+                st.auto_compacting = false;
+                st.phase = LongSessionPhase::Normal;
+            }
+            let _ = self.db.update_thread_state_and_metrics(
+                thread_id,
+                &ThreadRunState::Idle,
+                &meta.turn_metrics,
+                now,
+            );
+            self.emit(CoreEvent::ThreadStateUpdated {
+                thread_id: thread_id.to_string(),
+                state: ThreadRunState::Idle,
+                turn_metrics: meta.turn_metrics,
+            });
+            self.emit(CoreEvent::LongSessionPhaseUpdated {
+                thread_id: thread_id.to_string(),
+                phase: LongSessionPhase::Normal,
+                compaction_count: prev_compaction_count,
+            });
+            self.emit(CoreEvent::Error {
+                operation: "SeamlessRelayThread".into(),
+                message: format!("无感换棒清空底层会话绑定失败：{err}"),
+            });
+            return false;
+        }
+        self.emit(CoreEvent::NativeSessionUpdated {
+            thread_id: thread_id.to_string(),
+            native_session_id: None,
+        });
+        self.emit(CoreEvent::NativeSessionFileUpdated {
+            thread_id: thread_id.to_string(),
+            native_session_file: None,
+        });
+
+        // 6. Reset long-session compaction counters and stage one-shot handover brief.
+        {
+            let st = self
+                .long_session_states
+                .entry(thread_id.to_string())
+                .or_default();
+            st.compaction_count = 0;
+            st.auto_compacting = false;
+            st.last_usage_permille = None;
+            st.last_compact_at_ms = Some(now);
+            st.phase = LongSessionPhase::Normal;
+            st.pending_fact_snapshot = Some(handover_brief);
+        }
+
+        // 7. Restore `Idle`, append clean `SystemNotice`, broadcast phase `Normal`, and drain
+        //    any queued watches/mailbox messages into the freshly rotated session.
+        let mut cleared_metrics = meta.turn_metrics;
+        cleared_metrics.context_used_tokens = None;
+        cleared_metrics.elapsed_secs = None;
+        let _ = self.db.update_thread_state_and_metrics(
+            thread_id,
+            &ThreadRunState::Idle,
+            &cleared_metrics,
+            now,
+        );
+        self.emit(CoreEvent::ThreadStateUpdated {
+            thread_id: thread_id.to_string(),
+            state: ThreadRunState::Idle,
+            turn_metrics: cleared_metrics,
+        });
+        self.persist_and_emit_notice(
+            thread_id,
+            "long-session-compact",
+            "上下文压缩已完成".to_string(),
+            now,
+        );
+        let _ = self.db.append_journal_event(
+            Some(thread_id),
+            "long_session.seamless_relay.completed",
+            &serde_json::json!({
+                "session_epoch": new_epoch,
+                "harness": meta.harness.code(),
+            })
+            .to_string(),
+            now,
+        );
+        self.emit(CoreEvent::LongSessionPhaseUpdated {
+            thread_id: thread_id.to_string(),
+            phase: LongSessionPhase::Normal,
+            compaction_count: 0,
+        });
+        self.drain_pending_watches_for_parent(thread_id, now);
+        self.drain_thread_mailbox_on_idle(thread_id, now);
+        true
+    }
+
+    /// Dispatches the next bounded FIFO batch from [`ThreadMailbox`] once `thread_id` is idle
+    /// (`WO-126`). Strictly no-ops when `long_session_policy.enabled == false` or queue is empty.
+    pub(super) fn drain_thread_mailbox_on_idle(&mut self, thread_id: &str, now: i64) -> bool {
+        if !self.long_session_policy.enabled || !self.thread_mailbox.has_pending(thread_id) {
+            return false;
+        }
+        if self
+            .db
+            .get_thread_archived_at_ms(thread_id)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            self.thread_mailbox.remove_thread(thread_id);
+            return false;
+        }
+        let Some(meta) = self.db.get_thread_metadata(thread_id, now).ok().flatten() else {
+            self.thread_mailbox.remove_thread(thread_id);
+            return false;
+        };
+        let is_idle = matches!(meta.state, ThreadRunState::Idle | ThreadRunState::Completed)
+            && !meta.has_pending_interactions()
+            && !self.is_thread_busy_for_watch_wake(thread_id, meta.harness);
+        if !is_idle {
+            return false;
+        }
+        let Some(batch) = self
+            .thread_mailbox
+            .drain_next_batch(thread_id, MAX_THREAD_MAILBOX_BATCH_BYTES)
+        else {
+            return false;
+        };
+        let origin = SubmitOrigin::Delegation {
+            request_id: meta
+                .delegation_request_id
+                .clone()
+                .unwrap_or_else(|| format!("thread-mailbox-{thread_id}-{now}")),
+            parent_thread_id: meta
+                .parent_thread_id
+                .clone()
+                .unwrap_or_else(|| thread_id.to_string()),
+        };
+        self.handle_command(UiCommand::SubmitPrompt {
+            workspace_id: meta.workspace_id,
+            thread_id: Some(meta.id),
+            content: batch,
+            harness: meta.harness,
+            model_id: meta.model_id,
+            thinking_level: meta.thinking_level,
+            origin,
+            references: Vec::new(),
+        });
+        true
     }
 
     /// Records fresh context utilization telemetry and advances the safe-point state machine.
@@ -371,8 +884,8 @@ impl CoreWorker {
         armed_watches.saturating_add(agy_bg)
     }
 
-    /// Evaluates whether `thread_id` should enter `Draining`, trigger legal `/compact`, or signal
-    /// `ReadyForSeamlessRelay` (falling back to safe-point compaction in WO-125).
+    /// Evaluates whether `thread_id` should enter `Draining`, trigger legal `/compact`, or perform
+    /// an in-place seamless native session relay (`WO-126`).
     ///
     /// Strictly no-ops with zero DB reads or side effects when `long_session_policy.enabled == false`.
     pub(super) fn maybe_advance_long_session(&mut self, thread_id: &str, now: i64) {
@@ -487,19 +1000,12 @@ impl CoreWorker {
                     });
                 }
             }
-            SafePointDecision::TriggerCompact | SafePointDecision::TriggerSeamlessRelay => {
+            SafePointDecision::TriggerSeamlessRelay => {
+                let _ = self.execute_seamless_session_relay(thread_id, now);
+            }
+            SafePointDecision::TriggerCompact => {
                 if !self.has_harness_factory(meta.harness) {
                     return;
-                }
-                if decision == SafePointDecision::TriggerSeamlessRelay {
-                    // WO-125 records seamless relay readiness and falls back to legal safe-point
-                    // compaction; WO-126 will hook actual seamless thread handover here.
-                    let relay_phase = LongSessionPhase::ReadyForSeamlessRelay { compaction_count };
-                    self.emit(CoreEvent::LongSessionPhaseUpdated {
-                        thread_id: thread_id.to_string(),
-                        phase: relay_phase,
-                        compaction_count,
-                    });
                 }
                 let compacting_phase = LongSessionPhase::Compacting { usage_permille };
                 {
@@ -610,6 +1116,7 @@ impl CoreWorker {
             };
             self.persist_and_emit_notice(thread_id, "long-session-compact", notice_text, now);
             self.drain_pending_watches_for_parent(thread_id, now);
+            self.drain_thread_mailbox_on_idle(thread_id, now);
         }
     }
 }
@@ -913,5 +1420,624 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn build_test_worker(
+        db: WorkbenchDb,
+        policy: LongSessionPolicyConfig,
+    ) -> (CoreWorker, EventSubscription<SequencedEvent>) {
+        let subscriptions = EventSubscriptionRegistry::new();
+        let sub = subscriptions.subscribe(128);
+        let (async_tx, async_rx) = flume::bounded(8);
+        let (ctrl_tx, _ctrl_rx) = flume::bounded(8);
+        let worker = CoreWorker {
+            db,
+            seq_gen: SeqGenerator::new(),
+            subscriptions,
+            shared: Arc::new(SharedChannelState::default()),
+            async_result_tx: async_tx,
+            async_result_rx: Some(async_rx),
+            pending_turn_launches: PendingTurnLaunchGuard::new(),
+            codex_dispatch_workers: Vec::new(),
+            codex_factory: None,
+            codex_client: None,
+            codex_catalog: Vec::new(),
+            pi_factory: None,
+            agy_factory: None,
+            agy_native_home: None,
+            codex_mode: CoreCodexMode::Disabled,
+            pi_mode: CorePiMode::Disabled,
+            agy_quota_mode: CoreAgyMode::Disabled,
+            btw_tasks: HashMap::new(),
+            btw_finished_workers: Vec::new(),
+            agy_quota: None,
+            agy_quota_in_flight: false,
+            agy_quota_worker: None,
+            agy_quota_done_rx: None,
+            agy_quota_last_fetched_at: None,
+            agy_quota_failure_count: 0,
+            price_catalog: Arc::new(ModelPriceCatalog::builtin()),
+            agy_usage_generations: HashMap::new(),
+            agy_usage_in_flight: HashSet::new(),
+            agy_usage_queued: HashMap::new(),
+            codex_last_billed_totals: HashMap::new(),
+            agy_native_reader: Arc::new(FsAgyNativeStateReader::new(None)),
+            agy_idle_reclaim_timeout: None,
+            agy_wake_poll_interval: crate::harness::agy_background::DEFAULT_AGY_WAKE_POLL_INTERVAL,
+            agy_wake_expect_timeout: crate::harness::agy_background::DEFAULT_AGY_WAKE_EXPECT_TIMEOUT,
+            agy_clients: HashMap::new(),
+            agy_session_ids: HashMap::new(),
+            agy_config_options: HashMap::new(),
+            agy_available_models: HashMap::new(),
+            agy_prompt_image_support: HashMap::new(),
+            agy_current_modes: HashMap::new(),
+            agy_pending_mode_restore: HashMap::new(),
+            active_agy_turns: HashMap::new(),
+            agy_inflight_tools_by_wire_id: HashMap::new(),
+            agy_aborted_prompt_ids: HashMap::new(),
+            pending_agy_interactions: HashMap::new(),
+            agy_lifecycles: HashMap::new(),
+            agy_last_activity_at: HashMap::new(),
+            agy_auto_reclaim_blocked_kinds: HashMap::new(),
+            agy_reclaim_done_rxs: HashMap::new(),
+            agy_reclaim_workers: HashMap::new(),
+            last_agy_resume_latency_ms: None,
+            last_agy_resumed_session_id: None,
+            agy_background_trackers: HashMap::new(),
+            agy_wake_observers: HashMap::new(),
+            agy_last_emitted_bg_status: HashMap::new(),
+            pi_idle_reclaim_timeout: None,
+            pi_clients: HashMap::new(),
+            pi_catalog: Vec::new(),
+            pi_thinking_levels: Vec::new(),
+            active_pi_turns: HashMap::new(),
+            next_pi_turn_token: 1,
+            pi_aborted_turn_tokens: HashMap::new(),
+            pi_compacting_threads: HashSet::new(),
+            pi_lifecycles: HashMap::new(),
+            pi_last_activity_at: HashMap::new(),
+            pi_auto_reclaim_blocked_kinds: HashMap::new(),
+            pi_reclaim_done_rxs: HashMap::new(),
+            pi_reclaim_workers: HashMap::new(),
+            last_pi_resume_latency_ms: None,
+            last_pi_resumed_session_id: None,
+            pending_pi_interactions: HashMap::new(),
+            codex_lifecycle: ProcessLifecycleQueue::new(),
+            codex_hosted_threads: HashSet::new(),
+            compacting_threads: HashSet::new(),
+            interrupting_turns: HashMap::new(),
+            active_background_tasks: HashMap::new(),
+            reclaim_done_rx: None,
+            reclaim_worker: None,
+            last_resume_latency_ms: None,
+            last_resumed_session_id: None,
+            native_to_local_thread: HashMap::new(),
+            attached_native_threads: HashSet::new(),
+            active_turns: HashMap::new(),
+            cancelled_codex_turns: HashMap::new(),
+            codex_cancelled_unconfirmed_launches: HashMap::new(),
+            pending_server_requests: HashMap::new(),
+            pending_disconnect_checks: HashMap::new(),
+            pending_disconnect_retries: HashMap::new(),
+            last_completed_turn_ids: HashMap::new(),
+            memory_sampler: ProcessTreeSampler::new(),
+            last_memory_sample_at: Instant::now(),
+            notice_seq: 0,
+            control_pipe_name: None,
+            session_credentials: SessionCredentialRegistry::new(),
+            active_delegations_by_child: HashMap::new(),
+            in_flight_watch_wakes: HashMap::new(),
+            watchdog: Watchdog::from_runtime(&CoreRuntimeConfig::default()),
+            child_turn_last_activity_at: HashMap::new(),
+            host_identity: HostIdentity::generate_ephemeral().expect("ephemeral host identity"),
+            pairing_nonces: PairingNonceRegistry::new(),
+            peer_trust_store: LivePeerTrustStore::new(),
+            peer_shared: Arc::new(PeerRuntimeShared::new()),
+            peer_net: Arc::new(PeerNetworkRuntime::new()),
+            peer_control_client: ControlClient::new(ctrl_tx),
+            remote_views: RemoteHostViewManager::new(),
+            active_remote_stream: None,
+            remote_stream_gen: 0,
+            remote_watch_subscribers: HashMap::new(),
+            peer_relay_url: None,
+            peer_relay_tls: RelayTlsConfig::SystemRoots,
+            peer_disable_direct_for_test: false,
+            next_local_import_batch_id: 0,
+            active_local_imports: HashMap::new(),
+            local_session_cancel: Arc::new(AtomicBool::new(false)),
+            local_session_workers: Vec::new(),
+            long_session_policy: policy,
+            long_session_states: HashMap::new(),
+            thread_mailbox: ThreadMailbox::new(),
+        };
+        (worker, sub)
+    }
+
+    #[test]
+    fn wo_126_seamless_relay_rotates_native_session_preserves_thread_id_and_watches_and_stages_handover() {
+        let unique = format!("sb-wo126-relay-{}-{}", std::process::id(), unix_epoch_ms());
+        let root = std::env::temp_dir().join(unique);
+        let wo_dir = root.join(".workorders");
+        std::fs::create_dir_all(&wo_dir).expect("create .workorders dir");
+        std::fs::write(
+            wo_dir.join("SUPERVISOR_MEMORY.md"),
+            "## 1. 铁律\n- 严禁切换逻辑会话与丢弃历史\n\n## 3. 自动状态\n<!-- AUTO_STATUS_START -->\n- active_wo: WO-126\n<!-- AUTO_STATUS_END -->\n",
+        )
+        .expect("write SUPERVISOR_MEMORY.md");
+        std::fs::write(
+            wo_dir.join("BOARD.json"),
+            r#"{"workorders":[{"id":"WO-126","status":"in_progress","title":"无感换棒与非抢占收件箱"}]}"#,
+        )
+        .expect("write BOARD.json");
+
+        let mut db = WorkbenchDb::open_in_memory().expect("open in-memory db");
+        let now = 1_700_000_000_000i64;
+        let ws = db
+            .open_or_create_project(&root.to_string_lossy(), now)
+            .expect("open project");
+        let thread = db
+            .create_thread(
+                &ws.id,
+                "主监督会话",
+                HarnessKind::Codex,
+                Some("gpt-5.3-codex"),
+                Some(ThinkingLevel::High),
+                Some("old-sess-1"),
+                now,
+            )
+            .expect("create main thread");
+        let sibling = db
+            .create_thread(
+                &ws.id,
+                "兄弟会话",
+                HarnessKind::Codex,
+                None,
+                None,
+                Some("sibling-sess-1"),
+                now,
+            )
+            .expect("create sibling thread");
+        let child = db
+            .create_thread(
+                &ws.id,
+                "执行子会话",
+                HarnessKind::Codex,
+                None,
+                None,
+                Some("child-sess-1"),
+                now,
+            )
+            .expect("create child thread");
+
+        // Record inflated context watermark & transcript items on the main thread.
+        let high_metrics = TurnMetrics {
+            elapsed_secs: Some(12),
+            context_used_tokens: Some(180_000),
+            context_window_tokens: Some(200_000),
+        };
+        db.update_thread_state_and_metrics(&thread.id, &ThreadRunState::Idle, &high_metrics, now)
+            .expect("set high context metrics");
+        let usage = crate::model::SessionUsageSnapshot {
+            context_used_tokens: Some(180_000),
+            context_window_tokens: Some(200_000),
+            context_usage_permille: Some(900),
+            ..Default::default()
+        };
+        db.update_thread_usage_metrics(&thread.id, &usage)
+            .expect("save usage metrics");
+
+        let items = [
+            TranscriptItem::user_with_attachments(
+                "u1",
+                "请推进 WO-126 无感换棒改造",
+                "10:00",
+                Vec::new(),
+                Vec::new(),
+            ),
+            TranscriptItem::assistant("a1", "已确认 SQLite 与核心状态机边界。", "10:01", false),
+            TranscriptItem::user_with_attachments(
+                "u2",
+                "确保保留历史与 delegation_watches",
+                "10:02",
+                Vec::new(),
+                Vec::new(),
+            ),
+            TranscriptItem::assistant("a2", "已规划单线程解绑与交接包注入方案。", "10:03", false),
+        ];
+        for (idx, item) in items.iter().enumerate() {
+            db.append_transcript_item(&thread.id, item, now + idx as i64 + 1)
+                .expect("append transcript item");
+        }
+        let history_count_before = db
+            .load_transcript_tail(&thread.id, 100)
+            .expect("load tail before")
+            .items
+            .len();
+        assert_eq!(history_count_before, 4);
+
+        // Register an armed delegation watch pointing to this logical thread.
+        let watch = register_watch(
+            &mut db,
+            &RegisterWatchRequest {
+                delegation_request_id: None,
+                target_thread_id: child.id.clone(),
+                target_host_id: None,
+                notify_thread_id: thread.id.clone(),
+                timeout_ms: None,
+            },
+            None,
+            now + 10,
+        )
+        .expect("register armed watch")
+        .record()
+        .clone();
+        assert_eq!(watch.state, WatchState::Armed);
+
+        let policy = LongSessionPolicyConfig {
+            enabled: true,
+            ..LongSessionPolicyConfig::default()
+        };
+        let (mut worker, sub) = build_test_worker(db, policy);
+        worker.codex_hosted_threads.insert(thread.id.clone());
+        worker.codex_hosted_threads.insert(sibling.id.clone());
+        worker.attached_native_threads.insert("old-sess-1".into());
+        worker.attached_native_threads.insert("sibling-sess-1".into());
+        worker
+            .native_to_local_thread
+            .insert("old-sess-1".into(), thread.id.clone());
+        worker
+            .native_to_local_thread
+            .insert("sibling-sess-1".into(), sibling.id.clone());
+        worker.long_session_states.insert(
+            thread.id.clone(),
+            LongSessionRuntimeState {
+                phase: LongSessionPhase::ReadyForSeamlessRelay {
+                    compaction_count: 3,
+                },
+                compaction_count: 3,
+                session_epoch: 0,
+                last_compact_at_ms: Some(now - LONG_SESSION_COMPACT_COOLDOWN_MS - 1),
+                last_usage_permille: Some(900),
+                auto_compacting: false,
+                pending_fact_snapshot: None,
+            },
+        );
+
+        let relayed = worker.execute_seamless_session_relay(&thread.id, now + 100);
+        assert!(relayed, "seamless relay must succeed on idle thread");
+
+        // Same logical thread preserved; native session & context watermark cleared; title/model kept.
+        let after_meta = worker
+            .db
+            .get_thread_metadata(&thread.id, now + 100)
+            .expect("query thread after relay")
+            .expect("thread must still exist with identical id");
+        assert_eq!(after_meta.id, thread.id);
+        assert_eq!(after_meta.title, "主监督会话");
+        assert_eq!(after_meta.workspace_id, ws.id);
+        assert_eq!(after_meta.model_id.as_deref(), Some("gpt-5.3-codex"));
+        assert_eq!(after_meta.thinking_level, Some(ThinkingLevel::High));
+        assert_eq!(after_meta.native_session_id, None);
+        assert_eq!(after_meta.turn_metrics.context_used_tokens, None);
+        assert_eq!(after_meta.state, ThreadRunState::Idle);
+        let after_usage = worker
+            .db
+            .load_thread_usage_metrics(&thread.id)
+            .expect("load usage after relay")
+            .expect("usage row preserved");
+        assert_eq!(after_usage.context_usage_permille, None);
+        assert_eq!(after_usage.context_used_tokens, None);
+
+        // Full transcript history preserved + exactly 1 clean "上下文压缩已完成" SystemNotice.
+        let tail_after = worker
+            .db
+            .load_transcript_tail(&thread.id, 100)
+            .expect("load tail after");
+        assert_eq!(tail_after.items.len(), history_count_before + 1);
+        match &tail_after.items.last().expect("last item").item {
+            TranscriptItem::SystemNotice { content, .. } => {
+                assert_eq!(content, "上下文压缩已完成");
+            }
+            other => panic!("expected trailing SystemNotice, got {other:?}"),
+        }
+
+        // Delegation watches preserved intact.
+        let watches_after = list_watches(
+            &worker.db,
+            &WatchListFilter {
+                target_thread_id: None,
+                notify_thread_id: Some(thread.id.clone()),
+                delegation_request_id: None,
+                state: Some(WatchState::Armed),
+                include_terminal: false,
+                limit: Some(10),
+            },
+        )
+        .expect("list watches after relay");
+        assert_eq!(watches_after.len(), 1);
+        assert_eq!(watches_after[0].id, watch.id);
+        assert_eq!(watches_after[0].target_thread_id, child.id);
+
+        // Only relayed thread detached from runtime engine maps; sibling thread untouched.
+        assert!(!worker.codex_hosted_threads.contains(&thread.id));
+        assert!(!worker.attached_native_threads.contains("old-sess-1"));
+        assert!(!worker.native_to_local_thread.contains_key("old-sess-1"));
+        assert!(worker.codex_hosted_threads.contains(&sibling.id));
+        assert!(worker.attached_native_threads.contains("sibling-sess-1"));
+        assert_eq!(
+            worker
+                .native_to_local_thread
+                .get("sibling-sess-1")
+                .map(String::as_str),
+            Some(sibling.id.as_str())
+        );
+
+        // Runtime state reset & handover brief staged cleanly for one-shot consumption.
+        let st = worker
+            .long_session_states
+            .get(&thread.id)
+            .expect("runtime state exists");
+        assert_eq!(st.compaction_count, 0);
+        assert_eq!(st.session_epoch, 1);
+        assert!(!st.auto_compacting);
+        assert_eq!(st.phase, LongSessionPhase::Normal);
+        assert_eq!(st.last_usage_permille, None);
+        let brief = st
+            .pending_fact_snapshot
+            .clone()
+            .expect("handover brief must be staged");
+        assert!(brief.starts_with(RELAY_HANDOVER_OPEN_TAG));
+        assert!(brief.ends_with(RELAY_HANDOVER_CLOSE_TAG));
+        assert!(brief.len() <= MAX_SEAMLESS_RELAY_BRIEF_BYTES);
+        assert!(brief.contains("请推进 WO-126 无感换棒改造"));
+        assert!(brief.contains("已规划单线程解绑与交接包注入方案"));
+        assert!(brief.contains("<workspace_fact_snapshot>"));
+        assert!(brief.contains("active_wo: WO-126"));
+
+        // One-shot consumption clears pending_fact_snapshot immediately.
+        assert_eq!(worker.take_pending_fact_snapshot(&thread.id), Some(brief));
+        assert_eq!(worker.take_pending_fact_snapshot(&thread.id), None);
+
+        // Verify UI-facing seamless events: Compacting -> Normal, no thread creation/switch.
+        let events: Vec<CoreEvent> = sub
+            .drain_ready()
+            .into_iter()
+            .filter_map(|frame| match frame {
+                SubscriberFrame::Event(ev) => Some(ev.event),
+                SubscriberFrame::Lagged { .. } => None,
+            })
+            .collect();
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            CoreEvent::LongSessionPhaseUpdated {
+                thread_id,
+                phase: LongSessionPhase::Compacting { .. },
+                ..
+            } if thread_id == &thread.id
+        )));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            CoreEvent::LongSessionPhaseUpdated {
+                thread_id,
+                phase: LongSessionPhase::Normal,
+                compaction_count: 0,
+            } if thread_id == &thread.id
+        )));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            CoreEvent::ThreadStateUpdated {
+                thread_id,
+                state: ThreadRunState::Running { action_summary },
+                ..
+            } if thread_id == &thread.id && action_summary == "正在压缩整理上下文…"
+        )));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wo_126_non_preemptive_mailbox_queues_while_busy_and_drains_fifo_on_idle() {
+        // 1. Pure ThreadMailbox FIFO ordering + 32 KiB per-batch ceiling + 32-message cap.
+        let mut mailbox = ThreadMailbox::new();
+        let out1 = mailbox.enqueue("t-fifo", "worker-1", "first message", 100);
+        let out2 = mailbox.enqueue("t-fifo", "worker-2", "second message", 200);
+        let out3 = mailbox.enqueue("t-fifo", "worker-3", "third message", 300);
+        assert_eq!(out1.queue_len, 1);
+        assert!(!out1.evicted_oldest);
+        assert_eq!(out2.queue_len, 2);
+        assert_eq!(out3.queue_len, 3);
+
+        let merged = mailbox
+            .drain_next_batch("t-fifo", MAX_THREAD_MAILBOX_BATCH_BYTES)
+            .expect("drain merged fifo batch");
+        let p1 = merged.find("first message").expect("contains first");
+        let p2 = merged.find("second message").expect("contains second");
+        let p3 = merged.find("third message").expect("contains third");
+        assert!(p1 < p2 && p2 < p3, "must preserve strict FIFO ordering");
+        assert_eq!(mailbox.pending_len("t-fifo"), 0);
+        assert_eq!(
+            mailbox.drain_next_batch("t-fifo", MAX_THREAD_MAILBOX_BATCH_BYTES),
+            None
+        );
+
+        // Enforce 32 KiB per-batch limit: overflow stays queued for next drain.
+        let payload_a = "甲".repeat(6_000); // 18,000 UTF-8 bytes
+        let payload_b = "乙".repeat(6_000); // 18,000 UTF-8 bytes
+        mailbox.enqueue("t-cap", "child-a", payload_a, 1000);
+        mailbox.enqueue("t-cap", "child-b", payload_b, 1001);
+        let batch1 = mailbox
+            .drain_next_batch("t-cap", MAX_THREAD_MAILBOX_BATCH_BYTES)
+            .expect("first bounded batch");
+        assert!(batch1.len() <= MAX_THREAD_MAILBOX_BATCH_BYTES);
+        assert!(batch1.contains("child-a"));
+        assert!(!batch1.contains("child-b"));
+        assert_eq!(mailbox.pending_len("t-cap"), 1);
+
+        let batch2 = mailbox
+            .drain_next_batch("t-cap", MAX_THREAD_MAILBOX_BATCH_BYTES)
+            .expect("second bounded batch");
+        assert!(batch2.len() <= MAX_THREAD_MAILBOX_BATCH_BYTES);
+        assert!(batch2.contains("child-b"));
+        assert_eq!(mailbox.pending_len("t-cap"), 0);
+
+        // Bounded 32-message queue cap prevents unbounded growth / OOM.
+        let mut evicted_count = 0usize;
+        for i in 0..40usize {
+            let outcome = mailbox.enqueue(
+                "t-bound",
+                format!("sender-{i}"),
+                format!("msg-{i:02}"),
+                2000 + i as i64,
+            );
+            assert!(outcome.queue_len <= MAX_THREAD_MAILBOX_MESSAGES);
+            if outcome.evicted_oldest {
+                evicted_count += 1;
+            }
+        }
+        assert_eq!(evicted_count, 40 - MAX_THREAD_MAILBOX_MESSAGES);
+        assert_eq!(mailbox.pending_len("t-bound"), MAX_THREAD_MAILBOX_MESSAGES);
+        let bounded_batch = mailbox
+            .drain_next_batch("t-bound", MAX_THREAD_MAILBOX_BATCH_BYTES)
+            .expect("drain bounded queue");
+        assert!(!bounded_batch.contains("msg-00"));
+        assert!(!bounded_batch.contains("msg-07"));
+        assert!(bounded_batch.contains("msg-08"));
+        assert!(bounded_batch.contains("msg-39"));
+
+        // 2. CoreWorker integration: `thread_send` queues while target is Running and drains FIFO
+        //    once target returns to Idle (strictly gated by `long_session_policy.enabled`).
+        let mut db = WorkbenchDb::open_in_memory().expect("open in-memory db");
+        let now = 1_700_000_050_000i64;
+        let ws = db
+            .open_or_create_project("/tmp/wo126-mailbox", now)
+            .expect("open project");
+        let parent = db
+            .create_thread(&ws.id, "监督线程", HarnessKind::Codex, None, None, None, now)
+            .expect("create parent");
+        let child = db
+            .create_thread(&ws.id, "施工线程", HarnessKind::Codex, None, None, None, now)
+            .expect("create child");
+        db.set_thread_lineage(&child.id, Some(&parent.id), None, now)
+            .expect("set lineage");
+        db.update_thread_state_and_metrics(
+            &child.id,
+            &ThreadRunState::Running {
+                action_summary: "正在执行构建".into(),
+            },
+            &TurnMetrics::empty(),
+            now,
+        )
+        .expect("mark child running");
+
+        let (mut worker, _sub) = build_test_worker(
+            db,
+            LongSessionPolicyConfig {
+                enabled: true,
+                ..LongSessionPolicyConfig::default()
+            },
+        );
+        let reply1 = worker.handle_session_control_tool(
+            &parent.id,
+            HarnessKind::Codex,
+            &format!("thread:{}", parent.id),
+            SessionControlCommand::ThreadSend,
+            &serde_json::json!({
+                "thread_id": child.id,
+                "message": "先完成第一步"
+            }),
+            now + 1,
+        );
+        assert!(reply1.ok);
+        assert_eq!(reply1.body.get("queued").and_then(|v| v.as_bool()), Some(true));
+        let reply2 = worker.handle_session_control_tool(
+            &parent.id,
+            HarnessKind::Codex,
+            &format!("thread:{}", parent.id),
+            SessionControlCommand::ThreadSend,
+            &serde_json::json!({
+                "thread_id": child.id,
+                "message": "再补充第二步"
+            }),
+            now + 2,
+        );
+        assert!(reply2.ok);
+        assert_eq!(
+            reply2.body.get("mailbox_queue_len").and_then(|v| v.as_u64()),
+            Some(2)
+        );
+        // No mid-turn preemption: transcript remains untouched while child is still Running.
+        assert_eq!(
+            worker
+                .db
+                .load_transcript_tail(&child.id, 10)
+                .expect("tail while busy")
+                .items
+                .len(),
+            0
+        );
+        assert!(!worker.drain_thread_mailbox_on_idle(&child.id, now + 3));
+
+        // Return child to Idle -> mailbox drains FIFO batch into a single submitted prompt.
+        worker
+            .db
+            .update_thread_state_and_metrics(
+                &child.id,
+                &ThreadRunState::Idle,
+                &TurnMetrics::empty(),
+                now + 4,
+            )
+            .expect("mark child idle");
+        assert!(worker.drain_thread_mailbox_on_idle(&child.id, now + 5));
+        assert_eq!(worker.thread_mailbox.pending_len(&child.id), 0);
+        let tail_after_drain = worker
+            .db
+            .load_transcript_tail(&child.id, 10)
+            .expect("tail after drain");
+        assert_eq!(tail_after_drain.items.len(), 1);
+        match &tail_after_drain.items[0].item {
+            TranscriptItem::UserMessage { content, .. } => {
+                let first_pos = content.find("先完成第一步").expect("first msg");
+                let second_pos = content.find("再补充第二步").expect("second msg");
+                assert!(first_pos < second_pos);
+            }
+            other => panic!("expected UserMessage from mailbox drain, got {other:?}"),
+        }
+
+        // Disabled policy keeps original immediate-submit behavior with zero mailbox queuing.
+        worker.long_session_policy.enabled = false;
+        worker
+            .db
+            .update_thread_state_and_metrics(
+                &child.id,
+                &ThreadRunState::Running {
+                    action_summary: "继续执行中".into(),
+                },
+                &TurnMetrics::empty(),
+                now + 6,
+            )
+            .expect("mark child running again");
+        let reply_disabled = worker.handle_session_control_tool(
+            &parent.id,
+            HarnessKind::Codex,
+            &format!("thread:{}", parent.id),
+            SessionControlCommand::ThreadSend,
+            &serde_json::json!({
+                "thread_id": child.id,
+                "message": "开关关闭时直发"
+            }),
+            now + 7,
+        );
+        assert!(reply_disabled.ok);
+        assert_eq!(reply_disabled.body.get("queued"), None);
+        assert_eq!(worker.thread_mailbox.pending_len(&child.id), 0);
+        assert_eq!(
+            worker
+                .db
+                .load_transcript_tail(&child.id, 10)
+                .expect("tail when disabled")
+                .items
+                .len(),
+            2
+        );
     }
 }

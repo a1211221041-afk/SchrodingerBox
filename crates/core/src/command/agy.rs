@@ -3131,6 +3131,7 @@ impl CoreWorker {
                         self.on_long_session_usage_updated(&local_tid, final_usage_permille, now);
                     }
                     self.drain_pending_watches_for_parent(&local_tid, now);
+                    self.drain_thread_mailbox_on_idle(&local_tid, now);
                 }
                 self.sample_and_emit_memory();
             }
@@ -3441,6 +3442,7 @@ impl CoreWorker {
                         );
                     }
                     self.drain_pending_watches_for_parent(&local_tid, now);
+                    self.drain_thread_mailbox_on_idle(&local_tid, now);
                 }
             }
         }
@@ -3564,6 +3566,29 @@ impl CoreWorker {
                 let _ = client.session_close(sid);
             }
             let _ = client.shutdown(Duration::from_secs(2));
+        }
+    }
+
+    /// Gracefully closes a single `agy` thread's subprocess and invalidates in-flight native
+    /// usage collection for seamless native session relay (`WO-126`) without affecting other
+    /// `agy` threads.
+    pub(super) fn shutdown_agy_session_for_relay(&mut self, local_tid: &str, now: i64) {
+        let had_client = self.agy_clients.contains_key(local_tid);
+        self.agy_pending_mode_restore.remove(local_tid);
+        self.agy_usage_queued.remove(local_tid);
+        let gen_entry = self
+            .agy_usage_generations
+            .entry(local_tid.to_string())
+            .or_insert(0);
+        *gen_entry = gen_entry.saturating_add(1);
+        self.shutdown_agy_session_for_thread(local_tid);
+        if had_client {
+            let _ = self.db.append_journal_event(
+                Some(local_tid),
+                "agy.thread.seamless_relay_detached",
+                &serde_json::json!({ "process_torn_down": true }).to_string(),
+                now,
+            );
         }
     }
 

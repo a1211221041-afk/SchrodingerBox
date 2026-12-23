@@ -1855,6 +1855,7 @@ fn worker_with_subdelegation() -> (CoreWorker, String, String, String) {
         local_session_workers: Vec::new(),
         long_session_policy: Default::default(),
         long_session_states: HashMap::new(),
+        thread_mailbox: long_session::ThreadMailbox::new(),
     };
 
     (worker, child.id, grandchild.id, del.id)

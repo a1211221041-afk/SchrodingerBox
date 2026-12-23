@@ -1180,6 +1180,7 @@ impl CoreWorker {
                     } else {
                         self.on_long_session_usage_updated(&local_tid, turn_usage_permille, now);
                         self.drain_pending_watches_for_parent(&local_tid, now);
+                        self.drain_thread_mailbox_on_idle(&local_tid, now);
                     }
                 }
                 self.sample_and_emit_memory();

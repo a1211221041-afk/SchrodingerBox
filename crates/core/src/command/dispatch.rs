@@ -57,12 +57,15 @@ impl CoreWorker {
         now: i64,
     ) {
         let effective_harness = submitted_thread.harness;
-        // WO-125: inject the one-shot post-compaction workspace fact snapshot into the next
-        // outgoing prompt (never into `/compact` itself), consuming it immediately on use.
-        let harness_prompt = if self.long_session_policy.enabled
-            && !Self::is_compact_slash_prompt(&harness_prompt)
+        // WO-125 / WO-126: inject the one-shot post-compaction workspace fact snapshot or
+        // seamless relay handover brief into the next outgoing prompt (never into `/compact`
+        // itself), consuming it immediately on use.
+        let harness_prompt = if !Self::is_compact_slash_prompt(&harness_prompt)
             && self.has_harness_factory(effective_harness)
-            && let Some(snapshot) = self.take_pending_fact_snapshot(&submitted_thread.id)
+            && let Some(snapshot) = self.take_pending_fact_snapshot_for_dispatch(
+                &submitted_thread.id,
+                self.long_session_policy.enabled,
+            )
         {
             if harness_prompt.trim().is_empty() {
                 snapshot
@@ -374,6 +377,7 @@ impl CoreWorker {
                 });
                 self.maybe_advance_long_session(&thread_id, now);
                 self.drain_pending_watches_for_parent(&thread_id, now);
+                self.drain_thread_mailbox_on_idle(&thread_id, now);
             }
             Ok(None) => {
                 // Already resolved or settled; ensure no stale pending slot remains and never send twice.
@@ -1020,6 +1024,7 @@ impl CoreWorker {
                     || removed_queued > 0;
                 self.finish_stopped_turn(&thread_id, force_stop, None, now);
                 self.drain_pending_watches_for_parent(&thread_id, now);
+                self.drain_thread_mailbox_on_idle(&thread_id, now);
                 return;
             }
             UiCommand::ResolveApproval {
@@ -1835,12 +1840,23 @@ impl CoreWorker {
                     if !saved.enabled {
                         for st in self.long_session_states.values_mut() {
                             st.pending_fact_snapshot = None;
+                            st.auto_compacting = false;
                             st.phase = LongSessionPhase::Normal;
                         }
+                        self.thread_mailbox.clear();
                     }
                     Some(CoreEvent::LongSessionPolicyUpdated(saved))
                 })
                 .map_err(|e| e.to_string()),
+            UiCommand::SeamlessRelayThread { thread_id } => {
+                if self.execute_seamless_session_relay(&thread_id, now) {
+                    Ok(None)
+                } else {
+                    Err(format!(
+                        "会话 '{thread_id}' 当前不可执行无感换棒（仅支持未归档且空闲的本地会话）"
+                    ))
+                }
+            }
             UiCommand::LoadWorkspaceAgyCommands { workspace_id } => self
                 .db
                 .load_agy_workspace_commands(&workspace_id)
@@ -2543,6 +2559,8 @@ impl CoreWorker {
                             subtree_metas.iter().map(|m| m.id.clone()).collect();
                         let mut native_archive_synced_count = 0usize;
                         for meta in &subtree_metas {
+                            self.thread_mailbox.remove_thread(&meta.id);
+                            self.long_session_states.remove(&meta.id);
                             self.record_delegation_terminal_for_child(
                                 &meta.id,
                                 DelegationPhase::Cancelled,

@@ -2254,6 +2254,50 @@ impl WorkbenchDb {
         Ok(rows > 0)
     }
 
+    /// Clears a thread's native session binding and current context-window watermark in place
+    /// for seamless session relay (`WO-126`), preserving all `transcript_items`,
+    /// `delegation_watches`, title, workspace, lineage, and model/thinking configuration.
+    pub fn clear_thread_native_session_for_relay(
+        &mut self,
+        thread_id: &str,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let updated_usage_json = match self.load_thread_usage_metrics(thread_id)? {
+            Some(mut usage) => {
+                usage.context_used_tokens = None;
+                usage.context_usage_permille = None;
+                Some(serde_json::to_string(&usage)?)
+            }
+            None => None,
+        };
+        let rows = if let Some(usage_json) = updated_usage_json {
+            self.conn.execute(
+                "UPDATE threads
+                 SET native_session_id = NULL,
+                     native_session_file = NULL,
+                     context_used_tokens = NULL,
+                     usage_metrics_json = ?1,
+                     updated_at_ms = ?2
+                 WHERE id = ?3",
+                params![usage_json, now_ms, thread_id],
+            )?
+        } else {
+            self.conn.execute(
+                "UPDATE threads
+                 SET native_session_id = NULL,
+                     native_session_file = NULL,
+                     context_used_tokens = NULL,
+                     updated_at_ms = ?1
+                 WHERE id = ?2",
+                params![now_ms, thread_id],
+            )?
+        };
+        if rows == 0 {
+            return Err(StoreError::NotFound(format!("thread '{thread_id}'")));
+        }
+        Ok(())
+    }
+
     /// Persists or updates both `native_session_id` and `native_session_file` for a thread
     /// (used by M2-01 Pi RPC JSONL v3 session persistence).
     pub fn update_thread_native_session_with_file(

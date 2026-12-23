@@ -2228,6 +2228,40 @@ impl CoreWorker {
             self.on_target_thread_terminal(local_tid, watch_outcome, del_err, now);
             self.on_long_session_usage_updated(local_tid, turn_usage_permille, now);
             self.drain_pending_watches_for_parent(local_tid, now);
+            self.drain_thread_mailbox_on_idle(local_tid, now);
+        }
+    }
+
+    /// Gracefully shuts down and detaches a single Pi thread's subprocess and per-thread runtime
+    /// state for seamless native session relay (`WO-126`) without affecting any other Pi thread.
+    pub(super) fn shutdown_pi_session_for_relay(&mut self, local_tid: &str, now: i64) {
+        self.session_credentials
+            .revoke_for_thread(local_tid, Some(HarnessKind::Pi));
+        if let Some(rx) = self.pi_reclaim_done_rxs.remove(local_tid) {
+            let _ = rx.recv_timeout(Duration::from_secs(4));
+        }
+        if let Some(handle) = self.pi_reclaim_workers.remove(local_tid) {
+            let _ = handle.join();
+        }
+        self.active_pi_turns.remove(local_tid);
+        self.clear_child_turn_activity(local_tid);
+        self.pi_aborted_turn_tokens.remove(local_tid);
+        self.pending_pi_interactions
+            .retain(|_, p| p.local_thread_id != local_tid);
+        self.pi_last_activity_at.remove(local_tid);
+        self.pi_auto_reclaim_blocked_kinds.remove(local_tid);
+        self.pi_compacting_threads.remove(local_tid);
+        self.pi_lifecycles.remove(local_tid);
+
+        if let Some(mut client) = self.pi_clients.remove(local_tid) {
+            let _ = client.cancel_all_pending_extension_ui();
+            let _ = client.shutdown(Duration::from_secs(2));
+            let _ = self.db.append_journal_event(
+                Some(local_tid),
+                "pi.thread.seamless_relay_detached",
+                &serde_json::json!({ "process_torn_down": true }).to_string(),
+                now,
+            );
         }
     }
 

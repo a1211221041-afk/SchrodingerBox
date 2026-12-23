@@ -174,8 +174,11 @@ mod driver;
 mod fork;
 mod long_session;
 pub use long_session::{
-    LONG_SESSION_COMPACT_COOLDOWN_MS, MAX_WORKSPACE_FACT_SNAPSHOT_BYTES, SafePointDecision,
-    SafePointEvalInput, build_workspace_fact_snapshot, evaluate_safe_point_action,
+    LONG_SESSION_COMPACT_COOLDOWN_MS, MAX_RELAY_TRANSCRIPT_EXCERPT_BYTES,
+    MAX_SEAMLESS_RELAY_BRIEF_BYTES, MAX_THREAD_MAILBOX_BATCH_BYTES, MAX_THREAD_MAILBOX_MESSAGES,
+    MAX_WORKSPACE_FACT_SNAPSHOT_BYTES, MailboxEnqueueOutcome, QueuedMailboxMessage,
+    SafePointDecision, SafePointEvalInput, ThreadMailbox, build_seamless_relay_brief,
+    build_workspace_fact_snapshot, evaluate_safe_point_action,
 };
 mod peer_rpc;
 mod pi;
@@ -1646,8 +1649,10 @@ struct CoreWorker {
     local_session_workers: Vec<JoinHandle<()>>,
     /// Persisted long-session auto-maintenance policy (`WO-125`, disabled by default).
     long_session_policy: LongSessionPolicyConfig,
-    /// Per-thread safe-point maintenance state (`WO-125`).
+    /// Per-thread safe-point maintenance state (`WO-125`/`WO-126`).
     long_session_states: HashMap<String, long_session::LongSessionRuntimeState>,
+    /// Bounded non-preemptive FIFO mailbox for busy local threads (`WO-126`).
+    thread_mailbox: long_session::ThreadMailbox,
 }
 
 #[derive(Debug, Clone)]

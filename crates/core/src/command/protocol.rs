@@ -587,6 +587,11 @@ pub enum UiCommand {
     },
     /// Normalizes, persists, and broadcasts the long-session auto-maintenance policy (`WO-125`).
     UpdateLongSessionPolicy(LongSessionPolicyConfig),
+    /// Manually triggers an in-place seamless native session relay for an idle local thread
+    /// (`WO-126`), preserving the logical thread, transcript history, and armed watches.
+    SeamlessRelayThread {
+        thread_id: String,
+    },
     /// Reads the local host's Ed25519 `host_id` and DER X.509 `cert_sha256` summary (`M6-01`).
     GetLocalHostIdentity,
     /// Generates an out-of-band one-time pairing code (`wbpair1:...`) backed by a single-use nonce (`M6-01`).
@@ -897,6 +902,7 @@ impl UiCommand {
             Self::ExtractThreadReferenceExcerpt { .. } => "ExtractThreadReferenceExcerpt",
             Self::SetBackgroundHostMode { .. } => "SetBackgroundHostMode",
             Self::UpdateLongSessionPolicy(_) => "UpdateLongSessionPolicy",
+            Self::SeamlessRelayThread { .. } => "SeamlessRelayThread",
             Self::GetLocalHostIdentity => "GetLocalHostIdentity",
             Self::GeneratePairingCode { .. } => "GeneratePairingCode",
             Self::GeneratePermissionedPairingCode { .. } => "GeneratePermissionedPairingCode",
