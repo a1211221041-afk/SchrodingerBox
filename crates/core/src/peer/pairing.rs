@@ -1,5 +1,6 @@
-//! Out-of-band one-time pairing codes (`wbpair1:<base64url>`) with single-use nonce registry,
-//! expiry validation, and SQLite persistence (`M6-01`).
+//! Out-of-band one-time pairing codes (`sbpair1:<base64url>`, backward-compatible with
+//! `wbpair1:<base64url>`) with single-use nonce registry, expiry validation, and SQLite
+//! persistence (`M6-01` / `WO-130`).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -13,8 +14,10 @@ use super::identity::{encode_lower_hex, normalize_sha256_hex, validate_host_id};
 use super::{HostIdentity, PairedPeerRecord, PeerError};
 use crate::store::WorkbenchDb;
 
-/// String prefix identifying version-1 out-of-band Workbench pairing codes.
-pub const PAIRING_CODE_PREFIX: &str = "wbpair1:";
+/// String prefix identifying version-1 out-of-band SchrodingerBox pairing codes.
+pub const PAIRING_CODE_PREFIX: &str = "sbpair1:";
+/// Legacy version-1 pairing code prefix accepted for backward-compatible decoding.
+pub const LEGACY_PAIRING_CODE_PREFIX: &str = "wbpair1:";
 /// Wire schema version embedded inside [`PairingPayload`].
 pub const PAIRING_CODE_VERSION: u8 = 1;
 /// Default pairing code time-to-live (10 minutes).
@@ -255,7 +258,7 @@ pub(crate) fn sanitize_relay_url(relay_url: Option<String>) -> Result<Option<Str
     }
 }
 
-/// Encodes a validated [`PairingPayload`] into a `wbpair1:<base64url>` out-of-band pairing string.
+/// Encodes a validated [`PairingPayload`] into an `sbpair1:<base64url>` out-of-band pairing string.
 pub fn encode_pairing_code(payload: &PairingPayload) -> Result<String, PeerError> {
     validate_pairing_payload(payload)?;
     let json = serde_json::to_vec(payload)
@@ -263,15 +266,19 @@ pub fn encode_pairing_code(payload: &PairingPayload) -> Result<String, PeerError
     Ok(format!("{PAIRING_CODE_PREFIX}{}", URL_SAFE_NO_PAD.encode(json)))
 }
 
-/// Decodes and structurally validates a `wbpair1:<base64url>` pairing code string.
+/// Decodes and structurally validates an `sbpair1:<base64url>` (or legacy `wbpair1:<base64url>`)
+/// pairing code string.
 pub fn decode_pairing_code(code: &str) -> Result<PairingPayload, PeerError> {
     let trimmed = code.trim();
     if trimmed.len() > MAX_PAIRING_CODE_LEN {
         return Err(PeerError::InvalidInput("pairing code exceeds maximum length".into()));
     }
-    let Some(encoded) = trimmed.strip_prefix(PAIRING_CODE_PREFIX) else {
+    let Some(encoded) = trimmed
+        .strip_prefix(PAIRING_CODE_PREFIX)
+        .or_else(|| trimmed.strip_prefix(LEGACY_PAIRING_CODE_PREFIX))
+    else {
         return Err(PeerError::InvalidInput(format!(
-            "pairing code must start with '{PAIRING_CODE_PREFIX}'"
+            "pairing code must start with '{PAIRING_CODE_PREFIX}' or '{LEGACY_PAIRING_CODE_PREFIX}'"
         )));
     };
     let json_bytes = URL_SAFE_NO_PAD

@@ -34,10 +34,11 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 pub use grant::{
-    PAIRING_V2_PREFIX, PAIRING_V2_VERSION, PairingV2Payload, PairingV2Summary, PeerCapabilities,
-    PeerCapabilityKind, PeerContext, PeerGrantDraft, PeerPermissionGrant, constant_time_eq_ascii,
-    decode_pairing_v2_code, encode_pairing_v2_code, generate_pairing_v2_secret_hex,
-    hash_pairing_secret_hex, validate_grant_draft,
+    LEGACY_PAIRING_V2_PREFIX, PAIRING_V2_PREFIX, PAIRING_V2_VERSION, PairingV2Payload,
+    PairingV2Summary, PeerCapabilities, PeerCapabilityKind, PeerContext, PeerGrantDraft,
+    PeerInviteRedeemRequest, PeerInviteRedeemResponse, PeerPermissionGrant,
+    constant_time_eq_ascii, decode_pairing_v2_code, encode_pairing_v2_code,
+    generate_pairing_v2_secret_hex, hash_pairing_secret_hex, validate_grant_draft,
 };
 pub use identity::{
     HostIdentity, HostIdentitySummary, PEER_CERT_FILE_NAME, PEER_KEY_FILE_NAME,
@@ -48,14 +49,16 @@ pub use scoped_fs::{
     list_scoped_dir_entries, read_scoped_file_bounded, resolve_scoped_workspace_path,
 };
 pub use mtls::{
-    AuthenticatedClientStream, AuthenticatedServerStream, LivePeerTrustStore, PEER_ALPN_PROTOCOL,
-    PeerMtlsAcceptor, PeerMtlsConnector, PeerTrustStore, TrustedPeer, build_mtls_client_config,
-    build_mtls_server_config, peer_server_name,
+    AcceptedPeerStream, AuthenticatedClientStream, AuthenticatedServerStream, LivePeerTrustStore,
+    PAIR_ALPN_PROTOCOL, PEER_ALPN_PROTOCOL, PeerMtlsAcceptor, PeerMtlsConnector, PeerTrustStore,
+    TrustedPeer, build_mtls_client_config, build_mtls_server_config,
+    build_pair_enrollment_client_config, build_pair_enrollment_server_config,
+    derive_peer_identity_from_cert_der, peer_server_name,
 };
 pub use pairing::{
-    DEFAULT_PAIRING_TTL_MS, IssuedPairingCode, PAIRING_CODE_PREFIX, PAIRING_CODE_VERSION,
-    PairingNonceRegistry, PairingPayload, consume_peer_pairing_code_into_db, decode_pairing_code,
-    encode_pairing_code,
+    DEFAULT_PAIRING_TTL_MS, IssuedPairingCode, LEGACY_PAIRING_CODE_PREFIX, PAIRING_CODE_PREFIX,
+    PAIRING_CODE_VERSION, PairingNonceRegistry, PairingPayload, consume_peer_pairing_code_into_db,
+    decode_pairing_code, encode_pairing_code,
 };
 pub use policy::{
     AuthorizedRemoteAction, AuthorizedRemoteRequest, FORBIDDEN_REMOTE_FIELDS, PeerPolicyRejection,
@@ -103,6 +106,7 @@ pub use runtime::{
 };
 pub use service::{
     PeerRpcBackend, PeerRpcClient, PeerRpcServer, PeerRpcServerMetrics, accept_and_serve_stream,
+    handle_pair_enrollment_stream, redeem_peer_invite_over_stream, redeem_peer_invite_over_tls,
     serve_mtls_stream,
 };
 pub use tailnet::{
