@@ -69,6 +69,73 @@ pub(super) fn is_queued_submit_origin(origin: &SubmitOrigin) -> bool {
         .is_some_and(|(key, _)| key.starts_with(QUEUED_SUBMIT_ORIGIN_PREFIX))
 }
 
+/// Submission routing mode for `WorkbenchShell::send_or_queue` (`WO-134`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ComposerSubmitMode {
+    /// Plain `Enter` / primary Send button: enqueue when active thread is running, else direct send.
+    Default,
+    /// `Ctrl+Enter` (`Cmd+Enter` on macOS): bypass running queue and send/steer draft directly.
+    BypassQueueDirectSend,
+    /// Explicit "加入排队" menu action: always enqueue onto the active thread's queue.
+    ForceQueue,
+}
+
+/// Pure routing decision for `Ctrl+Enter` (`Cmd+Enter` on macOS) secondary submit (`WO-134`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SecondaryEnterAction {
+    /// Bypass running queue and immediately send/steer the current composer draft.
+    DirectSendDraft,
+    /// Composer draft is empty while queued items exist: preserve legacy steer-all-queued behavior.
+    SendAllQueued,
+    /// Neither draft nor queued messages are present.
+    Noop,
+}
+
+/// Returns `true` when the active composer draft carries any submittable payload, including
+/// annotation-only drafts with empty prose (`WO-134`).
+pub(super) fn has_submittable_draft_content(
+    text: &str,
+    annotations: &[DraftAnnotation],
+    images: &[ImageAttachment],
+    files: &[FilePathAttachment],
+    has_confirmed_slash: bool,
+) -> bool {
+    !text.trim().is_empty()
+        || !annotations.is_empty()
+        || !images.is_empty()
+        || !files.is_empty()
+        || has_confirmed_slash
+}
+
+/// Decides what `Ctrl+Enter` (`Cmd+Enter` on macOS) should trigger (`WO-134`):
+/// - Any submittable draft (including annotation-only) bypasses the queue and sends directly.
+/// - An empty draft with queued messages preserves legacy steer-all-queued behavior.
+pub(super) const fn decide_secondary_enter_action(
+    has_submittable_draft: bool,
+    has_queued_messages: bool,
+) -> SecondaryEnterAction {
+    if has_submittable_draft {
+        SecondaryEnterAction::DirectSendDraft
+    } else if has_queued_messages {
+        SecondaryEnterAction::SendAllQueued
+    } else {
+        SecondaryEnterAction::Noop
+    }
+}
+
+/// Pure gate deciding whether `send_or_queue` should enqueue into the running queue or send
+/// directly (`WO-014` / `WO-134`).
+pub(super) const fn should_enqueue_submission(
+    mode: ComposerSubmitMode,
+    is_active_thread_running: bool,
+) -> bool {
+    match mode {
+        ComposerSubmitMode::Default => is_active_thread_running,
+        ComposerSubmitMode::BypassQueueDirectSend => false,
+        ComposerSubmitMode::ForceQueue => true,
+    }
+}
+
 /// Returns `true` when a local thread is actively executing a foreground turn and plain `Enter` /
 /// Send clicks should enqueue into the per-thread queue instead of steering directly (`WO-014`).
 pub(super) fn is_thread_running_for_queue(thread: &ThreadSummary) -> bool {
@@ -2177,16 +2244,60 @@ impl WorkbenchShell {
     }
 
     pub fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.send_or_queue(false, window, cx);
+        self.send_or_queue(ComposerSubmitMode::Default, window, cx);
     }
 
-    /// Secondary Enter is bound to this entry point by the shell. v4 queues the
-    /// current draft only. Sending the entire queue requires the explicit menu action.
+    /// Explicit "加入排队" menu entry point that enqueues the current draft onto the active
+    /// thread's queue (`WO-014` / `WO-134`).
+    pub fn enqueue_composer_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_or_queue(ComposerSubmitMode::ForceQueue, window, cx);
+    }
+
+    /// Secondary Enter (`Ctrl+Enter`, or `Cmd+Enter` on macOS) (`WO-134`):
+    /// - When the composer has submittable content (text, annotations, images, files, or slash),
+    ///   bypasses the running queue and immediately sends/steers the current draft.
+    /// - When the composer is empty and queued messages exist, preserves legacy steer-all-queued.
     pub fn submit_or_steer_all_queued(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.send_or_queue(true, window, cx);
+        if self.is_any_input_composing(cx) {
+            return;
+        }
+        let textarea_text = self.composer_textarea.read(cx).value().to_string();
+        let active_key = self.store.active_composer_draft_key();
+        let has_draft = has_submittable_draft_content(
+            &textarea_text,
+            self.store.draft_annotations_for(active_key.as_deref()),
+            self.store.draft_images_for(active_key.as_deref()),
+            self.store.draft_files_for(active_key.as_deref()),
+            self.active_confirmed_slash_command().is_some(),
+        );
+        let has_queued = self
+            .active_queue_key()
+            .is_some_and(|key| !self.queued_messages.is_empty_for(&key));
+        match decide_secondary_enter_action(has_draft, has_queued) {
+            SecondaryEnterAction::DirectSendDraft => {
+                self.send_or_queue(ComposerSubmitMode::BypassQueueDirectSend, window, cx);
+            }
+            SecondaryEnterAction::SendAllQueued => {
+                self.send_all_queued(window, cx);
+            }
+            SecondaryEnterAction::Noop => {
+                if !self
+                    .store
+                    .draft_references_for(active_key.as_deref())
+                    .is_empty()
+                {
+                    self.send_or_queue(ComposerSubmitMode::BypassQueueDirectSend, window, cx);
+                }
+            }
+        }
     }
 
-    fn send_or_queue(&mut self, force_queue: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn send_or_queue(
+        &mut self,
+        mode: ComposerSubmitMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_any_input_composing(cx) {
             return;
         }
@@ -2288,7 +2399,8 @@ impl WorkbenchShell {
             return;
         }
         // Recheck Git once per action, before clearing the draft or cancelling its save.
-        let queued = if force_queue || self.is_active_thread_running_for_queue() {
+        let queued =
+            if should_enqueue_submission(mode, self.is_active_thread_running_for_queue()) {
             let Some(key) = self.active_queue_key() else {
                 self.show_toast(
                     crate::theme::ToastTone::Info,
@@ -2490,11 +2602,12 @@ impl WorkbenchShell {
                 }
                 self.model_sync.clear_all_user_picked_in_draft();
                 // 0ms optimistic new local thread: immediately insert placeholder thread & user
-                // message (with reference chips & image attachments), switch view, and clear
-                // composer before backend confirmation arrives.
-                let Some(temp_thread_id) = self.store.begin_optimistic_new_thread_with_images(
+                // message (with reference chips, annotations & image attachments), switch view,
+                // and clear composer before backend confirmation arrives.
+                let Some(temp_thread_id) = self.store.begin_optimistic_new_thread_with_media(
                     &raw,
                     references.clone(),
+                    annotations.clone(),
                     images.clone(),
                 ) else {
                     return;
@@ -2821,17 +2934,23 @@ impl WorkbenchShell {
                 })
         });
         let is_archived = self.store.is_viewing_archived_thread();
-        let draft_text_non_empty = match live_text_override {
-            Some(text) => !text.trim().is_empty(),
-            None => !self.store.draft_for(key.as_deref()).trim().is_empty(),
+        let draft_text = match live_text_override {
+            Some(text) => text,
+            None => self.store.draft_for(key.as_deref()),
         };
-        let has_images = !self.store.draft_images_for(key.as_deref()).is_empty();
-        let has_files = !self.store.draft_files_for(key.as_deref()).is_empty();
-        let has_annotations = !self.store.draft_annotations_for(key.as_deref()).is_empty();
+        let draft_images = self.store.draft_images_for(key.as_deref());
+        let draft_files = self.store.draft_files_for(key.as_deref());
+        let draft_annotations = self.store.draft_annotations_for(key.as_deref());
+        let has_images = !draft_images.is_empty();
         let has_refs = !self.store.draft_references_for(key.as_deref()).is_empty();
         let has_slash = self.active_confirmed_slash_command().is_some();
-        let has_valid_draft =
-            draft_text_non_empty || has_images || has_files || has_annotations || has_slash;
+        let has_valid_draft = has_submittable_draft_content(
+            draft_text,
+            draft_annotations,
+            draft_images,
+            draft_files,
+            has_slash,
+        );
         let has_only_references = has_refs && !has_valid_draft;
         // D1: Local threads in `NeedsAttention` (awaiting approval/question) remain stoppable so
         // users never lose the Stop affordance while blocked on an active interaction.

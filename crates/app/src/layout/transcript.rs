@@ -824,6 +824,8 @@ impl WorkbenchShell {
             self.schedule_draft_save(payload, cx);
         }
         TextSelection::clear(window, cx);
+        self.composer_textarea
+            .update(cx, |ta, cx| ta.focus(window, cx));
         self.show_toast(
             crate::theme::ToastTone::Info,
             "已加入输入框引用槽 · 点击芯片可跳回原文",
@@ -1573,6 +1575,8 @@ impl WorkbenchShell {
         self.annotation_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         TextSelection::clear(window, cx);
+        self.composer_textarea
+            .update(cx, |ta, cx| ta.focus(window, cx));
         cx.notify();
     }
 

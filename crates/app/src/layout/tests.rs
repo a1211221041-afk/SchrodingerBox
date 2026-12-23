@@ -7967,3 +7967,205 @@ fn wo_119c2_remote_file_browser_state_isolates_hosts_and_clears_on_switch() {
     assert_eq!(confirmed[0].additions, 2);
     assert_eq!(confirmed[0].deletions, 1);
 }
+
+#[test]
+fn wo_134_annotation_only_draft_is_submittable_on_enter() {
+    use crate::composer::resolve_composer_actions;
+    use workbench_core::model::{DraftAnnotation, format_prompt_with_annotations};
+
+    let ann = DraftAnnotation {
+        id: "ann-wo-134-1".into(),
+        target_item_id: "msg-1".into(),
+        source_start: 0,
+        source_end: 12,
+        quote: "原文关键片段".into(),
+        note: "请重点检查这段边界".into(),
+        extra_ranges: Vec::new(),
+    };
+
+    // 1. Submittability predicate returns false for empty draft and true for annotation-only draft.
+    assert!(!compose::has_submittable_draft_content(
+        "   ",
+        &[],
+        &[],
+        &[],
+        false,
+    ));
+    let can_submit = compose::has_submittable_draft_content(
+        "   ",
+        std::slice::from_ref(&ann),
+        &[],
+        &[],
+        false,
+    );
+    assert!(can_submit, "annotation-only draft must be submittable");
+
+    // 2. Plain Enter submits when not IME composing; IME composition remains guarded.
+    assert_eq!(
+        decide_composer_enter_action(false, false, can_submit),
+        ComposerEnterAction::Submit
+    );
+    assert_eq!(
+        decide_composer_enter_action(true, false, can_submit),
+        ComposerEnterAction::DeferToIme
+    );
+
+    // 3. Unified action gate allows send/queue for both local and remote annotation-only drafts.
+    let local_idle = resolve_composer_actions(
+        false, false, false, false, false, can_submit, false, false, false, false, false, false,
+        false, 0,
+    );
+    assert!(local_idle.can_send_or_queue);
+    let remote_idle = resolve_composer_actions(
+        false, true, false, false, false, can_submit, false, false, false, false, false, false,
+        false, 0,
+    );
+    assert!(remote_idle.can_send_or_queue);
+
+    // 4. Existing local thread: empty prose + 1 annotation submits cleanly and clears draft.
+    let mut store = WorkbenchStore::with_demo_data();
+    let tid = store.active_thread_id.clone().expect("active thread");
+    let before_len = store.active_thread().expect("thread").transcript.len();
+    store.upsert_draft_annotation(Some(&tid), ann.clone());
+    let submitted_tid = store
+        .submit_message("   ")
+        .expect("annotation-only draft must submit on existing thread");
+    assert_eq!(submitted_tid, tid);
+    let thread = store.active_thread().expect("thread");
+    assert_eq!(thread.transcript.len(), before_len + 1);
+    match thread.transcript.last().expect("submitted user item") {
+        TranscriptItem::UserMessage {
+            content,
+            annotations,
+            ..
+        } => {
+            assert!(content.is_empty());
+            assert_eq!(annotations, &vec![ann.clone()]);
+        }
+        other => panic!("expected UserMessage, got {other:?}"),
+    }
+    assert!(store.draft_annotations_for(Some(&tid)).is_empty());
+
+    // 5. Empty-state local new thread (optimistic + in-memory): annotation-only draft succeeds.
+    store.active_thread_id = None;
+    store.upsert_draft_annotation(None, ann.clone());
+    let temp_id = store
+        .begin_optimistic_new_thread_with_media("  ", Vec::new(), vec![ann.clone()], Vec::new())
+        .expect("optimistic new thread must accept annotation-only draft");
+    let opt_thread = store
+        .threads
+        .iter()
+        .find(|t| t.id == temp_id)
+        .expect("optimistic thread inserted");
+    assert!(opt_thread.title.contains("请重点检查这段边界"));
+    match opt_thread.transcript.first().expect("optimistic user msg") {
+        TranscriptItem::UserMessage {
+            content,
+            annotations,
+            ..
+        } => {
+            assert!(content.is_empty());
+            assert_eq!(annotations, &vec![ann.clone()]);
+        }
+        other => panic!("expected UserMessage, got {other:?}"),
+    }
+
+    store.active_thread_id = None;
+    store.upsert_draft_annotation(None, ann.clone());
+    let new_tid = store
+        .submit_message("")
+        .expect("in-memory empty-state submit_message must accept annotation-only draft");
+    let created = store
+        .threads
+        .iter()
+        .find(|t| t.id == new_tid)
+        .expect("created thread");
+    match created.transcript.first().expect("first user msg") {
+        TranscriptItem::UserMessage {
+            content,
+            annotations,
+            ..
+        } => {
+            assert!(content.is_empty());
+            assert_eq!(annotations, &vec![ann.clone()]);
+        }
+        other => panic!("expected UserMessage, got {other:?}"),
+    }
+
+    // 6. Harness prompt packaging emits non-empty annotation envelope even when prose is empty.
+    let packaged = format_prompt_with_annotations("", std::slice::from_ref(&ann));
+    assert!(packaged.contains("<user_annotations>"));
+    assert!(packaged.contains("请重点检查这段边界"));
+}
+
+#[test]
+fn wo_134_ctrl_enter_bypasses_running_queue_without_hint() {
+    use crate::composer::resolve_composer_actions;
+    use compose::{
+        ComposerSubmitMode, SecondaryEnterAction, decide_secondary_enter_action,
+        should_enqueue_submission,
+    };
+
+    // 1. Running session: plain Enter enqueues, while Ctrl/Cmd+Enter bypasses queue to send directly.
+    assert!(should_enqueue_submission(ComposerSubmitMode::Default, true));
+    assert!(!should_enqueue_submission(
+        ComposerSubmitMode::Default,
+        false
+    ));
+    assert!(!should_enqueue_submission(
+        ComposerSubmitMode::BypassQueueDirectSend,
+        true
+    ));
+    assert!(!should_enqueue_submission(
+        ComposerSubmitMode::BypassQueueDirectSend,
+        false
+    ));
+    assert!(should_enqueue_submission(
+        ComposerSubmitMode::ForceQueue,
+        false
+    ));
+
+    // 2. Secondary Enter routing:
+    //    - Non-empty draft (whether queue is empty or non-empty) -> direct send/steer draft.
+    //    - Empty draft with queued items -> preserve legacy steer-all-queued behavior.
+    //    - Empty draft with empty queue -> no-op.
+    assert_eq!(
+        decide_secondary_enter_action(true, false),
+        SecondaryEnterAction::DirectSendDraft
+    );
+    assert_eq!(
+        decide_secondary_enter_action(true, true),
+        SecondaryEnterAction::DirectSendDraft
+    );
+    assert_eq!(
+        decide_secondary_enter_action(false, true),
+        SecondaryEnterAction::SendAllQueued
+    );
+    assert_eq!(
+        decide_secondary_enter_action(false, false),
+        SecondaryEnterAction::Noop
+    );
+
+    // 3. NeedsAttention safety gate still blocks direct send/queue.
+    let blocked_attention = resolve_composer_actions(
+        false, false, false, false, false, true, false, false, false, true, false, false, true, 1,
+    );
+    assert!(!blocked_attention.can_send_or_queue);
+
+    // 4. Wiring contract: Ctrl/Cmd+Enter routes through `submit_or_steer_all_queued` with IME
+    //    guard, bypasses running queue on non-empty draft, preserves `send_all_queued` on empty
+    //    draft, and keeps the explicit menu action on `enqueue_composer_draft` without adding hints.
+    let compose_src = include_str!("compose.rs");
+    let secondary_fn = compose_src
+        .split("pub fn submit_or_steer_all_queued(")
+        .nth(1)
+        .and_then(|s| s.split("fn send_or_queue(").next())
+        .expect("submit_or_steer_all_queued body");
+    assert!(secondary_fn.contains("self.is_any_input_composing(cx)"));
+    assert!(secondary_fn.contains("decide_secondary_enter_action(has_draft, has_queued)"));
+    assert!(secondary_fn.contains("ComposerSubmitMode::BypassQueueDirectSend"));
+    assert!(secondary_fn.contains("self.send_all_queued(window, cx)"));
+
+    let composer_src = include_str!("../composer/mod.rs");
+    assert!(composer_src.contains("this.enqueue_composer_draft(window, cx)"));
+}
