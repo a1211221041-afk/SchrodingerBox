@@ -166,6 +166,8 @@ struct TrackedThreadMeta {
     thread_title: String,
     last_state: ThreadRunState,
     run_epoch: u64,
+    active_interaction_ids: HashSet<String>,
+    needs_attention_notified_epoch: Option<u64>,
 }
 
 /// Stateful notification classifier and deduplicator.
@@ -223,6 +225,11 @@ impl NotificationTracker {
                 thread_title: thread_title.to_string(),
                 last_state: state.clone(),
                 run_epoch: initial_epoch,
+                active_interaction_ids: pending_interactions
+                    .iter()
+                    .map(|p| p.id.clone())
+                    .collect(),
+                needs_attention_notified_epoch: None,
             },
         );
 
@@ -236,6 +243,12 @@ impl NotificationTracker {
                 "会话需要审批或人工处理".to_string(),
                 now_ms,
             ) {
+                if let Some(meta) = self
+                    .threads
+                    .get_mut(&(host_id.to_string(), thread_id.to_string()))
+                {
+                    meta.needs_attention_notified_epoch = Some(initial_epoch);
+                }
                 out.push(ev);
             }
         }
@@ -290,15 +303,38 @@ impl NotificationTracker {
                         now_ms,
                     ));
                 } else {
-                    let (kind, key, summary) = classify_interaction_from_item(&item.item);
-                    if let Some(ev) = self.emit_once(host_id, thread_id, kind, key, summary, now_ms)
-                    {
+                    let (kind, interaction_id, summary) = classify_interaction_from_item(&item.item);
+                    if let Some(ev) = self.emit_interaction_once(
+                        host_id,
+                        thread_id,
+                        kind,
+                        &interaction_id,
+                        summary,
+                        now_ms,
+                    ) {
                         out.push(ev);
                     }
                 }
                 out
             }
-            RemoteThreadViewUpdate::InteractionResolved { state, .. } => {
+            RemoteThreadViewUpdate::InteractionResolved {
+                interaction_id,
+                state,
+                pending_interactions,
+                ..
+            } => {
+                if let Some(meta) = self
+                    .threads
+                    .get_mut(&(host_id.to_string(), thread_id.to_string()))
+                {
+                    meta.active_interaction_ids.remove(interaction_id);
+                    for p in pending_interactions {
+                        meta.active_interaction_ids.insert(p.id.clone());
+                    }
+                    if !matches!(state, ThreadRunState::NeedsAttention) {
+                        meta.needs_attention_notified_epoch = None;
+                    }
+                }
                 self.apply_state_transition(host_id, thread_id, state, now_ms)
             }
             _ => Vec::new(),
@@ -326,11 +362,11 @@ impl NotificationTracker {
             } else {
                 pending.summary.trim().to_string()
             };
-            if let Some(ev) = self.emit_once(
+            if let Some(ev) = self.emit_interaction_once(
                 host_id,
                 &pending.thread_id,
                 kind,
-                format!("interaction:{}", pending.interaction_id),
+                &pending.interaction_id,
                 summary,
                 now_ms,
             ) {
@@ -371,6 +407,8 @@ impl NotificationTracker {
                 },
                 last_state: ThreadRunState::Idle,
                 run_epoch: 0,
+                active_interaction_ids: HashSet::new(),
+                needs_attention_notified_epoch: None,
             });
     }
 
@@ -391,7 +429,12 @@ impl NotificationTracker {
         if next_state.is_running() && !was_running {
             meta.run_epoch = meta.run_epoch.saturating_add(1);
         }
+        if !matches!(next_state, ThreadRunState::NeedsAttention) {
+            meta.active_interaction_ids.clear();
+            meta.needs_attention_notified_epoch = None;
+        }
         let run_epoch = meta.run_epoch;
+        let has_active_interactions = !meta.active_interaction_ids.is_empty();
         meta.last_state = next_state.clone();
 
         let mut out = Vec::new();
@@ -408,6 +451,7 @@ impl NotificationTracker {
             }
         } else if matches!(next_state, ThreadRunState::NeedsAttention)
             && !matches!(prev_state, ThreadRunState::NeedsAttention)
+            && !has_active_interactions
         {
             if let Some(ev) = self.emit_once(
                 host_id,
@@ -417,6 +461,9 @@ impl NotificationTracker {
                 "会话需要审批或人工处理".to_string(),
                 now_ms,
             ) {
+                if let Some(meta) = self.threads.get_mut(&key) {
+                    meta.needs_attention_notified_epoch = Some(run_epoch);
+                }
                 out.push(ev);
             }
         }
@@ -441,18 +488,59 @@ impl NotificationTracker {
             } else {
                 item.summary.trim().to_string()
             };
-            if let Some(ev) = self.emit_once(
-                host_id,
-                thread_id,
-                kind,
-                format!("interaction:{}", item.id),
-                summary,
-                now_ms,
-            ) {
+            if let Some(ev) =
+                self.emit_interaction_once(host_id, thread_id, kind, &item.id, summary, now_ms)
+            {
                 out.push(ev);
             }
         }
         out
+    }
+
+    /// Emits a notification for a concrete `interaction_id`, coordinating with the
+    /// `NeedsAttention` fallback so a single approval turn never emits two notifications
+    /// regardless of whether `InteractionRequested` or `ThreadStateUpdated{NeedsAttention}`
+    /// arrives first.
+    fn emit_interaction_once(
+        &mut self,
+        host_id: &str,
+        thread_id: &str,
+        kind: MobileNotificationKind,
+        interaction_id: &str,
+        summary: String,
+        now_ms: i64,
+    ) -> Option<MobileNotificationEvent> {
+        let map_key = (host_id.to_string(), thread_id.to_string());
+        let mut covered_by_fallback = false;
+        if let Some(meta) = self.threads.get_mut(&map_key) {
+            meta.active_interaction_ids
+                .insert(interaction_id.to_string());
+            if kind == MobileNotificationKind::ApprovalRequired
+                && meta.needs_attention_notified_epoch == Some(meta.run_epoch)
+            {
+                meta.needs_attention_notified_epoch = None;
+                covered_by_fallback = true;
+            }
+        }
+
+        let dedup_key = NotificationDedupKey {
+            host_id: host_id.to_string(),
+            thread_id: thread_id.to_string(),
+            kind,
+            key: format!("interaction:{interaction_id}"),
+        };
+        if covered_by_fallback {
+            self.emitted.insert(dedup_key);
+            return None;
+        }
+        self.emit_once(
+            host_id,
+            thread_id,
+            kind,
+            dedup_key.key,
+            summary,
+            now_ms,
+        )
     }
 
     fn emit_once(
@@ -510,11 +598,11 @@ fn classify_interaction_from_item(
             } else {
                 default_summary_for_kind(kind).to_string()
             };
-            (kind, format!("interaction:{}", card.id), summary)
+            (kind, card.id.clone(), summary)
         }
         _ => (
             MobileNotificationKind::ApprovalRequired,
-            format!("interaction-item:{}", item.id()),
+            item.id().to_string(),
             default_summary_for_kind(MobileNotificationKind::ApprovalRequired).to_string(),
         ),
     }

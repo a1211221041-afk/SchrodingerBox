@@ -16,14 +16,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sb_mobile_peer_client::{
-    MobileNotificationKind, NotificationTracker, dispatch_command_json,
+    BridgeCommand, MobileNotificationKind, NotificationTracker, dispatch_command_json,
 };
 use serde_json::{Value, json};
 use workbench_core::command::{CoreEvent, CoreHandle, CoreRuntime, CoreRuntimeConfig, UiCommand};
 use workbench_core::model::{
     ApprovalDetail, ApprovalTargetKind, HarnessKind, InteractionCard, InteractionPayload,
     PendingInteractionKind, PendingInteractionRef, QuestionDetail, SequencedTranscriptItem,
-    ThreadRunState, TranscriptItem, TurnMetrics,
+    ThinkingLevel, ThreadRunState, TranscriptItem, TurnMetrics,
 };
 use workbench_core::peer::{
     PeerCapabilities, PeerGrantDraft, RemotePendingInteraction, RemoteThreadViewUpdate,
@@ -423,7 +423,8 @@ fn wo_131_notification_tracker_transitions_and_idempotency() {
     );
     assert!(dup_completed.is_empty());
 
-    // 3. NeedsAttention triggers ApprovalRequired once and deduplicates repeats.
+    // 3. Order B: NeedsAttention arrives BEFORE InteractionRequested in the same approval turn
+    //    -> emits exactly 1 ApprovalRequired notification total (mutually exclusive).
     let needs_attn = tracker.on_thread_view_update(
         host_id,
         host_name,
@@ -451,7 +452,64 @@ fn wo_131_notification_tracker_transitions_and_idempotency() {
     );
     assert!(dup_needs_attn.is_empty());
 
-    // 4. InteractionRequested (Approval) triggers ApprovalRequired once per interaction_id.
+    let approval_card_order_b = InteractionCard {
+        id: "int-approve-order-b".into(),
+        related_tool_id: None,
+        title: "Run cargo release".into(),
+        summary: "Execute shell command".into(),
+        payload: InteractionPayload::Approval(ApprovalDetail {
+            target: ApprovalTargetKind::Command,
+            command: Some("cargo build --release".into()),
+            cwd: None,
+            diff_files: Vec::new(),
+            reason: None,
+        }),
+        resolution: None,
+    };
+    let approval_after_needs_attn = tracker.on_thread_view_update(
+        host_id,
+        host_name,
+        thread_id,
+        title,
+        &RemoteThreadViewUpdate::InteractionRequested {
+            item: Box::new(SequencedTranscriptItem {
+                item_seq: 9,
+                item: TranscriptItem::interaction("item-approve-b", approval_card_order_b),
+            }),
+            state: ThreadRunState::NeedsAttention,
+            pending_interactions: vec![PendingInteractionRef {
+                id: "int-approve-order-b".into(),
+                kind: PendingInteractionKind::Approval,
+                summary: "Approve command execution".into(),
+            }],
+        },
+        1_360,
+    );
+    assert!(
+        approval_after_needs_attn.is_empty(),
+        "same approval turn must not emit a second ApprovalRequired after NeedsAttention fallback"
+    );
+
+    // 4. Order A (fresh Running turn): InteractionRequested arrives BEFORE
+    //    ThreadStateUpdated{NeedsAttention} -> emits exactly 1 ApprovalRequired total.
+    assert!(
+        tracker
+            .on_thread_view_update(
+                host_id,
+                host_name,
+                thread_id,
+                title,
+                &RemoteThreadViewUpdate::ThreadStateUpdated {
+                    state: ThreadRunState::Running {
+                        action_summary: "Preparing next tool call".into(),
+                    },
+                    turn_metrics: TurnMetrics::default(),
+                },
+                1_380,
+            )
+            .is_empty()
+    );
+
     let approval_card = InteractionCard {
         id: "int-approve-1".into(),
         related_tool_id: None,
@@ -492,6 +550,23 @@ fn wo_131_notification_tracker_transitions_and_idempotency() {
         MobileNotificationKind::ApprovalRequired
     );
     assert_eq!(approval_notifs[0].summary, "Approve command execution");
+
+    // Trailing ThreadStateUpdated{NeedsAttention} for the same approval turn MUST be suppressed.
+    let trailing_needs_attn = tracker.on_thread_view_update(
+        host_id,
+        host_name,
+        thread_id,
+        title,
+        &RemoteThreadViewUpdate::ThreadStateUpdated {
+            state: ThreadRunState::NeedsAttention,
+            turn_metrics: TurnMetrics::default(),
+        },
+        1_410,
+    );
+    assert!(
+        trailing_needs_attn.is_empty(),
+        "NeedsAttention after InteractionRequested must not emit a duplicate ApprovalRequired"
+    );
 
     // Duplicate InteractionRequested with same interaction_id is suppressed.
     let dup_approval = tracker.on_thread_view_update(
@@ -599,4 +674,58 @@ fn wo_131_notification_tracker_transitions_and_idempotency() {
         second_complete[0].kind,
         MobileNotificationKind::TaskCompleted
     );
+}
+
+#[test]
+fn wo_131_bridge_command_case_insensitive_harness_and_thinking_level() {
+    let lower_cmd: BridgeCommand = serde_json::from_value(json!({
+        "cmd": "create_thread",
+        "host_id": "wb-1",
+        "shared_workspace_id": "sws-1",
+        "harness": "codex",
+        "first_prompt": "hello",
+        "thinking_level": "xhigh",
+    }))
+    .expect("lowercase harness and thinking_level must parse");
+    assert!(matches!(
+        lower_cmd,
+        BridgeCommand::CreateThread {
+            harness: HarnessKind::Codex,
+            thinking_level: Some(ThinkingLevel::XHigh),
+            ..
+        }
+    ));
+
+    let pascal_cmd: BridgeCommand = serde_json::from_value(json!({
+        "cmd": "create_thread",
+        "host_id": "wb-1",
+        "shared_workspace_id": "sws-1",
+        "harness": "Agy",
+        "first_prompt": "hello",
+        "thinking_level": "High",
+    }))
+    .expect("PascalCase harness and thinking_level must parse");
+    assert!(matches!(
+        pascal_cmd,
+        BridgeCommand::CreateThread {
+            harness: HarnessKind::Agy,
+            thinking_level: Some(ThinkingLevel::High),
+            ..
+        }
+    ));
+
+    let update_cmd: BridgeCommand = serde_json::from_value(json!({
+        "cmd": "update_thread_config",
+        "host_id": "wb-1",
+        "thread_id": "thr-1",
+        "thinking_level": "medium",
+    }))
+    .expect("lowercase thinking_level in update_thread_config must parse");
+    assert!(matches!(
+        update_cmd,
+        BridgeCommand::UpdateThreadConfig {
+            thinking_level: Some(ThinkingLevel::Medium),
+            ..
+        }
+    ));
 }

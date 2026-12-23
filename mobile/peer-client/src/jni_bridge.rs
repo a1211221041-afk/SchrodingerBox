@@ -3,7 +3,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use jni::JNIEnv;
-use jni::objects::{JClass, JString};
+use jni::objects::{JObject, JString};
 use jni::sys::jstring;
 
 use crate::client::BridgeResponse;
@@ -14,7 +14,7 @@ pub extern "system" fn Java_com_schrodingerbox_mobile_bridge_NativePeerBridge_na
     'local,
 >(
     mut env: JNIEnv<'local>,
-    _class: JClass<'local>,
+    _this: JObject<'local>,
     command_json: JString<'local>,
 ) -> jstring {
     let response_json = match catch_unwind(AssertUnwindSafe(|| {

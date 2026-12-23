@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use tokio::runtime::{Builder as TokioRuntimeBuilder, Runtime as TokioRuntime};
 use tokio::sync::watch;
@@ -194,6 +194,49 @@ impl ResolutionPayloadInput {
     }
 }
 
+fn deserialize_harness_kind<'de, D>(deserializer: D) -> Result<HarnessKind, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "codex" => Ok(HarnessKind::Codex),
+        "pi" => Ok(HarnessKind::Pi),
+        "agy" => Ok(HarnessKind::Agy),
+        _ => Err(serde::de::Error::custom(format!(
+            "unknown harness '{raw}', expected one of: Codex/codex, Pi/pi, Agy/agy"
+        ))),
+    }
+}
+
+fn deserialize_opt_thinking_level<'de, D>(
+    deserializer: D,
+) -> Result<Option<ThinkingLevel>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw_opt = Option::<String>::deserialize(deserializer)?;
+    let Some(raw) = raw_opt else {
+        return Ok(None);
+    };
+    let normalized = raw.trim().to_ascii_lowercase().replace(['-', '_'], "");
+    if normalized.is_empty() {
+        return Ok(None);
+    }
+    match normalized.as_str() {
+        "off" => Ok(Some(ThinkingLevel::Off)),
+        "low" => Ok(Some(ThinkingLevel::Low)),
+        "medium" => Ok(Some(ThinkingLevel::Medium)),
+        "high" => Ok(Some(ThinkingLevel::High)),
+        "xhigh" => Ok(Some(ThinkingLevel::XHigh)),
+        "max" => Ok(Some(ThinkingLevel::Max)),
+        "ultra" => Ok(Some(ThinkingLevel::Ultra)),
+        _ => Err(serde::de::Error::custom(format!(
+            "unknown thinking_level '{raw}', expected one of: Off/off, Low/low, Medium/medium, High/high, XHigh/xhigh, Max/max, Ultra/ultra"
+        ))),
+    }
+}
+
 /// Tagged JSON command accepted by `dispatch_command_json`, C-ABI `sb_mobile_invoke`, and Android JNI.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -280,11 +323,12 @@ pub enum BridgeCommand {
     CreateThread {
         host_id: String,
         shared_workspace_id: String,
+        #[serde(deserialize_with = "deserialize_harness_kind")]
         harness: HarnessKind,
         first_prompt: String,
         #[serde(default)]
         model_id: Option<String>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_opt_thinking_level")]
         thinking_level: Option<ThinkingLevel>,
     },
     UpdateThreadConfig {
@@ -294,7 +338,7 @@ pub enum BridgeCommand {
         shared_workspace_id: Option<String>,
         #[serde(default)]
         model_id: Option<String>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_opt_thinking_level")]
         thinking_level: Option<ThinkingLevel>,
     },
     ResolveInteraction {
