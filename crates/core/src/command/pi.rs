@@ -916,6 +916,7 @@ impl CoreWorker {
         if let Some(lifecycle) = self.pi_lifecycles.get_mut(&local_tid) {
             lifecycle.mark_stopped();
         }
+        self.on_long_session_compaction_finished(&local_tid, false, now);
         self.pi_last_activity_at.remove(&local_tid);
         self.pi_auto_reclaim_blocked_kinds.remove(&local_tid);
         self.pi_compacting_threads.remove(&local_tid);
@@ -1522,6 +1523,11 @@ impl CoreWorker {
                     let _ =
                         self.refresh_pi_usage_from_stats(&local_tid, None, None, None, true, now);
                 }
+                self.on_long_session_compaction_finished(
+                    &local_tid,
+                    outcome == PiCompactionOutcome::Completed,
+                    now,
+                );
             }
             PiEvent::TurnEnd { usage_tokens } => {
                 if self.is_stale_pi_stream_event(&local_tid) {
@@ -1887,11 +1893,13 @@ impl CoreWorker {
                     }
                     snap.recompute_context_permille();
                     snap.data_source = Some("Pi get_session_stats".to_string());
+                    let usage_permille = snap.context_usage_permille;
                     let _ = self.db.update_thread_usage_metrics(&local_tid, &snap);
                     self.emit(CoreEvent::ThreadUsageUpdated {
-                        thread_id: local_tid,
+                        thread_id: local_tid.clone(),
                         usage: snap,
                     });
+                    self.on_long_session_usage_updated(&local_tid, usage_permille, now);
                 }
             }
             PiEvent::TransportClosed {
@@ -2149,6 +2157,7 @@ impl CoreWorker {
         let _ = self
             .db
             .update_thread_state_and_metrics(local_tid, &final_state, &metrics, now);
+        let mut turn_usage_permille: Option<u16> = None;
         if turn_duration_ms.is_some()
             || turn_ttft_ms.is_some()
             || metrics.context_used_tokens.is_some()
@@ -2167,6 +2176,7 @@ impl CoreWorker {
                 snap.context_window_tokens = metrics.context_window_tokens;
             }
             snap.recompute_context_permille();
+            turn_usage_permille = snap.context_usage_permille;
             if let Some(ttft) = turn_ttft_ms {
                 snap.ttft_ms = Some(ttft);
             }
@@ -2186,6 +2196,12 @@ impl CoreWorker {
             state: final_state,
             turn_metrics: metrics,
         });
+        let compact_ok = !had_error
+            && !matches!(
+                settling.stop_reason.as_deref(),
+                Some("aborted") | Some("error")
+            );
+        self.on_long_session_compaction_finished(local_tid, compact_ok, now);
         if !has_pending {
             let (del_phase, watch_outcome, del_err) =
                 if had_error || matches!(settling.stop_reason.as_deref(), Some("error")) {
@@ -2209,6 +2225,7 @@ impl CoreWorker {
                 };
             self.record_delegation_terminal_for_child(local_tid, del_phase, del_err, now);
             self.on_target_thread_terminal(local_tid, watch_outcome, del_err, now);
+            self.on_long_session_usage_updated(local_tid, turn_usage_permille, now);
             self.drain_pending_watches_for_parent(local_tid, now);
         }
     }

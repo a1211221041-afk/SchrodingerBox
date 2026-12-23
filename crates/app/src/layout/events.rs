@@ -1177,6 +1177,11 @@ impl WorkbenchShell {
                 crate::sync_app_background_host_mode(cx, enabled);
                 true
             }
+            CoreEvent::LongSessionPolicyUpdated(policy) => {
+                self.store.apply_long_session_policy_updated(policy);
+                false
+            }
+            CoreEvent::LongSessionPhaseUpdated { .. } => false,
             CoreEvent::LocalHostIdentityLoaded(identity) => {
                 self.store.set_local_host_identity(identity);
                 true

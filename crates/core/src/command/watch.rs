@@ -320,6 +320,7 @@ impl CoreWorker {
             }
         }
         for parent_tid in parents {
+            self.maybe_advance_long_session(&parent_tid, now);
             self.drain_pending_watches_for_parent(&parent_tid, now);
         }
     }
@@ -330,6 +331,7 @@ impl CoreWorker {
             || self.pending_turn_launches.has_pending(thread_id)
             || self.interrupting_turns.contains_key(thread_id)
             || self.compacting_threads.contains(thread_id)
+            || self.is_long_session_auto_compacting(thread_id)
             || self.active_pi_turns.contains_key(thread_id)
             || self.pi_compacting_threads.contains(thread_id)
             || self

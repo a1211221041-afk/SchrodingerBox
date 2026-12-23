@@ -29,7 +29,8 @@ use crate::model::{
     ArchivedThreadRecord,
     CodexRateLimitsSnapshot, DraftAnnotation, DraftPayload, HarnessDefaultConfig, HarnessKind,
     InitialStoreSnapshot, InteractionResolution, LocalSessionImportItem, LocalSessionImportOutcome,
-    LocalSessionScanRoots, LocalSessionScanSummary, ModelOption, PayloadBlobKind, PayloadBlobMeta,
+    LocalSessionScanRoots, LocalSessionScanSummary, LongSessionPhase, LongSessionPolicyConfig,
+    ModelOption, PayloadBlobKind, PayloadBlobMeta,
     PayloadSlice, PayloadSliceRange, PeerTransportKind, PendingInteractionRef,
     PinnedMessageCandidate, QuestionPromptAnswer, SequencedTranscriptItem, SessionUsageSnapshot,
     SlashPromptTemplate, StopTurnOutcome, SubmitOrigin, ThinkingLevel, ThreadForkInfo,
@@ -584,6 +585,8 @@ pub enum UiCommand {
     SetBackgroundHostMode {
         enabled: bool,
     },
+    /// Normalizes, persists, and broadcasts the long-session auto-maintenance policy (`WO-125`).
+    UpdateLongSessionPolicy(LongSessionPolicyConfig),
     /// Reads the local host's Ed25519 `host_id` and DER X.509 `cert_sha256` summary (`M6-01`).
     GetLocalHostIdentity,
     /// Generates an out-of-band one-time pairing code (`wbpair1:...`) backed by a single-use nonce (`M6-01`).
@@ -893,6 +896,7 @@ impl UiCommand {
             Self::LoadMentionPinnedMessages { .. } => "LoadMentionPinnedMessages",
             Self::ExtractThreadReferenceExcerpt { .. } => "ExtractThreadReferenceExcerpt",
             Self::SetBackgroundHostMode { .. } => "SetBackgroundHostMode",
+            Self::UpdateLongSessionPolicy(_) => "UpdateLongSessionPolicy",
             Self::GetLocalHostIdentity => "GetLocalHostIdentity",
             Self::GeneratePairingCode { .. } => "GeneratePairingCode",
             Self::GeneratePermissionedPairingCode { .. } => "GeneratePermissionedPairingCode",
@@ -1175,6 +1179,14 @@ pub enum CoreEvent {
     /// Persisted close-to-tray background host mode preference updated (`M5-04`).
     BackgroundHostModeChanged {
         enabled: bool,
+    },
+    /// Persisted long-session auto-maintenance policy updated (`WO-125`).
+    LongSessionPolicyUpdated(LongSessionPolicyConfig),
+    /// Per-thread long-session safe-point maintenance phase updated (`WO-125`).
+    LongSessionPhaseUpdated {
+        thread_id: String,
+        phase: LongSessionPhase,
+        compaction_count: u32,
     },
     /// Local host Ed25519 cryptographic identity summary (`M6-01`).
     LocalHostIdentityLoaded(HostIdentitySummary),

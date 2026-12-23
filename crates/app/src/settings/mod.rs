@@ -2625,6 +2625,26 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    pub fn update_long_session_policy(
+        &mut self,
+        policy: workbench_core::model::LongSessionPolicyConfig,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = policy.normalized();
+        if self.snapshot.long_session_policy == normalized {
+            return;
+        }
+        self.snapshot.long_session_policy = normalized.clone();
+        if !crate::dispatch_settings_command(UiCommand::UpdateLongSessionPolicy(normalized), cx) {
+            self.show_toast(
+                crate::theme::ToastTone::Warning,
+                "超长会话自动保养策略未能发送到 Core（当前可能处于离线预览模式）。",
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
     pub fn request_explicit_quit(&mut self, cx: &mut Context<Self>) {
         self.stop_monitor_live_polling(cx);
         cx.defer(|cx| {

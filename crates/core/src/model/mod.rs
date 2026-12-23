@@ -704,6 +704,97 @@ pub struct ThreadSearchPage {
     pub results: Vec<ThreadSearchResult>,
 }
 
+/// Default context usage threshold (`75.0%`) for triggering safe-point compaction (`WO-125`).
+pub const DEFAULT_COMPACT_THRESHOLD_PERMILLE: u16 = 750;
+/// Default hard context usage threshold (`85.0%`) that forces safe-point compaction on idle even
+/// when child sessions are still active (`WO-125`).
+pub const DEFAULT_HARD_THRESHOLD_PERMILLE: u16 = 850;
+/// Default cumulative compaction count after which seamless relay becomes ready (`WO-125`/`WO-126`).
+pub const DEFAULT_SEAMLESS_RELAY_AFTER_COMPACTIONS: u32 = 3;
+
+const fn default_compact_threshold_permille() -> u16 {
+    DEFAULT_COMPACT_THRESHOLD_PERMILLE
+}
+
+const fn default_hard_threshold_permille() -> u16 {
+    DEFAULT_HARD_THRESHOLD_PERMILLE
+}
+
+const fn default_seamless_relay_after_compactions() -> u32 {
+    DEFAULT_SEAMLESS_RELAY_AFTER_COMPACTIONS
+}
+
+const fn default_inject_fact_files() -> bool {
+    true
+}
+
+/// Persisted long-session auto-maintenance policy (`WO-125`, disabled by default).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LongSessionPolicyConfig {
+    /// Master opt-in switch. MUST default to `false` so existing behavior is 100% untouched.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Soft threshold in permille (`500..=900`, default `750` = `75%`).
+    #[serde(default = "default_compact_threshold_permille")]
+    pub compact_threshold_permille: u16,
+    /// Hard threshold in permille (`(compact + 50).min(950)..=950`, default `850` = `85%`).
+    #[serde(default = "default_hard_threshold_permille")]
+    pub hard_threshold_permille: u16,
+    /// Number of safe-point compactions before signaling seamless relay readiness (`1..=10`, default `3`).
+    #[serde(default = "default_seamless_relay_after_compactions")]
+    pub seamless_relay_after_compactions: u32,
+    /// Whether to prepare a one-shot bounded workspace fact snapshot after compaction completes.
+    #[serde(default = "default_inject_fact_files")]
+    pub inject_fact_files: bool,
+}
+
+impl Default for LongSessionPolicyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            compact_threshold_permille: DEFAULT_COMPACT_THRESHOLD_PERMILLE,
+            hard_threshold_permille: DEFAULT_HARD_THRESHOLD_PERMILLE,
+            seamless_relay_after_compactions: DEFAULT_SEAMLESS_RELAY_AFTER_COMPACTIONS,
+            inject_fact_files: true,
+        }
+    }
+}
+
+impl LongSessionPolicyConfig {
+    /// Clamps every numeric threshold into its legal invariant range.
+    pub fn normalized(self) -> Self {
+        let compact = self.compact_threshold_permille.clamp(500, 900);
+        let min_hard = compact.saturating_add(50).min(950);
+        let hard = self.hard_threshold_permille.clamp(min_hard, 950);
+        let relay_after = self.seamless_relay_after_compactions.clamp(1, 10);
+        Self {
+            enabled: self.enabled,
+            compact_threshold_permille: compact,
+            hard_threshold_permille: hard,
+            seamless_relay_after_compactions: relay_after,
+            inject_fact_files: self.inject_fact_files,
+        }
+    }
+}
+
+/// Live maintenance phase tracked per thread by the long-session safe-point state machine (`WO-125`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LongSessionPhase {
+    #[default]
+    Normal,
+    Draining {
+        usage_permille: u16,
+        active_children: usize,
+    },
+    Compacting {
+        usage_permille: u16,
+    },
+    ReadyForSeamlessRelay {
+        compaction_count: u32,
+    },
+}
+
 /// Cold-start snapshot loaded asynchronously from SQLite without loading any thread transcripts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InitialStoreSnapshot {
@@ -744,6 +835,9 @@ pub struct InitialStoreSnapshot {
     /// Per-harness default model & thinking level persisted in `app_preferences` (`WO-012`).
     #[serde(default)]
     pub harness_defaults: BTreeMap<HarnessKind, HarnessDefaultConfig>,
+    /// Persisted long-session auto-maintenance policy (`WO-125`, disabled by default).
+    #[serde(default)]
+    pub long_session_policy: LongSessionPolicyConfig,
 }
 
 /// Per-harness default model ID and default thinking level persisted in SQLite `app_preferences`
@@ -2282,6 +2376,8 @@ pub struct WorkbenchStore {
     /// Explicit user toggle for optional close-to-tray background host mode (`M5-04`).
     /// Defaults to `false` (`LifecycleMode::DesktopCoupled`).
     pub background_host_mode: bool,
+    /// Persisted long-session auto-maintenance policy (`WO-125`, disabled by default).
+    pub long_session_policy: LongSessionPolicyConfig,
     /// Local host cryptographic identity summary loaded from `CoreRuntime` (`M6-01`).
     pub local_host_identity: Option<HostIdentitySummary>,
     /// Persisted paired remote peers hydrated from SQLite `paired_peers` (`M6-01`).
@@ -2389,6 +2485,7 @@ impl WorkbenchStore {
             payload_blob_metas: BTreeMap::new(),
             payload_slices: BTreeMap::new(),
             background_host_mode: false,
+            long_session_policy: LongSessionPolicyConfig::default(),
             local_host_identity: None,
             paired_peers: Vec::new(),
             shared_workspaces: Vec::new(),
@@ -2470,6 +2567,7 @@ impl WorkbenchStore {
             payload_blob_metas: BTreeMap::new(),
             payload_slices: BTreeMap::new(),
             background_host_mode: false,
+            long_session_policy: LongSessionPolicyConfig::default(),
             local_host_identity: None,
             paired_peers: Vec::new(),
             shared_workspaces: Vec::new(),
@@ -3172,6 +3270,7 @@ impl WorkbenchStore {
             payload_blob_metas: BTreeMap::new(),
             payload_slices: BTreeMap::new(),
             background_host_mode: false,
+            long_session_policy: LongSessionPolicyConfig::default(),
             local_host_identity: None,
             paired_peers: Vec::new(),
             shared_workspaces: Vec::new(),
@@ -4413,6 +4512,7 @@ impl WorkbenchStore {
         self.thread_worktrees = snapshot.thread_worktrees;
         self.thread_forks = snapshot.thread_forks;
         self.background_host_mode = snapshot.background_host_mode;
+        self.long_session_policy = snapshot.long_session_policy.normalized();
         self.local_host_identity = snapshot.local_host_identity;
         self.paired_peers = snapshot.paired_peers;
         self.shared_workspaces = snapshot.shared_workspaces;
@@ -4430,6 +4530,11 @@ impl WorkbenchStore {
         defaults: BTreeMap<HarnessKind, HarnessDefaultConfig>,
     ) {
         self.harness_defaults = defaults;
+    }
+
+    /// Replaces the cached long-session auto-maintenance policy after Core persistence (`WO-125`).
+    pub fn apply_long_session_policy_updated(&mut self, policy: LongSessionPolicyConfig) {
+        self.long_session_policy = policy.normalized();
     }
 
     /// Updates workspace-cached (and optionally live thread-scoped) `agy` slash commands (`V3-10`).
@@ -10850,6 +10955,7 @@ mod tests {
             agy_workspace_commands: BTreeMap::new(),
             slash_templates: Vec::new(),
             harness_defaults: BTreeMap::new(),
+            long_session_policy: LongSessionPolicyConfig::default(),
         };
 
         store.apply_initial_snapshot(snapshot);

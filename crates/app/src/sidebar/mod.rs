@@ -13589,6 +13589,7 @@ mod tests {
             agy_workspace_commands: BTreeMap::new(),
             slash_templates: Vec::new(),
             harness_defaults: BTreeMap::new(),
+            long_session_policy: Default::default(),
         });
 
         // 2. Hydration delivers `thr-old-55` + active child `thr-old-56` (and ignores archived `thr-archived-99`).

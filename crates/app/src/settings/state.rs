@@ -5,9 +5,9 @@ use gpui_kit_assets::IconName;
 use workbench_core::command::CoreEvent;
 use workbench_core::lifecycle::ProcessReclaimReport;
 use workbench_core::model::{
-    AgyQuotaSnapshot, ArchivedThreadRecord, CodexRateLimitsSnapshot, HarnessKind, MemoryReadings,
-    ModelOption, PeerConnectionStatus, PeerTransportKind, SlashPromptTemplate, WorkbenchStore,
-    WorkspaceProject,
+    AgyQuotaSnapshot, ArchivedThreadRecord, CodexRateLimitsSnapshot, HarnessKind,
+    LongSessionPolicyConfig, MemoryReadings, ModelOption, PeerConnectionStatus, PeerTransportKind,
+    SlashPromptTemplate, WorkbenchStore, WorkspaceProject,
 };
 use workbench_core::peer::grant::{PeerPermissionGrant, decode_pairing_v2_code};
 use workbench_core::peer::{
@@ -513,6 +513,7 @@ pub fn should_run_any_pairing_countdown(
 pub struct SettingsSnapshot {
     pub theme_mode: ThemeMode,
     pub background_host_mode: bool,
+    pub long_session_policy: LongSessionPolicyConfig,
     pub workspaces: Vec<WorkspaceProject>,
     pub active_workspace_id: Option<String>,
     pub project_default_harnesses: BTreeMap<String, HarnessKind>,
@@ -544,6 +545,7 @@ impl SettingsSnapshot {
         Self {
             theme_mode,
             background_host_mode: false,
+            long_session_policy: LongSessionPolicyConfig::default(),
             workspaces: Vec::new(),
             active_workspace_id: None,
             project_default_harnesses: BTreeMap::new(),
@@ -596,6 +598,7 @@ impl SettingsSnapshot {
         Self {
             theme_mode,
             background_host_mode: store.background_host_mode,
+            long_session_policy: store.long_session_policy.clone(),
             workspaces: store.workspaces.clone(),
             active_workspace_id: (!store.active_workspace_id.is_empty())
                 .then(|| store.active_workspace_id.clone()),
@@ -677,6 +680,13 @@ impl SettingsSnapshot {
             SettingsEvent::BackgroundHostModeChanged { enabled } => {
                 if self.background_host_mode != enabled {
                     self.background_host_mode = enabled;
+                    out.changed = true;
+                }
+            }
+            SettingsEvent::LongSessionPolicyUpdated(policy) => {
+                let normalized = policy.normalized();
+                if self.long_session_policy != normalized {
+                    self.long_session_policy = normalized;
                     out.changed = true;
                 }
             }
@@ -956,6 +966,7 @@ pub enum SettingsEvent {
     BackgroundHostModeChanged {
         enabled: bool,
     },
+    LongSessionPolicyUpdated(LongSessionPolicyConfig),
     WorkspacesUpdated {
         projects: Vec<WorkspaceProject>,
         active_workspace_id: Option<String>,
@@ -1035,6 +1046,7 @@ pub fn should_forward_core_event(event: &CoreEvent) -> bool {
         | CoreEvent::SlashTemplatesUpdated { .. }
         | CoreEvent::ModelsLoaded { .. }
         | CoreEvent::BackgroundHostModeChanged { .. }
+        | CoreEvent::LongSessionPolicyUpdated(_)
         | CoreEvent::LocalHostIdentityLoaded(_)
         | CoreEvent::PairingCodeGenerated(_)
         | CoreEvent::PermissionedPairingCodeGenerated { .. }
@@ -1067,6 +1079,7 @@ pub fn should_forward_core_event(event: &CoreEvent) -> bool {
                     | "RemoveWorkspaceMigrateToUncategorized"
                     | "SetProjectWorktreePolicy"
                     | "SetBackgroundHostMode"
+                    | "UpdateLongSessionPolicy"
                     | "GeneratePairingCode"
                     | "GeneratePermissionedPairingCode"
                     | "CancelPeerInvite"
@@ -1132,6 +1145,9 @@ pub fn filter_core_event_for_settings(
         }),
         CoreEvent::BackgroundHostModeChanged { enabled } => {
             Some(SettingsEvent::BackgroundHostModeChanged { enabled: *enabled })
+        }
+        CoreEvent::LongSessionPolicyUpdated(policy) => {
+            Some(SettingsEvent::LongSessionPolicyUpdated(policy.clone()))
         }
         CoreEvent::LocalHostIdentityLoaded(identity) => {
             Some(SettingsEvent::LocalHostIdentityLoaded(identity.clone()))
@@ -2266,5 +2282,66 @@ mod tests {
         let res_cancel = snap.apply_event(mapped_cancel);
         assert!(res_cancel.changed);
         assert!(snap.generated_permissioned_invite.is_none());
+    }
+
+    #[test]
+    fn wo_125_settings_routes_long_session_policy_updated_and_defaults_disabled() {
+        use workbench_core::model::LongSessionPhase;
+
+        let default_snap = SettingsSnapshot::from_theme(ThemeMode::Dark);
+        assert!(
+            !default_snap.long_session_policy.enabled,
+            "SettingsSnapshot must default long_session_policy to disabled"
+        );
+        assert_eq!(default_snap.long_session_policy.compact_threshold_permille, 750);
+        assert_eq!(default_snap.long_session_policy.hard_threshold_permille, 850);
+        assert_eq!(default_snap.long_session_policy.seamless_relay_after_compactions, 3);
+        assert!(default_snap.long_session_policy.inject_fact_files);
+
+        let store = WorkbenchStore::with_demo_data();
+        let mut snap = SettingsSnapshot::from_store(&store, ThemeMode::Dark);
+        assert!(!snap.long_session_policy.enabled);
+
+        // High-frequency per-thread LongSessionPhaseUpdated events must NOT flood Settings.
+        let phase_ev = CoreEvent::LongSessionPhaseUpdated {
+            thread_id: "thr-1".into(),
+            phase: LongSessionPhase::Draining {
+                usage_permille: 760,
+                active_children: 1,
+            },
+            compaction_count: 0,
+        };
+        assert!(!should_forward_core_event(&phase_ev));
+        assert_eq!(
+            filter_core_event_for_settings(&phase_ev, &store, ThemeMode::Dark),
+            None
+        );
+
+        // LongSessionPolicyUpdated forwards cleanly and normalizes bounds when applied.
+        let next_policy = LongSessionPolicyConfig {
+            enabled: true,
+            compact_threshold_permille: 650,
+            hard_threshold_permille: 660,
+            seamless_relay_after_compactions: 5,
+            inject_fact_files: false,
+        };
+        let policy_ev = CoreEvent::LongSessionPolicyUpdated(next_policy);
+        assert!(should_forward_core_event(&policy_ev));
+        let forwarded = filter_core_event_for_settings(&policy_ev, &store, ThemeMode::Dark)
+            .expect("LongSessionPolicyUpdated must forward to Settings");
+        let res = snap.apply_event(forwarded);
+        assert!(res.changed);
+        assert!(snap.long_session_policy.enabled);
+        assert_eq!(snap.long_session_policy.compact_threshold_permille, 650);
+        assert_eq!(snap.long_session_policy.hard_threshold_permille, 700);
+        assert_eq!(snap.long_session_policy.seamless_relay_after_compactions, 5);
+        assert!(!snap.long_session_policy.inject_fact_files);
+
+        // UpdateLongSessionPolicy errors also forward to Settings.
+        let err_ev = CoreEvent::Error {
+            operation: "UpdateLongSessionPolicy".into(),
+            message: "sqlite busy".into(),
+        };
+        assert!(should_forward_core_event(&err_ev));
     }
 }

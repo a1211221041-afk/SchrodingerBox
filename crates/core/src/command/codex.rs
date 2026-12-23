@@ -718,6 +718,7 @@ impl CoreWorker {
         now: i64,
     ) {
         self.clear_child_turn_activity(&thread.id);
+        self.on_long_session_compaction_finished(&thread.id, false, now);
         let idle = ThreadRunState::Idle;
         let _ = self.db.update_thread_state_and_metrics(
             &thread.id,
@@ -867,6 +868,10 @@ impl CoreWorker {
         self.cancelled_codex_turns.clear();
         self.codex_cancelled_unconfirmed_launches.clear();
         let remaining_turns = std::mem::take(&mut self.active_turns);
+        let disconnecting_auto_compacts: Vec<String> = affected_threads.iter().cloned().collect();
+        for tid in disconnecting_auto_compacts {
+            self.on_long_session_compaction_finished(&tid, false, now);
+        }
 
         let suffix = if recent_stderr.is_empty() {
             String::new()
