@@ -2294,7 +2294,8 @@ fn wo_130_sbpair2_remote_enrollment_over_tls_and_mtls_followup() {
     use std::sync::Arc;
     use workbench_core::peer::{
         LivePeerTrustStore, PAIRING_V2_VERSION, PairingV2Payload, PairingV2Summary,
-        PeerMtlsConnector, RelayTlsConfig, TrustedPeer, redeem_peer_invite_over_tls,
+        PeerInviteRedeemRequest, PeerMtlsConnector, RelayTlsConfig, TrustedPeer,
+        redeem_peer_invite_over_tls,
     };
 
     let dir = temp_test_dir("wo130-enrollment");
@@ -2376,6 +2377,41 @@ fn wo_130_sbpair2_remote_enrollment_over_tls_and_mtls_followup() {
         }
         _ => None,
     });
+
+    // 2b. Negative security assertions:
+    //     - PeerInviteRedeemRequest rejects any self-reported `peer_host_id` field (`deny_unknown_fields`).
+    //     - While active invites exist, an unpaired certificate dialing `workbench-peer/1` MUST be
+    //       rejected and MUST NEVER downgrade to `sb-pair/1`.
+    let forged_req = serde_json::from_value::<PeerInviteRedeemRequest>(json!({
+        "invite_id": inv_1_id,
+        "secret_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "peer_display_name": "Forged Phone",
+        "peer_host_id": "wb-0123456789abcdef",
+    }));
+    assert!(
+        forged_req.is_err(),
+        "PeerInviteRedeemRequest must reject unknown/self-reported peer_host_id field"
+    );
+
+    let unpaired_trust = LivePeerTrustStore::new();
+    unpaired_trust
+        .upsert_active_peer(TrustedPeer {
+            host_id: decoded_inv_1.issuer_host_id.clone(),
+            display_name: decoded_inv_1.issuer_display_name.clone(),
+            cert_sha256: decoded_inv_1.issuer_fp.clone(),
+        })
+        .expect("pin desktop host in unpaired trust store");
+    let unpaired_connector =
+        PeerMtlsConnector::new(mobile_identity.clone(), Arc::new(unpaired_trust));
+    let rejected_mtls = rt.block_on(PeerRpcClient::connect_tcp(
+        &unpaired_connector,
+        &decoded_inv_1.issuer_host_id,
+        &server_addr.to_string(),
+    ));
+    assert!(
+        rejected_mtls.is_err(),
+        "unpaired certificate over workbench-peer/1 must be rejected even when active invites exist"
+    );
 
     // 3. First-time enrollment over sb-pair/1 succeeds for unpaired mobile device.
     let redeem_ok = rt

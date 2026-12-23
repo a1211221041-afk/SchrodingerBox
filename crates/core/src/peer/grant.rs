@@ -560,7 +560,7 @@ pub fn generate_pairing_v2_secret_hex() -> Result<String, PeerError> {
     let rng = SystemRandom::new();
     let mut bytes = [0u8; 32];
     rng.fill(&mut bytes)
-        .map_err(|_| PeerError::Crypto("OS CSPRNG failed to generate wbpair2 secret".into()))?;
+        .map_err(|_| PeerError::Crypto("OS CSPRNG failed to generate sbpair2 secret".into()))?;
     Ok(encode_lower_hex(&bytes))
 }
 
@@ -602,7 +602,7 @@ fn sanitize_v2_endpoints(endpoints: Vec<String>) -> Result<Vec<String>, PeerErro
 fn validate_pairing_v2_payload(payload: &PairingV2Payload) -> Result<(), PeerError> {
     if payload.version != PAIRING_V2_VERSION {
         return Err(PeerError::InvalidInput(format!(
-            "unsupported wbpair2 payload version {}",
+            "unsupported sbpair2 payload version {}",
             payload.version
         )));
     }
@@ -611,20 +611,20 @@ fn validate_pairing_v2_payload(payload: &PairingV2Payload) -> Result<(), PeerErr
     let secret = payload.secret.trim();
     if secret.len() != 64 || !secret.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(PeerError::InvalidInput(
-            "wbpair2 secret must be a 32-byte (64-hex-char) random token".into(),
+            "sbpair2 secret must be a 32-byte (64-hex-char) random token".into(),
         ));
     }
     validate_host_id(&payload.issuer_host_id)?;
     if payload.issuer_display_name.trim().is_empty() {
         return Err(PeerError::InvalidInput(
-            "wbpair2 issuer_display_name must not be empty".into(),
+            "sbpair2 issuer_display_name must not be empty".into(),
         ));
     }
     normalize_sha256_hex(&payload.issuer_fp)?;
     normalize_sha256_hex(&payload.grant_digest)?;
     if payload.expires_at_ms <= 0 {
         return Err(PeerError::InvalidInput(
-            "wbpair2 expires_at_ms must be positive".into(),
+            "sbpair2 expires_at_ms must be positive".into(),
         ));
     }
     if payload.summary.workspace_count == 0
@@ -632,7 +632,7 @@ fn validate_pairing_v2_payload(payload: &PairingV2Payload) -> Result<(), PeerErr
         || payload.summary.model_count == 0
     {
         return Err(PeerError::InvalidInput(
-            "wbpair2 summary counts must all be positive".into(),
+            "sbpair2 summary counts must all be positive".into(),
         ));
     }
     Ok(())

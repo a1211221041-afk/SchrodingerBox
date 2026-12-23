@@ -1997,7 +1997,7 @@ fn render_consume_pairing_card(
                                     .text_size(px(theme.typo.ui_sm_size))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme.text)
-                                    .child("粘贴对端 sbpair2: 或 sbpair1: 配对码"),
+                                    .child("粘贴 sbpair1: 建立桌面配对，或粘贴 sbpair2: 预览权限"),
                             ),
                     )
                     .child(

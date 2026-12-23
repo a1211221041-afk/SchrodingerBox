@@ -370,7 +370,7 @@ where
                     )
                     .await
             }
-            Err(err) => PeerInviteRedeemResponse::err("secret_mismatch", err.to_string()),
+            Err(err) => PeerInviteRedeemResponse::err("invalid_request", err.to_string()),
         };
 
         write_bounded_json_frame(&mut stream, &resp, PAIR_ENROLLMENT_MAX_FRAME_BYTES).await?;

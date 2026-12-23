@@ -368,7 +368,7 @@ impl SettingsWindow {
         });
         let pairing_code_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("粘贴对端 sbpair2:... 或 sbpair1:... 配对码")
+                .placeholder("粘贴 sbpair1: 建立桌面配对，或粘贴 sbpair2: 预览权限")
                 .clean_on_escape()
         });
         let mut grant_manual_model_inputs = BTreeMap::new();
