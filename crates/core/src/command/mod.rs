@@ -62,7 +62,6 @@ use crate::harness::agy_usage::{
     AgyQuotaErrorKind, AgyQuotaFetchError, AgyTurnObservation, DEFAULT_AGY_QUOTA_TIMEOUT,
     apply_agy_acp_turn_completion, collect_agy_session_usage, fetch_agy_quota_cancellable,
 };
-use crate::harness::bili::{BiliLaunchInjector, BiliManager};
 use crate::harness::pricing::{ModelPriceCatalog, PricedUsageRequest};
 use crate::harness::codex::{
     CodexClient, CodexDynamicToolCallRequest, CodexDynamicToolCallResponse,
@@ -92,10 +91,9 @@ use crate::lifecycle::{
     parse_codex_thread_read_turns, reconcile_disconnect_against_native_turns,
 };
 use crate::model::{
-    AgyBackgroundStatus, BiliActionFeedback, BiliConfig, BiliEnvFingerprint, BiliPiPluginStatus,
-    BiliServiceStatus, BiliSessionOffload, CodexRateLimitsSnapshot,
+    AgyBackgroundStatus, CodexRateLimitsSnapshot,
     DEFAULT_FORK_EXCERPT_MAX_BYTES, DEFAULT_FORK_EXCERPT_MAX_MESSAGES,
-    DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DEFAULT_TRANSCRIPT_PAGE_SIZE, DiscoveredBiliBinary,
+    DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DEFAULT_TRANSCRIPT_PAGE_SIZE,
     DraftPayload, ForkMode, HarnessKind, ImageAttachment, MAX_INITIAL_USER_BACKFILL_ITEMS,
     MAX_MANUAL_EXCERPT_BYTES, MIN_INITIAL_TRANSCRIPT_ITEMS, ModelOption, PeerTransportKind,
     REMOTE_FORK_UNSUPPORTED_MESSAGE, SequencedTranscriptItem, SubmitOrigin, ThinkingLevel,
@@ -166,7 +164,6 @@ static WORKER_UNIQUE_SEQ: AtomicU64 = AtomicU64::new(1);
 mod protocol;
 pub use protocol::*;
 mod agy;
-mod bili;
 mod btw;
 pub use btw::{BtwPromptExcerpt, BtwPromptHistoryTurn, build_btw_explain_prompt};
 mod codex;
@@ -691,10 +688,9 @@ impl CoreRuntime {
     /// Opening the database and applying WAL/migrations happens inside the background thread
     /// so GPUI startup never blocks on disk I/O.
     pub fn spawn_file(db_path: PathBuf, config: CoreRuntimeConfig) -> CoreHandle {
-        let bili_injector = BiliLaunchInjector::default();
-        let codex_factory = factory_from_mode(&config.codex_mode, Some(bili_injector.clone()));
-        let pi_factory = pi_factory_from_mode(&config.pi_mode, Some(bili_injector.clone()));
-        let agy_factory = agy_factory_from_mode(&config.agy_mode, Some(bili_injector.clone()));
+        let codex_factory = factory_from_mode(&config.codex_mode);
+        let pi_factory = pi_factory_from_mode(&config.pi_mode);
+        let agy_factory = agy_factory_from_mode(&config.agy_mode);
         Self::spawn_inner(
             DbSource::File(db_path),
             config,
@@ -702,16 +698,14 @@ impl CoreRuntime {
             pi_factory,
             agy_factory,
             None,
-            bili_injector,
         )
     }
 
     /// Spawns a background core runtime backed by an in-memory SQLite database.
     pub fn spawn_in_memory(config: CoreRuntimeConfig) -> CoreHandle {
-        let bili_injector = BiliLaunchInjector::default();
-        let codex_factory = factory_from_mode(&config.codex_mode, Some(bili_injector.clone()));
-        let pi_factory = pi_factory_from_mode(&config.pi_mode, Some(bili_injector.clone()));
-        let agy_factory = agy_factory_from_mode(&config.agy_mode, Some(bili_injector.clone()));
+        let codex_factory = factory_from_mode(&config.codex_mode);
+        let pi_factory = pi_factory_from_mode(&config.pi_mode);
+        let agy_factory = agy_factory_from_mode(&config.agy_mode);
         Self::spawn_inner(
             DbSource::InMemory,
             config,
@@ -719,7 +713,6 @@ impl CoreRuntime {
             pi_factory,
             agy_factory,
             None,
-            bili_injector,
         )
     }
 
@@ -730,9 +723,8 @@ impl CoreRuntime {
         config: CoreRuntimeConfig,
         factory: CodexClientFactory,
     ) -> CoreHandle {
-        let bili_injector = BiliLaunchInjector::default();
-        let pi_factory = pi_factory_from_mode(&config.pi_mode, Some(bili_injector.clone()));
-        let agy_factory = agy_factory_from_mode(&config.agy_mode, Some(bili_injector.clone()));
+        let pi_factory = pi_factory_from_mode(&config.pi_mode);
+        let agy_factory = agy_factory_from_mode(&config.agy_mode);
         Self::spawn_inner(
             DbSource::File(db_path),
             config,
@@ -740,7 +732,6 @@ impl CoreRuntime {
             pi_factory,
             agy_factory,
             None,
-            bili_injector,
         )
     }
 
@@ -751,8 +742,7 @@ impl CoreRuntime {
         codex_factory: Option<CodexClientFactory>,
         pi_factory: Option<PiClientFactory>,
     ) -> CoreHandle {
-        let bili_injector = BiliLaunchInjector::default();
-        let agy_factory = agy_factory_from_mode(&config.agy_mode, Some(bili_injector.clone()));
+        let agy_factory = agy_factory_from_mode(&config.agy_mode);
         Self::spawn_inner(
             DbSource::File(db_path),
             config,
@@ -760,7 +750,6 @@ impl CoreRuntime {
             pi_factory,
             agy_factory,
             None,
-            bili_injector,
         )
     }
 
@@ -770,8 +759,7 @@ impl CoreRuntime {
         codex_factory: Option<CodexClientFactory>,
         pi_factory: Option<PiClientFactory>,
     ) -> CoreHandle {
-        let bili_injector = BiliLaunchInjector::default();
-        let agy_factory = agy_factory_from_mode(&config.agy_mode, Some(bili_injector.clone()));
+        let agy_factory = agy_factory_from_mode(&config.agy_mode);
         Self::spawn_inner(
             DbSource::InMemory,
             config,
@@ -779,7 +767,6 @@ impl CoreRuntime {
             pi_factory,
             agy_factory,
             None,
-            bili_injector,
         )
     }
 
@@ -791,7 +778,6 @@ impl CoreRuntime {
         pi_factory: Option<PiClientFactory>,
         agy_factory: Option<AgyClientFactory>,
     ) -> CoreHandle {
-        let bili_injector = BiliLaunchInjector::default();
         Self::spawn_inner(
             DbSource::File(db_path),
             config,
@@ -799,7 +785,6 @@ impl CoreRuntime {
             pi_factory,
             agy_factory,
             None,
-            bili_injector,
         )
     }
 
@@ -813,7 +798,6 @@ impl CoreRuntime {
         agy_factory: Option<AgyClientFactory>,
         agy_native_reader: Option<Arc<dyn AgyNativeStateReader>>,
     ) -> CoreHandle {
-        let bili_injector = BiliLaunchInjector::default();
         Self::spawn_inner(
             DbSource::File(db_path),
             config,
@@ -821,7 +805,6 @@ impl CoreRuntime {
             pi_factory,
             agy_factory,
             agy_native_reader,
-            bili_injector,
         )
     }
 
@@ -832,7 +815,6 @@ impl CoreRuntime {
         pi_factory: Option<PiClientFactory>,
         agy_factory: Option<AgyClientFactory>,
     ) -> CoreHandle {
-        let bili_injector = BiliLaunchInjector::default();
         Self::spawn_inner(
             DbSource::InMemory,
             config,
@@ -840,7 +822,6 @@ impl CoreRuntime {
             pi_factory,
             agy_factory,
             None,
-            bili_injector,
         )
     }
 
@@ -851,7 +832,6 @@ impl CoreRuntime {
         pi_factory: Option<PiClientFactory>,
         agy_factory: Option<AgyClientFactory>,
         agy_native_reader: Option<Arc<dyn AgyNativeStateReader>>,
-        bili_injector: BiliLaunchInjector,
     ) -> CoreHandle {
         let cmd_cap = config.command_channel_capacity.max(1);
         let ev_cap = config.event_channel_capacity.max(1);
@@ -866,7 +846,6 @@ impl CoreRuntime {
         let peer_relay_url = config.peer_relay_url.clone();
         let peer_relay_tls = config.peer_relay_tls.clone();
         let peer_disable_direct_for_test = config.peer_disable_direct_for_test;
-        let bili_config = config.bili_config.clone();
         let agy_native_home = config.agy_native_home.clone();
         let codex_mode = config.codex_mode.clone();
         let pi_mode = config.pi_mode.clone();
@@ -931,8 +910,6 @@ impl CoreRuntime {
                     peer_relay_tls,
                     peer_disable_direct_for_test,
                     worker_peer_shared,
-                    bili_config,
-                    bili_injector,
                 );
             })
             .expect("failed to spawn workbench-core-runtime thread");
@@ -953,39 +930,24 @@ impl CoreRuntime {
     }
 }
 
-fn factory_from_mode(
-    mode: &CoreCodexMode,
-    bili_injector: Option<BiliLaunchInjector>,
-) -> Option<CodexClientFactory> {
+fn factory_from_mode(mode: &CoreCodexMode) -> Option<CodexClientFactory> {
     match mode {
         CoreCodexMode::Disabled => None,
         CoreCodexMode::AutoDiscover { override_path } => {
             let override_path = override_path.clone();
             Some(Arc::new(move || {
-                let mut launch = CodexLaunchConfig::discover(override_path.as_deref())?;
-                if let Some(ref injector) = bili_injector {
-                    let _ = injector.apply_to_codex_launch(&mut launch);
-                }
+                let launch = CodexLaunchConfig::discover(override_path.as_deref())?;
                 CodexClient::spawn(&launch, None)
             }))
         }
         CoreCodexMode::CustomLaunch(launch) => {
             let launch = launch.clone();
-            Some(Arc::new(move || {
-                let mut launch = launch.clone();
-                if let Some(ref injector) = bili_injector {
-                    let _ = injector.apply_to_codex_launch(&mut launch);
-                }
-                CodexClient::spawn(&launch, None)
-            }))
+            Some(Arc::new(move || CodexClient::spawn(&launch, None)))
         }
     }
 }
 
-fn pi_factory_from_mode(
-    mode: &CorePiMode,
-    bili_injector: Option<BiliLaunchInjector>,
-) -> Option<PiClientFactory> {
+fn pi_factory_from_mode(mode: &CorePiMode) -> Option<PiClientFactory> {
     match mode {
         CorePiMode::Disabled => None,
         CorePiMode::AutoDiscover { override_path } => {
@@ -1002,9 +964,6 @@ fn pi_factory_from_mode(
                     launch = launch.with_append_system_prompt(prompt.clone());
                 }
                 launch = launch.with_env_vars(&req.env);
-                if let Some(ref injector) = bili_injector {
-                    let _ = injector.apply_to_pi_launch(&mut launch);
-                }
                 PiClient::spawn(&launch)
             }))
         }
@@ -1022,19 +981,13 @@ fn pi_factory_from_mode(
                     launch = launch.with_append_system_prompt(prompt.clone());
                 }
                 launch = launch.with_env_vars(&req.env);
-                if let Some(ref injector) = bili_injector {
-                    let _ = injector.apply_to_pi_launch(&mut launch);
-                }
                 PiClient::spawn(&launch)
             }))
         }
     }
 }
 
-fn agy_factory_from_mode(
-    mode: &CoreAgyMode,
-    bili_injector: Option<BiliLaunchInjector>,
-) -> Option<AgyClientFactory> {
+fn agy_factory_from_mode(mode: &CoreAgyMode) -> Option<AgyClientFactory> {
     match mode {
         CoreAgyMode::Disabled => None,
         CoreAgyMode::AutoDiscover { override_path } => {
@@ -1048,9 +1001,6 @@ fn agy_factory_from_mode(
                     launch = launch.with_skip_permissions(true);
                 }
                 launch = launch.with_env_vars(&req.env);
-                if let Some(ref injector) = bili_injector {
-                    let _ = injector.apply_to_agy_launch(&mut launch);
-                }
                 AgyClient::spawn(&launch)
             }))
         }
@@ -1065,9 +1015,6 @@ fn agy_factory_from_mode(
                     launch = launch.with_skip_permissions(true);
                 }
                 launch = launch.with_env_vars(&req.env);
-                if let Some(ref injector) = bili_injector {
-                    let _ = injector.apply_to_agy_launch(&mut launch);
-                }
                 AgyClient::spawn(&launch)
             }))
         }
@@ -1460,32 +1407,6 @@ enum WorkerAsyncResult {
         generation: u64,
         usage: crate::model::SessionUsageSnapshot,
     },
-    /// Completed on-demand `bili` status/health/binary/plugin/CA probe (`WO-022`).
-    BiliStatusProbed {
-        generation: u64,
-        discovered_binary: Option<DiscoveredBiliBinary>,
-        pi_plugin: BiliPiPluginStatus,
-        service_status: BiliServiceStatus,
-        codex_ca_path: Option<PathBuf>,
-        codex_ca_missing_reason: Option<String>,
-        checked_at: String,
-        error: Option<String>,
-        feedback: Option<BiliActionFeedback>,
-    },
-    /// Completed on-demand `/__bili/plugin/status` query for a local thread (`WO-022`).
-    BiliSessionOffloadFetched {
-        thread_id: String,
-        result: Result<BiliSessionOffload, HarnessError>,
-    },
-    /// Completed asynchronous `bili plugin install pi` execution (`WO-022`).
-    BiliPiPluginInstalled {
-        result: Result<String, HarnessError>,
-        pi_plugin: BiliPiPluginStatus,
-    },
-    /// Completed `TestBiliEndpoint` probe without mutating runtime config (`WO-022`).
-    BiliEndpointTested {
-        feedback: BiliActionFeedback,
-    },
     /// Streaming text chunk from an isolated `/btw` sidebar explanation process (`WO-120B`).
     BtwExplainDelta {
         request_id: String,
@@ -1717,42 +1638,6 @@ struct CoreWorker {
     local_session_cancel: Arc<AtomicBool>,
     /// Dedicated background worker handles for local-session scan/import (decoupled from Codex).
     local_session_workers: Vec<JoinHandle<()>>,
-    /// Active `billion-context` (`bili`) configuration (`WO-022`).
-    bili_config: BiliConfig,
-    /// Managed `bili` sidecar lifecycle owner (`WO-022`).
-    bili_manager: BiliManager,
-    /// Shared per-process Harness launch injector updated strictly by `CoreWorker` (`WO-022`).
-    bili_injector: BiliLaunchInjector,
-    /// Authoritative `bili` service health status (`WO-022`).
-    bili_service_status: BiliServiceStatus,
-    /// Last discovered `bili` binary path + source (`WO-022`).
-    bili_discovered_binary: Option<DiscoveredBiliBinary>,
-    /// Last read-only Pi native plugin inspection result (`WO-022`).
-    bili_pi_plugin: BiliPiPluginStatus,
-    /// Validated `<bili_data_dir>/ca/combined-ca.pem` path for Codex MITM (`WO-022`).
-    bili_codex_ca_path: Option<PathBuf>,
-    /// Truthful explanation when Codex `combined-ca.pem` is missing or rejected (`WO-022`).
-    bili_codex_ca_missing_reason: Option<String>,
-    /// Per-harness stale-fingerprint restart flags computed from active engines (`WO-022`).
-    bili_harness_needs_restart: BTreeMap<HarnessKind, bool>,
-    /// Last health check timestamp (`HH:MM:SS`, `WO-022`).
-    bili_last_checked_at: Option<String>,
-    /// Last non-fatal `bili` status/action error (`WO-022`).
-    bili_last_error: Option<String>,
-    /// Monotonic generation guarding async `bili` status probes against stale overwrites (`WO-022`).
-    bili_probe_generation: u64,
-    /// In-flight per-thread `/__bili/plugin/status` probe deduplication set (`WO-022`).
-    bili_session_in_flight: HashSet<String>,
-    /// Cooperative cancellation flag for background `bili` probe/install workers (`WO-022`).
-    bili_cancel: Arc<AtomicBool>,
-    /// Background `bili` probe/install worker handles joined on shutdown (`WO-022`).
-    bili_workers: Vec<JoinHandle<()>>,
-    /// Spawn-time `BiliEnvFingerprint` of the currently running shared Codex client (`WO-022`).
-    codex_bili_fingerprint: Option<BiliEnvFingerprint>,
-    /// Spawn-time `BiliEnvFingerprint` keyed by active Pi `thread_id` (`WO-022`).
-    pi_bili_fingerprints: HashMap<String, BiliEnvFingerprint>,
-    /// Spawn-time `BiliEnvFingerprint` keyed by active agy `thread_id` (`WO-022`).
-    agy_bili_fingerprints: HashMap<String, BiliEnvFingerprint>,
 }
 
 #[derive(Debug, Clone)]

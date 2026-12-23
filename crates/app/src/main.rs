@@ -1303,13 +1303,11 @@ fn main() {
         }
 
         let watchdog_config = preferences.watchdog_config();
-        let initial_bili_config = preferences.bili_config;
         let core_handle = resolved_db_path.map(|db_path| {
             let runtime_cfg = CoreRuntimeConfig::default()
                 .with_codex_auto(automation.codex_path.clone())
                 .with_pi_auto(automation.pi_path.clone())
                 .with_agy_auto(automation.agy_path.clone())
-                .with_bili_config(initial_bili_config)
                 .with_watchdog_config(watchdog_config.clone());
             let core = Arc::new(CoreRuntime::spawn_file(db_path, runtime_cfg));
             let _ = core.try_send(UiCommand::SetWatchdogConfig {

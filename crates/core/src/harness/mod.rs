@@ -4,7 +4,6 @@ pub mod agy;
 pub mod agy_background;
 pub mod agy_rollback;
 pub mod agy_usage;
-pub mod bili;
 pub mod codex;
 pub mod local_sessions;
 pub mod pi;

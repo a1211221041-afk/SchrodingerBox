@@ -8,9 +8,8 @@ pub mod usage_bar;
 
 pub use usage_bar::{
     COMPOSER_USAGE_BAR_HEIGHT, ComposerCodexRateLimitsState, ComposerUsageMetricsState,
-    ContextOffloadView, UsagePopoverKind,
+    UsagePopoverKind,
 };
-pub(crate) use usage_bar::BILI_CONTEXT_UI_VISIBLE;
 
 // Borderless Textarea still applies Size::default().input_py() on both edges.
 const TEXTAREA_VERTICAL_PADDING: f32 = 16.0;

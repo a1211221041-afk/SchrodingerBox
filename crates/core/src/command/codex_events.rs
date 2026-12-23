@@ -1063,7 +1063,6 @@ impl CoreWorker {
                     &metrics,
                     now,
                 );
-                self.trigger_bili_session_offload_refresh(&local_tid, false, now);
                 let _ = self.db.append_journal_event(
                     Some(&local_tid),
                     "codex.turn.completed",
