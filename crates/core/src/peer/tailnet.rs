@@ -194,7 +194,7 @@ pub fn discover_local_interface_tailnet_ips() -> Vec<IpAddr> {
     {
         windows_if::discover_tailnet_unicast_ips()
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "android")))]
     {
         let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
         // SAFETY: getifaddrs initializes the list on success. All pointers below
@@ -233,7 +233,7 @@ pub fn discover_local_interface_tailnet_ips() -> Vec<IpAddr> {
         sort_tailnet_ips(&mut ips);
         ips
     }
-    #[cfg(not(any(windows, unix)))]
+    #[cfg(any(target_os = "android", not(any(windows, unix))))]
     {
         Vec::new()
     }
