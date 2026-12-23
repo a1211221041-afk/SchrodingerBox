@@ -89,9 +89,11 @@ fn truncate_utf8_with_ellipsis(raw: &str, max_bytes: usize) -> String {
     }
     const SUFFIX: &str = "\n…(truncated)";
     if max_bytes <= SUFFIX.len() {
-        return truncate_utf8_bytes(raw, max_bytes).to_string();
+        return truncate_utf8_bytes(raw, max_bytes).0.to_string();
     }
-    let prefix = truncate_utf8_bytes(raw, max_bytes - SUFFIX.len()).trim_end();
+    let prefix = truncate_utf8_bytes(raw, max_bytes - SUFFIX.len())
+        .0
+        .trim_end();
     format!("{prefix}{SUFFIX}")
 }
 

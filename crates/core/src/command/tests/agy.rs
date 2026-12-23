@@ -6981,6 +6981,8 @@ fn wo_007_r007_p1_6_codex_model_switch_bills_incrementally() {
         peer_relay_url: None,
         peer_relay_tls: RelayTlsConfig::SystemRoots,
         peer_disable_direct_for_test: false,
+        long_session_policy: Default::default(),
+        long_session_states: HashMap::new(),
     };
 
     // Turn 1 on gpt-5.3-codex ($1.75/M input, $0.175/M cache_read, $14/M output):
@@ -7278,6 +7280,8 @@ fn agy_worker_with_active_turn() -> (CoreWorker, ThreadSummary, i64) {
         peer_relay_url: None,
         peer_relay_tls: RelayTlsConfig::SystemRoots,
         peer_disable_direct_for_test: false,
+        long_session_policy: Default::default(),
+        long_session_states: HashMap::new(),
     };
 
     // Simulate an older background native job already in flight (gen=1).
