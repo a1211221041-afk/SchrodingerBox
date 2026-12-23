@@ -91,7 +91,6 @@ impl CoreWorker {
         self.pi_aborted_turn_tokens.clear();
         self.active_pi_turns.clear();
         self.pending_pi_interactions.clear();
-        self.pi_bili_fingerprints.clear();
         for tid in active_pi_tids {
             self.clear_child_turn_activity(&tid);
         }
@@ -432,7 +431,6 @@ impl CoreWorker {
         });
 
         self.pi_clients.insert(local_tid.to_string(), client);
-        self.record_pi_bili_spawn_fingerprint(local_tid);
         self.pi_lifecycles
             .entry(local_tid.to_string())
             .or_default()
@@ -915,7 +913,6 @@ impl CoreWorker {
             client.clear_pending_extension_ui();
             let _ = client.shutdown(Duration::from_secs(2));
         }
-        self.clear_pi_bili_spawn_fingerprint(&local_tid);
         if let Some(lifecycle) = self.pi_lifecycles.get_mut(&local_tid) {
             lifecycle.mark_stopped();
         }
@@ -2152,7 +2149,6 @@ impl CoreWorker {
         let _ = self
             .db
             .update_thread_state_and_metrics(local_tid, &final_state, &metrics, now);
-        self.trigger_bili_session_offload_refresh(local_tid, false, now);
         if turn_duration_ms.is_some()
             || turn_ttft_ms.is_some()
             || metrics.context_used_tokens.is_some()
@@ -2250,7 +2246,6 @@ impl CoreWorker {
         self.pi_lifecycles.remove(local_tid);
 
         if let Some(mut client) = self.pi_clients.remove(local_tid) {
-            self.clear_pi_bili_spawn_fingerprint(local_tid);
             let _ = client.cancel_all_pending_extension_ui();
             if active_turn.is_some() {
                 let _ = client.abort();

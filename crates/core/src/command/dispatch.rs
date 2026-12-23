@@ -2717,38 +2717,6 @@ impl CoreWorker {
                 self.dismiss_watchdog_alert(&thread_id);
                 Ok(None)
             }
-            UiCommand::SetBiliConfig { config } => {
-                self.handle_set_bili_config(config);
-                Ok(None)
-            }
-            UiCommand::StartBiliService => {
-                self.handle_start_bili_service(crate::model::BiliActionKind::StartService);
-                Ok(None)
-            }
-            UiCommand::StopBiliService => {
-                self.handle_stop_bili_service();
-                Ok(None)
-            }
-            UiCommand::RestartBiliService => {
-                self.handle_restart_bili_service();
-                Ok(None)
-            }
-            UiCommand::RefreshBiliStatus => {
-                self.handle_refresh_bili_status();
-                Ok(None)
-            }
-            UiCommand::RefreshBiliSessionOffload { thread_id } => {
-                self.trigger_bili_session_offload_refresh(&thread_id, true, now);
-                Ok(None)
-            }
-            UiCommand::InstallBiliPiPlugin => {
-                self.handle_install_bili_pi_plugin();
-                Ok(None)
-            }
-            UiCommand::TestBiliEndpoint { endpoint } => {
-                self.handle_test_bili_endpoint(endpoint);
-                Ok(None)
-            }
             UiCommand::AskBtwSideExplain {
                 request_id,
                 thread_id,
@@ -2902,7 +2870,6 @@ impl CoreWorker {
                         if should_refresh_agy_quota {
                             self.trigger_agy_quota_refresh(false);
                         }
-                        self.trigger_bili_session_offload_refresh(&thread_id, false, now);
                         Ok(None)
                     })
                     .map_err(|e| e.to_string())

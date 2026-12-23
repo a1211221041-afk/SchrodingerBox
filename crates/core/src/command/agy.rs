@@ -460,7 +460,6 @@ impl CoreWorker {
         self.agy_background_trackers.clear();
         self.agy_inflight_tools_by_wire_id.clear();
         self.agy_wake_observers.clear();
-        self.agy_bili_fingerprints.clear();
         self.agy_last_emitted_bg_status.clear();
         for tid in active_agy_tids {
             self.clear_child_turn_activity(&tid);
@@ -560,7 +559,6 @@ impl CoreWorker {
         self.agy_current_modes.remove(local_tid);
         self.agy_lifecycles.remove(local_tid);
         if let Some(mut client) = self.agy_clients.remove(local_tid) {
-            self.clear_agy_bili_spawn_fingerprint(local_tid);
             let _ = client.cancel_all_pending_server_requests();
             // Do NOT send `session/close` here: we immediately cold-resume the preserved
             // `native_session_id` via `session/load` on the restarted process.
@@ -1005,7 +1003,6 @@ impl CoreWorker {
         self.agy_session_ids
             .insert(local_tid.to_string(), sid.clone());
         self.agy_clients.insert(local_tid.to_string(), client);
-        self.record_agy_bili_spawn_fingerprint(local_tid);
         // WO-026 DB-persisted `permission_mode` (`saved_mode`) always takes precedence;
         // only fall back to in-memory `agy_pending_mode_restore` when no DB mode is persisted.
         if let Some(preserved_mode) = self.agy_pending_mode_restore.remove(local_tid)
@@ -1634,7 +1631,6 @@ impl CoreWorker {
             client.clear_pending_server_requests();
             let _ = client.shutdown(Duration::from_secs(2));
         }
-        self.clear_agy_bili_spawn_fingerprint(&local_tid);
         self.agy_session_ids.remove(&local_tid);
         self.agy_config_options.remove(&local_tid);
         self.agy_available_models.remove(&local_tid);
@@ -2976,7 +2972,6 @@ impl CoreWorker {
                 };
                 self.schedule_agy_usage_collect(&local_tid, obs, now);
                 self.trigger_agy_quota_refresh(false);
-                self.trigger_bili_session_offload_refresh(&local_tid, false, now);
 
                 let is_cancelled = stop_reason == "cancelled";
                 let had_error = error.is_some();
@@ -3494,7 +3489,6 @@ impl CoreWorker {
 
         let mut synced_native = false;
         if let Some(mut client) = self.agy_clients.remove(local_tid) {
-            self.clear_agy_bili_spawn_fingerprint(local_tid);
             let _ = client.cancel_all_pending_server_requests();
             if let Some(ref sid) = native_sid {
                 if active_turn.is_some() {
@@ -3550,7 +3544,6 @@ impl CoreWorker {
         self.agy_lifecycles.remove(local_tid);
 
         if let Some(mut client) = self.agy_clients.remove(local_tid) {
-            self.clear_agy_bili_spawn_fingerprint(local_tid);
             let _ = client.cancel_all_pending_server_requests();
             if let Some(ref sid) = native_sid {
                 let _ = client.session_close(sid);

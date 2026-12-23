@@ -6,7 +6,6 @@
 //!   redundant workspace file-tree / diff / child-compare / duplicate annotation or queue panels.
 
 pub mod btw;
-pub mod context_offload;
 pub mod files;
 
 pub use btw::{
@@ -306,8 +305,6 @@ pub struct RightPanelRenderProps<'a> {
     pub has_blocking_overlay: bool,
     pub files: &'a RightPanelFilesState,
     pub library_search_input: &'a gpui::Entity<gpui_component::input::InputState>,
-    pub bili_panel: &'a context_offload::ContextOffloadPanelState,
-    pub bili_endpoint_input: &'a gpui::Entity<gpui_component::input::InputState>,
     pub copied_key: Option<&'a str>,
     pub btw_queue: &'a [crate::thread::annotations::BtwQueueItem],
     pub btw_session: Option<&'a BtwSessionState>,
@@ -1593,8 +1590,6 @@ pub fn render_right_panel(
                 store,
                 props.confirmed_slash,
                 &library_entity,
-                props.bili_panel,
-                props.bili_endpoint_input,
                 props.copied_key,
                 props.focus_rings,
                 cx,
@@ -2954,8 +2949,6 @@ fn render_context_tab(
     store: &WorkbenchStore,
     confirmed_slash: Option<&crate::composer::slash::ConfirmedSlashCommand>,
     library_entity: &Entity<files::LibraryPanelState>,
-    bili_panel: &context_offload::ContextOffloadPanelState,
-    bili_endpoint_input: &Entity<gpui_component::input::InputState>,
     copied_key: Option<&str>,
     focus_rings: &crate::theme::FocusRingRegistry,
     cx: &mut Context<WorkbenchShell>,
@@ -3455,17 +3448,6 @@ fn render_context_tab(
                     )
                 })),
         )
-        // Section 2C: Context Offloading (`billion-context` / `bili`) (`WO-023` / gated by `WO-116`)
-        .when(crate::composer::BILI_CONTEXT_UI_VISIBLE, |col| {
-            col.child(context_offload::render_context_offload_section(
-                theme,
-                store,
-                bili_panel,
-                bili_endpoint_input,
-                copied_key,
-                cx,
-            ))
-        })
         // Section 3: Compact Session Environment + Quick Actions
         .child(
             div()
@@ -4215,33 +4197,6 @@ mod tests {
         }
         assert_eq!(format_tokens_with_commas(128_000), "128,000");
         assert_eq!(format_tokens_with_commas(842), "842");
-    }
-
-    #[test]
-    fn wo_116_right_panel_hides_bili_context_section_when_disabled() {
-        assert!(
-            !crate::composer::BILI_CONTEXT_UI_VISIBLE,
-            "BILI_CONTEXT_UI_VISIBLE must default to false"
-        );
-
-        let src = include_str!("mod.rs");
-        let prod = src.split("#[cfg(test)]").next().expect("prod section");
-        let gate_pos = prod
-            .find(".when(crate::composer::BILI_CONTEXT_UI_VISIBLE,")
-            .expect("right_panel/mod.rs must gate Section 2C on crate::composer::BILI_CONTEXT_UI_VISIBLE");
-        let call_pos = prod
-            .find("context_offload::render_context_offload_section(")
-            .expect("render_context_offload_section call");
-        assert_eq!(
-            prod.matches("context_offload::render_context_offload_section(")
-                .count(),
-            1,
-            "render_context_offload_section should appear exactly once and only inside the BILI_CONTEXT_UI_VISIBLE gate"
-        );
-        assert!(
-            gate_pos < call_pos && call_pos - gate_pos < 120,
-            "context_offload::render_context_offload_section must be directly gated by BILI_CONTEXT_UI_VISIBLE"
-        );
     }
 
     #[test]

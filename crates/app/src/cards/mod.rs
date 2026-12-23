@@ -622,142 +622,7 @@ fn failure_label(record: &ToolCallRecord) -> Option<String> {
     })
 }
 
-/// Recognized `billion-context` (`bili`) context-maintenance tool kinds (`WO-023`).
-///
-/// Detection inspects `tool_name` and Codex MCP `summary` segments directly without relying on
-/// `record.category` (so Codex classifying `search_context` as `ToolCategory::Web` is still
-/// matched accurately).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ContextToolKind {
-    Compress,
-    Decompress,
-    SearchContext,
-    AcpStatus,
-}
-
-impl ContextToolKind {
-    pub const fn icon(self) -> IconName {
-        match self {
-            Self::Compress => IconName::FoldVertical,
-            Self::Decompress => IconName::UnfoldVertical,
-            Self::SearchContext => IconName::TextSearch,
-            Self::AcpStatus => IconName::Gauge,
-        }
-    }
-
-    pub const fn verb(self) -> &'static str {
-        match self {
-            Self::Compress => "折叠上下文",
-            Self::Decompress => "展开上下文",
-            Self::SearchContext => "检索上下文",
-            Self::AcpStatus => "查询卸载状态",
-        }
-    }
-}
-
-fn match_context_tool_segment(seg: &str) -> Option<ContextToolKind> {
-    if seg.eq_ignore_ascii_case("compress") {
-        Some(ContextToolKind::Compress)
-    } else if seg.eq_ignore_ascii_case("decompress") {
-        Some(ContextToolKind::Decompress)
-    } else if seg.eq_ignore_ascii_case("search_context") {
-        Some(ContextToolKind::SearchContext)
-    } else if seg.eq_ignore_ascii_case("acp_status") {
-        Some(ContextToolKind::AcpStatus)
-    } else {
-        None
-    }
-}
-
-fn split_tool_segments(raw: &str) -> Vec<&str> {
-    raw.split("__")
-        .flat_map(|part| part.split([':', '/', '.']))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
-fn segment_mentions_bili(seg: &str) -> bool {
-    let lower = seg.to_ascii_lowercase();
-    lower.contains("bili") || lower.contains("billion")
-}
-
-/// Precisely identifies `bili` context-maintenance tool calls (`compress`, `decompress`,
-/// `search_context`, `acp_status`) across Pi, agy, and Codex MCP (`mcp:bili` + `summary`
-/// `"{server} · {tool}"`), independent of `record.category`.
-pub fn context_tool_kind(record: &ToolCallRecord) -> Option<ContextToolKind> {
-    let raw_name = record.tool_name.trim();
-    if raw_name.is_empty() {
-        return None;
-    }
-
-    if let Some(mcp_rest) = raw_name
-        .strip_prefix("mcp:")
-        .or_else(|| raw_name.strip_prefix("MCP:"))
-    {
-        let server_segments = split_tool_segments(mcp_rest);
-        if server_segments.len() >= 2 {
-            let last = *server_segments.last()?;
-            let ns_is_bili = server_segments[..server_segments.len() - 1]
-                .iter()
-                .any(|s| segment_mentions_bili(s));
-            if ns_is_bili && let Some(kind) = match_context_tool_segment(last) {
-                return Some(kind);
-            }
-        }
-        let server_is_bili = server_segments.iter().any(|s| segment_mentions_bili(s));
-        if server_is_bili
-            && let Some((_, tool_tail)) = record.summary.rsplit_once('·')
-        {
-            let tail_segs = split_tool_segments(tool_tail);
-            if let Some(last) = tail_segs.last()
-                && let Some(kind) = match_context_tool_segment(last)
-            {
-                return Some(kind);
-            }
-        }
-        return None;
-    }
-
-    let segments = split_tool_segments(raw_name);
-    match segments.as_slice() {
-        [] => None,
-        [bare] => match_context_tool_segment(bare),
-        [prefix @ .., last] => {
-            let kind = match_context_tool_segment(last)?;
-            let ns_is_bili = prefix.iter().any(|s| segment_mentions_bili(s));
-            ns_is_bili.then_some(kind)
-        }
-    }
-}
-
 fn tool_sentence(record: &ToolCallRecord) -> (&'static str, String) {
-    if let Some(ctx_kind) = context_tool_kind(record) {
-        let verb = ctx_kind.verb();
-        let raw_summary = record.collapsed_summary();
-        let mut cleaned = raw_summary.trim();
-        cleaned = cleaned.trim_start_matches(verb).trim();
-        if let Some((head, tail)) = cleaned.split_once('·')
-            && segment_mentions_bili(head.trim())
-        {
-            cleaned = tail.trim();
-        }
-        if match_context_tool_segment(cleaned).is_some()
-            || cleaned.eq_ignore_ascii_case(record.tool_name.trim())
-        {
-            cleaned = "";
-        }
-        let object = if cleaned.is_empty() {
-            match ctx_kind {
-                ContextToolKind::AcpStatus => "bili".to_string(),
-                _ => record.tool_name.clone(),
-            }
-        } else {
-            cleaned.to_string()
-        };
-        return (verb, object);
-    }
-
     let verb = match ToolGroupKind::from_record(record) {
         ToolGroupKind::Read => "读取",
         ToolGroupKind::Edit => "编辑",
@@ -765,7 +630,6 @@ fn tool_sentence(record: &ToolCallRecord) -> (&'static str, String) {
         ToolGroupKind::Agent => "调用",
         ToolGroupKind::Web => "检索",
         ToolGroupKind::Reasoning => "思考",
-        ToolGroupKind::Context => "维护上下文",
     };
     let object = match &record.payload {
         ToolPayload::ReadResult { path, .. } => path.clone(),
@@ -859,18 +723,12 @@ fn render_tool_call_rail_item(
     shell: WeakEntity<WorkbenchShell>,
 ) -> impl IntoElement {
     let kind = ToolGroupKind::from_record(record);
-    let ctx_tool = context_tool_kind(record);
-    let is_quiet_context = ctx_tool.is_some() && record.status != ToolStatus::Failed;
     let humor_quip = single_tool_rail_humor_copy(record, theme.humorous_process_copy, waiting_user);
     let (verb, object) = tool_sentence(record);
     let failure = failure_label(record);
     let diff_stats = record.diff_stats();
     let item_severity = tool_record_rail_severity(record);
-    let item_line_color = if is_quiet_context && record.status == ToolStatus::Succeeded {
-        theme.text_ghost
-    } else {
-        card_rail_line_color(item_severity, theme)
-    };
+    let item_line_color = card_rail_line_color(item_severity, theme);
 
     let (connect_top, connect_below, line_color) = match group_rail {
         Some((top, bottom, color)) => (top, bottom, color),
@@ -884,19 +742,11 @@ fn render_tool_call_rail_item(
     };
 
     let row_group = SharedString::from(format!("tool-row-grp-{}", record.id));
-    let resolved_icon = ctx_tool.map_or_else(|| kind.icon(), ContextToolKind::icon);
+    let resolved_icon = kind.icon();
     let (icon_name, icon_color, icon_hover_brighten) = match record.status {
         ToolStatus::Failed => (IconName::CircleX, theme.signal_error, false),
         ToolStatus::Running => (resolved_icon, theme.signal_running, false),
-        ToolStatus::Succeeded => (
-            resolved_icon,
-            if is_quiet_context {
-                theme.text_ghost.opacity(0.65)
-            } else {
-                theme.text_ghost.opacity(0.75)
-            },
-            true,
-        ),
+        ToolStatus::Succeeded => (resolved_icon, theme.text_ghost.opacity(0.75), true),
     };
     let icon_svg = svg()
         .path(icon_name.path())
@@ -976,16 +826,8 @@ fn render_tool_call_rail_item(
                                     .flex_1()
                                     .truncate()
                                     .font_weight(FontWeight::NORMAL)
-                                    .text_size(px(if is_quiet_context {
-                                        theme.typo.caption_size
-                                    } else {
-                                        theme.typo.ui_size
-                                    }))
-                                    .line_height(px(if is_quiet_context {
-                                        theme.typo.caption_line_height
-                                    } else {
-                                        theme.typo.ui_line_height
-                                    }))
+                                    .text_size(px(theme.typo.ui_size))
+                                    .line_height(px(theme.typo.ui_line_height))
                                     .text_color(theme.text_faint)
                                     .group_hover(row_group.clone(), |s| {
                                         s.text_color(theme.text_muted)
@@ -1008,30 +850,20 @@ fn render_tool_call_rail_item(
                                     .flex_1()
                                     .truncate()
                                     .font_weight(FontWeight::NORMAL)
-                                    .when(!is_quiet_context, |el| {
-                                        el.font(theme.fonts.mono_font.clone())
-                                            .text_size(px(theme.typo.code_size))
-                                            .line_height(px(theme.typo.code_line_height))
-                                            .text_color(
-                                                if record.expanded
-                                                    || record.status == ToolStatus::Failed
-                                                {
-                                                    theme.text_muted
-                                                } else {
-                                                    theme.text_faint
-                                                },
-                                            )
-                                            .group_hover(row_group.clone(), |s| {
-                                                s.text_color(theme.text_muted)
-                                            })
-                                    })
-                                    .when(is_quiet_context, |el| {
-                                        el.text_size(px(theme.typo.caption_size))
-                                            .line_height(px(theme.typo.caption_line_height))
-                                            .text_color(theme.text_faint)
-                                            .group_hover(row_group.clone(), |s| {
-                                                s.text_color(theme.text_muted)
-                                            })
+                                    .font(theme.fonts.mono_font.clone())
+                                    .text_size(px(theme.typo.code_size))
+                                    .line_height(px(theme.typo.code_line_height))
+                                    .text_color(
+                                        if record.expanded
+                                            || record.status == ToolStatus::Failed
+                                        {
+                                            theme.text_muted
+                                        } else {
+                                            theme.text_faint
+                                        },
+                                    )
+                                    .group_hover(row_group.clone(), |s| {
+                                        s.text_color(theme.text_muted)
                                     })
                                     .child(object),
                             )
@@ -1162,15 +994,12 @@ pub enum ToolGroupKind {
     Edit,
     Web,
     Agent,
-    Context,
 }
 
 impl ToolGroupKind {
     pub fn from_record(record: &ToolCallRecord) -> Self {
         if record.tool_name.eq_ignore_ascii_case("reasoning") {
             Self::Reasoning
-        } else if context_tool_kind(record).is_some() {
-            Self::Context
         } else {
             match record.category {
                 ToolCategory::Read => Self::Read,
@@ -1190,7 +1019,6 @@ impl ToolGroupKind {
             Self::Edit => IconName::Pencil,
             Self::Web => IconName::Globe,
             Self::Agent => IconName::Bot,
-            Self::Context => IconName::FoldVertical,
         }
     }
 
@@ -1202,7 +1030,6 @@ impl ToolGroupKind {
             Self::Edit => "次编辑",
             Self::Web => "次检索",
             Self::Agent => "次代理",
-            Self::Context => "次上下文维护",
         }
     }
 }
@@ -1480,10 +1307,6 @@ pub fn summarize_tool_call_group(records: &[ToolCallRecord]) -> ToolCallGroupSum
 
     let status =
         ToolGroupAggregateStatus::from_counts(running_count, failed_count, succeeded_count);
-
-    // Keep context-maintenance items fixed at the tail in mixed groups (`WO-023`).
-    distinct_kinds.sort_by_key(|k| *k == ToolGroupKind::Context);
-    kind_counts.sort_by_key(|(k, _)| *k == ToolGroupKind::Context);
 
     let category_breakdown = kind_counts
         .iter()
@@ -1881,24 +1704,6 @@ pub(crate) const HUMOR_WAITING_USER: &[&str] = &[
     "已暂停施工，等你批条子放行",
 ];
 
-pub(crate) const HUMOR_CONTEXT_MAINTENANCE: &[&str] = &[
-    "正在清理脑内缓存防止老年痴呆",
-    "正在把前面的长篇大论压成压缩包",
-    "正在翻小本本确认你前面说过啥",
-    "正在把旧聊天记录打包塞进盒底",
-    "正在给紧巴巴的脑容量腾地方",
-    "正在努力假装还记得半小时前的事",
-    "正在执行脑内垃圾回收",
-    "正在把暂时没用的记忆踢出群聊",
-    "正在给臃肿的上下文做抽脂手术",
-    "猫正在盒子里踩实旧聊天记录",
-    "正在翻旧账以免一会儿接不上话",
-    "正在折叠陈年日志替你省点 token",
-    "正在把冷门记忆打包发配边疆",
-    "正在与金鱼般的记忆力作斗争",
-    "正在给快撑爆的上下文松松腰带",
-];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HumorCopyPool {
     Running,
@@ -1908,7 +1713,6 @@ enum HumorCopyPool {
     Thinking,
     ThoughtDone,
     WaitingUser,
-    ContextMaintenance,
 }
 
 impl HumorCopyPool {
@@ -1921,7 +1725,6 @@ impl HumorCopyPool {
             Self::Thinking => HUMOR_THINKING,
             Self::ThoughtDone => HUMOR_THOUGHT_DONE,
             Self::WaitingUser => HUMOR_WAITING_USER,
-            Self::ContextMaintenance => HUMOR_CONTEXT_MAINTENANCE,
         }
     }
 }
@@ -1930,7 +1733,6 @@ impl HumorCopyPool {
 struct CollapsedProcessHumorContext {
     waiting_user: bool,
     only_reasoning: bool,
-    all_context: bool,
 }
 
 fn pick_humor_quip(key: &str, pool: HumorCopyPool) -> &'static str {
@@ -1951,16 +1753,13 @@ fn single_tool_rail_humor_copy(
         return None;
     }
     let pool = match (ToolGroupKind::from_record(record), record.status) {
-        (ToolGroupKind::Reasoning | ToolGroupKind::Context, ToolStatus::Running | ToolStatus::Succeeded)
+        (ToolGroupKind::Reasoning, ToolStatus::Running | ToolStatus::Succeeded)
             if waiting_user =>
         {
             HumorCopyPool::WaitingUser
         }
         (ToolGroupKind::Reasoning, ToolStatus::Running) => HumorCopyPool::Thinking,
         (ToolGroupKind::Reasoning, ToolStatus::Succeeded) => HumorCopyPool::ThoughtDone,
-        (ToolGroupKind::Context, ToolStatus::Running | ToolStatus::Succeeded) => {
-            HumorCopyPool::ContextMaintenance
-        }
         _ => return None,
     };
     Some(pick_humor_quip(&record.id, pool))
@@ -1988,15 +1787,6 @@ fn resolve_collapsed_humor_pool(
 ) -> HumorCopyPool {
     if ctx.waiting_user || status.waiting_user {
         return HumorCopyPool::WaitingUser;
-    }
-    if ctx.all_context
-        && (status.should_pulse
-            || matches!(
-                status.outcome,
-                ToolGroupAggregateStatus::Running | ToolGroupAggregateStatus::AllSucceeded
-            ))
-    {
-        return HumorCopyPool::ContextMaintenance;
     }
     if status.outcome == ToolGroupAggregateStatus::Running || status.should_pulse {
         return if ctx.only_reasoning {
@@ -2050,7 +1840,6 @@ fn group_sentence(records: &[ToolCallRecord]) -> String {
             kinds.push((kind, 1));
         }
     }
-    kinds.sort_by_key(|(k, _)| *k == ToolGroupKind::Context);
     kinds
         .into_iter()
         .map(|(k, n)| match k {
@@ -2060,7 +1849,6 @@ fn group_sentence(records: &[ToolCallRecord]) -> String {
             ToolGroupKind::Web => format!("检索 {n} 次"),
             ToolGroupKind::Agent => format!("调用 {n} 次代理"),
             ToolGroupKind::Reasoning => format!("思考 {n} 次"),
-            ToolGroupKind::Context => format!("上下文维护 {n} 次"),
         })
         .collect::<Vec<_>>()
         .join(" · ")
@@ -2076,7 +1864,6 @@ pub(crate) fn format_collapsed_tool_group_sentence(
 ) -> String {
     let effective_waiting = turn_is_live && waiting_user;
     let status = summary.display_status_for_live(turn_is_live, effective_waiting);
-    let all_context = !records.is_empty() && records.iter().all(|r| context_tool_kind(r).is_some());
     let only_reasoning = !records.is_empty()
         && summary
             .distinct_kinds
@@ -2085,7 +1872,6 @@ pub(crate) fn format_collapsed_tool_group_sentence(
     let humor_ctx = CollapsedProcessHumorContext {
         waiting_user: effective_waiting,
         only_reasoning,
-        all_context,
     };
     format_collapsed_process_sentence(
         group_key,
@@ -2127,18 +1913,8 @@ pub fn render_tool_call_group_card(
     let summary = summarize_tool_call_group(records);
     let status = summary.display_status_for_live(turn_is_live, effective_waiting);
     let severity = status.severity();
-    let all_context = !records.is_empty() && records.iter().all(|r| context_tool_kind(r).is_some());
-    let quiet_group = all_context && severity == CardRailSeverity::Neutral;
-    let group_icon = if all_context {
-        IconName::FoldVertical
-    } else {
-        IconName::Layers
-    };
-    let line_color = if quiet_group {
-        theme.text_ghost
-    } else {
-        card_rail_line_color(severity, theme)
-    };
+    let group_icon = IconName::Layers;
+    let line_color = card_rail_line_color(severity, theme);
     let has_search_hit = search_target_item_id.is_some();
 
     let toggle_thread = thread_id.to_string();
@@ -2159,7 +1935,7 @@ pub fn render_tool_call_group_card(
             format!("tool-group-hdr-{group_key}"),
             group_icon,
             status,
-            quiet_group,
+            false,
             format_collapsed_tool_group_sentence(
                 group_key,
                 records,
@@ -2192,7 +1968,7 @@ pub fn render_tool_call_group_card(
     let header_icon = status.render_icon(
         theme,
         group_icon,
-        quiet_group,
+        false,
         format!("tool-group-pulse-{group_key}"),
     );
 
@@ -2246,17 +2022,9 @@ pub fn render_tool_call_group_card(
                                 .text_size(px(theme.typo.caption_size))
                                 .line_height(px(theme.typo.caption_line_height))
                                 .font_weight(FontWeight::NORMAL)
-                                .text_color(if quiet_group {
-                                    theme.text_faint
-                                } else {
-                                    theme.text_muted
-                                })
+                                .text_color(theme.text_muted)
                                 .flex_shrink_0()
-                                .child(if all_context {
-                                    format!("上下文维护 · {total_count} 项")
-                                } else {
-                                    format!("工具调用组 · {total_count} 项")
-                                }),
+                                .child(format!("工具调用组 · {total_count} 项")),
                         )
                         .when(!summary.category_breakdown.is_empty(), |row| {
                             row.child(
@@ -2426,19 +2194,9 @@ impl TurnProcessSummary {
             && self.intermediate_text_count == 0
             && self.interaction_count == 0
             && self.notice_count == 0;
-        let all_context = self.tool_count > 0
-            && self.reasoning_count == 0
-            && self.intermediate_text_count == 0
-            && self.interaction_count == 0
-            && self.notice_count == 0
-            && self
-                .distinct_kinds
-                .iter()
-                .all(|k| *k == ToolGroupKind::Context);
         CollapsedProcessHumorContext {
             waiting_user: self.pending_interaction_count > 0,
             only_reasoning,
-            all_context,
         }
     }
 }
@@ -2509,9 +2267,6 @@ pub fn summarize_turn_process(items: &[TranscriptItem]) -> TurnProcessSummary {
             TranscriptItem::UserMessage { .. } => {}
         }
     }
-
-    distinct_kinds.sort_by_key(|k| *k == ToolGroupKind::Context);
-    kind_counts.sort_by_key(|(k, _)| *k == ToolGroupKind::Context);
 
     let mut parts: Vec<String> = kind_counts
         .iter()
@@ -4309,7 +4064,7 @@ mod tests {
     use workbench_core::model::UnifiedDiffFile;
 
     #[test]
-    fn wo_095_humor_pools_have_174_unique_nonempty_lines() {
+    fn wo_095_humor_pools_have_159_unique_nonempty_lines() {
         let pools = [
             HUMOR_RUNNING,
             HUMOR_SUCCEEDED,
@@ -4318,18 +4073,17 @@ mod tests {
             HUMOR_THINKING,
             HUMOR_THOUGHT_DONE,
             HUMOR_WAITING_USER,
-            HUMOR_CONTEXT_MAINTENANCE,
         ];
         assert_eq!(
             pools.map(|pool| pool.len()),
-            [34, 35, 20, 15, 25, 15, 15, 15]
+            [34, 35, 20, 15, 25, 15, 15]
         );
         let mut seen = std::collections::HashSet::new();
         for line in pools.into_iter().flatten() {
             assert!(!line.trim().is_empty());
             assert!(seen.insert(line), "duplicate quip: {line}");
         }
-        assert_eq!(seen.len(), 174);
+        assert_eq!(seen.len(), 159);
     }
 
     #[test]
@@ -4559,62 +4313,6 @@ mod tests {
             .strip_suffix(" · 8秒")
             .expect("waiting footer should keep elapsed suffix");
         assert!(HUMOR_WAITING_USER.contains(&footer_waiting_quip));
-
-        // 4. ContextMaintenance: single bili context item & all_context tool group.
-        let ctx_ok = sample_tool(
-            "ctx-1",
-            ToolCategory::Agent,
-            "mcp:bili__compress",
-            "bili · compress",
-            ToolStatus::Succeeded,
-            Some(30),
-        );
-        let ctx_run = sample_tool(
-            "ctx-2",
-            ToolCategory::Agent,
-            "mcp:bili__search_context",
-            "bili · search_context",
-            ToolStatus::Running,
-            None,
-        );
-        let ctx_fail = sample_tool(
-            "ctx-3",
-            ToolCategory::Agent,
-            "mcp:bili__compress",
-            "bili unreachable",
-            ToolStatus::Failed,
-            Some(10),
-        );
-        assert!(
-            HUMOR_CONTEXT_MAINTENANCE
-                .contains(&single_tool_rail_humor_copy(&ctx_ok, true, false).unwrap())
-        );
-        assert!(
-            HUMOR_CONTEXT_MAINTENANCE
-                .contains(&single_tool_rail_humor_copy(&ctx_run, true, false).unwrap())
-        );
-        assert_eq!(single_tool_rail_humor_copy(&ctx_fail, true, false), None);
-
-        let ctx_group_done = summarize_tool_call_group(&[ctx_ok.clone(), ctx_ok.clone()]);
-        let ctx_group_ctx = CollapsedProcessHumorContext {
-            waiting_user: false,
-            only_reasoning: false,
-            all_context: true,
-        };
-        for live in [true, false] {
-            let sentence = format_collapsed_process_sentence(
-                "group-ctx",
-                ctx_group_done.display_status_for_live(live, false),
-                ctx_group_ctx,
-                String::new(),
-                "",
-                true,
-            );
-            assert!(
-                HUMOR_CONTEXT_MAINTENANCE.contains(&sentence.as_str()),
-                "live={live} got {sentence}"
-            );
-        }
     }
 
     #[test]
@@ -5539,227 +5237,6 @@ mod tests {
         assert!(
             !prod.contains(".on_key_down("),
             "cards/mod.rs must rely on GPUI native focusable().tab_stop(true).on_click(...) without duplicate .on_key_down(...)"
-        );
-    }
-
-    #[test]
-    fn wo_023_context_tool_kind_positive_and_negative_cases() {
-        let make_rec = |id: &str, cat: ToolCategory, name: &str, summary: &str| ToolCallRecord {
-            id: id.into(),
-            category: cat,
-            tool_name: name.into(),
-            summary: summary.into(),
-            status: ToolStatus::Succeeded,
-            line_count: None,
-            duration_ms: Some(40),
-            payload: ToolPayload::Text {
-                detail: String::new(),
-            },
-            expanded: false,
-        };
-
-        // Bare wire-injected tool names across Pi / agy / Codex (independent of category)
-        assert_eq!(
-            context_tool_kind(&make_rec("1", ToolCategory::Agent, "compress", "compress")),
-            Some(ContextToolKind::Compress)
-        );
-        assert_eq!(
-            context_tool_kind(&make_rec("2", ToolCategory::Agent, "decompress", "decompress")),
-            Some(ContextToolKind::Decompress)
-        );
-        // Codex classifies `search_context` as Web because of "search" substring; must still match!
-        assert_eq!(
-            context_tool_kind(&make_rec(
-                "3",
-                ToolCategory::Web,
-                "search_context",
-                "search_context query"
-            )),
-            Some(ContextToolKind::SearchContext)
-        );
-        assert_eq!(
-            context_tool_kind(&make_rec("4", ToolCategory::Agent, "acp_status", "")),
-            Some(ContextToolKind::AcpStatus)
-        );
-
-        // Namespaced bili tools
-        assert_eq!(
-            context_tool_kind(&make_rec("5", ToolCategory::Agent, "bili.compress", "")),
-            Some(ContextToolKind::Compress)
-        );
-        assert_eq!(
-            context_tool_kind(&make_rec("6", ToolCategory::Agent, "bili__decompress", "")),
-            Some(ContextToolKind::Decompress)
-        );
-        assert_eq!(
-            context_tool_kind(&make_rec(
-                "7",
-                ToolCategory::Web,
-                "billion-context:search_context",
-                ""
-            )),
-            Some(ContextToolKind::SearchContext)
-        );
-
-        // Codex MCP pattern: `tool_name = "mcp:bili"`, `summary = "bili · <tool>"`
-        assert_eq!(
-            context_tool_kind(&make_rec(
-                "8",
-                ToolCategory::Agent,
-                "mcp:bili",
-                "bili · compress"
-            )),
-            Some(ContextToolKind::Compress)
-        );
-        assert_eq!(
-            context_tool_kind(&make_rec(
-                "9",
-                ToolCategory::Agent,
-                "mcp:bili",
-                "bili · search_context"
-            )),
-            Some(ContextToolKind::SearchContext)
-        );
-        assert_eq!(
-            context_tool_kind(&make_rec(
-                "10",
-                ToolCategory::Agent,
-                "mcp:bili",
-                "bili · acp_status"
-            )),
-            Some(ContextToolKind::AcpStatus)
-        );
-
-        // Negative cases: non-bili MCP servers, partial substrings, non-bili namespaces
-        assert_eq!(
-            context_tool_kind(&make_rec(
-                "11",
-                ToolCategory::Agent,
-                "mcp:other",
-                "other · compress"
-            )),
-            None
-        );
-        assert_eq!(
-            context_tool_kind(&make_rec(
-                "12",
-                ToolCategory::Agent,
-                "mcp:other",
-                "other · compressor"
-            )),
-            None
-        );
-        assert_eq!(
-            context_tool_kind(&make_rec("13", ToolCategory::Exec, "compressor", "")),
-            None
-        );
-        assert_eq!(
-            context_tool_kind(&make_rec("14", ToolCategory::Agent, "zip.compress", "")),
-            None
-        );
-        assert_eq!(
-            context_tool_kind(&make_rec(
-                "15",
-                ToolCategory::Agent,
-                "mcp:bili",
-                "bili · unknown_tool"
-            )),
-            None
-        );
-        assert_eq!(
-            context_tool_kind(&make_rec("16", ToolCategory::Agent, "reasoning", "")),
-            None
-        );
-    }
-
-    #[test]
-    fn wo_023_mixed_tool_group_pins_context_maintenance_to_tail_and_never_mutes_failures() {
-        let records = vec![
-            // Put context-maintenance tool FIRST to verify tail pinning
-            ToolCallRecord {
-                id: "ctx-1".into(),
-                category: ToolCategory::Agent,
-                tool_name: "mcp:bili".into(),
-                summary: "bili · compress".into(),
-                status: ToolStatus::Succeeded,
-                line_count: None,
-                duration_ms: Some(15),
-                payload: ToolPayload::Text {
-                    detail: String::new(),
-                },
-                expanded: false,
-            },
-            ToolCallRecord {
-                id: "rd-1".into(),
-                category: ToolCategory::Read,
-                tool_name: "read".into(),
-                summary: "src/main.rs".into(),
-                status: ToolStatus::Succeeded,
-                line_count: Some(80),
-                duration_ms: Some(25),
-                payload: ToolPayload::ReadResult {
-                    path: "src/main.rs".into(),
-                    line_range: None,
-                    preview: String::new(),
-                },
-                expanded: false,
-            },
-            ToolCallRecord {
-                id: "ctx-2".into(),
-                category: ToolCategory::Web,
-                tool_name: "search_context".into(),
-                summary: "auth token".into(),
-                status: ToolStatus::Succeeded,
-                line_count: None,
-                duration_ms: Some(30),
-                payload: ToolPayload::Text {
-                    detail: String::new(),
-                },
-                expanded: false,
-            },
-        ];
-
-        let summary = summarize_tool_call_group(&records);
-        assert_eq!(
-            summary.distinct_kinds,
-            vec![ToolGroupKind::Read, ToolGroupKind::Context]
-        );
-        assert_eq!(summary.category_breakdown, "1 次读文件 · 2 次上下文维护");
-        assert_eq!(group_sentence(&records), "读取 1 个文件 · 上下文维护 2 次");
-
-        // Turn process summary also pins context maintenance at the end of tool breakdown.
-        let turn_items: Vec<TranscriptItem> = records
-            .iter()
-            .cloned()
-            .map(TranscriptItem::ToolCall)
-            .collect();
-        let turn_summary = summarize_turn_process(&turn_items);
-        assert_eq!(
-            turn_summary.distinct_kinds,
-            vec![ToolGroupKind::Read, ToolGroupKind::Context]
-        );
-        assert_eq!(turn_summary.breakdown, "1 次读文件 · 2 次上下文维护");
-
-        // Failed context tool MUST remain Error severity (never de-emphasized).
-        let failed_ctx = ToolCallRecord {
-            id: "ctx-fail".into(),
-            category: ToolCategory::Agent,
-            tool_name: "compress".into(),
-            summary: "bili unreachable".into(),
-            status: ToolStatus::Failed,
-            line_count: None,
-            duration_ms: Some(10),
-            payload: ToolPayload::Text {
-                detail: "connection refused".into(),
-            },
-            expanded: false,
-        };
-        assert_eq!(tool_record_rail_severity(&failed_ctx), CardRailSeverity::Error);
-        assert_eq!(
-            summarize_tool_call_group(&[failed_ctx])
-                .display_status()
-                .severity(),
-            CardRailSeverity::Error
         );
     }
 

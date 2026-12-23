@@ -90,9 +90,6 @@ impl WorkbenchShell {
         if page == InspectorPage::Library {
             self.ensure_right_files_root_loaded(cx);
         }
-        if page == InspectorPage::Context {
-            self.maybe_refresh_bili_on_demand(false, cx);
-        }
         if page == InspectorPage::Changes {
             if self.store.active_remote_thread.is_some() {
                 self.request_remote_thread_changes_if_eligible();
@@ -2735,9 +2732,6 @@ impl WorkbenchShell {
                 }
             }
             self.sync_composer_from_store_draft(window, cx);
-            if !same_thread && self.store.bili_config().enabled {
-                self.maybe_refresh_bili_on_demand(false, cx);
-            }
             self.layout
                 .close_drawer_if_narrow(f32::from(window.viewport_size().width));
             crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());
@@ -2813,9 +2807,6 @@ impl WorkbenchShell {
                 let _ = self.reveal_active_search_jump_target(cx);
             }
             self.sync_composer_from_store_draft(window, cx);
-            if !same_thread && self.store.bili_config().enabled {
-                self.maybe_refresh_bili_on_demand(false, cx);
-            }
             self.layout
                 .close_drawer_if_narrow(f32::from(window.viewport_size().width));
             crate::remember_active_thread_id(cx, self.store.active_thread_id.clone());

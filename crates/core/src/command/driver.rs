@@ -1022,39 +1022,6 @@ impl CoreWorker {
                     self.dispatch_agy_usage_collect_job(thread_id, next_job);
                 }
             }
-            WorkerAsyncResult::BiliStatusProbed {
-                generation,
-                discovered_binary,
-                pi_plugin,
-                service_status,
-                codex_ca_path,
-                codex_ca_missing_reason,
-                checked_at,
-                error,
-                feedback,
-            } => {
-                self.handle_bili_status_probed(
-                    generation,
-                    discovered_binary,
-                    pi_plugin,
-                    service_status,
-                    codex_ca_path,
-                    codex_ca_missing_reason,
-                    checked_at,
-                    error,
-                    feedback,
-                );
-            }
-            WorkerAsyncResult::BiliSessionOffloadFetched { thread_id, result } => {
-                self.handle_bili_session_offload_fetched(thread_id, result);
-            }
-            WorkerAsyncResult::BiliPiPluginInstalled { result, pi_plugin } => {
-                self.handle_bili_pi_plugin_installed(result, pi_plugin);
-            }
-            WorkerAsyncResult::BiliEndpointTested { feedback } => {
-                self.prune_finished_bili_workers();
-                self.emit(CoreEvent::BiliActionFeedback(feedback));
-            }
             WorkerAsyncResult::BtwExplainDelta {
                 request_id,
                 thread_id,
@@ -1112,8 +1079,6 @@ pub(super) fn run_worker_loop(
     peer_relay_tls: RelayTlsConfig,
     peer_disable_direct_for_test: bool,
     peer_shared: Arc<PeerRuntimeShared>,
-    bili_config: Option<BiliConfig>,
-    bili_injector: BiliLaunchInjector,
 ) {
     let seq_gen = SeqGenerator::new();
     let effective_identity_dir = peer_identity_dir.or_else(|| match source {
@@ -1189,14 +1154,6 @@ pub(super) fn run_worker_loop(
     };
 
     let (async_result_tx, async_result_rx) = flume::bounded::<WorkerAsyncResult>(128);
-
-    let initial_bili_config = bili_config.unwrap_or_default().normalized();
-    bili_injector.update(crate::harness::bili::BiliLaunchContext {
-        config: initial_bili_config.clone(),
-        service_status: BiliServiceStatus::Stopped,
-        pi_plugin_installed: false,
-        codex_combined_ca_path: None,
-    });
 
     let mut worker = CoreWorker {
         db,
@@ -1314,28 +1271,6 @@ pub(super) fn run_worker_loop(
         active_local_imports: HashMap::new(),
         local_session_cancel: Arc::new(AtomicBool::new(false)),
         local_session_workers: Vec::new(),
-        bili_config: initial_bili_config,
-        bili_manager: BiliManager::new(),
-        bili_injector,
-        bili_service_status: BiliServiceStatus::Stopped,
-        bili_discovered_binary: None,
-        bili_pi_plugin: BiliPiPluginStatus::default(),
-        bili_codex_ca_path: None,
-        bili_codex_ca_missing_reason: None,
-        bili_harness_needs_restart: BTreeMap::from([
-            (HarnessKind::Codex, false),
-            (HarnessKind::Pi, false),
-            (HarnessKind::Agy, false),
-        ]),
-        bili_last_checked_at: None,
-        bili_last_error: None,
-        bili_probe_generation: 0,
-        bili_session_in_flight: HashSet::new(),
-        bili_cancel: Arc::new(AtomicBool::new(false)),
-        bili_workers: Vec::new(),
-        codex_bili_fingerprint: None,
-        pi_bili_fingerprints: HashMap::new(),
-        agy_bili_fingerprints: HashMap::new(),
     };
 
     if let Some(listen_addr) = peer_listen_addr {
@@ -1524,7 +1459,6 @@ pub(super) fn run_worker_loop(
                 drop(worker.async_result_rx.take());
                 worker.shutdown_btw_tasks();
                 worker.shutdown_local_session_workers();
-                worker.shutdown_bili();
                 worker.shutdown_codex();
                 worker.shutdown_all_pi();
                 worker.shutdown_all_agy();
@@ -1661,7 +1595,6 @@ pub(super) fn run_worker_loop(
             drop(worker.async_result_rx.take());
             worker.shutdown_btw_tasks();
             worker.shutdown_local_session_workers();
-            worker.shutdown_bili();
             worker.shutdown_codex();
             worker.shutdown_all_pi();
             worker.shutdown_all_agy();

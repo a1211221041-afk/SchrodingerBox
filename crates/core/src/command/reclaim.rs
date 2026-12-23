@@ -404,7 +404,6 @@ impl CoreWorker {
                     }
                     return Ok(false);
                 };
-                self.clear_pi_bili_spawn_fingerprint(local_tid);
                 self.session_credentials
                     .revoke_for_thread(local_tid, Some(HarnessKind::Pi));
                 let job = client.job();
@@ -832,7 +831,6 @@ impl CoreWorker {
                     }
                     return Ok(false);
                 };
-                self.clear_agy_bili_spawn_fingerprint(local_tid);
                 self.session_credentials
                     .revoke_for_thread(local_tid, Some(HarnessKind::Agy));
                 let job = client.job();
@@ -1167,7 +1165,6 @@ impl CoreWorker {
                     self.codex_lifecycle.finish_reclaim();
                     return;
                 };
-                self.clear_codex_bili_spawn_fingerprint();
                 let job = client.job();
                 self.attached_native_threads.clear();
                 self.codex_hosted_threads.clear();

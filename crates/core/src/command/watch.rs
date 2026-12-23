@@ -1031,7 +1031,6 @@ impl CoreWorker {
                 let mut client = self.pi_clients.remove(id).ok_or("Pi 未连接")?;
                 self.session_credentials
                     .revoke_for_thread(id, Some(HarnessKind::Pi));
-                self.clear_pi_bili_spawn_fingerprint(id);
                 self.pi_lifecycles.remove(id);
                 self.pi_last_activity_at.remove(id);
                 self.pi_aborted_turn_tokens.remove(id);
@@ -1045,7 +1044,6 @@ impl CoreWorker {
                 self.flush_agy_thought_block(id, now);
                 self.flush_agy_text_block(id, now);
                 let mut client = self.agy_clients.remove(id).ok_or("agy 未连接")?;
-                self.clear_agy_bili_spawn_fingerprint(id);
                 if let Err(err) = client.shutdown(timeout) {
                     self.handle_agy_disconnect(id.clone(), err.to_string(), Vec::new(), now);
                     return Err(err.to_string());
