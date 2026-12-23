@@ -2403,14 +2403,31 @@ fn wo_130_sbpair2_remote_enrollment_over_tls_and_mtls_followup() {
         .expect("pin desktop host in unpaired trust store");
     let unpaired_connector =
         PeerMtlsConnector::new(mobile_identity.clone(), Arc::new(unpaired_trust));
-    let rejected_mtls = rt.block_on(PeerRpcClient::connect_tcp(
-        &unpaired_connector,
-        &decoded_inv_1.issuer_host_id,
-        &server_addr.to_string(),
-    ));
+    let rejected_mtls = rt.block_on(async {
+        match PeerRpcClient::connect_tcp(
+            &unpaired_connector,
+            &decoded_inv_1.issuer_host_id,
+            &server_addr.to_string(),
+        )
+        .await
+        {
+            Err(_) => Ok(()),
+            Ok(client) => {
+                // TLS 1.3 clients return from handshake after sending ClientFinished; the
+                // server's post-handshake fatal alert surfaces on the first RPC frame exchange.
+                match client.list_shared_workspaces().await {
+                    Err(_) => Ok(()),
+                    Ok(resp) => Err(format!(
+                        "unpaired client unexpectedly succeeded on workbench-peer/1: {resp:?}"
+                    )),
+                }
+            }
+        }
+    });
     assert!(
-        rejected_mtls.is_err(),
-        "unpaired certificate over workbench-peer/1 must be rejected even when active invites exist"
+        rejected_mtls.is_ok(),
+        "unpaired certificate over workbench-peer/1 must be rejected even when active invites exist: {:?}",
+        rejected_mtls.err()
     );
 
     // 3. First-time enrollment over sb-pair/1 succeeds for unpaired mobile device.
