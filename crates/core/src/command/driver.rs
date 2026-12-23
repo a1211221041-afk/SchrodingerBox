@@ -1008,10 +1008,12 @@ impl CoreWorker {
                             });
                         }
                     }
+                    let usage_permille = usage.context_usage_permille;
                     self.emit(CoreEvent::ThreadUsageUpdated {
                         thread_id: thread_id.clone(),
                         usage,
                     });
+                    self.on_long_session_usage_updated(&thread_id, usage_permille, now);
                 }
                 if let Some(mut next_job) = self.agy_usage_queued.remove(&thread_id) {
                     // Refresh `previous_usage` from the latest committed SQLite snapshot before
@@ -1153,6 +1155,7 @@ pub(super) fn run_worker_loop(
         db.get_peer_relay_url().ok().flatten()
     };
 
+    let initial_long_session_policy = db.get_long_session_policy().unwrap_or_default();
     let (async_result_tx, async_result_rx) = flume::bounded::<WorkerAsyncResult>(128);
 
     let mut worker = CoreWorker {
@@ -1271,6 +1274,8 @@ pub(super) fn run_worker_loop(
         active_local_imports: HashMap::new(),
         local_session_cancel: Arc::new(AtomicBool::new(false)),
         local_session_workers: Vec::new(),
+        long_session_policy: initial_long_session_policy,
+        long_session_states: HashMap::new(),
     };
 
     if let Some(listen_addr) = peer_listen_addr {

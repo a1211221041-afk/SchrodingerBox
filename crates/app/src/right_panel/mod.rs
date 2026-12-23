@@ -1757,7 +1757,7 @@ fn render_permanent_tab_bar(
                                 div()
                                     .font(theme.fonts.mono_font.clone())
                                     .font_features(theme.tabular_nums())
-                                    .text_size(px(9.5))
+                                    .text_size(px(theme.typo.caption_size))
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(gpui::Hsla::from(gpui::rgb(0x18181B)))
                                     .child(format!("{btw_badge_count}")),

@@ -94,8 +94,9 @@ use crate::model::{
     AgyBackgroundStatus, CodexRateLimitsSnapshot,
     DEFAULT_FORK_EXCERPT_MAX_BYTES, DEFAULT_FORK_EXCERPT_MAX_MESSAGES,
     DEFAULT_MANUAL_EXCERPT_MAX_BYTES, DEFAULT_TRANSCRIPT_PAGE_SIZE,
-    DraftPayload, ForkMode, HarnessKind, ImageAttachment, MAX_INITIAL_USER_BACKFILL_ITEMS,
-    MAX_MANUAL_EXCERPT_BYTES, MIN_INITIAL_TRANSCRIPT_ITEMS, ModelOption, PeerTransportKind,
+    DraftPayload, ForkMode, HarnessKind, ImageAttachment, LongSessionPhase,
+    LongSessionPolicyConfig, MAX_INITIAL_USER_BACKFILL_ITEMS, MAX_MANUAL_EXCERPT_BYTES,
+    MIN_INITIAL_TRANSCRIPT_ITEMS, ModelOption, PeerTransportKind,
     REMOTE_FORK_UNSUPPORTED_MESSAGE, SequencedTranscriptItem, SubmitOrigin, ThinkingLevel,
     ThreadForkInfo, ThreadReference, ThreadReferenceExcerpt, ThreadRunState, ThreadSummary,
     ToolCallRecord, ToolPayload, ToolStatus, TranscriptItem, TurnMetrics, UnifiedDiffFile,
@@ -171,6 +172,11 @@ mod codex_events;
 mod dispatch;
 mod driver;
 mod fork;
+mod long_session;
+pub use long_session::{
+    LONG_SESSION_COMPACT_COOLDOWN_MS, MAX_WORKSPACE_FACT_SNAPSHOT_BYTES, SafePointDecision,
+    SafePointEvalInput, build_workspace_fact_snapshot, evaluate_safe_point_action,
+};
 mod peer_rpc;
 mod pi;
 mod reclaim;
@@ -1638,6 +1644,10 @@ struct CoreWorker {
     local_session_cancel: Arc<AtomicBool>,
     /// Dedicated background worker handles for local-session scan/import (decoupled from Codex).
     local_session_workers: Vec<JoinHandle<()>>,
+    /// Persisted long-session auto-maintenance policy (`WO-125`, disabled by default).
+    long_session_policy: LongSessionPolicyConfig,
+    /// Per-thread safe-point maintenance state (`WO-125`).
+    long_session_states: HashMap<String, long_session::LongSessionRuntimeState>,
 }
 
 #[derive(Debug, Clone)]

@@ -4,7 +4,7 @@ use gpui::{
 };
 use gpui_kit_assets::IconName;
 use workbench_core::command::{UiCommand, WatchdogConfig, WatchdogJudgeConfig};
-use workbench_core::model::HarnessKind;
+use workbench_core::model::{HarnessKind, LongSessionPolicyConfig};
 use workbench_core::theme::SignalPriority;
 
 use crate::settings::SettingsWindow;
@@ -112,6 +112,7 @@ pub fn render_page(
                 )),
         ))
         .child(watchdog_card(theme, cx))
+        .child(long_session_card(theme, window_view, cx))
         .child(
             render_section_card(theme, "进程退出控制")
                 .child(
@@ -274,6 +275,119 @@ fn watchdog_card(theme: &GpuiTheme, cx: &Context<SettingsWindow>) -> gpui::Div {
         wake,
         true,
     ))
+}
+
+fn long_session_card(
+    theme: &GpuiTheme,
+    window_view: &SettingsWindow,
+    cx: &Context<SettingsWindow>,
+) -> gpui::Div {
+    let current = window_view.snapshot().long_session_policy.clone();
+
+    let choice = |id: &'static str,
+                  label: &'static str,
+                  selected: bool,
+                  next: LongSessionPolicyConfig| {
+        render_choice_pill(id, label, selected, theme).on_click(cx.listener(
+            move |this, _, _, cx| {
+                this.update_long_session_policy(next.clone(), cx);
+            },
+        ))
+    };
+
+    let mut master_toggle = render_segmented_tray(theme);
+    for (id, label, enabled) in [
+        ("long-session-master-off", "关闭（默认）", false),
+        ("long-session-master-on", "开启", true),
+    ] {
+        let mut next = current.clone();
+        next.enabled = enabled;
+        master_toggle = master_toggle.child(choice(id, label, current.enabled == enabled, next));
+    }
+
+    let section = render_inspector_section(
+        theme,
+        "超长会话自动保养（默认关闭）",
+        Some("仅在主会话空闲且在途子任务收尾的安全点调用官方 /compact，绝不篡改请求流；关闭时 100% 保持原行为"),
+    )
+    .child(render_inspector_row(
+        theme,
+        "启用安全点主动压缩与无感换棒",
+        Some("关闭状态下零主动压缩、零状态变更与零额外开销".into()),
+        master_toggle,
+        !current.enabled,
+    ));
+
+    if !current.enabled {
+        return section;
+    }
+
+    let mut threshold_pills = render_segmented_tray(theme);
+    for (id, label, compact_permille, hard_permille) in [
+        ("long-session-threshold-650", "65%", 650u16, 750u16),
+        ("long-session-threshold-750", "75%（推荐）", 750u16, 850u16),
+        ("long-session-threshold-800", "80%", 800u16, 900u16),
+    ] {
+        let mut next = current.clone();
+        next.compact_threshold_permille = compact_permille;
+        next.hard_threshold_permille = hard_permille;
+        threshold_pills = threshold_pills.child(choice(
+            id,
+            label,
+            current.compact_threshold_permille == compact_permille,
+            next,
+        ));
+    }
+
+    let mut relay_pills = render_segmented_tray(theme);
+    for (id, label, count) in [
+        ("long-session-relay-2", "2 次", 2u32),
+        ("long-session-relay-3", "3 次（推荐）", 3u32),
+        ("long-session-relay-5", "5 次", 5u32),
+    ] {
+        let mut next = current.clone();
+        next.seamless_relay_after_compactions = count;
+        relay_pills = relay_pills.child(choice(
+            id,
+            label,
+            current.seamless_relay_after_compactions == count,
+            next,
+        ));
+    }
+
+    let mut fact_pills = render_segmented_tray(theme);
+    for (id, label, inject) in [
+        ("long-session-fact-on", "开启（推荐）", true),
+        ("long-session-fact-off", "关闭", false),
+    ] {
+        let mut next = current.clone();
+        next.inject_fact_files = inject;
+        fact_pills =
+            fact_pills.child(choice(id, label, current.inject_fact_files == inject, next));
+    }
+
+    section
+        .child(render_inspector_row(
+            theme,
+            "触发压缩水位",
+            Some("达到软水位且有在途子任务时先排空等待；达到硬水位（+10%）且主会话空闲时强制执行压缩".into()),
+            threshold_pills,
+            false,
+        ))
+        .child(render_inspector_row(
+            theme,
+            "累计压缩换棒阈值",
+            Some("单会话累计安全点压缩达到该次数后标记进入无感换棒就绪（供 WO-126 接管）".into()),
+            relay_pills,
+            false,
+        ))
+        .child(render_inspector_row(
+            theme,
+            "压缩后自动注入工作区事实摘要",
+            Some("只读提取 .workorders 铁律与进度摘要（≤4 KiB），在下条提示前缀自动注入一次；非工单目录静默跳过".into()),
+            fact_pills,
+            true,
+        ))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -32,8 +32,8 @@ use crate::delegation::DelegationPhase;
 use crate::model::{
     AgySlashCommand, ArchivedThreadRecord, DEFAULT_TRANSCRIPT_PAGE_SIZE, DraftAnnotation,
     DraftPayload, ForkMode, HarnessDefaultConfig, HarnessKind, ImageAttachment,
-    InitialStoreSnapshot, InteractionPayload, InteractionResolution, MIN_INITIAL_TRANSCRIPT_ITEMS,
-    PayloadBlobKind,
+    InitialStoreSnapshot, InteractionPayload, InteractionResolution, LongSessionPolicyConfig,
+    MIN_INITIAL_TRANSCRIPT_ITEMS, PayloadBlobKind,
     PayloadBlobMeta, PayloadSlice, PayloadSliceRange, PendingInteractionRef,
     PinnedMessageCandidate, SequencedTranscriptItem, SlashPromptTemplate, StopTurnOutcome,
     SubmitOrigin, ThinkingLevel, ThreadForkInfo, ThreadPromptAnchor, ThreadReference,
@@ -66,6 +66,8 @@ pub const PREF_AGY_WORKSPACE_COMMANDS_PREFIX: &str = "agy_workspace_commands:";
 pub const PREF_SLASH_PROMPT_TEMPLATES: &str = "slash_prompt_templates";
 /// Preference key in `app_preferences` storing per-harness default model & thinking level (`WO-012`).
 pub const PREF_HARNESS_DEFAULTS: &str = "harness_defaults";
+/// Preference key in `app_preferences` storing the long-session auto-maintenance policy (`WO-125`).
+pub const PREF_LONG_SESSION_POLICY_JSON: &str = "long_session_policy_json";
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -4645,6 +4647,36 @@ impl WorkbenchDb {
         Ok(enabled)
     }
 
+    /// Reads the persisted long-session auto-maintenance policy from `app_preferences` (`WO-125`).
+    ///
+    /// Missing keys, empty strings, or corrupted JSON safely fall back to
+    /// [`LongSessionPolicyConfig::default`] (`enabled: false`).
+    pub fn get_long_session_policy(&self) -> Result<LongSessionPolicyConfig, StoreError> {
+        let Some(raw) = self.get_preference(PREF_LONG_SESSION_POLICY_JSON)? else {
+            return Ok(LongSessionPolicyConfig::default());
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(LongSessionPolicyConfig::default());
+        }
+        match serde_json::from_str::<LongSessionPolicyConfig>(trimmed) {
+            Ok(parsed) => Ok(parsed.normalized()),
+            Err(_) => Ok(LongSessionPolicyConfig::default()),
+        }
+    }
+
+    /// Normalizes and persists the long-session auto-maintenance policy into `app_preferences` (`WO-125`).
+    pub fn set_long_session_policy(
+        &mut self,
+        policy: LongSessionPolicyConfig,
+        now_ms: i64,
+    ) -> Result<LongSessionPolicyConfig, StoreError> {
+        let normalized = policy.normalized();
+        let encoded = serde_json::to_string(&normalized)?;
+        self.set_preference(PREF_LONG_SESSION_POLICY_JSON, &encoded, now_ms)?;
+        Ok(normalized)
+    }
+
     /// Reads the persisted default cloud Relay WSS URL from `app_preferences` (`M7-03`).
     pub fn get_peer_relay_url(&self) -> Result<Option<String>, StoreError> {
         let raw = self.get_preference(PREF_PEER_RELAY_URL)?;
@@ -5453,6 +5485,7 @@ impl WorkbenchDb {
         let agy_workspace_commands = self.load_all_agy_workspace_commands()?;
         let slash_templates = self.load_slash_templates()?;
         let harness_defaults = self.load_harness_defaults()?;
+        let long_session_policy = self.get_long_session_policy()?;
         Ok(InitialStoreSnapshot {
             projects,
             threads_page,
@@ -5469,6 +5502,7 @@ impl WorkbenchDb {
             agy_workspace_commands,
             slash_templates,
             harness_defaults,
+            long_session_policy,
         })
     }
 

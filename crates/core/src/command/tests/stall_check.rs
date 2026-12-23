@@ -1853,6 +1853,8 @@ fn worker_with_subdelegation() -> (CoreWorker, String, String, String) {
         active_local_imports: HashMap::new(),
         local_session_cancel: Arc::new(AtomicBool::new(false)),
         local_session_workers: Vec::new(),
+        long_session_policy: Default::default(),
+        long_session_states: HashMap::new(),
     };
 
     (worker, child.id, grandchild.id, del.id)

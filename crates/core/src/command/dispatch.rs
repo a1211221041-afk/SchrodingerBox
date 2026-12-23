@@ -57,6 +57,21 @@ impl CoreWorker {
         now: i64,
     ) {
         let effective_harness = submitted_thread.harness;
+        // WO-125: inject the one-shot post-compaction workspace fact snapshot into the next
+        // outgoing prompt (never into `/compact` itself), consuming it immediately on use.
+        let harness_prompt = if self.long_session_policy.enabled
+            && !Self::is_compact_slash_prompt(&harness_prompt)
+            && self.has_harness_factory(effective_harness)
+            && let Some(snapshot) = self.take_pending_fact_snapshot(&submitted_thread.id)
+        {
+            if harness_prompt.trim().is_empty() {
+                snapshot
+            } else {
+                format!("{snapshot}\n\n{harness_prompt}")
+            }
+        } else {
+            harness_prompt
+        };
         let effective_model_id = model_id
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty())
@@ -357,6 +372,7 @@ impl CoreWorker {
                     interaction_id,
                     resolution,
                 });
+                self.maybe_advance_long_session(&thread_id, now);
                 self.drain_pending_watches_for_parent(&thread_id, now);
             }
             Ok(None) => {
@@ -899,6 +915,7 @@ impl CoreWorker {
                     );
                 }
                 let removed_queued = removed_codex_queued + removed_pi_queued + removed_agy_queued;
+                self.on_long_session_compaction_finished(&thread_id, false, now);
                 let pending_ids: Vec<String> = self
                     .pending_server_requests
                     .iter()
@@ -1809,6 +1826,20 @@ impl CoreWorker {
                 .db
                 .set_background_host_mode(enabled, now)
                 .map(|saved| Some(CoreEvent::BackgroundHostModeChanged { enabled: saved }))
+                .map_err(|e| e.to_string()),
+            UiCommand::UpdateLongSessionPolicy(policy) => self
+                .db
+                .set_long_session_policy(policy, now)
+                .map(|saved| {
+                    self.long_session_policy = saved.clone();
+                    if !saved.enabled {
+                        for st in self.long_session_states.values_mut() {
+                            st.pending_fact_snapshot = None;
+                            st.phase = LongSessionPhase::Normal;
+                        }
+                    }
+                    Some(CoreEvent::LongSessionPolicyUpdated(saved))
+                })
                 .map_err(|e| e.to_string()),
             UiCommand::LoadWorkspaceAgyCommands { workspace_id } => self
                 .db

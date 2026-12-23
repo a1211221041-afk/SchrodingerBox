@@ -1462,6 +1462,7 @@ impl CoreWorker {
             }
             Err((err, attempted)) => {
                 self.clear_child_turn_activity(&thread.id);
+                self.on_long_session_compaction_finished(&thread.id, false, now);
                 let idle = ThreadRunState::Idle;
                 let _ = self.db.update_thread_state_and_metrics(
                     &thread.id,
@@ -1632,6 +1633,7 @@ impl CoreWorker {
             let _ = client.shutdown(Duration::from_secs(2));
         }
         self.agy_session_ids.remove(&local_tid);
+        self.on_long_session_compaction_finished(&local_tid, false, now);
         self.agy_config_options.remove(&local_tid);
         self.agy_available_models.remove(&local_tid);
         self.agy_prompt_image_support.remove(&local_tid);
@@ -2855,10 +2857,12 @@ impl CoreWorker {
                                 let _ = self
                                     .db
                                     .update_thread_usage_metrics(&local_tid, &committed);
+                                let usage_permille = committed.context_usage_permille;
                                 self.emit(CoreEvent::ThreadUsageUpdated {
                                     thread_id: local_tid.clone(),
                                     usage: committed,
                                 });
+                                self.on_long_session_usage_updated(&local_tid, usage_permille, now);
                             }
                         }
                         self.record_child_turn_activity(&local_tid);
@@ -2946,6 +2950,7 @@ impl CoreWorker {
                     turn_duration_ms,
                     &self.price_catalog,
                 );
+                let final_usage_permille = committed_usage.context_usage_permille;
                 if !committed_usage.is_empty() {
                     let _ = self
                         .db
@@ -2955,6 +2960,9 @@ impl CoreWorker {
                         usage: committed_usage.clone(),
                     });
                 }
+                let prompt_was_compact = finished_turn
+                    .as_ref()
+                    .is_some_and(|t| t.prompt_is_compact);
                 let compact_context_tokens = committed_usage
                     .context_used_tokens
                     .or(metrics.context_used_tokens)
@@ -3114,7 +3122,14 @@ impl CoreWorker {
                         now,
                     );
                 }
+                if prompt_was_compact || self.is_long_session_auto_compacting(&local_tid) {
+                    let compact_ok = stop_reason == "end_turn" && !had_error && !is_cancelled;
+                    self.on_long_session_compaction_finished(&local_tid, compact_ok, now);
+                }
                 if !has_pending_interactions {
+                    if !has_active_bg_work {
+                        self.on_long_session_usage_updated(&local_tid, final_usage_permille, now);
+                    }
                     self.drain_pending_watches_for_parent(&local_tid, now);
                 }
                 self.sample_and_emit_memory();

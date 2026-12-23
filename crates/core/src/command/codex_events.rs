@@ -527,6 +527,7 @@ impl CoreWorker {
                         if item_type == "contextCompaction" =>
                     {
                         self.compacting_threads.remove(&local_tid);
+                        self.on_long_session_compaction_finished(&local_tid, true, now);
                     }
                     CodexThreadItem::CollabAgentToolCall { id, .. } => {
                         if let Some(tasks) = self.active_background_tasks.get_mut(&local_tid) {
@@ -811,11 +812,13 @@ impl CoreWorker {
                 }
                 snap.data_source = Some("Codex tokenUsage".to_string());
                 if !snap.is_empty() {
+                    let usage_permille = snap.context_usage_permille;
                     let _ = self.db.update_thread_usage_metrics(&local_tid, &snap);
                     self.emit(CoreEvent::ThreadUsageUpdated {
-                        thread_id: local_tid,
+                        thread_id: local_tid.clone(),
                         usage: snap,
                     });
+                    self.on_long_session_usage_updated(&local_tid, usage_permille, now);
                 }
             }
             CodexEvent::ThreadStatusChanged {
@@ -945,6 +948,7 @@ impl CoreWorker {
                     metrics.elapsed_secs = Some(turn.started_at.elapsed().as_secs());
                 }
 
+                let mut turn_usage_permille: Option<u16> = None;
                 if let Some(ref turn) = finished_turn {
                     let total_ms = duration_ms
                         .unwrap_or_else(|| turn.started_at.elapsed().as_millis() as u64);
@@ -966,6 +970,7 @@ impl CoreWorker {
                     }
                     snap.context_window_tokens = metrics.context_window_tokens;
                     snap.recompute_context_permille();
+                    turn_usage_permille = snap.context_usage_permille;
                     if snap.data_source.is_none() {
                         snap.data_source = Some("Codex".to_string());
                     }
@@ -1149,6 +1154,11 @@ impl CoreWorker {
                 if status != CodexTurnStatus::Completed {
                     let _ = self.shared.remove_deferred_codex_prompts(&local_tid);
                 }
+                self.on_long_session_compaction_finished(
+                    &local_tid,
+                    status == CodexTurnStatus::Completed,
+                    now,
+                );
                 if !has_pending_interactions {
                     if status == CodexTurnStatus::Completed
                         && let Some(deferred) = self.shared.pop_deferred_codex_prompt(&local_tid)
@@ -1168,6 +1178,7 @@ impl CoreWorker {
                             deferred.submitted_at,
                         );
                     } else {
+                        self.on_long_session_usage_updated(&local_tid, turn_usage_permille, now);
                         self.drain_pending_watches_for_parent(&local_tid, now);
                     }
                 }
